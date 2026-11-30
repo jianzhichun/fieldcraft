@@ -1966,6 +1966,34 @@ pub const PLANAR: &[Field] = &[
     int("max_elements", "Max elements", 1, 4_000_000).help("Cap on the elements created."),
 ];
 
+/// Most points of a `mesh.shell.faces` outline or hole.
+const SHELL_POINTS: usize = 100_000;
+/// One hole of a plate.
+const SHELL_HOLE: Field = table("", "Hole", D::Length, &["x", "y", "z"], SHELL_POINTS);
+/// One plate of `mesh.shell.faces`.
+const SHELL_PLATE: &[Field] = &[
+    text("name", "Name").help("The plate's face name in the shell body.").hint("Plate1, Plate2, …"),
+    table("outline", "Outline", D::Length, &["x", "y", "z"], SHELL_POINTS)
+        .help("Three or more points on one plane, in order round the plate; the order gives its normal (counterclockwise about it).")
+        .req(),
+    list("holes", "Holes", &SHELL_HOLE, 10_000).help("Holes in the plate, each three or more x, y, z points on its plane."),
+];
+
+pub const SHELL_FACES: &[Field] = &[
+    positive("size", "Element size", D::Length).help("Target element edge length.").req(),
+    choice("kind", "Element", &[("quad4", "quad4"), ("tri3", "tri3")]).help("The shell element type.").def("\"quad4\""),
+    reference("body", "Body", C::Body).help("A body of the open design whose planar faces to mesh.").hint("or plates"),
+    list("faces", "Faces", &BREP_FACE, 100_000).help("The body's planar faces to mesh; every planar face when empty.").hint("every planar face"),
+    positive("tolerance", "Tolerance", D::Length)
+        .help("A body: the chordal tolerance of its tessellation. Plates: points closer than this are one, and every outline point lies within it of its plane.")
+        .hint("from the part's size"),
+    rows_up_to("plates", "Plates", SHELL_PLATE, fieldcraft_mesh::shell::MAX_PLATES)
+        .help("Planar plates in 3D to mesh instead of a body; the edges they share are joined.")
+        .hint("instead of a body"),
+    text("name", "Body name").help("Name of the shell body the plates make.").hint("Shell"),
+    int("max_elements", "Max elements", 1, 4_000_000).help("Cap on the elements created."),
+];
+
 pub const QUALITY: &[Field] = &[
     labels("elements", "Elements", LabelOf::Element).help("The elements to measure; all when empty.").hint("all"),
     int("bins", "Histogram bins", 1, 1000).help("Number of bars in the quality histogram.").def("10"),

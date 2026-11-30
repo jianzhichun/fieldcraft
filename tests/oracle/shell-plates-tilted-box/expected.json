@@ -1,0 +1,63 @@
+{
+ "title": "Shell mesh of a tilted open box of plates with holes: exact area, shared nodes, valid elements",
+ "kind": "theory",
+ "source": "mesh invariants: elements on planar plates bounded by straight edges tile them exactly (the plates' area is the sum of the elements' areas, elementary geometry); a curve two plates share is divided once, so no two nodes coincide and no edges lie on each other unjoined",
+ "quantities": [
+  {
+   "id": "area",
+   "quantity": "total element area (mm²)",
+   "measure": {
+    "command": "mesh.quality",
+    "params": {},
+    "pointer": "/area"
+   },
+   "value": 18090.192378864667,
+   "tolerance": {
+    "relative": 1e-09
+   },
+   "reason": "every boundary node lies on a straight plate edge and every node on its plate's plane, so only round-off of the turned coordinates separates the elements' area from the plates' 100·60 + 2·100·40 + 2·60·40 − (3√3/2)·10² − 30·15"
+  },
+  {
+   "id": "invalid",
+   "quantity": "invalid elements",
+   "measure": {
+    "command": "mesh.quality",
+    "params": {},
+    "pointer": "/invalid/count"
+   },
+   "value": 0.0,
+   "tolerance": {
+    "exact": true
+   },
+   "reason": "every element of a valid mesh has a positive area about its plate's normal"
+  },
+  {
+   "id": "coincident",
+   "quantity": "coincident nodes",
+   "measure": {
+    "command": "mesh.check.duplicates",
+    "params": {},
+    "pointer": "/counts/coincident"
+   },
+   "value": 0.0,
+   "tolerance": {
+    "exact": true
+   },
+   "reason": "the walls and the floor take the nodes of the edges they share: none is made twice"
+  },
+  {
+   "id": "cracks",
+   "quantity": "edges that touch without sharing nodes",
+   "measure": {
+    "command": "mesh.check.duplicates",
+    "params": {},
+    "pointer": "/counts/cracks"
+   },
+   "value": 0.0,
+   "tolerance": {
+    "exact": true
+   },
+   "reason": "the plates meet only along shared curves"
+  }
+ ]
+}
