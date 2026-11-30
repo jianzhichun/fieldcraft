@@ -622,6 +622,23 @@ mod midsurfaces {
     }
 
     #[test]
+    fn cleaning_drops_tiny_chamfers_and_small_holes() {
+        use crate::shell::midsurface::{MidPlate, clean_midplate};
+        // A 100 × 60 outline with a 0.2 chamfer at one corner and points along its edges, a Ø6
+        // hole and a Ø30 hole.
+        let mut outer: Vec<[f64; 3]> = (0..=10).map(|k| [10.0 * k as f64, 0.0, 0.0]).collect();
+        outer.extend([[100.0, 59.8, 0.0], [99.8, 60.0, 0.0], [0.0, 60.0, 0.0]]);
+        let ring = |c: [f64; 2], r: f64| -> Vec<[f64; 3]> {
+            (0..32).map(|k| 2.0 * std::f64::consts::PI * k as f64 / 32.0).map(|t| [c[0] + r * libm::cos(t), c[1] + r * libm::sin(t), 0.0]).collect()
+        };
+        let mut m = MidPlate { outline: outline("P", vec![outer, ring([20.0, 30.0], 3.0), ring([60.0, 30.0], 15.0)]), thickness: 2.0, faces: [0, 1] };
+        clean_midplate(&mut m, 10.0, 20.0);
+        assert_eq!(m.outline.loops.len(), 2, "the Ø6 hole is filled, the Ø30 one kept");
+        assert_eq!(m.outline.loops[0].len(), 4, "{:?}", m.outline.loops[0]);
+        assert!(complex(&[m.outline.clone()]).plates.len() == 1);
+    }
+
+    #[test]
     fn a_corner_of_three_plates_meets_at_their_midplanes() {
         // A floor 100 × 60 × 5, a left wall on it and a back wall on it against the left wall.
         let floor = crate::hex::tests::prism(&rect(0.0, 0.0, 100.0, 60.0), 0.0, 5.0);

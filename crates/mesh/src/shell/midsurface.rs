@@ -260,3 +260,104 @@ fn plane(o: &Outline) -> Option<(P, P)> {
     let l = norm(n);
     (l > 0.0).then(|| (c, scale(n, 1.0 / l)))
 }
+
+/// Clean a midplate's outline for meshing at element size `h`: each loop simplified within
+/// `SIMPLIFY · h` (Douglas and Peucker, *Algorithms for the reduction of the number of points required
+/// to represent a digitized line or its caricature*, Cartographica 10(2):112–122, 1973), which drops
+/// the tessellation's points on straight runs and chamfers far smaller than an element; and holes
+/// whose equivalent diameter (of a circle of their area) is below `fill` removed (0 keeps them all).
+pub fn clean_midplate(m: &mut MidPlate, h: f64, fill: f64) {
+    let tol = SIMPLIFY * h;
+    for lp in m.outline.loops.iter_mut() {
+        if lp.len() > 3 {
+            let simplified = simplify_closed(lp, tol);
+            if simplified.len() >= 3 {
+                *lp = simplified;
+            }
+        }
+    }
+    if fill > 0.0
+        && let Some((_, n)) = plane(&m.outline)
+    {
+        let outer = m.outline.loops.first().cloned();
+        let holes: Vec<Vec<P>> =
+            m.outline.loops.iter().skip(1).filter(|h| 2.0 * (0.5 * area_about(h, n).abs() / std::f64::consts::PI).sqrt() >= fill).cloned().collect();
+        if let Some(outer) = outer {
+            m.outline.loops = std::iter::once(outer).chain(holes).collect();
+        }
+    }
+}
+
+/// Simplification tolerance as a fraction of the element size.
+const SIMPLIFY: f64 = 0.03;
+
+/// Douglas–Peucker on a closed loop, split at its two points farthest apart (both kept).
+fn simplify_closed(lp: &[P], tol: f64) -> Vec<P> {
+    let n = lp.len();
+    let (mut a, mut b, mut far) = (0usize, 0usize, -1.0);
+    let Some(&p0) = lp.first() else { return lp.to_vec() };
+    for (k, &p) in lp.iter().enumerate() {
+        let d = crate::vec3::dist(p, p0);
+        if d > far {
+            far = d;
+            b = k;
+        }
+    }
+    let pb = lp.get(b).copied().unwrap_or(p0);
+    far = -1.0;
+    for (k, &p) in lp.iter().enumerate() {
+        let d = crate::vec3::dist(p, pb);
+        if d > far {
+            far = d;
+            a = k;
+        }
+    }
+    let (a, b) = (a.min(b), a.max(b));
+    if a == b {
+        return lp.to_vec();
+    }
+    let first: Vec<P> = lp.get(a..=b).map(<[P]>::to_vec).unwrap_or_default();
+    let mut second: Vec<P> = lp.get(b..).map(<[P]>::to_vec).unwrap_or_default();
+    second.extend(lp.get(..=a).unwrap_or(&[]));
+    let mut out = douglas_peucker(&first, tol);
+    out.pop();
+    let mut rest = douglas_peucker(&second, tol);
+    rest.pop();
+    out.extend(rest);
+    if out.len() >= 3 && out.len() <= n { out } else { lp.to_vec() }
+}
+
+/// Douglas–Peucker on an open polyline (its ends kept), iterative.
+fn douglas_peucker(pts: &[P], tol: f64) -> Vec<P> {
+    let n = pts.len();
+    if n < 3 {
+        return pts.to_vec();
+    }
+    let mut keep = vec![false; n];
+    keep[0] = true;
+    keep[n - 1] = true;
+    let mut stack = vec![(0usize, n - 1)];
+    while let Some((i, j)) = stack.pop() {
+        if j <= i + 1 {
+            continue;
+        }
+        let (a, b) = (pts[i], pts[j]);
+        let ab = sub(b, a);
+        let l2 = dot(ab, ab);
+        let mut worst = (0.0, i);
+        for (k, &p) in pts.iter().enumerate().take(j).skip(i + 1) {
+            let ap = sub(p, a);
+            let t = if l2 > 0.0 { (dot(ap, ab) / l2).clamp(0.0, 1.0) } else { 0.0 };
+            let d = norm(sub(ap, scale(ab, t)));
+            if d > worst.0 {
+                worst = (d, k);
+            }
+        }
+        if worst.0 > tol {
+            keep[worst.1] = true;
+            stack.push((i, worst.1));
+            stack.push((worst.1, j));
+        }
+    }
+    pts.iter().zip(&keep).filter(|(_, k)| **k).map(|(p, _)| *p).collect()
+}
