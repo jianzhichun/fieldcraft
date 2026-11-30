@@ -565,8 +565,9 @@ explicit, engine and io test suites hashed identically before and after.
 
 - Shells: tri3 and quad4 only (tri6 and quad8 shells are refused); flat facets; homogeneous
   sections are isotropic (orthotropic shells are one-ply composites); composite sections are
-  linear elastic, report section-level stresses (not ply by ply) and are not written to decks
-  yet; for strongly unsymmetric stacks the transverse shear stiffness can differ from Abaqus's by
+  linear elastic and report section-level stresses (not ply by ply); decks: Abaqus writes them
+  (`*SHELL SECTION, COMPOSITE` with the orientation or element distribution of their material
+  axes), Nastran and LS-DYNA refuse them; for strongly unsymmetric stacks the transverse shear stiffness can differ from Abaqus's by
   about 2 % (one 6-ply sandwich with a one-sided doubler: +2.2 %, its deflection −0.20 %, with a
   layered solid reference between the two); no initial-stress stiffness (refused in buckling), no large rotations
   (refused in nonlinear steps), no heat conduction, no thermal strain.
