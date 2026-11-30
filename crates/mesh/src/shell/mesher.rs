@@ -92,6 +92,9 @@ pub struct ShellOptions {
     /// Improve each plate under these acceptance criteria ([`super::optimize`]); `None` leaves the
     /// planar meshers' result.
     pub improve: Option<Improvement>,
+    /// A plate that cannot be meshed is left out and listed ([`ShellMesh::failed`]) instead of
+    /// failing the whole mesh; its neighbours keep the nodes of the curves they share with it.
+    pub skip_failed: bool,
 }
 
 impl Default for ShellOptions {
@@ -105,6 +108,7 @@ impl Default for ShellOptions {
             max_elements: fieldcraft_model::MAX_ELEMENTS,
             decompose: true,
             improve: None,
+            skip_failed: false,
         }
     }
 }
@@ -148,6 +152,8 @@ pub struct ShellMesh {
     /// The division count of each curve.
     pub divisions: Vec<usize>,
     pub plates: Vec<PlateReport>,
+    /// With `skip_failed`: the plates left out, and why.
+    pub failed: Vec<(usize, Error)>,
 }
 
 pub(super) fn scheme_name(s: Scheme) -> &'static str {
@@ -377,31 +383,51 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
     let mut plate_of = Vec::new();
     let mut reports = Vec::with_capacity(complex.plates.len());
     let mut point_nodes: Vec<(u32, usize)> = Vec::new();
+    let mut failed: Vec<(usize, Error)> = Vec::new();
     for (p, plate) in complex.plates.iter().enumerate() {
         let fail = |e: Error| if e.is_limit() { e } else { Error::failed(crate::message![format!("plate `{}`: ", plate.name)].then(e.detail())) };
-        let data = if standalone.get(p).copied().unwrap_or(false) {
-            let mut vertices: Vec<(Q, u32)> = Vec::new();
-            for &(c, _) in plate.loops.iter().flatten() {
-                let (Some(chain), Some(pts)) = (chains.get(c), chain_points.get(c)) else { continue };
-                for (node, pt) in [(chain.first(), pts.first()), (chain.last(), pts.last())] {
-                    if let (Some(&n), Some(&p3)) = (node, pt) {
-                        vertices.push((plate.coords(p3), n));
+        let made: Result<PlateData> = (|| -> Result<PlateData> {
+            Ok(if standalone.get(p).copied().unwrap_or(false) {
+                let mut vertices: Vec<(Q, u32)> = Vec::new();
+                for &(c, _) in plate.loops.iter().flatten() {
+                    let (Some(chain), Some(pts)) = (chains.get(c), chain_points.get(c)) else { continue };
+                    for (node, pt) in [(chain.first(), pts.first()), (chain.last(), pts.last())] {
+                        if let (Some(&n), Some(&p3)) = (node, pt) {
+                            vertices.push((plate.coords(p3), n));
+                        }
                     }
                 }
-            }
-            let d = super::standalone::mesh_standalone(complex, p, field, opts, &own, &vertices, gate.as_ref()).map_err(fail)?;
-            for &(c, n) in &d.divisions {
-                if let Some(slot) = divisions.get_mut(c) {
-                    *slot = n;
+                let d = super::standalone::mesh_standalone(complex, p, field, opts, &own, &vertices, gate.as_ref()).map_err(fail)?;
+                for &(c, n) in &d.divisions {
+                    if let Some(slot) = divisions.get_mut(c) {
+                        *slot = n;
+                    }
                 }
+                d
+            } else {
+                let mut d = whole_plate(plate, &schemes[p], &chains, &chain_points, field, &opts.quad, quads, opts.decompose).map_err(fail)?;
+                if let Some(g) = &gate {
+                    improve(&mut d, plate, g, opts).map_err(fail)?;
+                }
+                d
+            })
+        })();
+        let data = match made {
+            Ok(d) => d,
+            Err(e) if opts.skip_failed && !e.is_limit() => {
+                failed.push((p, e));
+                reports.push(PlateReport {
+                    layout: "failed",
+                    schemes: Vec::new(),
+                    elements: 0,
+                    min_scaled_jacobian: 0.0,
+                    failing_before: 0,
+                    failing_after: 0,
+                    triangles: 0,
+                });
+                continue;
             }
-            d
-        } else {
-            let mut d = whole_plate(plate, &schemes[p], &chains, &chain_points, field, &opts.quad, quads, opts.decompose).map_err(fail)?;
-            if let Some(g) = &gate {
-                improve(&mut d, plate, g, opts).map_err(fail)?;
-            }
-            d
+            Err(e) => return Err(e),
         };
         // Nodes: the complex's ones it took, then the new ones on the plane.
         let mut referenced = vec![false; data.nodes.len()];
@@ -471,7 +497,7 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
         }
     }
     let vertex_nodes = vertex_node.iter().map(|(&v, &n)| (n, v)).collect();
-    let mut mesh = ShellMesh { kind: opts.kind, nodes, elements, plate_of, edges, vertex_nodes, point_nodes, divisions, plates: reports };
+    let mut mesh = ShellMesh { kind: opts.kind, nodes, elements, plate_of, edges, vertex_nodes, point_nodes, divisions, plates: reports, failed };
     compact(&mut mesh);
     if mesh.elements.iter().flatten().any(|&n| n as usize >= mesh.nodes.len()) {
         return Err(Error::Failed("a node index is out of range after compaction".into()));
