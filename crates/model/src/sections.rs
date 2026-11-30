@@ -46,9 +46,31 @@ pub struct MaterialAxis {
     pub axis: [f64; 3],
     #[serde(default, skip_serializing_if = "is_zero")]
     pub rotation: f64,
-    /// Per element label, a direction that replaces `axis` (an element distribution).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    /// Per element label, a direction that replaces `axis` (an element distribution). Written
+    /// as `[[label, [x, y, z]], …]`: JSON objects only have string keys, which a model file read
+    /// through a JSON value would not turn back into labels.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", with = "element_directions")]
     pub elements: BTreeMap<u32, [f64; 3]>,
+}
+
+mod element_directions {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(map: &BTreeMap<u32, [f64; 3]>, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(map.iter())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<u32, [f64; 3]>, D::Error> {
+        let pairs = Vec::<(u32, [f64; 3])>::deserialize(d)?;
+        let count = pairs.len();
+        let map: BTreeMap<u32, [f64; 3]> = pairs.into_iter().collect();
+        if map.len() != count {
+            return Err(serde::de::Error::custom("an element appears twice in a material orientation"));
+        }
+        Ok(map)
+    }
 }
 
 fn global_x() -> [f64; 3] {
@@ -616,6 +638,14 @@ mod tests {
         ] {
             assert!(bad.validate().is_err(), "{bad:?}");
         }
+        let mut field = MaterialAxis { rotation: 15.0, ..MaterialAxis::default() };
+        field.elements.insert(100_000, [0.0, 1.0, 0.0]);
+        let layered = SectionKind::Composite { plies: vec![Ply { material: "Face".into(), thickness: 0.5, angle: 45.0, points: 3 }], offset: 0.1, orientation: field };
+        // Through a JSON value, as model files are read: element labels survive.
+        let value = serde_json::to_value(&layered).unwrap();
+        assert_eq!(value["orientation"]["elements"], serde_json::json!([[100_000, [0.0, 1.0, 0.0]]]));
+        assert_eq!(serde_json::from_value::<SectionKind>(value).unwrap(), layered);
+        assert!(serde_json::from_value::<SectionKind>(serde_json::json!({"type": "composite", "plies": [{"material": "F", "thickness": 1}], "orientation": {"elements": [[1, [1, 0, 0]], [1, [0, 1, 0]]]}})).is_err());
         let parsed: SectionKind = serde_json::from_value(serde_json::json!({"type": "shell", "thickness": 1.5})).unwrap();
         assert_eq!(parsed, SectionKind::Shell { thickness: 1.5, offset: 0.0, points: 5 });
         assert!(
