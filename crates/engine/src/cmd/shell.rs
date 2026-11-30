@@ -13,7 +13,7 @@ use crate::{CommandKind, CommandSpec, EngineError, Result, Session};
 pub const SHELL_FACES: CommandSpec = CommandSpec {
     id: "mesh.shell.faces",
     label: "Shell Faces",
-    params: r#"{"size": 10, "kind": "quad4|tri3" (default quad4), and one of "midsurface": {"bodies": ["Floor", …] (default every body of the design)} or {"surfaces": "all" | [0, 1, …] (imported surfaces)} with optional "name": "Midsurface", "body": "Body1" with optional "faces": ["F2", …] (persistent face names; default every planar face) and "tolerance" (chordal, default 1e-3 of the diagonal), or "plates": [{"name": "Floor", "outline": [[x, y, z], …], "holes": [[[x, y, z], …], …], "points": [[x, y, z], …]}, …] with optional "name": "Shell" (the body name the plates' tags use) and "tolerance" (points closer than this are one, and an outline's points must lie within it of its plane; default 1e-6 of the diagonal); optional "improve": "hm-4.9" (default) | "shape" | "none", "max_triangles": 0 (per plate, 0..=1000), "decompose": true, "max_elements": 1000000 (1..=4000000)} — a shell mesh (quad4 or tri3) of planar plates in any orientation: every curve the plates share is divided once in 3D, so the mesh conforms at L and T joints; the counts of all curves are chosen together so each plate meshes (mapped on four-sided plates, O-grids on rings and disks, free all-quad elsewhere); edge seeds (mesh.seed.edge) and local sizes (mesh.size.set) hold. A plate meshed on its own (no edge shared) is cut into mapped and O-grid blocks round its holes and notches when that is better than a free mesh (`decompose`). Each plate is then improved against acceptance criteria (`improve`: the hm-4.9 profile — Jacobian ≥ 0.7, aspect ≤ 5, skew ≤ 60°, warp ≤ 15°, taper ≤ 0.5, quad angles 45°–135°, triangle angles 20°–120° — or corner angles and edge ratio alone): interior nodes move only where no element gets worse, failing pairs are reconnected, and up to `max_triangles` triangles replace quadrilaterals no move fixes; boundary nodes never move. A body's planar faces keep their outward normals; a plate's normal follows its outline's order (counterclockwise about it). With `midsurface`, every thin flat part (its two largest planar faces parallel, facing apart, close for their size) becomes a plate halfway between them, its outline the part's section there; plates reach each other's midplanes where their parts meet (a wall on a floor, two walls at a corner), so they join; the reply gives each part's `thickness` and the `not_plates`. A plate's hard `points` (fasteners, coupling points) each get a node of their own, tagged as vertex `p1`, `p2`, … in order, at the middle of a 2 × 2 patch of quadrilaterals (the point and its eight neighbours). Elements are tagged with their face (a plate: face `name` of the body), element edges on curves with their edge (a body's B-rep edge name; plates: `e1`, `e2`, … in curve order, with corner nodes `v1`, …), so sets on them carry loads and supports. Replaces the body's mesh. Replies per plate its layout (`whole`; `grid`: cut along its holes' edges; `blocks`: medial-axis cuts), the schemes of its pieces, its element count and the elements failing the criteria before and after improvement, per edge its plates and divisions, the faces skipped (not planar) and the plate edges that lie on another plate without sharing its nodes (`unjoined`). A plate another stands on (a wall on the middle of a floor) is split along the foot's line, extended to its outline, into pieces named `Floor#0`, `Floor#1` (a set on `Floor` takes them all); it is reported unjoined only where that line would cross a hole"#,
+    params: r#"{"size": 10, "kind": "quad4|tri3" (default quad4), and one of "midsurface": {"bodies": ["Floor", …] (default every body of the design)} or {"surfaces": "all" | [0, 1, …] (imported surfaces)}, with optional "fill_holes": 0 (holes of a smaller diameter are filled) with optional "name": "Midsurface", "body": "Body1" with optional "faces": ["F2", …] (persistent face names; default every planar face) and "tolerance" (chordal, default 1e-3 of the diagonal), or "plates": [{"name": "Floor", "outline": [[x, y, z], …], "holes": [[[x, y, z], …], …], "points": [[x, y, z], …]}, …] with optional "name": "Shell" (the body name the plates' tags use) and "tolerance" (points closer than this are one, and an outline's points must lie within it of its plane; default 1e-6 of the diagonal); optional "improve": "hm-4.9" (default) | "shape" | "none", "max_triangles": 0 (per plate, 0..=1000), "decompose": true, "max_elements": 1000000 (1..=4000000)} — a shell mesh (quad4 or tri3) of planar plates in any orientation: every curve the plates share is divided once in 3D, so the mesh conforms at L and T joints; the counts of all curves are chosen together so each plate meshes (mapped on four-sided plates, O-grids on rings and disks, free all-quad elsewhere); edge seeds (mesh.seed.edge) and local sizes (mesh.size.set) hold. A plate meshed on its own (no edge shared) is cut into mapped and O-grid blocks round its holes and notches when that is better than a free mesh (`decompose`). Each plate is then improved against acceptance criteria (`improve`: the hm-4.9 profile — Jacobian ≥ 0.7, aspect ≤ 5, skew ≤ 60°, warp ≤ 15°, taper ≤ 0.5, quad angles 45°–135°, triangle angles 20°–120° — or corner angles and edge ratio alone): interior nodes move only where no element gets worse, failing pairs are reconnected, and up to `max_triangles` triangles replace quadrilaterals no move fixes; boundary nodes never move. A body's planar faces keep their outward normals; a plate's normal follows its outline's order (counterclockwise about it). With `midsurface`, every thin flat part (its two largest planar faces parallel, facing apart, close for their size) becomes a plate halfway between them, its outline the part's section there; plates reach each other's midplanes where their parts meet (a wall on a floor, two walls at a corner), so they join; the reply gives each part's `thickness` and the `not_plates`. A plate's hard `points` (fasteners, coupling points) each get a node of their own, tagged as vertex `p1`, `p2`, … in order, at the middle of a 2 × 2 patch of quadrilaterals (the point and its eight neighbours). Elements are tagged with their face (a plate: face `name` of the body), element edges on curves with their edge (a body's B-rep edge name; plates: `e1`, `e2`, … in curve order, with corner nodes `v1`, …), so sets on them carry loads and supports. Replaces the body's mesh. Replies per plate its layout (`whole`; `grid`: cut along its holes' edges; `blocks`: medial-axis cuts), the schemes of its pieces, its element count and the elements failing the criteria before and after improvement, per edge its plates and divisions, the faces skipped (not planar) and the plate edges that lie on another plate without sharing its nodes (`unjoined`). A plate another stands on (a wall on the middle of a floor) is split along the foot's line, extended to its outline, into pieces named `Floor#0`, `Floor#1` (a set on `Floor` takes them all); it is reported unjoined only where that line would cross a hole"#,
     form: Some(super::forms::SHELL_FACES),
     kind: CommandKind::Model,
     requires: &[],
@@ -29,6 +29,9 @@ const MAX_ELEMENTS: u64 = 4_000_000;
 const MAX_TRIANGLES: u64 = 1000;
 /// Default plate tolerance, relative to the diagonal of the outlines' points.
 const RELATIVE_PLATE_TOLERANCE: f64 = 1e-6; // unit-factors: relative to the bounding-box diagonal
+/// Midsurface curves follow curved part edges within this fraction of the element size (a Ø25 hole
+/// at size 10 gets 8 nodes).
+const MIDSURFACE_CHORD: f64 = 0.1;
 /// Default midsurface tolerance, relative to the thinnest part.
 const THICKNESS_TOLERANCE: f64 = 1e-3; // unit-factors: a fraction of the thinnest part's thickness
 
@@ -184,7 +187,13 @@ fn shell_faces(s: &mut Session, p: &Value) -> Result<Value> {
             Some(n) => n.as_str().map(str::to_string).ok_or_else(|| EngineError::param("name", ProblemKind::NotAName))?,
         };
         GeometryRef::body(name.clone())?;
-        let (outlines, thickness, not_plates, diag) = midsurfaces(s, mid, tolerance)?;
+        let fill = match mid.get("fill_holes") {
+            None => 0.0,
+            Some(v) => v.as_f64().filter(|x| *x >= 0.0 && x.is_finite()).ok_or_else(|| EngineError::param("fill_holes", ProblemKind::NotPositive))?,
+        };
+        let (outlines, thickness, not_plates, diag) = midsurfaces(s, mid, tolerance, size, fill)?;
+        // Curves follow the parts' curved edges within a tenth of the element size.
+        opts.chordal_tolerance = MIDSURFACE_CHORD * size;
         let min_t = thickness.values().copied().fold(f64::INFINITY, f64::min);
         let tol = tolerance.unwrap_or((THICKNESS_TOLERANCE * min_t).max(RELATIVE_PLATE_TOLERANCE * diag));
         for o in &outlines {
@@ -251,8 +260,14 @@ fn shell_faces(s: &mut Session, p: &Value) -> Result<Value> {
 /// empty; or `{"surfaces": "all" | [index, …]}` of the imported surfaces), joined; each part's
 /// thickness; the parts that are not plates; the diagonal of their points.
 #[allow(clippy::type_complexity)]
-fn midsurfaces(s: &Session, mid: &Value, tolerance: Option<f64>) -> Result<(Vec<Outline>, BTreeMap<String, f64>, Vec<(String, &'static str)>, f64)> {
-    use fieldcraft_mesh::shell::midsurface::{NotAPlate, join_midplates, midplate};
+fn midsurfaces(
+    s: &Session,
+    mid: &Value,
+    tolerance: Option<f64>,
+    size: f64,
+    fill: f64,
+) -> Result<(Vec<Outline>, BTreeMap<String, f64>, Vec<(String, &'static str)>, f64)> {
+    use fieldcraft_mesh::shell::midsurface::{NotAPlate, clean_midplate, join_midplates, midplate};
     let mut inputs: Vec<super::hex::Input> = Vec::new();
     match (mid.get("bodies"), mid.get("surfaces")) {
         (b, None) => {
@@ -322,6 +337,9 @@ fn midsurfaces(s: &Session, mid: &Value, tolerance: Option<f64>) -> Result<(Vec<
     }
     if plates.is_empty() {
         return Err(EngineError::Params("none of the parts is a flat plate".into()));
+    }
+    for m in plates.iter_mut() {
+        clean_midplate(m, size, fill);
     }
     join_midplates(&mut plates, 0.75);
     // A midplate whose outline is degenerate (no area, too few points, bent) is listed, not meshed.
