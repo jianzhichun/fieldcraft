@@ -1981,6 +1981,12 @@ const SHELL_PLATE: &[Field] = &[
         .help("Points on the plate that get a node of their own (fasteners, couplings), each at the middle of a 2 × 2 patch."),
 ];
 
+/// The parts `mesh.shell.faces` takes midsurfaces of.
+const SHELL_MID: &[Field] = &[
+    references("bodies", "Bodies", C::Body).help("Bodies of the design; every body when empty.").hint("every body"),
+    text("surfaces", "Imported surfaces").help("`all`, or a list of imported surface indices, instead of bodies.").hint("all"),
+];
+
 pub const SHELL_FACES: &[Field] = &[
     positive("size", "Element size", D::Length).help("Target element edge length.").req(),
     choice("kind", "Element", &[("quad4", "quad4"), ("tri3", "tri3")]).help("The shell element type.").def("\"quad4\""),
@@ -1989,6 +1995,9 @@ pub const SHELL_FACES: &[Field] = &[
     positive("tolerance", "Tolerance", D::Length)
         .help("A body: the chordal tolerance of its tessellation. Plates: points closer than this are one, and every outline point lies within it of its plane.")
         .hint("from the part's size"),
+    group("midsurface", "Midsurfaces", SHELL_MID)
+        .help("Mesh the midsurfaces of thin flat parts instead: bodies of the design, or imported surfaces.")
+        .hint("instead of a body or plates"),
     rows_up_to("plates", "Plates", SHELL_PLATE, fieldcraft_mesh::shell::MAX_PLATES)
         .help("Planar plates in 3D to mesh instead of a body; the edges they share are joined.")
         .hint("instead of a body"),

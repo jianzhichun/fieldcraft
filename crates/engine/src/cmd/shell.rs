@@ -13,7 +13,7 @@ use crate::{CommandKind, CommandSpec, EngineError, Result, Session};
 pub const SHELL_FACES: CommandSpec = CommandSpec {
     id: "mesh.shell.faces",
     label: "Shell Faces",
-    params: r#"{"size": 10, "kind": "quad4|tri3" (default quad4), and either "body": "Body1" with optional "faces": ["F2", …] (persistent face names; default every planar face) and "tolerance" (chordal, default 1e-3 of the diagonal), or "plates": [{"name": "Floor", "outline": [[x, y, z], …], "holes": [[[x, y, z], …], …], "points": [[x, y, z], …]}, …] with optional "name": "Shell" (the body name the plates' tags use) and "tolerance" (points closer than this are one, and an outline's points must lie within it of its plane; default 1e-6 of the diagonal); optional "improve": "hm-4.9" (default) | "shape" | "none", "max_triangles": 0 (per plate, 0..=1000), "decompose": true, "max_elements": 1000000 (1..=4000000)} — a shell mesh (quad4 or tri3) of planar plates in any orientation: every curve the plates share is divided once in 3D, so the mesh conforms at L and T joints; the counts of all curves are chosen together so each plate meshes (mapped on four-sided plates, O-grids on rings and disks, free all-quad elsewhere); edge seeds (mesh.seed.edge) and local sizes (mesh.size.set) hold. A plate meshed on its own (no edge shared) is cut into mapped and O-grid blocks round its holes and notches when that is better than a free mesh (`decompose`). Each plate is then improved against acceptance criteria (`improve`: the hm-4.9 profile — Jacobian ≥ 0.7, aspect ≤ 5, skew ≤ 60°, warp ≤ 15°, taper ≤ 0.5, quad angles 45°–135°, triangle angles 20°–120° — or corner angles and edge ratio alone): interior nodes move only where no element gets worse, failing pairs are reconnected, and up to `max_triangles` triangles replace quadrilaterals no move fixes; boundary nodes never move. A body's planar faces keep their outward normals; a plate's normal follows its outline's order (counterclockwise about it). A plate's hard `points` (fasteners, coupling points) each get a node of their own, tagged as vertex `p1`, `p2`, … in order, at the middle of a 2 × 2 patch of quadrilaterals (the point and its eight neighbours). Elements are tagged with their face (a plate: face `name` of the body), element edges on curves with their edge (a body's B-rep edge name; plates: `e1`, `e2`, … in curve order, with corner nodes `v1`, …), so sets on them carry loads and supports. Replaces the body's mesh. Replies per plate its layout (`whole`; `grid`: cut along its holes' edges; `blocks`: medial-axis cuts), the schemes of its pieces, its element count and the elements failing the criteria before and after improvement, per edge its plates and divisions, the faces skipped (not planar) and the plate edges that lie on another plate without sharing its nodes (`unjoined`). A plate another stands on (a wall on the middle of a floor) is split along the foot's line, extended to its outline, into pieces named `Floor#0`, `Floor#1` (a set on `Floor` takes them all); it is reported unjoined only where that line would cross a hole"#,
+    params: r#"{"size": 10, "kind": "quad4|tri3" (default quad4), and one of "midsurface": {"bodies": ["Floor", …] (default every body of the design)} or {"surfaces": "all" | [0, 1, …] (imported surfaces)} with optional "name": "Midsurface", "body": "Body1" with optional "faces": ["F2", …] (persistent face names; default every planar face) and "tolerance" (chordal, default 1e-3 of the diagonal), or "plates": [{"name": "Floor", "outline": [[x, y, z], …], "holes": [[[x, y, z], …], …], "points": [[x, y, z], …]}, …] with optional "name": "Shell" (the body name the plates' tags use) and "tolerance" (points closer than this are one, and an outline's points must lie within it of its plane; default 1e-6 of the diagonal); optional "improve": "hm-4.9" (default) | "shape" | "none", "max_triangles": 0 (per plate, 0..=1000), "decompose": true, "max_elements": 1000000 (1..=4000000)} — a shell mesh (quad4 or tri3) of planar plates in any orientation: every curve the plates share is divided once in 3D, so the mesh conforms at L and T joints; the counts of all curves are chosen together so each plate meshes (mapped on four-sided plates, O-grids on rings and disks, free all-quad elsewhere); edge seeds (mesh.seed.edge) and local sizes (mesh.size.set) hold. A plate meshed on its own (no edge shared) is cut into mapped and O-grid blocks round its holes and notches when that is better than a free mesh (`decompose`). Each plate is then improved against acceptance criteria (`improve`: the hm-4.9 profile — Jacobian ≥ 0.7, aspect ≤ 5, skew ≤ 60°, warp ≤ 15°, taper ≤ 0.5, quad angles 45°–135°, triangle angles 20°–120° — or corner angles and edge ratio alone): interior nodes move only where no element gets worse, failing pairs are reconnected, and up to `max_triangles` triangles replace quadrilaterals no move fixes; boundary nodes never move. A body's planar faces keep their outward normals; a plate's normal follows its outline's order (counterclockwise about it). With `midsurface`, every thin flat part (its two largest planar faces parallel, facing apart, close for their size) becomes a plate halfway between them, its outline the part's section there; plates reach each other's midplanes where their parts meet (a wall on a floor, two walls at a corner), so they join; the reply gives each part's `thickness` and the `not_plates`. A plate's hard `points` (fasteners, coupling points) each get a node of their own, tagged as vertex `p1`, `p2`, … in order, at the middle of a 2 × 2 patch of quadrilaterals (the point and its eight neighbours). Elements are tagged with their face (a plate: face `name` of the body), element edges on curves with their edge (a body's B-rep edge name; plates: `e1`, `e2`, … in curve order, with corner nodes `v1`, …), so sets on them carry loads and supports. Replaces the body's mesh. Replies per plate its layout (`whole`; `grid`: cut along its holes' edges; `blocks`: medial-axis cuts), the schemes of its pieces, its element count and the elements failing the criteria before and after improvement, per edge its plates and divisions, the faces skipped (not planar) and the plate edges that lie on another plate without sharing its nodes (`unjoined`). A plate another stands on (a wall on the middle of a floor) is split along the foot's line, extended to its outline, into pieces named `Floor#0`, `Floor#1` (a set on `Floor` takes them all); it is reported unjoined only where that line would cross a hole"#,
     form: Some(super::forms::SHELL_FACES),
     kind: CommandKind::Model,
     requires: &[],
@@ -29,9 +29,14 @@ const MAX_ELEMENTS: u64 = 4_000_000;
 const MAX_TRIANGLES: u64 = 1000;
 /// Default plate tolerance, relative to the diagonal of the outlines' points.
 const RELATIVE_PLATE_TOLERANCE: f64 = 1e-6; // unit-factors: relative to the bounding-box diagonal
+/// Default midsurface tolerance, relative to the thinnest part.
+const THICKNESS_TOLERANCE: f64 = 1e-3; // unit-factors: a fraction of the thinnest part's thickness
 
 /// The body `mesh.shell.faces` fills: `body`, or the plates' `name` (default `Shell`).
 pub(super) fn shell_body(_: &Session, p: &Value) -> Result<Vec<String>> {
+    if p.get("midsurface").is_some() {
+        return Ok(vec![p.get("name").and_then(Value::as_str).unwrap_or("Midsurface").to_string()]);
+    }
     let name = match (p.get("plates"), p.get("body")) {
         (Some(_), None) => p.get("name").map_or(Some("Shell"), Value::as_str),
         (None, Some(b)) => b.as_str(),
@@ -117,8 +122,20 @@ fn diagonal(points: impl Iterator<Item = [f64; 3]>) -> f64 {
 
 /// What the complex came from: the body's tessellation and names, or the plates.
 enum Source {
-    Body { face_names: Vec<String>, edges: Vec<fieldcraft_geometry::Edge>, skipped: Vec<fieldcraft_mesh::shell::Skipped> },
-    Plates { unjoined: Vec<fieldcraft_mesh::shell::Unjoined> },
+    Body {
+        face_names: Vec<String>,
+        edges: Vec<fieldcraft_geometry::Edge>,
+        skipped: Vec<fieldcraft_mesh::shell::Skipped>,
+    },
+    Plates {
+        unjoined: Vec<fieldcraft_mesh::shell::Unjoined>,
+    },
+    /// Midsurfaces of thin parts: each part's thickness, and the parts that are not plates.
+    Mid {
+        unjoined: Vec<fieldcraft_mesh::shell::Unjoined>,
+        thickness: BTreeMap<String, f64>,
+        not_plates: Vec<(String, &'static str)>,
+    },
 }
 
 fn shell_faces(s: &mut Session, p: &Value) -> Result<Value> {
@@ -158,6 +175,26 @@ fn shell_faces(s: &mut Session, p: &Value) -> Result<Value> {
         }),
         ..ShellOptions::default()
     };
+    if let Some(mid) = p.get("midsurface") {
+        if p.get("plates").is_some() || p.get("body").is_some() {
+            return Err(EngineError::Params("give `midsurface`, `plates` or `body`, one of them".into()));
+        }
+        let name = match p.get("name") {
+            None => "Midsurface".to_string(),
+            Some(n) => n.as_str().map(str::to_string).ok_or_else(|| EngineError::param("name", ProblemKind::NotAName))?,
+        };
+        GeometryRef::body(name.clone())?;
+        let (outlines, thickness, not_plates, diag) = midsurfaces(s, mid, tolerance)?;
+        let min_t = thickness.values().copied().fold(f64::INFINITY, f64::min);
+        let tol = tolerance.unwrap_or((THICKNESS_TOLERANCE * min_t).max(RELATIVE_PLATE_TOLERANCE * diag));
+        for o in &outlines {
+            GeometryRef::face(name.clone(), o.name.clone())?;
+        }
+        let (complex, unjoined) = PlateComplex::from_outlines(&outlines, tol).map_err(|e| EngineError::of_body(&name, e))?;
+        let field = sizing.field(&name, size)?;
+        let m = mesh_plates(&complex, &field, &opts).map_err(|e| EngineError::of_body(&name, e))?;
+        return write(s, &name, &complex, &m, &Source::Mid { unjoined, thickness, not_plates });
+    }
     let (body, complex, source, diag) = match (p.get("plates"), p.get("body")) {
         (Some(v), None) => {
             let name = match p.get("name") {
@@ -209,6 +246,79 @@ fn shell_faces(s: &mut Session, p: &Value) -> Result<Value> {
     write(s, &body, &complex, &m, &source)
 }
 
+/// The midplates of the parts `mid` names (`{"bodies": [...]}` of the open design, every body when
+/// empty; or `{"surfaces": "all" | [index, …]}` of the imported surfaces), joined; each part's
+/// thickness; the parts that are not plates; the diagonal of their points.
+#[allow(clippy::type_complexity)]
+fn midsurfaces(s: &Session, mid: &Value, tolerance: Option<f64>) -> Result<(Vec<Outline>, BTreeMap<String, f64>, Vec<(String, &'static str)>, f64)> {
+    use fieldcraft_mesh::shell::midsurface::{NotAPlate, join_midplates, midplate};
+    let mut inputs: Vec<super::hex::Input> = Vec::new();
+    match (mid.get("bodies"), mid.get("surfaces")) {
+        (b, None) => {
+            let design = s.design.as_deref().ok_or_else(|| EngineError::Params("open a design first, or give `surfaces`".into()))?;
+            let names: Vec<String> = match b.and_then(Value::as_array) {
+                Some(list) if !list.is_empty() => list
+                    .iter()
+                    .map(|v| v.as_str().map(str::to_string))
+                    .collect::<Option<_>>()
+                    .ok_or_else(|| EngineError::param("bodies", ProblemKind::NotAName))?,
+                _ => design.bodies.iter().map(|b| b.name.clone()).collect(),
+            };
+            for n in names {
+                let shape = design.body(&n).ok_or_else(|| EngineError::Params(format!("no body `{n}`")))?;
+                inputs.push(super::hex::shape_input(shape, tolerance)?);
+            }
+        }
+        (None, Some(v)) => {
+            let all = v.as_str() == Some("all");
+            let indices: Vec<usize> = if all {
+                (0..s.surfaces.len()).collect()
+            } else {
+                v.as_array()
+                    .and_then(|a| a.iter().map(|x| x.as_u64().and_then(|i| usize::try_from(i).ok())).collect::<Option<Vec<_>>>())
+                    .ok_or_else(|| EngineError::Params("`surfaces` must be \"all\" or a list of imported surface indices".into()))?
+            };
+            for i in indices {
+                let (name, _) = super::hex::surface(s, &json!({"surface": i}))?;
+                let mut one = super::hex::inputs(s, &json!({"surface": i}))?;
+                if let Some(mut input) = one.pop() {
+                    input.name = name;
+                    inputs.push(input);
+                }
+            }
+        }
+        _ => return Err(EngineError::Params("`midsurface` takes `bodies` or `surfaces`, not both".into())),
+    }
+    if inputs.is_empty() {
+        return Err(EngineError::Params("no parts to take midsurfaces of".into()));
+    }
+    let mut plates = Vec::new();
+    let mut not_plates = Vec::new();
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for input in &inputs {
+        let options = super::mesh::surface_options(&json!({}), &input.mesh)?;
+        let surface = super::hex::hex_surface(&options, input).map_err(|e| EngineError::of_body(&input.name, e))?;
+        for q in surface.points() {
+            for k in 0..3 {
+                lo[k] = lo[k].min(q[k]);
+                hi[k] = hi[k].max(q[k]);
+            }
+        }
+        match midplate(&surface, &input.surfaces, &input.name).map_err(|e| EngineError::of_body(&input.name, e))? {
+            Ok(m) => plates.push(m),
+            Err(NotAPlate::NoPair) => not_plates.push((input.name.clone(), "no two parallel planar faces close together")),
+            Err(NotAPlate::NoSection) => not_plates.push((input.name.clone(), "its midplane cuts no closed section")),
+        }
+    }
+    if plates.is_empty() {
+        return Err(EngineError::Params("none of the parts is a flat plate".into()));
+    }
+    join_midplates(&mut plates, 0.75);
+    let thickness = plates.iter().map(|m| (m.outline.name.clone(), m.thickness)).collect();
+    let diag = (0..3).map(|k| (hi[k] - lo[k]).powi(2)).sum::<f64>().sqrt();
+    Ok((plates.into_iter().map(|m| m.outline).collect(), thickness, not_plates, diag))
+}
+
 /// The name of each curve's edge: a body's B-rep edge (the one between the same faces nearest the
 /// curve's middle), or `e1`, `e2`, … for plates.
 fn edge_names(complex: &PlateComplex, source: &Source) -> Vec<String> {
@@ -217,7 +327,7 @@ fn edge_names(complex: &PlateComplex, source: &Source) -> Vec<String> {
         .iter()
         .enumerate()
         .map(|(k, c)| match source {
-            Source::Plates { .. } => format!("e{}", k + 1),
+            Source::Plates { .. } | Source::Mid { .. } => format!("e{}", k + 1),
             Source::Body { face_names, edges, .. } => {
                 let mid = c.points.get(c.points.len() / 2).copied().unwrap_or_default();
                 let near = |e: &fieldcraft_geometry::Edge| {
@@ -277,7 +387,7 @@ fn write(s: &mut Session, body: &str, complex: &PlateComplex, m: &ShellMesh, sou
         };
         s.model.tag_element_edge(first_element + e as u32, edge, tag)?;
     }
-    if let Source::Plates { .. } = source {
+    if matches!(source, Source::Plates { .. } | Source::Mid { .. }) {
         for &(node, v) in &m.vertex_nodes {
             let t = s.model.geometry_tag(&GeometryRef::new(body, Entity::Vertex(format!("v{}", v + 1)))?)?;
             s.model.tag_node(first_node + node, t)?;
@@ -329,6 +439,15 @@ fn write(s: &mut Session, body: &str, complex: &PlateComplex, m: &ShellMesh, sou
                 .map(|k| json!({"face": face_names.get(k.tag as usize).cloned().unwrap_or_default(), "reason": k.reason}))
                 .collect::<Vec<_>>()
                 .into();
+        }
+        Source::Mid { unjoined, thickness, not_plates } => {
+            reply["unjoined"] = unjoined
+                .iter()
+                .map(|u| json!({"edge": names.get(u.curve).cloned().unwrap_or_default(), "plate": plate_name(u.plate)}))
+                .collect::<Vec<_>>()
+                .into();
+            reply["thickness"] = thickness.iter().map(|(k, t)| (k.clone(), json!(t))).collect::<serde_json::Map<String, Value>>().into();
+            reply["not_plates"] = not_plates.iter().map(|(n, why)| json!({"part": n, "reason": why})).collect::<Vec<_>>().into();
         }
         Source::Plates { unjoined } => {
             reply["unjoined"] = unjoined
@@ -452,6 +571,35 @@ mod tests {
             .map(|p| p["elements"].as_u64().unwrap())
             .sum();
         assert_eq!(set["elements"]["count"].as_u64(), Some(floor), "{set}");
+    }
+
+    #[test]
+    fn midsurfaces_of_a_floor_and_a_wall_join() {
+        let commands = json!({"commands": [
+            {"command": "solid.box", "params": {"corner": [0, 0, 0], "length": 100, "width": 60, "height": 5, "body_name": "Floor"}},
+            {"command": "solid.box", "params": {"corner": [47.5, 0, 5], "length": 5, "width": 60, "height": 40, "body_name": "Wall", "operation": "new"}},
+            {"command": "solid.hole", "params": {"position": [20, 30, 5], "diameter": 12, "depth": 5}},
+        ]});
+        let bytes = fieldcraft_geometry::script_design(&commands.to_string()).unwrap();
+        let (_dir, path) = crate::tests::design_file(&bytes);
+        let mut s = Session::default();
+        s.execute("geometry.open", &json!({"path": path})).unwrap();
+        let r = s.execute("mesh.shell.faces", &json!({"midsurface": {}, "size": 5})).unwrap();
+        assert_eq!(r["body"], "Midsurface");
+        assert_eq!(r["not_plates"].as_array().unwrap().len(), 0, "{r}");
+        assert_eq!(r["unjoined"].as_array().unwrap().len(), 0, "{r}");
+        assert!((r["thickness"]["Floor"].as_f64().unwrap() - 5.0).abs() < 1e-6, "{r}");
+        assert!((r["thickness"]["Wall"].as_f64().unwrap() - 5.0).abs() < 1e-6, "{r}");
+        let names: Vec<&str> = r["plates"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["Floor#0", "Floor#1", "Wall"], "{r}");
+        let q = s.execute("mesh.quality", &json!({})).unwrap();
+        assert_eq!(q["invalid"]["count"], 0);
+        // The floor less the hole, and the wall from the floor's middle up.
+        let area = q["area"].as_f64().unwrap();
+        let exact = 100.0 * 60.0 - std::f64::consts::PI * 36.0 + 60.0 * 42.5;
+        assert!((area - exact).abs() < 0.005 * exact, "{area} vs {exact}");
+        let d = s.execute("mesh.check.duplicates", &json!({})).unwrap();
+        assert_eq!(d["counts"]["coincident"], 0, "{d}");
     }
 
     #[test]
