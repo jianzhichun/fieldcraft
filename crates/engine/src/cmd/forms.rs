@@ -414,6 +414,22 @@ const PLY: &[Field] = &[
     int("points", "Integration points", 1, 15).help("Points through the ply.").def("3"),
 ];
 
+pub const SECTION_ORIENTATION: &[Field] = &[
+    reference("name", "Section", C::Section).help("A composite section.").req(),
+    choice("rule", "Rule", &[("vector", "Axis projected"), ("first_edge", "First element edge")])
+        .help("Where the material 1-axis lies on an element without its own direction: the axis projected onto it, or along its first edge (node 1 to node 2).")
+        .hint("unchanged"),
+    xyz("axis", "Axis", D::None).help("The direction projected onto each element (rule: axis projected).").hint("unchanged"),
+    num("rotation", "Rotation", D::None).help("An extra turn of the material axes about the element normal, in degrees.").hint("unchanged"),
+    path("path", "Directions file", false).help("One `label, x, y, z` line per element: replaces the per-element directions."),
+    flag("clear", "Clear per-element directions").help("Drop every element's own direction.").def("false"),
+];
+
+pub const SECTION_INSPECT: &[Field] = &[
+    reference("name", "Section", C::Section).help("The section to read back.").req(),
+    labels("elements", "Elements", LabelOf::Element).help("Elements whose material axes and ply angles to report.").hint("none"),
+];
+
 pub const SECTION: &[Field] = &[
     NAME,
     reference("set", "Region", C::Set).help("The set of elements the section applies to.").req(),
@@ -3311,6 +3327,7 @@ mod tests {
         "FIELDCRAFT_CRASH_TEST",
         "no relaxation field",
         "no saved view",
+        "material orientations belong to composite sections",
         "no render",
     ];
 

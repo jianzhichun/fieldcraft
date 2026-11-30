@@ -50,6 +50,9 @@ beam:
 | `thickness` | > 0 | — | shell or plane stress/strain thickness |
 | `offset` | −0.5 to 0.5 | 0 | shell reference surface offset from the mid-surface, as a fraction of the thickness (0.5: on the side the normal points to) |
 | `points` | 1 to 15 | 5 | shell integration points through the thickness |
+| `type` | `composite` | — | layered MITC shells (tri3, quad4); no section `material` |
+| `plies` | `[{material, thickness, angle, points}]`, bottom to top | — | each ply's material (isotropic, or orthotropic in the ply's axes), thickness, angle in degrees about the normal from the section's material 1-axis (default 0) and integration points (default 3) |
+| `orientation` | `{rule, axis, rotation}` | `{"rule": "vector", "axis": [1, 0, 0]}` | where the material 1-axis lies on each element: `vector` projects `axis` onto it (global Z, then X, when `axis` is within 0.1° of the normal), `first_edge` takes the element's first edge (node 1 to 2, Nastran's default); `rotation` turns it about the normal, in degrees. Per-element directions come from `model.section.orientation` (a CSV file) or an Abaqus element distribution |
 | `type` | `beam` | — | two-node Timoshenko beam (beam2) |
 | `profile` | `rectangle {width, height}`, `circle {radius}`, `pipe {radius, thickness}`, `i {height, width, web, flange}`, `box {width, height, thickness}` | — | the cross-section; `width` along local y, `height` along local z |
 | `orientation` | `[x, y, z]`, nonzero, not along the beam | — | the profile's local y direction, projected normal to each beam's axis |
@@ -273,6 +276,16 @@ generators and the circumference are exactly flat.
   (any number of section points gives the same stiffness): with the mid-surface at
   z = e = −offset · t, N = A ε + B κ, M = B ε + D κ with A = Q t, B = Q t e,
   D = Q (t³/12 + t e²), Q the plane stress matrix, and Q_s = k G t γ with k = 5/6.
+- **Layered (composite) section.** Each ply is orthotropic in its own axes (E1, E2, ν12, G12 in
+  its plane, G13, G23 across), turned to the element's axes by the element's material angle plus
+  the ply angle (Q̄ of classical lamination theory). A, B, D = Σ Q̄ₖ ∫ (1, z, z²) dz over each ply
+  about the reference surface, so unsymmetric stacks couple membrane and bending. The transverse
+  shear stiffness of each element axis is the inverse of the complementary energy ∫ τ²/G dz of
+  the shear stress that equilibrates bending about that axis, τ(z) = −(1/D̃) ∫ Q̄ (ζ − z_n) dζ with
+  z_n the bending neutral axis and D̃ = D − B²/A (Whitney 1973; the procedure Abaqus describes for
+  composite shells). It is 5/6 G t for one material and tends to G_c d²/c for stiff faces on a soft
+  core. Mass moments sum the plies' densities. Stresses at the bottom, middle and top use the ply
+  found there; the middle carries the shear stress of that distribution.
 - **Transverse shear, MITC4.** The covariant shear strains are sampled at the mid-sides
   (ẽ_rt at (0, ±1), ẽ_st at (±1, 0)) and interpolated linearly (Dvorkin & Bathe 1984; Bathe &
   Dvorkin 1985). Membrane and bending use the bilinear fields, all with 2 × 2 Gauss points.
@@ -536,6 +549,9 @@ four: equilibrium does not depend on the formulation.
 | Simply supported square plate, deflection and first frequency (Navier) | theory | < 1 % at 16 × 16 cells, quad4 and tri3 | 1 % | `simply_supported_plate_deflection_and_frequency` |
 | NAFEMS LE2, LE3, LE6 (MITC4) | benchmark | −0.107 % / −0.161 %, −0.446 %, +2.21 % against the thin-plate target (known failure; −0.037 % against the converged thin-solid value) | 1–2 % | `nafems-le2`, `nafems-le3`, `nafems-le6` |
 | Scordelis–Lo roof, pinched cylinder (MITC4) | benchmark | 1.12 %, 1.15 % | 2 % | `scordelis-lo-roof-shell`, `pinched-cylinder` |
+| Sandwich strip, simply supported, central line load: shear 78 % and 3 % of the deflection (Allen) | theory | 0.032 %, 0.011 % | 0.5 % | `composite-sandwich-strip-shear`, `composite-sandwich-strip-bending` |
+| Cross-ply [0/90/90/0] strip, and the same laminate by a turned material axis (lamination theory, Whitney shear) | theory | 0.010 %, identical | 0.5 % | `composite-crossply-strip` |
+| One-material stack equals the homogeneous section; sandwich shear tends to G_c d²/c; orientation turns the material; rigid motions | theory | < 10⁻¹² ; < 1 % | as stated | `shell::tests` |
 | Timoshenko cantilever beam, deflection and end forces | theory | < 10⁻⁹ | exact | `cantilever_beam_deflection_is_exact` |
 | Portal frame (slope-deflection with Timoshenko members) | theory | sway and base moment < 5·10⁻⁴, joint rotation < 3·10⁻³ | as stated | `portal_frame_matches_the_slope_deflection_solution` |
 | Trusses by the method of joints (Pratt, tripod), three-bar truss, rod3 patch, hanging bar | theory | < 10⁻¹⁰ | exact | `crates/solver/tests/one_d.rs` |
@@ -547,8 +563,12 @@ explicit, engine and io test suites hashed identically before and after.
 
 ## Limitations
 
-- Shells: tri3 and quad4 only (tri6 and quad8 shells are refused); flat facets; isotropic,
-  homogeneous sections; no initial-stress stiffness (refused in buckling), no large rotations
+- Shells: tri3 and quad4 only (tri6 and quad8 shells are refused); flat facets; homogeneous
+  sections are isotropic (orthotropic shells are one-ply composites); composite sections are
+  linear elastic, report section-level stresses (not ply by ply) and are not written to decks
+  yet; for strongly unsymmetric stacks the transverse shear stiffness can differ from Abaqus's by
+  about 2 % (one 6-ply sandwich with a one-sided doubler: +2.2 %, its deflection −0.20 %, with a
+  layered solid reference between the two); no initial-stress stiffness (refused in buckling), no large rotations
   (refused in nonlinear steps), no heat conduction, no thermal strain.
 - Beams: two-node Timoshenko only; isotropic material; no warping of open sections; refused in
   buckling, nonlinear and heat transfer steps; no thermal strain.
@@ -558,13 +578,13 @@ explicit, engine and io test suites hashed identically before and after.
 - Hybrid elements need isotropic elasticity; hybrid tet4, wedge6, pyramid5 and tri3 are refused;
   continuous nodal-pressure (Taylor–Hood) elements are not implemented.
 - quad9, hex27 and wedge15 have shape functions only; there are no wedge15 or pyramid13 elements.
-- Material axes are the global axes: there are no material orientations.
+- Solid and 2D material axes are the global axes (orientations exist for composite shells only).
 - A 2D model takes no couplings, no shells or beams; an axisymmetric model takes no trusses,
   point masses, springs or dashpots.
 - Not implemented: Euler–Bernoulli (cubic), three-node and planar 2D beams; pipe and elbow
   elements; open-section beams with warping; rebar and stringers; generalized plane strain,
   axisymmetric elements with twist and axisymmetric shells; quad8 and tri6 shells, continuum
-  shells and composite ply layups; membranes and surface elements; a modified quadratic tet;
+  shells, ply-by-ply stresses and failure indices; membranes and surface elements; a modified quadratic tet;
   cohesive, gasket, infinite, acoustic and rigid elements; heat conduction in 2D, shell and beam
   elements.
 

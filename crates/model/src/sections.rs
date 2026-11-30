@@ -36,12 +36,33 @@ fn default_ply_points() -> u32 {
     3
 }
 
+/// How a layered section's material 1-axis is found on an element without its own direction.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrientationRule {
+    /// `axis` projected onto the element's plane.
+    #[default]
+    Vector,
+    /// Along the element's first edge, from its first node to its second (Nastran's default
+    /// material axis for shells).
+    FirstEdge,
+}
+
+impl OrientationRule {
+    fn is_vector(&self) -> bool {
+        *self == OrientationRule::Vector
+    }
+}
+
 /// Where a layered section's material 1-axis lies on each element: a direction projected onto
-/// the element's plane (global Z, then global X, when it is within 0.1° of the normal), one for
-/// the whole section or one per element, then turned by `rotation` degrees about the normal.
+/// the element's plane (global Z, then global X, when it is within 0.1° of the normal) — the
+/// element's own entry in `elements`, else the rule's (`axis`, or the element's first edge) —
+/// then turned by `rotation` degrees about the normal.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MaterialAxis {
+    #[serde(default, skip_serializing_if = "OrientationRule::is_vector")]
+    pub rule: OrientationRule,
     #[serde(default = "global_x")]
     pub axis: [f64; 3],
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -83,14 +104,21 @@ fn is_zero(v: &f64) -> bool {
 
 impl Default for MaterialAxis {
     fn default() -> MaterialAxis {
-        MaterialAxis { axis: global_x(), rotation: 0.0, elements: BTreeMap::new() }
+        MaterialAxis { rule: OrientationRule::Vector, axis: global_x(), rotation: 0.0, elements: BTreeMap::new() }
     }
 }
 
 impl MaterialAxis {
-    /// The direction projected onto element `label`.
-    pub fn direction(&self, label: u32) -> [f64; 3] {
-        self.elements.get(&label).copied().unwrap_or(self.axis)
+    /// The direction projected onto element `label` whose first two nodes are at `first` and
+    /// `second`.
+    pub fn direction(&self, label: u32, first: [f64; 3], second: [f64; 3]) -> [f64; 3] {
+        if let Some(own) = self.elements.get(&label) {
+            return *own;
+        }
+        match self.rule {
+            OrientationRule::Vector => self.axis,
+            OrientationRule::FirstEdge => [second[0] - first[0], second[1] - first[1], second[2] - first[2]],
+        }
     }
 
     fn validate(&self) -> Result<()> {
@@ -646,6 +674,12 @@ mod tests {
         assert_eq!(value["orientation"]["elements"], serde_json::json!([[100_000, [0.0, 1.0, 0.0]]]));
         assert_eq!(serde_json::from_value::<SectionKind>(value).unwrap(), layered);
         assert!(serde_json::from_value::<SectionKind>(serde_json::json!({"type": "composite", "plies": [{"material": "F", "thickness": 1}], "orientation": {"elements": [[1, [1, 0, 0]], [1, [0, 1, 0]]]}})).is_err());
+        // The first-edge rule follows each element's first two nodes; an element's own entry wins.
+        let edge: MaterialAxis = serde_json::from_value(serde_json::json!({"rule": "first_edge", "elements": [[7, [0, 0, 1]]]})).unwrap();
+        assert_eq!(edge.direction(3, [1.0, 1.0, 0.0], [1.0, 3.0, 0.0]), [0.0, 2.0, 0.0]);
+        assert_eq!(edge.direction(7, [1.0, 1.0, 0.0], [1.0, 3.0, 0.0]), [0.0, 0.0, 1.0]);
+        assert_eq!(MaterialAxis::default().direction(3, [0.0; 3], [0.0, 1.0, 0.0]), [1.0, 0.0, 0.0]);
+        assert!(!serde_json::to_string(&MaterialAxis::default()).unwrap().contains("rule"));
         let parsed: SectionKind = serde_json::from_value(serde_json::json!({"type": "shell", "thickness": 1.5})).unwrap();
         assert_eq!(parsed, SectionKind::Shell { thickness: 1.5, offset: 0.0, points: 5 });
         assert!(

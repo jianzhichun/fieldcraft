@@ -6,7 +6,7 @@ Every entry is a toolbar button. **Ready** entries run their command; **coming s
 shown greyed with the roadmap milestone that brings them (ROADMAP.md). Scripts, the command line,
 the control channel and AI agents over MCP (docs/mcp.md) run the same commands.
 
-97 ready, 27 coming soon.
+98 ready, 25 coming soon.
 
 ## Geometry
 
@@ -78,9 +78,8 @@ the control channel and AI agents over MCP (docs/mcp.md) run the same commands.
 | Materials | Damage — Johnson–Cook damage and element erosion | ready | `model.material.damage` |
 | Materials | Thermal — A material with conductivity, specific heat and expansion, for heat transfer and thermal stress | ready | `model.material.create {"thermal":{}}` |
 | Materials | Equation of State — Polynomial, ideal gas, Mie–Grüneisen, JWL and tabulated equations of state | coming soon (M11) |  |
-| Sections | Section — Solid, shell, beam, rod or 2D (plane stress, plane strain, axisymmetric) section assigned to a set, with its element formulation | ready | `model.section.create`, `model.section.edit`, `model.section.delete` |
-| Sections | Composite — Composite layups and continuum shells | coming soon (M8) |  |
-| Sections | Orientation — Material orientations | coming soon (M8) |  |
+| Sections | Section — Solid, shell, composite (layered shell), beam, rod or 2D (plane stress, plane strain, axisymmetric) section assigned to a set, with its element formulation | ready | `model.section.create`, `model.section.edit`, `model.section.delete`, `model.section.inspect` |
+| Sections | Orientation — Where a composite section's material axis lies on each element: a rule or one direction per element | ready | `model.section.orientation` |
 | Sets | Set — A set of nodes, elements and faces, or of named geometry that survives remeshing | ready | `model.set.create`, `model.set.edit`, `model.set.delete`, `model.set.resolve` |
 | Model | Units — The units the model is shown and typed in | ready | `model.units` |
 

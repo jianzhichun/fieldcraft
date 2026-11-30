@@ -32,6 +32,7 @@ pub use plan::untagged_faces;
 pub use relax::{Preview as RelaxPreview, preview as relax_preview, sphere as relax_sphere};
 pub use solve::{FluidEstimate, fluid_estimate};
 mod fluid_measure;
+mod layup;
 mod library;
 mod mirror;
 mod model;
@@ -170,6 +171,8 @@ pub static ALL: &[CommandSpec] = &[
     define::SECTION_CREATE,
     define::SECTION_EDIT,
     define::SECTION_DELETE,
+    layup::ORIENTATION,
+    layup::INSPECT,
     define::REFERENCE_POINT_CREATE,
     define::REFERENCE_POINT_EDIT,
     define::REFERENCE_POINT_DELETE,

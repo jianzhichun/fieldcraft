@@ -542,7 +542,9 @@ impl Mesh {
                 let rotation = orientation.rotation.to_radians();
                 for &label in &set.elements {
                     let el = model.element(label).ok_or_else(|| Error::Invalid(format!("element {label} is missing")))?;
-                    let body = Section::Layered { plies: laminae.clone(), offset: *offset, axis: orientation.direction(label), rotation };
+                    let at = |i: usize| el.nodes.get(i).and_then(|n| model.node(*n)).map_or([0.0; 3], |n| n.xyz);
+                    let axis = orientation.direction(label, at(0), at(1));
+                    let body = Section::Layered { plies: laminae.clone(), offset: *offset, axis, rotation };
                     structural.push((label, el.kind, el.nodes.clone(), massive.then_some(1.0), body));
                 }
                 continue;

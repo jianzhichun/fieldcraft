@@ -242,6 +242,16 @@ impl ShellSection {
         Ok(section)
     }
 
+    /// [[A, B], [B, D]] about the reference surface, in the axes the section was built in.
+    pub fn abd(&self) -> [[f64; 6]; 6] {
+        self.abd
+    }
+
+    /// The transverse shear stiffness H_xx, H_yy (force per unit width per unit shear strain).
+    pub fn transverse_shear(&self) -> [f64; 2] {
+        self.shear
+    }
+
     /// The plane stress at height `z` above the reference surface for membrane strains `e` and
     /// curvatures `k`, from the ply there (the outermost ply outside the section).
     fn stress_at(&self, z: f64, e: [f64; 3], k: [f64; 3]) -> [f64; 3] {

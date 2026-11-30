@@ -69,6 +69,18 @@ Shells of one composite section no longer share one stiffness: the solver builds
 `ShellSection` from the section, its orientation and the element axes (crates/solver/src/system.rs
 keeps the shared path for homogeneous sections).
 
+### Tools (M1b)
+
+- `model.section.orientation {name, rule?, axis?, rotation?, path?, clear?}`: the rule
+  (`vector`, or `first_edge`, Nastran's default), axis and rotation, and per-element directions
+  from a CSV file (`label, x, y, z`); the journal keeps the path, not the table.
+- `model.section.inspect {name, elements?}`: plies, thickness, offset, orientation summary,
+  [[A, B], [B, D]] and transverse shear stiffness in the material axes; per element its normal,
+  material angle and ply angles.
+- `solve.static` reports `energy {strain_energy, external_work, residual}` (not stored with the
+  result, so stored results keep their encoding).
+- Mass properties (total mass, centre, inertia) come with M2.
+
 ### Commands, decks, documentation
 
 - `model.section.create` takes `kind: {type: "composite", plies, offset?, orientation?}` and no

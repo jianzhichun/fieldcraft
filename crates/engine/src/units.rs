@@ -490,6 +490,17 @@ pub const REPLIES: &[(&str, &[(&str, Dim)])] = &[
             ("/transition_temperature", Dim::Temperature),
         ],
     ),
+    (
+        "model.section.inspect",
+        &[
+            ("/thickness", Dim::Length),
+            ("/plies/*/thickness", Dim::Length),
+            ("/stiffness/A/*", Dim::Stiffness),
+            ("/stiffness/B/*", Dim::Force),
+            ("/stiffness/D/*", Dim::Moment),
+            ("/stiffness/shear", Dim::Stiffness),
+        ],
+    ),
     ("solve.static", STATIC),
     ("solve.nonlinear", NONLINEAR),
     (
@@ -764,6 +775,8 @@ const STATIC: &[(&str, Dim)] = &[
     ("/reference_points/*/displacement", Dim::Motion),
     ("/reference_points/*/reaction", Dim::Reaction),
     ("/max_temperature/value", Dim::Temperature),
+    ("/energy/strain_energy", Dim::Of(Quantity::Energy)),
+    ("/energy/external_work", Dim::Of(Quantity::Energy)),
 ];
 
 /// A nonlinear static step's summary.

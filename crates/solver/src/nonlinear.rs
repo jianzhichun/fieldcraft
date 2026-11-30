@@ -1688,6 +1688,7 @@ fn finish(
         temperature: None,
         nonlinear: Some(history),
         contacts,
+        energy: None,
     })
 }
 
