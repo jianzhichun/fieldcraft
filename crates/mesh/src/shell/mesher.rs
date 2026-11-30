@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use fieldcraft_model::ElementKind;
 
 use super::PlateComplex;
+use super::optimize::{Gate, OptimizeOptions, PlaneMesh, ShapeGate, optimize};
 use crate::hex::interval::Intervals;
 use crate::hex::layered::PlaneField;
 use crate::hex::region::{self, Scheme};
@@ -14,6 +15,61 @@ use crate::seeds::EdgeSeed;
 use crate::size::{SizeField, divide_polyline};
 use crate::vec3::P;
 use crate::{Error, Result};
+
+type Q = [f64; 2];
+
+/// The acceptance criteria a plate's mesh is improved against.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Criteria {
+    /// Corner angles and edge ratios ([`ShapeGate`]).
+    Shape(ShapeGate),
+    /// The hm-4.9 profile of the quality module ([`crate::quality::QualityProfile::hm_4_9`]).
+    Hm49,
+}
+
+/// Improvement of a plate's mesh: the criteria and the bounds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Improvement {
+    pub criteria: Criteria,
+    pub options: OptimizeOptions,
+}
+
+/// A gate on a plate's own criteria.
+pub(super) enum PlateGate {
+    Shape(ShapeGate),
+    Hm(crate::quality::QualityProfile),
+}
+
+impl PlateGate {
+    fn of(criteria: Criteria) -> PlateGate {
+        match criteria {
+            Criteria::Shape(g) => PlateGate::Shape(g),
+            Criteria::Hm49 => PlateGate::Hm(crate::quality::QualityProfile::hm_4_9()),
+        }
+    }
+}
+
+impl Gate for PlateGate {
+    fn quad(&self, p: &[P; 4]) -> super::optimize::Verdict {
+        match self {
+            PlateGate::Shape(g) => g.quad(p),
+            PlateGate::Hm(profile) => {
+                let q = crate::quality::hm_quad(p);
+                super::optimize::Verdict { violation: profile.violation_quad(&q), margin: -profile.violation_quad(&q) }
+            }
+        }
+    }
+
+    fn tri(&self, p: &[P; 3]) -> super::optimize::Verdict {
+        match self {
+            PlateGate::Shape(g) => g.tri(p),
+            PlateGate::Hm(profile) => {
+                let t = crate::quality::hm_tri(p);
+                super::optimize::Verdict { violation: profile.violation_tri(&t), margin: -profile.violation_tri(&t) }
+            }
+        }
+    }
+}
 
 /// What the shell mesher takes besides the plates and the size field.
 #[derive(Debug, Clone, PartialEq)]
@@ -30,6 +86,12 @@ pub struct ShellOptions {
     pub chordal_tolerance: f64,
     /// The most elements of the whole mesh.
     pub max_elements: usize,
+    /// Cut each plate into pieces a structured scheme fits ([`super::decompose`]); default true for
+    /// quadrilaterals.
+    pub decompose: bool,
+    /// Improve each plate under these acceptance criteria ([`super::optimize`]); `None` leaves the
+    /// planar meshers' result.
+    pub improve: Option<Improvement>,
 }
 
 impl Default for ShellOptions {
@@ -41,6 +103,8 @@ impl Default for ShellOptions {
             seed_tolerance: 0.0,
             chordal_tolerance: 0.0,
             max_elements: fieldcraft_model::MAX_ELEMENTS,
+            decompose: true,
+            improve: None,
         }
     }
 }
@@ -48,11 +112,21 @@ impl Default for ShellOptions {
 /// How one plate was meshed.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlateReport {
-    /// `mapped`, `triangle`, `annulus`, `disk` or `free` (quadrilaterals), `delaunay` (triangles).
-    pub scheme: &'static str,
+    /// How it was laid out: `whole`, `grid` (cut along its holes' edges) or `blocks` (medial-axis
+    /// cuts); only a plate meshed on its own is cut.
+    pub layout: &'static str,
+    /// The schemes of its pieces (`mapped`, `triangle`, `annulus`, `disk`, `free` for
+    /// quadrilaterals; `delaunay` for triangles), the commonest first.
+    pub schemes: Vec<&'static str>,
     pub elements: usize,
-    /// The smallest corner scaled Jacobian of its quadrilaterals in its plane (1 for triangles).
+    /// The smallest corner scaled Jacobian of its quadrilaterals in its plane (1 for triangles),
+    /// as the planar meshers made them.
     pub min_scaled_jacobian: f64,
+    /// With improvement: the elements failing the criteria before and after, and the triangles it
+    /// made.
+    pub failing_before: usize,
+    pub failing_after: usize,
+    pub triangles: usize,
 }
 
 /// A shell mesh of a plate complex.
@@ -60,7 +134,8 @@ pub struct PlateReport {
 pub struct ShellMesh {
     pub kind: ElementKind,
     pub nodes: Vec<[f64; 3]>,
-    /// Counterclockwise about their plate's normal, in the model's node order.
+    /// Counterclockwise about their plate's normal, in the model's node order: of `kind`, or
+    /// three-node triangles improvement made in a quadrilateral mesh.
     pub elements: Vec<Vec<u32>>,
     /// The plate of each element.
     pub plate_of: Vec<usize>,
@@ -73,7 +148,7 @@ pub struct ShellMesh {
     pub plates: Vec<PlateReport>,
 }
 
-fn scheme_name(s: Scheme) -> &'static str {
+pub(super) fn scheme_name(s: Scheme) -> &'static str {
     match s {
         Scheme::Mapped(_) => "mapped",
         Scheme::Triangle(_) => "triangle",
@@ -84,7 +159,7 @@ fn scheme_name(s: Scheme) -> &'static str {
 }
 
 /// A plate's loops as oriented polylines of curve uses in its plane coordinates.
-fn plane_loops(complex: &PlateComplex, plate: &super::Plate) -> Vec<Vec<Vec<[f64; 2]>>> {
+pub(super) fn plane_loops(complex: &PlateComplex, plate: &super::Plate) -> Vec<Vec<Vec<Q>>> {
     plate
         .loops
         .iter()
@@ -96,6 +171,61 @@ fn plane_loops(complex: &PlateComplex, plate: &super::Plate) -> Vec<Vec<Vec<[f64
         .collect()
 }
 
+/// One plate's mesh in its plane: the nodes that may not move come first; each node either is a
+/// node of the complex already made (`owner`) or is made here.
+pub(super) struct PlateData {
+    pub nodes: Vec<Q>,
+    pub owner: Vec<u32>,
+    pub fixed: usize,
+    pub elements: Vec<Vec<u32>>,
+    pub schemes: Vec<&'static str>,
+    pub min_scaled_jacobian: f64,
+    /// Element edges on the complex's curves (local node pairs, curve) the global chains do not
+    /// give: a plate meshed on its own divides its boundary itself.
+    pub curve_edges: Vec<(u32, u32, usize)>,
+    /// Its own division of complex curves (curve, count), for the report.
+    pub divisions: Vec<(usize, usize)>,
+    pub layout: &'static str,
+    pub failing_before: usize,
+    pub failing_after: usize,
+    pub triangles: usize,
+}
+
+/// Improve a plate's mesh in place under `gate` ([`super::optimize`]).
+pub(super) fn improve(data: &mut PlateData, plate: &super::Plate, gate: &PlateGate, opts: &ShellOptions) -> Result<()> {
+    let Some(improvement) = &opts.improve else { return Ok(()) };
+    let mut pm = PlaneMesh {
+        nodes: data.nodes.clone(),
+        quads: data.elements.iter().filter_map(|e| <[u32; 4]>::try_from(e.as_slice()).ok()).collect(),
+        tris: data.elements.iter().filter_map(|e| <[u32; 3]>::try_from(e.as_slice()).ok()).collect(),
+        fixed: data.fixed,
+    };
+    let lift = |q: Q| plate.point_at(q);
+    let r = optimize(&mut pm, gate as &dyn Gate, &lift, &improvement.options)?;
+    data.failing_before = r.failing_before;
+    data.failing_after = r.failing_after;
+    data.triangles = r.triangles;
+    data.nodes = pm.nodes;
+    data.elements = pm.quads.iter().map(|q| q.to_vec()).chain(pm.tris.iter().map(|t| t.to_vec())).collect();
+    Ok(())
+}
+
+/// Count the elements failing `gate` (the plate is left as it is).
+pub(super) fn count_failing(data: &mut PlateData, plate: &super::Plate, gate: &PlateGate) {
+    let at = |k: u32| plate.point_at(data.nodes.get(k as usize).copied().unwrap_or_default());
+    let failing = data
+        .elements
+        .iter()
+        .filter(|e| match e.as_slice() {
+            [a, b, c, d] => gate.quad(&[at(*a), at(*b), at(*c), at(*d)]).violation > 0.0,
+            [a, b, c] => gate.tri(&[at(*a), at(*b), at(*c)]).violation > 0.0,
+            _ => false,
+        })
+        .count();
+    data.failing_before = failing;
+    data.failing_after = failing;
+}
+
 /// Mesh every plate of `complex` with elements of `opts.kind` sized by `field`, conforming on the
 /// curves the plates share.
 pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOptions) -> Result<ShellMesh> {
@@ -104,27 +234,40 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
         ElementKind::Tri3 => false,
         k => return Err(Error::Unsupported(format!("shell meshes of {} elements (quad4 and tri3 are)", k.name()))),
     };
-    // 1. Division counts. A seed's count (and spacing) carries across the opposite sides of
-    // mapped plates to unseeded curves ([`crate::seeds::carry`]), as an edge density does in a
-    // mapped face; when the seeds still conflict with a plate's structured scheme, the plates on
-    // seeded curves are meshed free instead, once.
     let polylines: Vec<Vec<P>> = complex.curves.iter().map(|c| c.points.clone()).collect();
     let own = crate::seeds::match_curves(&opts.seeds, &polylines, opts.seed_tolerance)?;
+    // A plate meshed on its own (no curve shared) chooses its layout and counts by itself
+    // ([`super::standalone`]); the joined plates' counts are chosen together.
+    let standalone: Vec<bool> = complex
+        .plates
+        .iter()
+        .enumerate()
+        .map(|(p, plate)| quads && plate.loops.iter().flatten().all(|&(c, _)| complex.curves.get(c).is_some_and(|x| x.plates == [p])))
+        .collect();
     let mut goals = Vec::with_capacity(polylines.len());
     for poly in &polylines {
         goals.push(crate::hex::curve_goal(field, poly, opts.chordal_tolerance)?);
     }
-    let mut schemes: Vec<Scheme> = Vec::with_capacity(complex.plates.len());
-    for plate in &complex.plates {
-        schemes.push(if quads { region::classify(&plane_loops(complex, plate)) } else { Scheme::Free });
-    }
+
+    // 1. Division counts of the joined plates' curves. A seed's count (and spacing) carries across
+    // the opposite sides of mapped plates to unseeded curves ([`crate::seeds::carry`]); when the
+    // seeds still conflict with a plate's structured scheme, the plates on seeded curves are meshed
+    // free instead, once.
+    let mut schemes: Vec<Scheme> = complex
+        .plates
+        .iter()
+        .zip(&standalone)
+        .map(|(plate, &alone)| if quads && !alone { region::classify(&plane_loops(complex, plate)) } else { Scheme::Free })
+        .collect();
     let mut retried = false;
     let (counts, carried) = loop {
         let ties: Vec<[crate::seeds::Use; 2]> = complex
             .plates
             .iter()
             .zip(&schemes)
-            .flat_map(|(plate, &scheme)| plate.loops.first().map(|lp| region::opposite_ties(lp, scheme)).unwrap_or_default())
+            .zip(&standalone)
+            .filter(|(_, alone)| !**alone)
+            .flat_map(|((plate, &scheme), _)| plate.loops.first().map(|lp| region::opposite_ties(lp, scheme)).unwrap_or_default())
             .collect();
         let carried = crate::seeds::carry(&own, |_| true, &ties);
         let seed_of = |c: usize| own.get(c).copied().flatten().or(carried.get(c).copied().flatten());
@@ -135,7 +278,10 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
                 ia.seed(v, seed);
             }
         }
-        for (plate, &scheme) in complex.plates.iter().zip(&schemes) {
+        for ((plate, &scheme), &alone) in complex.plates.iter().zip(&schemes).zip(&standalone) {
+            if alone {
+                continue;
+            }
             let vars: Vec<Vec<usize>> = plate.loops.iter().map(|l| l.iter().map(|u| u.0).collect()).collect();
             if quads {
                 region::constrain(&mut ia, &vars, scheme);
@@ -149,8 +295,8 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
             Ok(counts) => break (counts, carried),
             Err(e) => {
                 let mut demoted = false;
-                for (plate, scheme) in complex.plates.iter().zip(schemes.iter_mut()) {
-                    if *scheme != Scheme::Free && plate.loops.iter().flatten().any(|&(c, _)| seed_of(c).is_some()) {
+                for ((plate, scheme), &alone) in complex.plates.iter().zip(schemes.iter_mut()).zip(&standalone) {
+                    if !alone && *scheme != Scheme::Free && plate.loops.iter().flatten().any(|&(c, _)| seed_of(c).is_some()) {
                         *scheme = Scheme::Free;
                         demoted = true;
                     }
@@ -163,7 +309,8 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
         }
     };
 
-    // 2. Curves divided once: a node per vertex, then each curve's interior nodes.
+    // 2. Curves divided once: a node per vertex, then each curve's interior nodes (a standalone
+    // plate's curves are divided again in its own layout; their nodes here go unused).
     let mut nodes: Vec<P> = Vec::new();
     let mut vertex_node: BTreeMap<u32, u32> = BTreeMap::new();
     let mut node_of = |nodes: &mut Vec<P>, v: u32, p: P| -> Result<u32> {
@@ -176,6 +323,7 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
         Ok(n)
     };
     let mut chains: Vec<Vec<u32>> = Vec::with_capacity(complex.curves.len());
+    let mut chain_points: Vec<Vec<P>> = Vec::with_capacity(complex.curves.len());
     for (c, curve) in complex.curves.iter().enumerate() {
         let n = counts.get(c).copied().ok_or_else(|| Error::Failed("a curve has no division count".into()))?;
         let seed = own.get(c).copied().flatten().or(carried.get(c).copied().flatten()).and_then(|(s, rev)| Some((opts.seeds.get(s)?, rev)));
@@ -194,87 +342,104 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
         }
         chain.push(node_of(&mut nodes, curve.ends[1], last)?);
         chains.push(chain);
+        chain_points.push(pts);
     }
     let mut on_curve: BTreeMap<(u32, u32), usize> = BTreeMap::new();
     for (c, chain) in chains.iter().enumerate() {
+        if complex.curves.get(c).is_some_and(|x| x.plates.iter().any(|&p| standalone.get(p).copied().unwrap_or(false))) {
+            continue;
+        }
         for w in chain.windows(2) {
             on_curve.insert((w[0].min(w[1]), w[0].max(w[1])), c);
         }
     }
+    let mut divisions: Vec<usize> = counts.iter().take(complex.curves.len()).copied().collect();
 
     // 3. Each plate in its plane.
+    let gate = opts.improve.map(|i| PlateGate::of(i.criteria));
     let mut elements: Vec<Vec<u32>> = Vec::new();
     let mut plate_of = Vec::new();
     let mut reports = Vec::with_capacity(complex.plates.len());
-    for (p, (plate, &scheme)) in complex.plates.iter().zip(&schemes).enumerate() {
-        let mut ids: Vec<u32> = Vec::new();
-        let mut loops2: Vec<Vec<[f64; 2]>> = Vec::with_capacity(plate.loops.len());
-        let mut starts: Vec<Vec<usize>> = Vec::with_capacity(plate.loops.len());
-        for lp in &plate.loops {
-            let mut ring: Vec<u32> = Vec::new();
-            let mut st = Vec::with_capacity(lp.len());
-            for &(c, fwd) in lp {
-                let chain = chains.get(c).ok_or_else(|| Error::Failed("curve index".into()))?;
-                st.push(ring.len());
-                let take = chain.len().saturating_sub(1);
-                if fwd {
-                    ring.extend(chain.iter().take(take));
-                } else {
-                    ring.extend(chain.iter().rev().take(take));
+    for (p, plate) in complex.plates.iter().enumerate() {
+        let fail = |e: Error| if e.is_limit() { e } else { Error::failed(crate::message![format!("plate `{}`: ", plate.name)].then(e.detail())) };
+        let data = if standalone.get(p).copied().unwrap_or(false) {
+            let mut vertices: Vec<(Q, u32)> = Vec::new();
+            for &(c, _) in plate.loops.iter().flatten() {
+                let (Some(chain), Some(pts)) = (chains.get(c), chain_points.get(c)) else { continue };
+                for (node, pt) in [(chain.first(), pts.first()), (chain.last(), pts.last())] {
+                    if let (Some(&n), Some(&p3)) = (node, pt) {
+                        vertices.push((plate.coords(p3), n));
+                    }
                 }
             }
-            loops2.push(ring.iter().map(|&n| plate.coords(nodes.get(n as usize).copied().unwrap_or_default())).collect());
-            ids.extend(&ring);
-            starts.push(st);
-        }
-        let plane = PlaneField { field, frame: plate.frame, h: 0.0 };
-        let fail = |e: Error| if e.is_limit() { e } else { Error::failed(crate::message![format!("plate `{}`: ", plate.name)].then(e.detail())) };
-        let (local, corners, used, sj): (Vec<[f64; 2]>, Vec<Vec<u32>>, &'static str, f64) = if quads {
-            let (m, used) = region::mesh(&loops2, &starts, scheme, &plane, &opts.quad).map_err(fail)?;
-            if m.boundary_nodes != ids.len() {
-                return Err(fail(Error::Failed("the mesher changed the plate's boundary".into())));
+            let d = super::standalone::mesh_standalone(complex, p, field, opts, &own, &vertices, gate.as_ref()).map_err(fail)?;
+            for &(c, n) in &d.divisions {
+                if let Some(slot) = divisions.get_mut(c) {
+                    *slot = n;
+                }
             }
-            let sj = m.stats.min_scaled_jacobian;
-            (m.nodes, m.quads.iter().map(|q| q.to_vec()).collect(), scheme_name(used), sj)
+            d
         } else {
-            let m = free_tri_mesh(&loops2, &plane, &opts.quad).map_err(fail)?;
-            if m.boundary_nodes != ids.len() {
-                return Err(fail(Error::Failed("the mesher changed the plate's boundary".into())));
+            let mut d = whole_plate(plate, &schemes[p], &chains, &chain_points, field, &opts.quad, quads).map_err(fail)?;
+            if let Some(g) = &gate {
+                improve(&mut d, plate, g, opts).map_err(fail)?;
             }
-            (m.nodes, m.triangles.iter().map(|t| t.to_vec()).collect(), "delaunay", 1.0)
+            d
         };
-        // Interior nodes the elements use go back onto the plane.
-        let mut referenced = vec![false; local.len()];
-        for &k in corners.iter().flatten() {
+        // Nodes: the complex's ones it took, then the new ones on the plane.
+        let mut referenced = vec![false; data.nodes.len()];
+        for &k in data.elements.iter().flatten() {
             if let Some(u) = referenced.get_mut(k as usize) {
                 *u = true;
             }
         }
-        let mut global = ids.clone();
-        for (&q, &u) in local.iter().zip(&referenced).skip(ids.len()) {
-            if u {
+        let mut global: Vec<u32> = Vec::with_capacity(data.nodes.len());
+        for (k, (&q, &owner)) in data.nodes.iter().zip(&data.owner).enumerate() {
+            if owner != u32::MAX {
+                global.push(owner);
+            } else if referenced.get(k).copied().unwrap_or(false) {
                 global.push(u32::try_from(nodes.len()).map_err(|_| Error::Limit("too many nodes".into()))?);
                 nodes.push(plate.point_at(q));
             } else {
                 global.push(u32::MAX);
             }
         }
-        if elements.len() + corners.len() > opts.max_elements {
+        if elements.len() + data.elements.len() > opts.max_elements {
             return Err(Error::Limit(format!("the shell mesh would have more than {} elements", opts.max_elements)));
         }
-        for e in &corners {
+        for &(a, b, c) in &data.curve_edges {
+            if let (Some(&ga), Some(&gb)) = (global.get(a as usize), global.get(b as usize))
+                && ga != u32::MAX
+                && gb != u32::MAX
+            {
+                on_curve.insert((ga.min(gb), ga.max(gb)), c);
+            }
+        }
+        for e in &data.elements {
             let list: Vec<u32> =
                 e.iter().map(|&k| global.get(k as usize).copied().ok_or_else(|| Error::Failed("node index".into()))).collect::<Result<_>>()?;
+            if list.contains(&u32::MAX) {
+                return Err(fail(Error::Failed("an element refers to a node that was not made".into())));
+            }
             elements.push(list);
             plate_of.push(p);
         }
-        reports.push(PlateReport { scheme: used, elements: corners.len(), min_scaled_jacobian: sj });
+        reports.push(PlateReport {
+            layout: data.layout,
+            schemes: data.schemes,
+            elements: data.elements.len(),
+            min_scaled_jacobian: data.min_scaled_jacobian,
+            failing_before: data.failing_before,
+            failing_after: data.failing_after,
+            triangles: data.triangles,
+        });
     }
 
     // Element edges on curves.
     let mut edges = Vec::new();
     for (e, list) in elements.iter().enumerate() {
-        for (i, local) in opts.kind.edges().iter().enumerate() {
+        let kind = if list.len() == 3 { ElementKind::Tri3 } else { opts.kind };
+        for (i, local) in kind.edges().iter().enumerate() {
             let (Some(&a), Some(&b)) = (local.first().and_then(|&x| list.get(x)), local.get(1).and_then(|&x| list.get(x))) else { continue };
             if let Some(&c) = on_curve.get(&(a.min(b), a.max(b))) {
                 edges.push((e, i as u8 + 1, c));
@@ -282,5 +447,106 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
         }
     }
     let vertex_nodes = vertex_node.iter().map(|(&v, &n)| (n, v)).collect();
-    Ok(ShellMesh { kind: opts.kind, nodes, elements, plate_of, edges, vertex_nodes, divisions: counts, plates: reports })
+    let mut mesh = ShellMesh { kind: opts.kind, nodes, elements, plate_of, edges, vertex_nodes, divisions, plates: reports };
+    compact(&mut mesh);
+    if mesh.elements.iter().flatten().any(|&n| n as usize >= mesh.nodes.len()) {
+        return Err(Error::Failed("a node index is out of range after compaction".into()));
+    }
+    Ok(mesh)
+}
+
+/// A whole plate meshed with its scheme (quadrilaterals) or Delaunay triangles on the complex's
+/// divided curves.
+fn whole_plate(
+    plate: &super::Plate,
+    scheme: &Scheme,
+    chains: &[Vec<u32>],
+    chain_points: &[Vec<P>],
+    field: &dyn SizeField,
+    quad: &QuadOptions,
+    quads: bool,
+) -> Result<PlateData> {
+    let mut owner: Vec<u32> = Vec::new();
+    let mut loops2: Vec<Vec<Q>> = Vec::with_capacity(plate.loops.len());
+    let mut starts: Vec<Vec<usize>> = Vec::with_capacity(plate.loops.len());
+    for lp in &plate.loops {
+        let mut ring2: Vec<Q> = Vec::new();
+        let mut st = Vec::with_capacity(lp.len());
+        for &(c, fwd) in lp {
+            let (Some(chain), Some(pts)) = (chains.get(c), chain_points.get(c)) else {
+                return Err(Error::Failed("curve index".into()));
+            };
+            st.push(ring2.len());
+            let take = chain.len().saturating_sub(1);
+            for j in 0..take {
+                let idx = if fwd { j } else { take - j };
+                owner.push(chain.get(idx).copied().unwrap_or(u32::MAX));
+                ring2.push(plate.coords(pts.get(idx).copied().unwrap_or_default()));
+            }
+        }
+        loops2.push(ring2);
+        starts.push(st);
+    }
+    let plane = PlaneField { field, frame: plate.frame, h: 0.0 };
+    let (local, corners, used, sj): (Vec<Q>, Vec<Vec<u32>>, Vec<&'static str>, f64) = if quads {
+        let (m, used) = region::mesh(&loops2, &starts, *scheme, &plane, quad)?;
+        if m.boundary_nodes != owner.len() {
+            return Err(Error::Failed("the mesher changed the plate's boundary".into()));
+        }
+        let sj = m.stats.min_scaled_jacobian;
+        (m.nodes, m.quads.iter().map(|q| q.to_vec()).collect(), vec![scheme_name(used)], sj)
+    } else {
+        let m = free_tri_mesh(&loops2, &plane, quad)?;
+        if m.boundary_nodes != owner.len() {
+            return Err(Error::Failed("the mesher changed the plate's boundary".into()));
+        }
+        (m.nodes, m.triangles.iter().map(|t| t.to_vec()).collect(), vec!["delaunay"], 1.0)
+    };
+    let fixed = owner.len();
+    owner.resize(local.len(), u32::MAX);
+    Ok(PlateData {
+        nodes: local,
+        owner,
+        fixed,
+        elements: corners,
+        schemes: used,
+        min_scaled_jacobian: sj,
+        curve_edges: Vec::new(),
+        divisions: Vec::new(),
+        layout: "whole",
+        failing_before: 0,
+        failing_after: 0,
+        triangles: 0,
+    })
+}
+
+/// Drop the nodes no element uses (a standalone plate's curves are divided in its own layout, so
+/// the complex's division of them leaves nodes nothing uses).
+fn compact(m: &mut ShellMesh) {
+    let mut used = vec![false; m.nodes.len()];
+    for &n in m.elements.iter().flatten() {
+        if let Some(u) = used.get_mut(n as usize) {
+            *u = true;
+        }
+    }
+    let mut remap = vec![u32::MAX; m.nodes.len()];
+    let mut nodes = Vec::new();
+    for (old, (&u, &p)) in used.iter().zip(&m.nodes).enumerate() {
+        if u {
+            if let Some(r) = remap.get_mut(old) {
+                *r = nodes.len() as u32;
+            }
+            nodes.push(p);
+        }
+    }
+    m.nodes = nodes;
+    for e in &mut m.elements {
+        for n in e {
+            *n = remap.get(*n as usize).copied().unwrap_or(u32::MAX);
+        }
+    }
+    m.vertex_nodes.retain_mut(|(n, _)| {
+        *n = remap.get(*n as usize).copied().unwrap_or(u32::MAX);
+        *n != u32::MAX
+    });
 }

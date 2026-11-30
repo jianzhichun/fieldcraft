@@ -45,17 +45,17 @@
 //! (the volume differs from the boundary surface's by no more than the gap between the mesh
 //! boundary and the surface accounts for).
 
-mod arrangement;
+pub(crate) mod arrangement;
 pub(crate) mod brep;
 mod cells;
-mod decompose;
+pub(crate) mod decompose;
 mod extrude_to;
 pub(crate) mod geom;
 pub(crate) mod interval;
 pub(crate) mod layered;
 mod mapped;
 pub(crate) mod region;
-mod section;
+pub(crate) mod section;
 mod sweep;
 mod tie;
 

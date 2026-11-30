@@ -35,15 +35,18 @@
 //! Not yet: plates that meet inside one another (a wall standing on the middle of a floor) are
 //! reported, not joined — split the floor along the wall; curved faces are skipped.
 
+mod decompose;
 mod faces;
 mod mesher;
+pub mod optimize;
 mod plates;
+mod standalone;
 
 #[cfg(test)]
 mod tests;
 
 pub use faces::Skipped;
-pub use mesher::{PlateReport, ShellMesh, ShellOptions, mesh_plates};
+pub use mesher::{Criteria, Improvement, PlateReport, ShellMesh, ShellOptions, mesh_plates};
 pub use plates::{Outline, Unjoined};
 
 use crate::hex::layered::Frame;
