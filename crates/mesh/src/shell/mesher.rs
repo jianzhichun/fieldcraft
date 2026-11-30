@@ -95,6 +95,9 @@ pub struct ShellOptions {
     /// A plate that cannot be meshed is left out and listed ([`ShellMesh::failed`]) instead of
     /// failing the whole mesh; its neighbours keep the nodes of the curves they share with it.
     pub skip_failed: bool,
+    /// At least this many elements across each plate's width (twice its area over its perimeter):
+    /// a plate narrower than that many sizes gets smaller elements; 0 caps nothing.
+    pub min_across: usize,
 }
 
 impl Default for ShellOptions {
@@ -109,6 +112,7 @@ impl Default for ShellOptions {
             decompose: true,
             improve: None,
             skip_failed: false,
+            min_across: 0,
         }
     }
 }
@@ -220,6 +224,39 @@ pub(super) fn improve(data: &mut PlateData, plate: &super::Plate, gate: &PlateGa
     Ok(())
 }
 
+/// A size field capped at a plate's own size.
+struct Capped<'a> {
+    field: &'a dyn SizeField,
+    cap: f64,
+}
+
+impl SizeField for Capped<'_> {
+    fn size(&self, p: [f64; 3]) -> f64 {
+        self.field.size(p).min(self.cap)
+    }
+}
+
+/// The size cap of a plate: its width (twice its area over its perimeter) over `min_across`;
+/// unbounded when `min_across` is 0.
+fn plate_cap(complex: &PlateComplex, plate: &super::Plate, min_across: usize) -> f64 {
+    if min_across == 0 {
+        return f64::INFINITY;
+    }
+    let loops = plane_loops(complex, plate);
+    let (mut area, mut perimeter) = (0.0, 0.0);
+    for (k, lp) in loops.iter().enumerate() {
+        let pts: Vec<Q> = lp.iter().flat_map(|c| c.iter().take(c.len().saturating_sub(1)).copied()).collect();
+        let n = pts.len();
+        let a = 0.5 * (0..n).map(|i| pts[i][0] * pts[(i + 1) % n][1] - pts[(i + 1) % n][0] * pts[i][1]).sum::<f64>();
+        area += if k == 0 { a.abs() } else { -a.abs() };
+        perimeter += lp.iter().flat_map(|c| c.windows(2)).map(|w| libm::hypot(w[1][0] - w[0][0], w[1][1] - w[0][1])).sum::<f64>();
+    }
+    if !(area > 0.0 && perimeter > 0.0) {
+        return f64::INFINITY;
+    }
+    2.0 * area / perimeter / min_across as f64
+}
+
 /// Count the elements failing `gate` (the plate is left as it is).
 pub(super) fn count_failing(data: &mut PlateData, plate: &super::Plate, gate: &PlateGate) {
     let at = |k: u32| plate.point_at(data.nodes.get(k as usize).copied().unwrap_or_default());
@@ -256,9 +293,14 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
             quads && plate.points.is_empty() && plate.loops.iter().flatten().all(|&(c, _)| complex.curves.get(c).is_some_and(|x| x.plates == [p]))
         })
         .collect();
+    // Each plate's size cap (its width over `min_across`) and each curve's (the least of its plates').
+    let caps: Vec<f64> = complex.plates.iter().map(|plate| plate_cap(complex, plate, opts.min_across)).collect();
+    let curve_caps: Vec<f64> =
+        complex.curves.iter().map(|c| c.plates.iter().filter_map(|&p| caps.get(p).copied()).fold(f64::INFINITY, f64::min)).collect();
     let mut goals = Vec::with_capacity(polylines.len());
-    for poly in &polylines {
-        goals.push(crate::hex::curve_goal(field, poly, opts.chordal_tolerance)?);
+    for (c, poly) in polylines.iter().enumerate() {
+        let capped = Capped { field, cap: curve_caps.get(c).copied().unwrap_or(f64::INFINITY) };
+        goals.push(crate::hex::curve_goal(&capped, poly, opts.chordal_tolerance)?);
     }
 
     // 1. Division counts of the joined plates' curves. A seed's count (and spacing) carries across
@@ -351,7 +393,7 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
         let seed = own.get(c).copied().flatten().or(carried.get(c).copied().flatten()).and_then(|(s, rev)| Some((opts.seeds.get(s)?, rev)));
         let pts = match seed {
             Some((s, rev)) => crate::seeds::place(&curve.points, &s.fractions(n, rev))?,
-            None => divide_polyline(field, &curve.points, n)?,
+            None => divide_polyline(&Capped { field, cap: curve_caps.get(c).copied().unwrap_or(f64::INFINITY) }, &curve.points, n)?,
         };
         let (Some(&first), Some(&last)) = (pts.first(), pts.last()) else {
             return Err(Error::Failed("an empty curve division".into()));
@@ -386,6 +428,8 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
     let mut failed: Vec<(usize, Error)> = Vec::new();
     for (p, plate) in complex.plates.iter().enumerate() {
         let fail = |e: Error| if e.is_limit() { e } else { Error::failed(crate::message![format!("plate `{}`: ", plate.name)].then(e.detail())) };
+        let capped = Capped { field, cap: caps.get(p).copied().unwrap_or(f64::INFINITY) };
+        let field: &dyn SizeField = &capped;
         let made: Result<PlateData> = (|| -> Result<PlateData> {
             Ok(if standalone.get(p).copied().unwrap_or(false) {
                 let mut vertices: Vec<(Q, u32)> = Vec::new();
