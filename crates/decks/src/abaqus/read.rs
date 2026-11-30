@@ -375,6 +375,10 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
     // The node coordinate system (`*SYSTEM`), couplings and equations, applied after the sets.
     let mut system: Option<constraints::Frame> = None;
     let (mut kinematic, mut equation_list) = (Vec::new(), Vec::new());
+    let mut couplings: Vec<constraints::CouplingRecord> = Vec::new();
+    let mut node_surfaces: BTreeMap<String, constraints::NodeSurface> = BTreeMap::new();
+    // Whether the last block was a *COUPLING still waiting for its *KINEMATIC or *DISTRIBUTING.
+    let mut open_coupling = false;
     let mut warnings = Vec::new();
     let (mut material, mut history) = (None, None);
     let mut budget = 0usize;
@@ -414,6 +418,9 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
         }
         if k != "MATERIAL" && !material_behavior(k) {
             material = None;
+        }
+        if !matches!(k, "KINEMATIC" | "DISTRIBUTING") {
+            open_coupling = false;
         }
         match k {
             "HEADING" => {
@@ -565,6 +572,26 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
                             append_member(raw, member, &mut budget, member_limit, row.line)?;
                         }
                     }
+                }
+            }
+            "SURFACE" if block.value("TYPE").is_some_and(|t| canonical(t) == "NODE") => {
+                block.only(&["TYPE", "NAME"])?;
+                let name = key(block.required("NAME")?, line)?;
+                let mut rows = Vec::new();
+                for (index, row) in block.rows.iter().enumerate() {
+                    check_work(index)?;
+                    let f = row_fields(row.text, row.line)?;
+                    let weight = match f.get(1).map(String::as_str) {
+                        None | Some("") => None,
+                        Some(w) => Some(number(w, row.line)?),
+                    };
+                    match f.first().filter(|t| !t.is_empty()) {
+                        Some(t) if f.len() <= 2 => rows.push((t.clone(), weight, row.line)),
+                        _ => return Err(error(row.line, "a node surface line is a node or node set and an optional weight")),
+                    }
+                }
+                if node_surfaces.insert(name, rows).is_some() {
+                    return Err(error(line, "duplicate node surface"));
                 }
             }
             "SURFACE" => {
@@ -800,6 +827,14 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
             }
             "SYSTEM" => system = constraints::system(block)?,
             "KINEMATICCOUPLING" => kinematic.push(constraints::kinematic(block)?),
+            "COUPLING" => {
+                couplings.push(constraints::coupling(block)?);
+                open_coupling = true;
+            }
+            "KINEMATIC" | "DISTRIBUTING" => {
+                constraints::coupling_kind(couplings.last_mut().filter(|_| open_coupling), block)?;
+                open_coupling = false;
+            }
             "EQUATION" => equation_list.extend(constraints::equations(block)?.into_iter().map(|e| (e, line))),
             "BEAMGENERALSECTION" => {
                 block.only(&["ELSET", "MATERIAL", "SECTION"])?;
@@ -957,12 +992,12 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
         let spelling = names.get(&name).ok_or_else(|| error(1, "missing set spelling"))?;
         model.add_set(spelling, set).map_err(|e| error(1, e.to_string()))?;
     }
-    let added = constraints::apply(&mut model, kinematic, equation_list, &expanded_nodes, &names, &units)?;
-    if model.couplings().len() > added.kinematic {
+    let added = constraints::apply(&mut model, kinematic, couplings, &node_surfaces, equation_list, &expanded_nodes, &names, &units)?;
+    if model.couplings().len() - added.couplings > added.kinematic {
         warnings.push(format!(
             "{} *KINEMATIC COUPLING blocks became {} couplings: one per set of degrees of freedom their nodes are tied in",
             added.kinematic,
-            model.couplings().len()
+            model.couplings().len() - added.couplings
         ));
     }
     let mut has_planar = false;

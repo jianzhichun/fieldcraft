@@ -89,8 +89,10 @@ keeps the shared path for homogeneous sections).
   `OFFSET=` (data lines: thickness, points, material, angle or orientation name); `*ORIENTATION`
   (rectangular system, or a distribution name) with the additional-rotation line;
   `*DISTRIBUTION TABLE` with `COORD3D, COORD3D` and `*DISTRIBUTION, LOCATION=ELEMENT` (a default
-  line with an empty label, then one line per element). Writing composite sections to decks is
-  refused with a clear message until it is implemented.
+  line with an empty label, then one line per element). The Abaqus writer writes composite
+  sections back the same way (an orientation named after the section, an element distribution
+  when elements have directions of their own or the rule is the first edge); Nastran and LS-DYNA
+  refuse them.
 - `docs/manual/structural/elements.md`: composite shells, orientation rule, limits.
 
 ### Verification (new oracle cases, all synthetic)
@@ -156,7 +158,8 @@ share the load; a plate's mass, centre and inertia against ρ t a b and m(b² + 
   path, scale?}` reads `element, face, pressure` lines (face 1–6, SPOS, SNEG) in the display
   pressure unit and replies the faces' total force; `model.load.create` takes it inline (rows of
   three, only the third a pressure). Refused with nonlinear geometry (follower), in explicit
-  dynamics, in 2D models and by the deck writers for now.
+  dynamics and in 2D models; the Abaqus writer writes element `*DLOAD` lines (`P1`–`P6`, a
+  shell's `P` along its normal), Nastran and LS-DYNA refuse them.
 - **Resultant before solving.** `model.step.resultant {step, about?}`: the force and moment of
   a static step's loads as the solver applies them, per load and in total; the applied side of
   the comparison's equilibrium gate without a solve.

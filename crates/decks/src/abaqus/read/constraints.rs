@@ -1,5 +1,5 @@
 //! Linear constraints and the node coordinate system of model data: `*KINEMATIC COUPLING`,
-//! `*EQUATION` and `*SYSTEM` (Abaqus Keywords Reference Guide entries of those names; Analysis
+//! `*COUPLING` with `*KINEMATIC` or `*DISTRIBUTING`, `*EQUATION` and `*SYSTEM` (Abaqus Keywords Reference Guide entries of those names; Analysis
 //! User's Guide §35.2.3 "Kinematic coupling constraints", §35.2.1 "Linear constraint equations",
 //! §2.1.1 "Node definition" for `*SYSTEM`).
 //!
@@ -8,6 +8,11 @@
 //!   when both are blank). Its nodes are grouped by their degrees of freedom: one FieldCraft
 //!   coupling and one node set, both named `KINEMATIC-<reference node>` (a suffix when taken),
 //!   per group. `ORIENTATION` (local directions) is not read.
+//! - `*COUPLING, CONSTRAINT NAME, REF NODE, SURFACE` names a node surface (`*SURFACE, TYPE=NODE`)
+//!   and is followed by `*KINEMATIC` or `*DISTRIBUTING` (uniform weighting only) with its degrees
+//!   of freedom (first and last per line; all six with no line): one coupling of that name, on
+//!   the surface's node set when it is one set, else on a set named after the coupling.
+//!   `ORIENTATION`, `INFLUENCE RADIUS` and unequal distributing weights are not read.
 //! - An equation's first line is its number of terms N, then N (node or one-node set, degree of
 //!   freedom, coefficient) triples, four to a line; the first term is the one eliminated. Each
 //!   equation is named `EQUATION-<k>`, k counting from 1 in input order. A node set of several
@@ -16,7 +21,7 @@
 //!   origin), b (on the local x axis) and c (in the local x–y plane); a alone translates; no data
 //!   line returns to the global system. A and b without c are refused rather than guessed.
 
-use super::{Block, Result, check_work, error, key, label, number, quantity, row_fields};
+use super::{Block, Result, canonical, check_work, error, key, label, number, quantity, row_fields};
 use fieldcraft_model::units::Quantity;
 use fieldcraft_model::{Coupling, CouplingKind, DisplaySystem, Dofs, Equation, EquationTerm, MAX_EQUATION_TERMS, Model, Set};
 use std::collections::{BTreeMap, BTreeSet};
@@ -128,6 +133,74 @@ pub(super) fn kinematic(block: &Block<'_>) -> Result<KinematicRecord> {
     Ok(KinematicRecord { reference, rows, line })
 }
 
+/// One `*COUPLING` block and the `*KINEMATIC` or `*DISTRIBUTING` block after it.
+#[derive(Debug, Clone)]
+pub(super) struct CouplingRecord {
+    name: String,
+    reference: Target,
+    surface: String,
+    kind: Option<CouplingKind>,
+    dofs: BTreeSet<u8>,
+    line: usize,
+}
+
+/// A node surface (`*SURFACE, TYPE=NODE`): (node or node set, weight, line) rows.
+pub(super) type NodeSurface = Vec<(String, Option<f64>, usize)>;
+
+pub(super) fn coupling(block: &Block<'_>) -> Result<CouplingRecord> {
+    block.only(&["CONSTRAINTNAME", "REFNODE", "SURFACE"])?;
+    let line = block.line;
+    if !block.rows.is_empty() {
+        return Err(error(line, "*COUPLING has no data lines; its *KINEMATIC or *DISTRIBUTING block follows it"));
+    }
+    Ok(CouplingRecord {
+        name: super::named(block.required("CONSTRAINTNAME")?, line)?,
+        reference: target(block.required("REFNODE")?, line)?,
+        surface: key(block.required("SURFACE")?, line)?,
+        kind: None,
+        dofs: BTreeSet::new(),
+        line,
+    })
+}
+
+/// The `*KINEMATIC` or `*DISTRIBUTING` block of the `*COUPLING` read just before it.
+pub(super) fn coupling_kind(record: Option<&mut CouplingRecord>, block: &Block<'_>) -> Result<()> {
+    let line = block.line;
+    let record = record.filter(|r| r.kind.is_none()).ok_or_else(|| error(line, format!("*{} must follow its *COUPLING", block.keyword)))?;
+    let kind = if block.keyword == "KINEMATIC" {
+        block.only(&[])?;
+        CouplingKind::Kinematic
+    } else {
+        block.only(&["WEIGHTINGMETHOD"])?;
+        if block.value("WEIGHTINGMETHOD").is_some_and(|w| canonical(w) != "UNIFORM") {
+            return Err(error(line, "*DISTRIBUTING: only WEIGHTING METHOD=UNIFORM is read"));
+        }
+        CouplingKind::Distributing
+    };
+    for (index, row) in block.rows.iter().enumerate() {
+        check_work(index)?;
+        let f = row_fields(row.text, row.line)?;
+        if f.len() > 2 {
+            return Err(error(row.line, format!("*{} data lines are: first and last degree of freedom", block.keyword)));
+        }
+        let first = f.first().filter(|s| !s.is_empty()).ok_or_else(|| error(row.line, "a degree of freedom line needs its first"))?;
+        let a = dof(first, row.line)?;
+        let b = match f.get(1).filter(|s| !s.is_empty()) {
+            Some(b) => dof(b, row.line)?,
+            None => a,
+        };
+        if b < a {
+            return Err(error(row.line, format!("the last degree of freedom {b} is before the first {a}")));
+        }
+        record.dofs.extend(a..=b);
+    }
+    if block.rows.is_empty() {
+        record.dofs.extend(1..=6);
+    }
+    record.kind = Some(kind);
+    Ok(())
+}
+
 /// The equations of one `*EQUATION` block: (target, degree of freedom, coefficient, line) terms.
 pub(super) fn equations(block: &Block<'_>) -> Result<Vec<Vec<(Target, u8, f64, usize)>>> {
     block.only(&[])?;
@@ -188,14 +261,18 @@ fn node_of(target: &Target, sets: &BTreeMap<String, Vec<u32>>, model: &Model, li
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Added {
     pub kinematic: usize,
+    pub couplings: usize,
     pub equations: usize,
 }
 
 /// Add the couplings and equations read to the model, after its sets; `names` holds every set
 /// name taken (canonical upper case).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn apply(
     model: &mut Model,
     kinematic: Vec<KinematicRecord>,
+    couplings: Vec<CouplingRecord>,
+    node_surfaces: &BTreeMap<String, NodeSurface>,
     equations: Vec<(Vec<(Target, u8, f64, usize)>, usize)>,
     sets: &BTreeMap<String, Vec<u32>>,
     names: &BTreeMap<String, String>,
@@ -203,6 +280,49 @@ pub(super) fn apply(
 ) -> Result<Added> {
     let mut added = Added::default();
     let mut taken: BTreeSet<String> = names.keys().cloned().collect();
+    for record in &couplings {
+        let line = record.line;
+        let kind = record.kind.ok_or_else(|| error(line, "*COUPLING needs a *KINEMATIC or *DISTRIBUTING block after it"))?;
+        let reference = node_of(&record.reference, sets, model, line)?;
+        let rows = node_surfaces.get(&record.surface).ok_or_else(|| error(line, format!("missing node surface `{}`", record.surface)))?;
+        let weights: BTreeSet<u64> = rows.iter().map(|(_, w, _)| w.unwrap_or(1.0).to_bits()).collect();
+        if kind == CouplingKind::Distributing && weights.len() > 1 {
+            return Err(error(line, format!("node surface `{}`: unequal distributing weights are not read", record.surface)));
+        }
+        let at = |e: fieldcraft_model::Error| error(line, e.to_string());
+        let one_set = match rows.as_slice() {
+            [(t, _, _)] if !t.bytes().next().is_some_and(|c| c.is_ascii_digit()) => names.get(&t.to_ascii_uppercase()).cloned(),
+            _ => None,
+        };
+        let mut nodes = Vec::new();
+        for (t, _, row) in rows {
+            match target(t, *row)? {
+                Target::Node(n) => nodes.push(node_of(&Target::Node(n), sets, model, *row)?),
+                Target::Set(s) => nodes.extend(sets.get(&s).ok_or_else(|| error(*row, format!("missing node set `{s}`")))?),
+            }
+        }
+        if nodes.contains(&reference) {
+            return Err(error(line, format!("node {reference} is the coupling's reference node")));
+        }
+        let set = match one_set {
+            Some(s) => s,
+            None => {
+                let name = (1..)
+                    .map(|k| if k == 1 { record.name.clone() } else { format!("{}-{k}", record.name) })
+                    .find(|n| !taken.contains(&n.to_ascii_uppercase()))
+                    .unwrap_or_else(|| record.name.clone());
+                taken.insert(name.to_ascii_uppercase());
+                nodes.sort_unstable();
+                nodes.dedup();
+                model.add_set(&name, Set { nodes, ..Set::default() }).map_err(at)?;
+                name
+            }
+        };
+        let dofs = Dofs::try_from(record.dofs.iter().copied().collect::<Vec<u8>>()).map_err(at)?;
+        let coupling = Coupling { reference_point: String::new(), reference_node: Some(reference), set, kind, dofs };
+        model.add_coupling(&record.name, coupling).map_err(at)?;
+        added.couplings += 1;
+    }
     for record in &kinematic {
         let reference = node_of(&record.reference, sets, model, record.line)?;
         // Each node's degrees of freedom (lines may add to a node), then the nodes by them.
