@@ -1457,7 +1457,7 @@ impl Deck {
         Ok(())
     }
 
-    fn output(&mut self, step: &Step) {
+    fn output(&mut self, model: &Model, step: &Step) {
         if matches!(step.procedure, Procedure::Static {} | Procedure::NonlinearStatic(_)) {
             // The whole model's strain energy and external work, for the energy balance.
             self.line("*OUTPUT, HISTORY, OP=NEW");
@@ -1479,8 +1479,19 @@ impl Deck {
             self.line(&node.join(", "));
         }
         if !element.is_empty() {
-            self.line("*ELEMENT OUTPUT");
-            self.line(&element.join(", "));
+            // General beam sections have no section points, so no stress or strain: element
+            // output is asked of the other sections' sets then (Abaqus warns per element
+            // otherwise).
+            let general = |s: &Section| matches!(s.kind, SectionKind::Beam { profile: BeamProfile::General { .. }, .. });
+            if model.sections().values().any(general) {
+                for s in model.sections().values().filter(|s| !general(s)) {
+                    self.line(&format!("*ELEMENT OUTPUT, ELSET={}", s.set));
+                    self.line(&element.join(", "));
+                }
+            } else {
+                self.line("*ELEMENT OUTPUT");
+                self.line(&element.join(", "));
+            }
         }
     }
 
@@ -1618,7 +1629,7 @@ impl Deck {
                     return Err(Error::Unsupported { format: FORMAT, what: format!("step `{}`: {} steps", step.name, step.procedure.name()) });
                 }
             }
-            self.output(step);
+            self.output(model, step);
             self.line("*END STEP");
         }
         Ok(())
