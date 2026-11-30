@@ -1,0 +1,58 @@
+{
+ "title": "Cross-ply [0/90/90/0] strip, simply supported, central line load; the same stack by its material axis",
+ "kind": "theory",
+ "source": "classical lamination theory (Jones, Mechanics of Composite Materials, 2nd ed. 1999, §4.2) with ν = 0, so the strip bends as a beam of stiffness b Σ E_k ∫ z²; transverse shear by Whitney's equilibrium correction (J. Appl. Mech. 40:302, 1973), 0.3 % of the deflection",
+ "quantities": [
+  {
+   "id": "w_mid",
+   "quantity": "mid-span deflection u_z",
+   "measure": {
+    "command": "solve.probe",
+    "params": {
+     "step": "Load",
+     "nodes": [
+      101
+     ]
+    },
+    "pointer": "/nodes/0/displacement/2"
+   },
+   "value": -0.40551930755365095,
+   "tolerance": {
+    "relative": 0.005
+   },
+   "reason": "laminate beam theory against layered MITC4 shells (100 elements); the second strip turns the material axis to Y and every ply by -90°, the same laminate"
+  },
+  {
+   "id": "w_mid_turned",
+   "quantity": "mid-span deflection u_z of the strip turned",
+   "measure": {
+    "command": "solve.probe",
+    "params": {
+     "step": "Load",
+     "nodes": [
+      1101
+     ]
+    },
+    "pointer": "/nodes/0/displacement/2"
+   },
+   "value": -0.40551930755365095,
+   "tolerance": {
+    "relative": 0.005
+   },
+   "reason": "laminate beam theory against layered MITC4 shells (100 elements); the second strip turns the material axis to Y and every ply by -90°, the same laminate"
+  },
+  {
+   "id": "reaction",
+   "quantity": "total reaction z",
+   "measure": {
+    "from": "solve",
+    "pointer": "/reaction_total/2"
+   },
+   "value": 2.0,
+   "tolerance": {
+    "relative": 1e-09
+   },
+   "reason": "equilibrium holds to rounding"
+  }
+ ]
+}
