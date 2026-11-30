@@ -1985,6 +1985,9 @@ const SHELL_PLATE: &[Field] = &[
 const SHELL_MID: &[Field] = &[
     references("bodies", "Bodies", C::Body).help("Bodies of the design; every body when empty.").hint("every body"),
     text("surfaces", "Imported surfaces").help("`all`, or a list of imported surface indices, instead of bodies.").hint("all"),
+    num("fill_holes", "Fill holes below", D::Length).help("Holes of a smaller diameter are filled; 0 keeps them all.").def("0"),
+    flag("grid", "Cut along openings").help("Cut panels along their openings' edge extensions into blocks.").def("false"),
+    int("min_across", "Elements across", 0, 100).help("At least this many elements across each plate's width; 0 caps nothing.").def("2"),
 ];
 
 pub const SHELL_FACES: &[Field] = &[
