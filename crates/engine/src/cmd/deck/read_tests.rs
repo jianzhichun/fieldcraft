@@ -367,7 +367,7 @@ const PERTURBED: &str = "*NODE
 1, 4, 7
 *BOUNDARY
 BASE, 1, 6
-*STEP, NAME=PRESS, PERTURBATION
+*STEP, NAME=PRESS.1, PERTURBATION
 *STATIC
 *DLOAD
 1, P, 0.5
@@ -393,16 +393,19 @@ fn perturbation_steps_read_element_pressures_gravity_and_general_beam_sections()
     assert!(read["warnings"].to_string().contains("SECTION CONTROLS"), "{read}");
     // Each perturbation step has its own loads only; both keep the model-level boundary.
     let step = |n: &str| s.model.step(n).unwrap().clone();
-    let (press, weight) = (step("PRESS"), step("WEIGHT"));
+    // The step's `.` is not a FieldCraft name character.
+    assert!(read["warnings"].to_string().contains("`PRESS.1` is read as `PRESS_1`"), "{read}");
+    let (press, weight) = (step("PRESS_1"), step("WEIGHT"));
     assert_eq!((press.loads.len(), weight.loads.len()), (1, 1));
     assert!(press.loads.is_disjoint(&weight.loads));
     assert_eq!(press.boundary_conditions, weight.boundary_conditions);
     let field = s.model.load(press.loads.iter().next().unwrap()).unwrap().clone();
     let fieldcraft_model::Load::PressureField { faces } = &field else { panic!("{field:?}") };
     assert_eq!(faces.len(), 2);
-    // 0.5 MPa on 100 mm² and 0.25 on 100 mm², against +z: −75 N (SI from here on).
-    let r = s.execute("model.step.resultant", &json!({"step": "PRESS"})).unwrap();
-    assert!((r["force"][2].as_f64().unwrap() + 75.0).abs() < 1e-9, "{r}");
+    // 0.5 MPa on 100 mm² and 0.25 on 100 mm², an element *DLOAD P acting along the shell normal
+    // (+z): +75 N.
+    let r = s.execute("model.step.resultant", &json!({"step": "PRESS_1"})).unwrap();
+    assert!((r["force"][2].as_f64().unwrap() - 75.0).abs() < 1e-9, "{r}");
     // Gravity 9810 mm/s² down on the plate's 7.85e-9 × 2 × 200 t: m g, the massless link nothing.
     let m = 7.85e-9 * 2.0 * 200.0;
     let r = s.execute("model.step.resultant", &json!({"step": "WEIGHT"})).unwrap();
@@ -418,7 +421,7 @@ fn perturbation_steps_read_element_pressures_gravity_and_general_beam_sections()
         assert!((got - want).abs() < 1e-9 * want, "{got} {want}");
     }
     // Both steps solve.
-    for n in ["PRESS", "WEIGHT"] {
+    for n in ["PRESS_1", "WEIGHT"] {
         let r = s.execute("solve.static", &json!({"step": n})).unwrap();
         assert!(r["energy"]["residual"].as_f64().unwrap() < 1e-9, "{n}: {r}");
     }

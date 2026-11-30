@@ -165,4 +165,13 @@ share the load; a plate's mass, centre and inertia against ρ t a b and m(b² + 
 - **Massless materials.** A density of 0 is allowed (explicit dynamics still needs a positive
   one).
 - **Abaqus reading.** `*DLOAD` (`P`, `P1`–`P6`, `GRAV`), `*STEP, PERTURBATION`, `*BEAM GENERAL
-  SECTION`, `*SECTION CONTROLS` (warned), in the linear history reader.
+  SECTION`, `*SECTION CONTROLS` (warned), in the linear history reader. An element `*DLOAD P` on
+  a conventional shell is positive along the element normal (the manual's rule; a surface
+  `*DSLOAD` is the opposite). Step names with characters a FieldCraft name cannot hold are read
+  with `_` for each.
+- **Gravity on layered shells.** Gravity is the consistent mass matrix times the acceleration,
+  so a layered or offset section's mass acts where it is through the thickness (its first
+  moment m1 gives nodal moments), as `model.mass_properties` weighs it. On the production deck
+  Abaqus's `GRAV` on S4R acts at the reference surface instead: the reaction moments then differ
+  by D × g, D the mass-weighted eccentricity Σ m1 A n (about 2 × 10⁻⁵ of |F| × 1 m there); the
+  forces agree to 3 × 10⁻⁸ and the mass to 7 × 10⁻⁹.

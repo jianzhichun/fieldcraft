@@ -355,6 +355,16 @@ fn apply(
     Ok(())
 }
 
+/// `name` as a FieldCraft name: characters other than letters, digits, `_` and `-` become `_`,
+/// a name not starting with a letter gets `S` before it, and it keeps at most 64 characters.
+fn fit_name(name: &str) -> String {
+    let mut out: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
+    if !out.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        out.insert(0, 'S');
+    }
+    out.chars().take(fieldcraft_model::MAX_NAME_LEN).collect()
+}
+
 /// The elements a `*DLOAD` target names: a label, or an element set's elements.
 fn element_members(model: &Model, input_sets: &InputSets, target: &str, line: usize) -> Result<Vec<u32>> {
     let target = lex::unquote(target, line)?;
@@ -369,7 +379,7 @@ fn element_members(model: &Model, input_sets: &InputSets, target: &str, line: us
     Ok(elements)
 }
 
-/// One `*DLOAD` block: pressures on shells (`P`, their positive side) and solid faces (`P1`–`P6`)
+/// One `*DLOAD` block: pressures on shells (`P`, positive along the element normal) and solid faces (`P1`–`P6`)
 /// element by element, and gravity (`GRAV`, magnitude then direction) on an element set.
 /// Following the CLOAD rule, a target and face (or component) given twice in one step is
 /// refused, and OP=NEW clears both pressure and gravity.
@@ -435,7 +445,9 @@ fn apply_dload(
         let face_of = |e: u32| -> Result<u8> {
             let element = model.element(e).ok_or_else(|| error(row.line, format!("missing element {e}")))?;
             match kind.as_str() {
-                "P" if element.kind.dimension() == 2 => Ok(1),
+                // Element-based *DLOAD P on a conventional shell is positive along the element's
+                // positive normal (unlike a surface *DSLOAD): it presses on the negative side.
+                "P" if element.kind.dimension() == 2 => Ok(2),
                 "P" => Err(unsupported(row.line, format!("P on element {e}, not a shell (a solid's faces are P1 to P6)"))),
                 other => match other.strip_prefix('P').and_then(|n| n.parse::<u8>().ok()) {
                     Some(n) if element.kind.dimension() == 3 && model.face_nodes(fieldcraft_model::ElementFace { element: e, face: n }).is_some() => {
@@ -1298,7 +1310,13 @@ pub(super) fn import(text: &str, read: &mut Read, preset: Preset, limits: Limits
                 }
             }
         } else {
-            explicit_name
+            // Abaqus step names may hold characters FieldCraft names do not (`LC2_2.7g`): each
+            // becomes `_`, with a warning, so the step reads under a name the model accepts.
+            let fitted = fit_name(&explicit_name);
+            if fitted != explicit_name {
+                read.warnings.push(format!("line {}: step `{explicit_name}` is read as `{fitted}`", block.line));
+            }
+            fitted
         };
         let step_key = step_name.to_ascii_uppercase();
         if imported_step_names.contains(&step_key) {
