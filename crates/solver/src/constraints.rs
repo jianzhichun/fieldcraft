@@ -139,7 +139,9 @@ pub fn equation_rows<'m>(model: &'m Model, mesh: &Mesh) -> Result<Vec<Row<'m>>> 
             let (slot, what) = match (&t.node, &t.reference_point) {
                 (Some(label), _) => (
                     mesh.node(*label).ok_or_else(|| {
-                        Error::Invalid(format!("equation `{name}`: node {label} belongs to no element, so it has no degrees of freedom; put a reference point there"))
+                        Error::Invalid(format!(
+                            "equation `{name}`: node {label} belongs to no element, so it has no degrees of freedom; put a reference point there"
+                        ))
                     })?,
                     format!("node {label}"),
                 ),
@@ -173,7 +175,8 @@ pub fn coupling_rows<'m>(model: &'m Model, resolved: &Resolved, mesh: &Mesh) -> 
         // degrees of freedom.
         let (slot, xr) = match c.reference_node {
             Some(label) => {
-                let n = mesh.node(label).ok_or_else(|| Error::Invalid(format!("coupling `{name}`: its reference node {label} is not in the mesh")))?;
+                let n =
+                    mesh.node(label).ok_or_else(|| Error::Invalid(format!("coupling `{name}`: its reference node {label} is not in the mesh")))?;
                 if !mesh.layout.kinds(n).includes(DofSet::STRUCTURAL) {
                     return Err(Error::Invalid(format!(
                         "coupling `{name}`: its reference node {label} has no rotations (a node of solid elements); use a reference point there"
@@ -182,8 +185,7 @@ pub fn coupling_rows<'m>(model: &'m Model, resolved: &Resolved, mesh: &Mesh) -> 
                 (n, mesh.xyz.get(n).copied().unwrap_or_default())
             }
             None => {
-                let point =
-                    mesh.point(&c.reference_point).ok_or_else(|| Error::Internal(format!("reference point `{}`", c.reference_point)))?;
+                let point = mesh.point(&c.reference_point).ok_or_else(|| Error::Internal(format!("reference point `{}`", c.reference_point)))?;
                 let xr = mesh.points.get(point).map(|p| p.xyz).ok_or_else(|| Error::Internal("reference point index".into()))?;
                 (mesh.layout.point_slot(point), xr)
             }

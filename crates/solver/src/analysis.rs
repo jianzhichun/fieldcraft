@@ -382,8 +382,7 @@ pub(crate) fn reduction(s: &Setup, values: bool, order: &[usize], budget: Budget
     let optional = s.mesh.constraint_dofs();
     let optional_set: std::collections::BTreeSet<usize> = optional.iter().copied().collect();
     // Boundary conditions first, as the elimination takes them.
-    let mut symmetry =
-        symmetry_rows(s.model, s.resolved, s.mesh, s.step, |d| (d < node_dofs && !optional_set.contains(&d)) || used.contains(&d))?;
+    let mut symmetry = symmetry_rows(s.model, s.resolved, s.mesh, s.step, |d| (d < node_dofs && !optional_set.contains(&d)) || used.contains(&d))?;
     symmetry.append(&mut rows);
     let rows = symmetry;
     Reduction::new(

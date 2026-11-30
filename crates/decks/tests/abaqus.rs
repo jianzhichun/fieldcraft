@@ -110,7 +110,11 @@ fn plate() -> Model {
 fn frequency() -> Model {
     let mut m = cantilever_mesh();
     m.add_reference_point("Tip", ReferencePoint { xyz: [110.0, 5.0, 5.0], label: 0 }).unwrap();
-    m.add_coupling("tie", Coupling { reference_node: None, reference_point: "Tip".into(), set: "tip".into(), kind: CouplingKind::Kinematic, dofs: Dofs::all() }).unwrap();
+    m.add_coupling(
+        "tie",
+        Coupling { reference_node: None, reference_point: "Tip".into(), set: "tip".into(), kind: CouplingKind::Kinematic, dofs: Dofs::all() },
+    )
+    .unwrap();
     let rp = || Target::ReferencePoint("Tip".into());
     m.add_load("twist", Load::Moment { target: rp(), vector: [5000.0, 0.0, 0.0], distribution: Distribution::Total }).unwrap();
     m.add_load("swell", Load::BodyForce { set: "all".into(), vector: [0.0, 1e-3, 0.0] }).unwrap();
@@ -603,7 +607,11 @@ fn largest_labels_longest_numbers_and_names_fit_a_line() {
     m.add_section(&long, Section { set: long.clone(), material: long.clone(), kind: SectionKind::Solid {}, formulation: Formulation::default() })
         .unwrap();
     m.add_reference_point(&long, ReferencePoint { xyz: [ugly; 3], label: 0 }).unwrap();
-    m.add_coupling(&long, Coupling { reference_node: None, reference_point: long.clone(), set: long.clone(), kind: CouplingKind::Kinematic, dofs: Dofs::all() }).unwrap();
+    m.add_coupling(
+        &long,
+        Coupling { reference_node: None, reference_point: long.clone(), set: long.clone(), kind: CouplingKind::Kinematic, dofs: Dofs::all() },
+    )
+    .unwrap();
     m.add_boundary_condition(&long, BoundaryCondition::Fixed { target: Target::Set(long.clone()) }).unwrap();
     m.add_step(step(&long, Procedure::Frequency { modes: 100_000, min_hz: Some(ugly.abs()), max_hz: Some(1e300) }, &[&long], &[]), None).unwrap();
     let deck = abaqus::write(&m).unwrap();
@@ -720,7 +728,12 @@ fn what_abaqus_cannot_express_is_named() {
 
     let mut loose = frequency();
     let dofs = Dofs::try_from(vec![1, 2, 4, 5, 6]).unwrap();
-    loose.replace_coupling("tie", Coupling { reference_node: None, reference_point: "Tip".into(), set: "tip".into(), kind: CouplingKind::Distributing, dofs }).unwrap();
+    loose
+        .replace_coupling(
+            "tie",
+            Coupling { reference_node: None, reference_point: "Tip".into(), set: "tip".into(), kind: CouplingKind::Distributing, dofs },
+        )
+        .unwrap();
     assert!(unsupported(&loose).contains("coupling `tie`"));
 
     // Several problems are named together.

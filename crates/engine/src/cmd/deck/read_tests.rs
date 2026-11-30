@@ -244,3 +244,90 @@ fn the_session_import_caps_bound_the_read() {
     assert!(s.execute("deck.read", &json!({"format":"abaqus","path":path,"units":"mm-t-s-N-MPa"})).is_ok());
     assert_eq!(s.limits.max_import_nodes, 12, "the new document keeps the session's caps");
 }
+
+/// A cantilever of B31 beams given in a turned and shifted `*SYSTEM` (local x along global Y),
+/// root held by a model-level `*BOUNDARY`, loaded at the end of a rigid arm (node 500, of no
+/// element) through `constraints`, or by the arm's resultant at the tip when it is empty.
+fn arm_deck(constraints: &str, loads: &str) -> String {
+    let mut d = String::from("*HEADING\nrigid arm\n*SYSTEM\n10., 20., 30., 10., 21., 30.\n9., 20., 30.\n*NODE\n");
+    for i in 0..=10 {
+        d.push_str(&format!("{}, {}., 0., 0.\n", i + 1, 100 * i));
+    }
+    d.push_str("500, 1200., 50., 0.\n*SYSTEM\n*ELEMENT, TYPE=B31, ELSET=BEAM\n");
+    for i in 1..=10 {
+        d.push_str(&format!("{i}, {i}, {}\n", i + 1));
+    }
+    d.push_str("*MATERIAL, NAME=STEEL\n*ELASTIC\n210000., 0.3\n*BEAM SECTION, ELSET=BEAM, MATERIAL=STEEL, SECTION=RECT\n20., 40.\n0., 0., 1.\n");
+    d.push_str("*NSET, NSET=ROOT\n1\n*BOUNDARY\nROOT, ENCASTRE\n");
+    d.push_str(constraints);
+    d.push_str("*STEP, NAME=LOAD\n*STATIC\n*CLOAD\n");
+    d.push_str(loads);
+    d.push_str("*END STEP\n");
+    d
+}
+
+#[test]
+fn kinematic_couplings_and_equations_carry_an_arm_like_its_resultant() {
+    // r = (−50, 200, 0) mm from the tip in global axes, F = (0, 0, −100) N at the arm's end, so
+    // the resultant at the tip is F and M = r × F = (−20000, −5000, 0) N·mm.
+    let coupling = "*KINEMATIC COUPLING, REF NODE=11\n500, 1, 6\n";
+    // u_F = u_T + θ_T × r, one equation per direction, zero coefficients as inputs write them.
+    let equations = "*EQUATION\n4\n500, 1, 1., 11, 1, -1., 11, 6, 200., 11, 5, -0.\n3\n500, 2, 1., 11, 2, -1., 11, 6, 50.\n4\n500, 3, 1., 11, 3, -1., 11, 4, -200., 11, 5, -50.\n";
+    let at_end = "500, 3, -100.\n";
+    let resultant = "11, 3, -100.\n11, 4, -20000.\n11, 5, -5000.\n";
+    let dir = folder();
+    let mut tips = Vec::new();
+    for (name, constraints, loads) in [("direct", "", resultant), ("coupling", coupling, at_end), ("equations", equations, at_end)] {
+        let path = dir.join(format!("{name}.inp"));
+        std::fs::write(&path, arm_deck(constraints, loads)).unwrap();
+        let mut s = Session::default();
+        let read = s.execute("deck.read", &json!({"format": "abaqus", "path": path, "units": "mm-t-s-N-MPa"})).unwrap();
+        assert_eq!(read["couplings"], usize::from(name == "coupling"), "{read}");
+        assert_eq!(read["equations"], if name == "equations" { 3 } else { 0 }, "{read}");
+        assert_eq!(read["history_imported"], true, "{read}");
+        // The system moved and turned the nodes: local (1000, 0, 0) is global (10, 1020, 30) mm.
+        let tip = s.model.node(11).unwrap().xyz;
+        for (got, want) in tip.iter().zip([0.010, 1.020, 0.030]) {
+            assert!((got - want).abs() < 1e-12, "{tip:?}");
+        }
+        let r = s.execute("solve.static", &json!({"step": "LOAD"})).unwrap();
+        assert!(r["energy"]["residual"].as_f64().unwrap() < 1e-9, "{name}: {r}");
+        let p = s.execute("solve.probe", &json!({"step": "LOAD", "nodes": [11]})).unwrap();
+        let n = &p["nodes"][0];
+        let motion: Vec<f64> = (0..6).map(|k| n[if k < 3 { "displacement" } else { "rotation" }][k % 3].as_f64().unwrap()).collect();
+        tips.push((name, motion));
+    }
+    let (_, want) = &tips[0];
+    let scale = want.iter().take(3).fold(0.0f64, |m, x| m.max(x.abs()));
+    let rot = want.iter().skip(3).fold(0.0f64, |m, x| m.max(x.abs()));
+    assert!(scale > 0.1, "{want:?}");
+    for (name, got) in &tips[1..] {
+        for k in 0..6 {
+            let tol = 1e-9 * if k < 3 { scale } else { rot };
+            assert!((got[k] - want[k]).abs() <= tol, "{name} {k}: {got:?} against {want:?}");
+        }
+    }
+}
+
+#[test]
+fn constraint_and_system_records_that_are_not_read_are_refused_with_their_line() {
+    let dir = folder();
+    for (constraints, why) in [
+        ("*KINEMATIC COUPLING, REF NODE=11, ORIENTATION=LOCAL\n500, 1, 6\n", "ORIENTATION"),
+        ("*KINEMATIC COUPLING, REF NODE=11\n500, 4, 2\n", "before the first"),
+        ("*KINEMATIC COUPLING, REF NODE=11\n11, 1, 6\n", "reference node"),
+        ("*EQUATION\n2\n500, 1, 1.\n", "fewer"),
+        ("*EQUATION\n2\n500, 1, 1., 11, 1, -1., 11, 2, 1.\n", "more terms"),
+        ("*EQUATION\n2\nROOTS, 1, 1., 11, 1, -1.\n*NSET, NSET=ROOTS\n1, 2\n", "has 2 nodes"),
+        ("*EQUATION\n2\n500, 7, 1., 11, 1, -1.\n", "not 1 to 6"),
+    ] {
+        let path = dir.join("bad.inp");
+        std::fs::write(&path, arm_deck(constraints, "500, 3, -100.\n")).unwrap();
+        let e = Session::default().execute("deck.read", &json!({"format": "abaqus", "path": path, "units": "mm-t-s-N-MPa"})).unwrap_err().to_string();
+        assert!(e.contains(why) && e.contains("line"), "{constraints}: {e}");
+    }
+    let path = dir.join("system.inp");
+    std::fs::write(&path, arm_deck("", "11, 3, -100.\n").replace("10., 21., 30.\n9., 20., 30.\n", "10., 21., 30.\n")).unwrap();
+    let e = Session::default().execute("deck.read", &json!({"format": "abaqus", "path": path, "units": "mm-t-s-N-MPa"})).unwrap_err().to_string();
+    assert!(e.contains("*SYSTEM"), "{e}");
+}

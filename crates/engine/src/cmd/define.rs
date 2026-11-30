@@ -7,8 +7,8 @@
 //! existing definition, `delete` refuses while another definition refers to it.
 
 use fieldcraft_model::{
-    BoundaryCondition, Coupling, Equation, FaceCondition, FluidBoundary, FluidDomain, Load, Material, Model, PointMass, ReferencePoint, Section, Set, Spring,
-    Step, ThermalCondition,
+    BoundaryCondition, Coupling, Equation, FaceCondition, FluidBoundary, FluidDomain, Load, Material, Model, PointMass, ReferencePoint, Section, Set,
+    Spring, Step, ThermalCondition,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};

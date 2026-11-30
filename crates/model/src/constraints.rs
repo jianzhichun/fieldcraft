@@ -280,7 +280,8 @@ mod equation_tests {
     fn equations_are_checked_and_follow_their_reference_points() {
         let mut m = Model::default();
         m.add_reference_point("RP", ReferencePoint { xyz: [0.0; 3], label: 0 }).unwrap();
-        let tied = Equation { terms: vec![term(1, 3, 1.0), EquationTerm { node: None, reference_point: Some("RP".into()), dof: 3, coefficient: -1.0 }] };
+        let tied =
+            Equation { terms: vec![term(1, 3, 1.0), EquationTerm { node: None, reference_point: Some("RP".into()), dof: 3, coefficient: -1.0 }] };
         m.add_equation("hinge", tied.clone()).unwrap();
         assert!(m.remove_reference_point("RP").unwrap_err().to_string().contains("equation `hinge`"));
         for (bad, why) in [
@@ -289,7 +290,12 @@ mod equation_tests {
             (Equation { terms: vec![term(1, 3, 0.0), term(2, 3, 1.0)] }, "must not be zero"),
             (Equation { terms: vec![term(1, 3, 1.0), term(1, 3, -1.0)] }, "appears twice"),
             (Equation { terms: vec![term(1, 3, f64::NAN), term(2, 3, 1.0)] }, "finite"),
-            (Equation { terms: vec![term(1, 3, 1.0), EquationTerm { node: None, reference_point: Some("Nope".into()), dof: 1, coefficient: 1.0 }] }, "Nope"),
+            (
+                Equation {
+                    terms: vec![term(1, 3, 1.0), EquationTerm { node: None, reference_point: Some("Nope".into()), dof: 1, coefficient: 1.0 }],
+                },
+                "Nope",
+            ),
         ] {
             let e = m.add_equation("x", bad).unwrap_err().to_string();
             assert!(e.contains(why), "{e}");

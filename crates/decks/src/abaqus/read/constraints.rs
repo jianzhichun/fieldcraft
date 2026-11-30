@@ -1,0 +1,250 @@
+//! Linear constraints and the node coordinate system of model data: `*KINEMATIC COUPLING`,
+//! `*EQUATION` and `*SYSTEM` (Abaqus Keywords Reference Guide entries of those names; Analysis
+//! User's Guide §35.2.3 "Kinematic coupling constraints", §35.2.1 "Linear constraint equations",
+//! §2.1.1 "Node definition" for `*SYSTEM`).
+//!
+//! - A kinematic coupling ties each node of its data lines to the reference node rigidly in the
+//!   listed degrees of freedom (first to last; the first alone when the last is blank; all six
+//!   when both are blank). Its nodes are grouped by their degrees of freedom: one FieldCraft
+//!   coupling and one node set, both named `KINEMATIC-<reference node>` (a suffix when taken),
+//!   per group. `ORIENTATION` (local directions) is not read.
+//! - An equation's first line is its number of terms N, then N (node or one-node set, degree of
+//!   freedom, coefficient) triples, four to a line; the first term is the one eliminated. Each
+//!   equation is named `EQUATION-<k>`, k counting from 1 in input order. A node set of several
+//!   nodes (one equation per node) is not read.
+//! - `*SYSTEM` gives the nodes defined after it in a local rectangular system: point a (the
+//!   origin), b (on the local x axis) and c (in the local x–y plane); a alone translates; no data
+//!   line returns to the global system. A and b without c are refused rather than guessed.
+
+use super::{Block, Result, check_work, error, key, label, number, quantity, row_fields};
+use fieldcraft_model::units::Quantity;
+use fieldcraft_model::{Coupling, CouplingKind, DisplaySystem, Dofs, Equation, EquationTerm, MAX_EQUATION_TERMS, Model, Set};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// A local rectangular system: global = origin + Σ local_i axes[i].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Frame {
+    origin: [f64; 3],
+    axes: [[f64; 3]; 3],
+}
+
+impl Frame {
+    pub(super) fn global(&self, local: [f64; 3]) -> [f64; 3] {
+        std::array::from_fn(|k| self.origin[k] + (0..3).map(|i| local[i] * self.axes[i][k]).sum::<f64>())
+    }
+}
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn unit(v: [f64; 3]) -> Option<[f64; 3]> {
+    let n = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+    (n > 0.0 && n.is_finite()).then(|| v.map(|x| x / n))
+}
+
+/// The system a `*SYSTEM` block sets (`None`: the global one), in input units.
+pub(super) fn system(block: &Block<'_>) -> Result<Option<Frame>> {
+    block.only(&[])?;
+    let mut values = Vec::new();
+    for row in &block.rows {
+        for token in row_fields(row.text, row.line)? {
+            values.push(if token.is_empty() { 0.0 } else { number(&token, row.line)? });
+        }
+    }
+    let p = |i: usize| -> [f64; 3] { std::array::from_fn(|k| values.get(3 * i + k).copied().unwrap_or(0.0)) };
+    match values.len() {
+        0 => Ok(None),
+        1..=3 => Ok(Some(Frame { origin: p(0), axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] })),
+        7..=9 => {
+            let (a, b, c) = (p(0), p(1), p(2));
+            let bad = || error(block.line, "*SYSTEM points a, b and c must not be collinear");
+            let x = unit(sub(b, a)).ok_or_else(bad)?;
+            let ac = sub(c, a);
+            let along = ac.iter().zip(&x).map(|(u, v)| u * v).sum::<f64>();
+            let y = unit([ac[0] - along * x[0], ac[1] - along * x[1], ac[2] - along * x[2]]).ok_or_else(bad)?;
+            let z = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]];
+            Ok(Some(Frame { origin: a, axes: [x, y, z] }))
+        }
+        _ => Err(error(block.line, "*SYSTEM needs point a, or points a, b and c (the second data line); a and b alone are not read")),
+    }
+}
+
+/// A node label, or the one node of a node set.
+#[derive(Debug, Clone)]
+pub(super) enum Target {
+    Node(u32),
+    Set(String),
+}
+
+fn target(token: &str, line: usize) -> Result<Target> {
+    if token.bytes().next().is_some_and(|c| c.is_ascii_digit()) { Ok(Target::Node(label(token, line)?)) } else { Ok(Target::Set(key(token, line)?)) }
+}
+
+fn dof(token: &str, line: usize) -> Result<u8> {
+    let d = label(token, line)?;
+    u8::try_from(d).ok().filter(|d| (1..=6).contains(d)).ok_or_else(|| error(line, format!("degree of freedom {d} is not 1 to 6")))
+}
+
+/// One `*KINEMATIC COUPLING` block.
+#[derive(Debug, Clone)]
+pub(super) struct KinematicRecord {
+    reference: Target,
+    /// (node or set, degrees of freedom, line).
+    rows: Vec<(Target, Vec<u8>, usize)>,
+    line: usize,
+}
+
+pub(super) fn kinematic(block: &Block<'_>) -> Result<KinematicRecord> {
+    block.only(&["REFNODE"])?;
+    let line = block.line;
+    let reference = target(block.required("REFNODE")?, line)?;
+    let mut rows = Vec::with_capacity(block.rows.len());
+    for (index, row) in block.rows.iter().enumerate() {
+        check_work(index)?;
+        let f = row_fields(row.text, row.line)?;
+        let (first, last) = (f.get(1).filter(|s| !s.is_empty()), f.get(2).filter(|s| !s.is_empty()));
+        let dofs: Vec<u8> = match (first, last) {
+            (None, None) => (1..=6).collect(),
+            (Some(a), None) => vec![dof(a, row.line)?],
+            (Some(a), Some(b)) => {
+                let (a, b) = (dof(a, row.line)?, dof(b, row.line)?);
+                if b < a {
+                    return Err(error(row.line, format!("the last degree of freedom {b} is before the first {a}")));
+                }
+                (a..=b).collect()
+            }
+            (None, Some(_)) => return Err(error(row.line, "a last degree of freedom without a first")),
+        };
+        if f.len() > 3 {
+            return Err(error(row.line, "*KINEMATIC COUPLING data lines are: node or node set, first and last degree of freedom"));
+        }
+        let node = f.first().filter(|s| !s.is_empty()).ok_or_else(|| error(row.line, "a coupling line needs a node or node set"))?;
+        rows.push((target(node, row.line)?, dofs, row.line));
+    }
+    if rows.is_empty() {
+        return Err(error(line, "*KINEMATIC COUPLING has no data lines"));
+    }
+    Ok(KinematicRecord { reference, rows, line })
+}
+
+/// The equations of one `*EQUATION` block: (target, degree of freedom, coefficient, line) terms.
+pub(super) fn equations(block: &Block<'_>) -> Result<Vec<Vec<(Target, u8, f64, usize)>>> {
+    block.only(&[])?;
+    let mut out: Vec<Vec<(Target, u8, f64, usize)>> = Vec::new();
+    let mut wanted = 0usize;
+    for (index, row) in block.rows.iter().enumerate() {
+        check_work(index)?;
+        let f = row_fields(row.text, row.line)?;
+        if wanted == 0 {
+            let n = f.first().map(|s| label(s, row.line)).transpose()?.unwrap_or(0) as usize;
+            if f.len() != 1 || !(2..=MAX_EQUATION_TERMS).contains(&n) {
+                return Err(error(row.line, format!("an equation starts with its number of terms, 2 to {MAX_EQUATION_TERMS}")));
+            }
+            wanted = n;
+            out.push(Vec::with_capacity(n));
+            continue;
+        }
+        if f.len() % 3 != 0 || f.len() > 12 {
+            return Err(error(row.line, "equation terms are node or node set, degree of freedom, coefficient; up to four to a line"));
+        }
+        let terms = out.last_mut().ok_or_else(|| error(row.line, "equation terms before their number"))?;
+        for t in f.chunks(3) {
+            let [node, d, c] = t else { continue };
+            if terms.len() == wanted {
+                return Err(error(row.line, format!("more terms than the {wanted} the equation announced")));
+            }
+            terms.push((target(node, row.line)?, dof(d, row.line)?, number(c, row.line)?, row.line));
+        }
+        if terms.len() == wanted {
+            wanted = 0;
+        }
+    }
+    if wanted != 0 {
+        return Err(error(block.line, format!("an equation announced {wanted} terms and has fewer")));
+    }
+    Ok(out)
+}
+
+/// The node a target names: a node of the model, or the one node of a set.
+fn node_of(target: &Target, sets: &BTreeMap<String, Vec<u32>>, model: &Model, line: usize) -> Result<u32> {
+    let n = match target {
+        Target::Node(n) => *n,
+        Target::Set(s) => match sets.get(s).map(Vec::as_slice) {
+            Some([n]) => *n,
+            Some(nodes) => {
+                return Err(error(
+                    line,
+                    format!("node set `{s}` has {} nodes; one equation or reference per node set of one node is read", nodes.len()),
+                ));
+            }
+            None => return Err(error(line, format!("missing node set `{s}`"))),
+        },
+    };
+    model.node(n).map(|_| n).ok_or_else(|| error(line, format!("missing node {n}")))
+}
+
+/// What the constraints add, for the read receipt.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Added {
+    pub kinematic: usize,
+    pub equations: usize,
+}
+
+/// Add the couplings and equations read to the model, after its sets; `names` holds every set
+/// name taken (canonical upper case).
+pub(super) fn apply(
+    model: &mut Model,
+    kinematic: Vec<KinematicRecord>,
+    equations: Vec<(Vec<(Target, u8, f64, usize)>, usize)>,
+    sets: &BTreeMap<String, Vec<u32>>,
+    names: &BTreeMap<String, String>,
+    units: &DisplaySystem,
+) -> Result<Added> {
+    let mut added = Added::default();
+    let mut taken: BTreeSet<String> = names.keys().cloned().collect();
+    for record in &kinematic {
+        let reference = node_of(&record.reference, sets, model, record.line)?;
+        // Each node's degrees of freedom (lines may add to a node), then the nodes by them.
+        let mut per_node: BTreeMap<u32, BTreeSet<u8>> = BTreeMap::new();
+        for (t, dofs, line) in &record.rows {
+            let nodes: Vec<u32> = match t {
+                Target::Node(n) => vec![node_of(&Target::Node(*n), sets, model, *line)?],
+                Target::Set(s) => sets.get(s).cloned().ok_or_else(|| error(*line, format!("missing node set `{s}`")))?,
+            };
+            for n in nodes {
+                if n == reference {
+                    return Err(error(*line, format!("node {n} is the coupling's reference node")));
+                }
+                per_node.entry(n).or_default().extend(dofs.iter().copied());
+            }
+        }
+        let mut groups: BTreeMap<Vec<u8>, Vec<u32>> = BTreeMap::new();
+        for (n, dofs) in per_node {
+            groups.entry(dofs.into_iter().collect()).or_default().push(n);
+        }
+        for (dofs, nodes) in groups {
+            let base = format!("KINEMATIC-{reference}");
+            let name = (1..).map(|k| if k == 1 { base.clone() } else { format!("{base}-{k}") }).find(|n| !taken.contains(n)).unwrap_or(base);
+            taken.insert(name.clone());
+            let at = |e: fieldcraft_model::Error| error(record.line, e.to_string());
+            model.add_set(&name, Set { nodes, ..Set::default() }).map_err(at)?;
+            let dofs = Dofs::try_from(dofs).map_err(at)?;
+            let coupling =
+                Coupling { reference_point: String::new(), reference_node: Some(reference), set: name.clone(), kind: CouplingKind::Kinematic, dofs };
+            model.add_coupling(&name, coupling).map_err(at)?;
+        }
+        added.kinematic += 1;
+    }
+    for (k, (terms, line)) in equations.into_iter().enumerate() {
+        let mut out = Vec::with_capacity(terms.len());
+        for (t, d, c, at) in terms {
+            // Each term is a length: a rotation's coefficient is one, in input units.
+            let coefficient = if d > 3 { quantity(units, Quantity::Length, c, at)? } else { c };
+            out.push(EquationTerm { node: Some(node_of(&t, sets, model, at)?), reference_point: None, dof: d, coefficient });
+        }
+        model.add_equation(&format!("EQUATION-{}", k + 1), Equation { terms: out }).map_err(|e| error(line, e.to_string()))?;
+        added.equations += 1;
+    }
+    Ok(added)
+}

@@ -67,6 +67,7 @@ fn read(s: &mut Session, p: &Value) -> Result<Value> {
     let unknown: Vec<Value> = imported.unknown.iter().map(|u| json!({"keyword":u.keyword,"line":u.line})).collect();
     let reply = json!({"format":"abaqus","path":path,"units":units.label(),"nodes":model.nodes().len(),"elements":kinds,
         "sets":model.sets().len(),"materials":model.materials().len(),"sections":model.sections().len(),
+        "couplings":model.couplings().len(),"equations":model.equations().len(),
         "steps":model.steps().len(),"boundary_conditions":model.boundary_conditions().len(),"loads":model.loads().len(),"unknown":unknown,
         "unknown_count":imported.unknown_count,"warnings":imported.warnings,"history_imported":!model.steps().is_empty()});
     // The new, unsaved document has no journal, but still needs its own dirty revision.

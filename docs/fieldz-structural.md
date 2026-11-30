@@ -110,3 +110,40 @@ keeps the shared path for homogeneous sections).
 These also calibrate the comparison tolerance against the reference solver: both solvers run the
 two sandwich cases, and the difference of their errors bounds what the full-model comparison may
 expect.
+
+## M2 (linear constraints)
+
+### Model and tools
+
+- `model.equation.create {name, terms: [{node | reference_point, dof, coefficient}]}` (also
+  edit, delete): Σ cᵢ uᵢ = 0 in global axes, 2–10 000 terms. The first term's degree of freedom
+  is eliminated and must be free; a held first term is refused by name, never re-pivoted, so the
+  equation means what the input says. Every term is a length: a rotation's coefficient is a
+  length (a rigid arm is u₁ − u₂ − r θ₂ = 0) and converts as one between unit systems.
+- `model.coupling.create` takes `reference_node` (a node of the model) instead of
+  `reference_point`: an Abaqus `REF NODE`, a Nastran RBE2 independent node. The node needs
+  rotations (a shell or beam node, or a node of no element). Writers write it as the reference
+  label.
+- Nodes of no element that couplings or equations use get six degrees of freedom, each existing
+  only where a constraint uses it (`Mesh::constraint_nodes`), like a reference point's. This is
+  how chains of rigid links through free nodes (a hinge between two rigid patches) solve.
+- `results.reactions`: moments include the nodal reaction moments of shells and beams; the total
+  includes the reference points' reactions. `model.mass_properties`: mass, centre and inertia
+  from Rᵀ M R of the consistent mass matrix.
+
+### Abaqus reading
+
+`*SYSTEM` (translation, or three points), `*KINEMATIC COUPLING, REF NODE=` (grouped per set of
+degrees of freedom into couplings and node sets `KINEMATIC-<ref>`), `*EQUATION` (named
+`EQUATION-<k>`), and model-level `*BOUNDARY` through the linear history reader taken from
+upstream (b5f0a06, cherry-picked ahead of M3 for it). Refusals name their line: `ORIENTATION`,
+reversed degree-of-freedom ranges, a reference node among its own nodes, wrong term counts, node
+sets of several nodes in equations, *SYSTEM a and b without c.
+
+### Verification
+
+Command-only oracles (crates/engine/src/cmd/constraint_tests.rs, cmd/deck/read_tests.rs,
+cmd/mass.rs): a rigid arm by equations, by a coupling to the tip node, by a coupled and held
+reference point, and read from an Abaqus deck all equal the arm's resultant at the tip to 10⁻⁹,
+and the reaction sums balance the load about the origin; two cantilevers tied by one equation
+share the load; a plate's mass, centre and inertia against ρ t a b and m(b² + t²)/12.

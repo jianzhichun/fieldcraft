@@ -15,7 +15,7 @@ pub const MASS_PROPERTIES: CommandSpec = CommandSpec {
     form: Some(super::forms::MASS_PROPERTIES),
     kind: CommandKind::Session,
     requires: &[Requirement::Mesh],
-    run: run,
+    run,
 };
 
 fn run(s: &mut Session, _: &Value) -> Result<Value> {

@@ -29,7 +29,8 @@ fn twin_cantilevers(equation: bool, load: f64) -> Session {
         let terms = json!([{"node": 11, "dof": 3, "coefficient": 1.0}, {"node": 111, "dof": 3, "coefficient": -1.0}]);
         s.execute("model.equation.create", &json!({"name": "tips", "terms": terms})).unwrap();
     }
-    s.execute("model.step.create", &json!({"name": "Load", "procedure": {"type": "static"}, "boundary_conditions": ["clamp"], "loads": ["push"]})).unwrap();
+    s.execute("model.step.create", &json!({"name": "Load", "procedure": {"type": "static"}, "boundary_conditions": ["clamp"], "loads": ["push"]}))
+        .unwrap();
     s
 }
 
@@ -59,7 +60,6 @@ fn an_equation_shares_a_load_between_two_cantilevers() {
     let e = held.execute("solve.static", &json!({})).unwrap_err().to_string();
     assert!(e.contains("equation `rooted`") && e.contains("boundary condition holds it"), "{e}");
 }
-
 
 /// How the arm's load reaches the cantilever's tip.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -189,7 +189,13 @@ fn a_coupling_needs_a_reference_node_with_rotations() {
     let mut s = Session::default();
     for (l, x) in [(1u32, 0.0), (2, 1.0), (3, 0.0), (4, 0.0), (5, 0.0)] {
         let y = if l == 3 { 1.0 } else { 0.0 };
-        let z = if l == 4 { 1.0 } else if l == 5 { 2.0 } else { 0.0 };
+        let z = if l == 4 {
+            1.0
+        } else if l == 5 {
+            2.0
+        } else {
+            0.0
+        };
         s.execute("mesh.node.add", &json!({"label": l, "xyz": [x, y, z]})).unwrap();
     }
     s.execute("mesh.element.add", &json!({"label": 1, "kind": "tet4", "nodes": [1, 2, 3, 4]})).unwrap();
@@ -205,7 +211,8 @@ fn a_coupling_needs_a_reference_node_with_rotations() {
     assert!(e.contains("reference node 4 has no rotations"), "{e}");
     // Both a reference point and a reference node, or neither, is refused at once.
     s.execute("model.reference_point.create", &json!({"name": "RP", "xyz": [0, 0, 3]})).unwrap();
-    let both = s.execute("model.coupling.create", &json!({"name": "d", "reference_point": "RP", "reference_node": 4, "set": "far", "kind": "kinematic"}));
+    let both =
+        s.execute("model.coupling.create", &json!({"name": "d", "reference_point": "RP", "reference_node": 4, "set": "far", "kind": "kinematic"}));
     assert!(both.unwrap_err().to_string().contains("not both"));
     let neither = s.execute("model.coupling.create", &json!({"name": "d", "set": "far", "kind": "kinematic"}));
     assert!(neither.unwrap_err().to_string().contains("not both"));

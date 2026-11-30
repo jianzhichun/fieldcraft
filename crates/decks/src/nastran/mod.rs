@@ -541,9 +541,12 @@ impl<'m> Deck<'m> {
             self.rigid.push((next, name.as_str(), c));
             let dependents: &[u32] = match c.kind {
                 CouplingKind::Kinematic => r.sets.get(&c.set).map(|s| s.nodes.as_slice()).unwrap_or_default(),
-                CouplingKind::Distributing => {
-                    c.reference_node.as_ref().or_else(|| r.reference_point_nodes.get(&c.reference_point)).map(std::slice::from_ref).unwrap_or_default()
-                }
+                CouplingKind::Distributing => c
+                    .reference_node
+                    .as_ref()
+                    .or_else(|| r.reference_point_nodes.get(&c.reference_point))
+                    .map(std::slice::from_ref)
+                    .unwrap_or_default(),
             };
             for &node in dependents {
                 match self.dependent.get(&node).copied() {

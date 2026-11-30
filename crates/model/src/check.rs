@@ -186,8 +186,7 @@ impl Model {
 
     fn resolve_where(&self, counts: impl Fn(&Diagnostic) -> bool) -> Result<Resolved> {
         let (mut resolved, diagnostics) = self.analyze();
-        let errors: Vec<String> =
-            diagnostics.iter().filter(|d| d.severity == Severity::Error && counts(d)).map(ToString::to_string).collect();
+        let errors: Vec<String> = diagnostics.iter().filter(|d| d.severity == Severity::Error && counts(d)).map(ToString::to_string).collect();
         if !errors.is_empty() {
             return Err(Error::Invalid(format!("the model is not ready for analysis: {}", errors.join("; "))));
         }

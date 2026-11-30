@@ -667,8 +667,7 @@ impl Mesh {
         let constraint_labels: Vec<u32> = constrained.into_iter().filter(|l| labels.binary_search(l).is_err() && model.node(*l).is_some()).collect();
         labels.extend(&constraint_labels);
         labels.sort_unstable();
-        let mut coupled: BTreeSet<&str> =
-            model.couplings().values().map(|c| c.reference_point.as_str()).filter(|n| !n.is_empty()).collect();
+        let mut coupled: BTreeSet<&str> = model.couplings().values().map(|c| c.reference_point.as_str()).filter(|n| !n.is_empty()).collect();
         coupled.extend(model.equations().values().flat_map(|e| e.reference_points()));
         let discrete_labels: BTreeSet<u32> = needs.iter().map(|n| n.0).collect();
         coupled.extend(model.reference_points().iter().filter(|(_, p)| discrete_labels.contains(&p.label)).map(|(n, _)| n.as_str()));

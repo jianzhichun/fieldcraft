@@ -507,7 +507,8 @@ impl Dim {
             Dim::DofDisplacement => {
                 Some(if parent.and_then(|p| p.get("direction")).and_then(Value::as_u64).is_some_and(|d| d >= 4) { Q::Angle } else { Q::Length })
             }
-            Dim::EquationCoefficient => dof("dof").is_some_and(|d| d >= 4).then_some(Q::Length),
+            // Without its term (a form's unit label) it shows the rotations' length.
+            Dim::EquationCoefficient => (parent.is_none() || dof("dof").is_some_and(|d| d >= 4)).then_some(Q::Length),
             Dim::FanCurve => Some(if index == 0 { Q::VolumeFlow } else { Q::Pressure }),
             Dim::Finding => Some(if parent.and_then(|p| p.get("kind")).and_then(Value::as_str) == Some("small_face") { Q::Area } else { Q::Length }),
             d => d.quantity(),

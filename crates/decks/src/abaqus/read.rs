@@ -13,6 +13,7 @@
 //! Recognized material behaviors keep the active material even when their data are reported
 //! unread. Other model options and unrecognized keywords end that context.
 
+mod constraints;
 mod history;
 mod lex;
 mod types;
@@ -371,6 +372,9 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
     let mut distributions: BTreeMap<String, DistributionRecord> = BTreeMap::new();
     let (mut unknown, mut unknown_all, mut unknown_count) = (Vec::new(), Vec::new(), 0usize);
     let mut transform_targets = Vec::new();
+    // The node coordinate system (`*SYSTEM`), couplings and equations, applied after the sets.
+    let mut system: Option<constraints::Frame> = None;
+    let (mut kinematic, mut equation_list) = (Vec::new(), Vec::new());
     let mut warnings = Vec::new();
     let (mut material, mut history) = (None, None);
     let mut budget = 0usize;
@@ -378,7 +382,7 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
         progress::check()?;
         let k = block.keyword.as_str();
         let line = block.line;
-        if ["INCLUDE", "SYSTEM", "PART", "ASSEMBLY", "INSTANCE", "ENDPART", "ENDASSEMBLY", "ENDINSTANCE"].contains(&k) {
+        if ["INCLUDE", "PART", "ASSEMBLY", "INSTANCE", "ENDPART", "ENDASSEMBLY", "ENDINSTANCE"].contains(&k) {
             return Err(error(line, format!("*{k} is not supported by the flat model-data reader")));
         }
         if k == "STEP" {
@@ -434,11 +438,16 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
                     if model.nodes().len() >= limits.nodes {
                         return Err(error(row.line, format!("node limit of {} reached", limits.nodes)));
                     }
-                    let mut xyz = [0.; 3];
+                    let mut local = [0.; 3];
                     for (i, value) in f.iter().skip(1).enumerate() {
-                        if let Some(x) = xyz.get_mut(i) {
-                            *x = quantity(&units, Quantity::Length, if value.is_empty() { 0. } else { number(value, row.line)? }, row.line)?;
+                        if let Some(x) = local.get_mut(i) {
+                            *x = if value.is_empty() { 0. } else { number(value, row.line)? };
                         }
+                    }
+                    let given = system.map_or(local, |s| s.global(local));
+                    let mut xyz = [0.; 3];
+                    for (x, v) in xyz.iter_mut().zip(given) {
+                        *x = quantity(&units, Quantity::Length, v, row.line)?;
                     }
                     model.set_node(l, xyz).map_err(|e| error(row.line, e.to_string()))?;
                     if let Some(name) = &set {
@@ -789,6 +798,9 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
                     return Err(error(line, "duplicate distribution"));
                 }
             }
+            "SYSTEM" => system = constraints::system(block)?,
+            "KINEMATICCOUPLING" => kinematic.push(constraints::kinematic(block)?),
+            "EQUATION" => equation_list.extend(constraints::equations(block)?.into_iter().map(|e| (e, line))),
             "SOLIDSECTION" | "SHELLSECTION" | "BEAMSECTION" => {
                 block.only(match k {
                     "SHELLSECTION" => &["ELSET", "MATERIAL", "OFFSET"],
@@ -928,6 +940,14 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
         progress::check()?;
         let spelling = names.get(&name).ok_or_else(|| error(1, "missing set spelling"))?;
         model.add_set(spelling, set).map_err(|e| error(1, e.to_string()))?;
+    }
+    let added = constraints::apply(&mut model, kinematic, equation_list, &expanded_nodes, &names, &units)?;
+    if model.couplings().len() > added.kinematic {
+        warnings.push(format!(
+            "{} *KINEMATIC COUPLING blocks became {} couplings: one per set of degrees of freedom their nodes are tied in",
+            added.kinematic,
+            model.couplings().len()
+        ));
     }
     let mut has_planar = false;
     let mut assigned = BTreeMap::new();

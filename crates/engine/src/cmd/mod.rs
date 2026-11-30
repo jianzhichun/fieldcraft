@@ -31,12 +31,12 @@ pub use nodes::merge_preview as node_merge_preview;
 pub use plan::untagged_faces;
 pub use relax::{Preview as RelaxPreview, preview as relax_preview, sphere as relax_sphere};
 pub use solve::{FluidEstimate, fluid_estimate};
-mod fluid_measure;
 #[cfg(test)]
 mod constraint_tests;
+mod fluid_measure;
 mod layup;
-mod mass;
 mod library;
+mod mass;
 mod mirror;
 mod model;
 pub(crate) mod names;

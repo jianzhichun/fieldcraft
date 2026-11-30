@@ -68,6 +68,18 @@ the current document; save existing work before running it in a session you are 
 - `SOLID SECTION`, `SHELL SECTION` and the writer's `BEAM SECTION` profiles: rectangle, circle,
   pipe, centred symmetric I, and equal-thickness box. Thickness, rod area, shell offset/points
   and beam orientation are retained where representable.
+- `SYSTEM`: the nodes after it are given in a local rectangular system (point a; or a, b on the
+  local x axis and c in the local x–y plane); an empty `SYSTEM` returns to the global axes. A and b
+  without c are refused.
+- `KINEMATIC COUPLING, REF NODE=`: each data line's node or node set follows the reference node
+  rigidly in its degrees of freedom (first to last; first only; all when blank). The nodes are
+  grouped by their degrees of freedom into couplings with that reference node, each with a node
+  set of the same name, `KINEMATIC-<reference node>` (`-2`, … when taken). `ORIENTATION` is
+  refused.
+- `EQUATION`: the number of terms, then (node or one-node set, degree of freedom, coefficient)
+  four to a line; the first term is the one eliminated. Equations are named `EQUATION-1`, … in
+  input order; rotation coefficients are lengths in the input's units. A node set of several nodes
+  is refused.
 - The writer's linear history: `STEP` with `STATIC`, `FREQUENCY` or `BUCKLE`, plus `BOUNDARY`
   and `CLOAD`. Boundary targets may be node labels or node sets; supported fixed, symmetry,
   displacement and concentrated force/moment forms are converted to the corresponding model
@@ -132,7 +144,8 @@ The reply lists unread keywords with their original one-based physical lines. `u
 the first 100 records; `unknown_count` counts all of them. Read the warnings and this list before
 creating an analysis. No unknown text is stored in the model or re-emitted on export.
 
-Unsupported history, contact, coupling and other model extensions are not imported. Every
+Unsupported history, contact, `COUPLING` (distributing couplings, surfaces) and other model
+extensions are not imported. Every
 unsupported keyword inside a step stays reported, even if that keyword is supported at model
 level. A semantic history problem (unsupported mapping, missing target, duplicate/conflicting
 entry, or non-finite value) leaves that step and later steps unread with a line-numbered warning.
@@ -140,8 +153,7 @@ An unsupported model-level boundary leaves all history unread. Nested, unmatched
 step scopes remain lexical errors. Node-based surfaces are reported as unread; they are not
 converted into element surfaces.
 
-`INCLUDE`, parts, assemblies and instances are refused. Global `SYSTEM` records are refused
-because later Cartesian nodes could otherwise be misread in local coordinates. `NODE, SYSTEM=R`
+`INCLUDE`, parts, assemblies and instances are refused. `NODE, SYSTEM=R`
 is accepted; cylindrical/spherical node coordinates are refused. Alternate input files,
 coordinate-system transforms, unsupported physical parameters and temperature-/field-dependent
 property tables are not silently interpreted as their default variants. A bare valued parameter

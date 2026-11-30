@@ -51,9 +51,15 @@ fn scoped_cancellation_stops_the_lexer_and_periodic_member_expansion() {
 }
 
 #[test]
-fn global_system_cannot_make_imported_nodes_silently_use_local_coordinates() {
-    let input = "*SYSTEM\n10,20,30\n*NODE\n1,0,0,0\n";
-    let message = read(input).unwrap_err().to_string();
+fn a_system_moves_the_nodes_after_it_until_the_next_one() {
+    // Point a alone translates; a, b and c turn too (local x along global Y, local y along −X);
+    // an empty *SYSTEM returns to the global axes.
+    let input = "*SYSTEM\n10,20,30\n*NODE\n1,0,0,0\n*SYSTEM\n1,2,3,1,3,3\n0,2,3\n*NODE\n2,1,2,5\n*SYSTEM\n*NODE\n3,4,5,6\n";
+    let model = read(input).unwrap().model;
+    assert_eq!(model.node(1).unwrap().xyz, [10., 20., 30.]);
+    assert_eq!(model.node(2).unwrap().xyz, [1. - 2., 2. + 1., 3. + 5.]);
+    assert_eq!(model.node(3).unwrap().xyz, [4., 5., 6.]);
+    let message = read("*SYSTEM\n1,2,3,1,3,3\n*NODE\n1,0,0,0\n").unwrap_err().to_string();
     assert!(message.contains("line 1") && message.contains("SYSTEM"), "{message}");
     assert_eq!(read("*NODE,SYSTEM=R\n1,,,\n").unwrap().model.node(1).unwrap().xyz, [0., 0., 0.]);
 }

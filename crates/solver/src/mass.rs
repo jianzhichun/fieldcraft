@@ -82,9 +82,7 @@ pub fn mass_properties(model: &Model, limits: &Limits) -> Result<MassProperties>
     let centre = [(g[1][5] - g[2][4]) / (2.0 * total), (g[2][3] - g[0][5]) / (2.0 * total), (g[0][4] - g[1][3]) / (2.0 * total)];
     let inertia_origin: [[f64; 3]; 3] = std::array::from_fn(|i| std::array::from_fn(|j| g[3 + i][3 + j]));
     let c2: f64 = centre.iter().map(|c| c * c).sum();
-    let inertia_centre = std::array::from_fn(|i| {
-        std::array::from_fn(|j| inertia_origin[i][j] - total * (if i == j { c2 } else { 0.0 } - centre[i] * centre[j]))
-    });
+    let inertia_centre =
+        std::array::from_fn(|i| std::array::from_fn(|j| inertia_origin[i][j] - total * (if i == j { c2 } else { 0.0 } - centre[i] * centre[j])));
     Ok(MassProperties { mass, centre, inertia_origin, inertia_centre })
 }
-
