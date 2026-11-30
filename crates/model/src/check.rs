@@ -288,9 +288,11 @@ impl Model {
             }
             let fits = |k: ElementKind| match sec.kind {
                 SectionKind::Solid {} => k.dimension() == 3,
-                SectionKind::Shell { .. } | SectionKind::Composite { .. } | SectionKind::PlaneStress { .. } | SectionKind::PlaneStrain { .. } | SectionKind::Axisymmetric {} => {
-                    k.dimension() == 2
-                }
+                SectionKind::Shell { .. }
+                | SectionKind::Composite { .. }
+                | SectionKind::PlaneStress { .. }
+                | SectionKind::PlaneStrain { .. }
+                | SectionKind::Axisymmetric {} => k.dimension() == 2,
                 SectionKind::Beam { .. } => k == ElementKind::Beam2,
                 SectionKind::Rod { .. } => matches!(k, ElementKind::Rod2 | ElementKind::Rod3),
             };

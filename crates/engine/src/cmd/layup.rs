@@ -114,8 +114,10 @@ fn laminae(model: &Model, plies: &[Ply]) -> Result<Vec<Lamina>> {
         .iter()
         .enumerate()
         .map(|(i, ply)| {
-            let material = model.material(&ply.material).ok_or_else(|| EngineError::Params(format!("ply {}: no material `{}`", i + 1, ply.material)))?;
-            let elastic = material.elastic.as_ref().ok_or_else(|| EngineError::Params(format!("material `{}` has no elastic constants", ply.material)))?;
+            let material =
+                model.material(&ply.material).ok_or_else(|| EngineError::Params(format!("ply {}: no material `{}`", i + 1, ply.material)))?;
+            let elastic =
+                material.elastic.as_ref().ok_or_else(|| EngineError::Params(format!("material `{}` has no elastic constants", ply.material)))?;
             Lamina::new(ply.thickness, ply.angle, elastic, material.density.unwrap_or(0.0))
                 .map_err(|e| EngineError::Params(format!("ply {} (material `{}`): {e}", i + 1, ply.material)))
         })
@@ -182,7 +184,9 @@ mod tests {
     /// Two square quad4 shells side by side in the XY plane, the second one's first edge along Y,
     /// with a sandwich section on both, built only by commands.
     fn panel(s: &mut Session) {
-        for (label, xyz) in [(1, [0.0, 0.0, 0.0]), (2, [1.0, 0.0, 0.0]), (3, [1.0, 1.0, 0.0]), (4, [0.0, 1.0, 0.0]), (5, [2.0, 0.0, 0.0]), (6, [2.0, 1.0, 0.0])] {
+        for (label, xyz) in
+            [(1, [0.0, 0.0, 0.0]), (2, [1.0, 0.0, 0.0]), (3, [1.0, 1.0, 0.0]), (4, [0.0, 1.0, 0.0]), (5, [2.0, 0.0, 0.0]), (6, [2.0, 1.0, 0.0])]
+        {
             s.execute("mesh.node.add", &json!({"label": label, "xyz": xyz})).unwrap();
         }
         s.execute("mesh.element.add", &json!({"label": 1, "kind": "quad4", "nodes": [1, 2, 3, 4]})).unwrap();
@@ -224,7 +228,12 @@ mod tests {
         assert_eq!(read["elements"][1]["material_angle"], 0.0);
         // A bad file changes nothing.
         std::fs::write(&file, "1, 0, 1, 0\n9, 1, 0, 0\n").unwrap();
-        assert!(s.execute("model.section.orientation", &json!({"name": "Panel", "path": file.to_str().unwrap()})).unwrap_err().to_string().contains("no element 9"));
+        assert!(
+            s.execute("model.section.orientation", &json!({"name": "Panel", "path": file.to_str().unwrap()}))
+                .unwrap_err()
+                .to_string()
+                .contains("no element 9")
+        );
         let r = s.execute("model.section.orientation", &json!({"name": "Panel", "clear": true})).unwrap();
         assert_eq!(r["orientation"]["element_directions"], 0);
         std::fs::remove_dir_all(&dir).ok();
@@ -239,6 +248,9 @@ mod tests {
         let (strain, work) = (e["strain_energy"].as_f64().unwrap(), e["external_work"].as_f64().unwrap());
         assert!(strain > 0.0 && (strain - work).abs() <= 1e-9 * strain, "nothing prescribed to move: Clapeyron, {r}");
         assert!(e["residual"].as_f64().unwrap() < 1e-9, "{r}");
-        assert!(r["units"]["energy"]["strain_energy"].is_string() || r["units"].to_string().contains("mJ") || r["units"].to_string().contains("J"), "{r}");
+        assert!(
+            r["units"]["energy"]["strain_energy"].is_string() || r["units"].to_string().contains("mJ") || r["units"].to_string().contains("J"),
+            "{r}"
+        );
     }
 }

@@ -668,7 +668,11 @@ mod tests {
         }
         let mut field = MaterialAxis { rotation: 15.0, ..MaterialAxis::default() };
         field.elements.insert(100_000, [0.0, 1.0, 0.0]);
-        let layered = SectionKind::Composite { plies: vec![Ply { material: "Face".into(), thickness: 0.5, angle: 45.0, points: 3 }], offset: 0.1, orientation: field };
+        let layered = SectionKind::Composite {
+            plies: vec![Ply { material: "Face".into(), thickness: 0.5, angle: 45.0, points: 3 }],
+            offset: 0.1,
+            orientation: field,
+        };
         // Through a JSON value, as model files are read: element labels survive.
         let value = serde_json::to_value(&layered).unwrap();
         assert_eq!(value["orientation"]["elements"], serde_json::json!([[100_000, [0.0, 1.0, 0.0]]]));

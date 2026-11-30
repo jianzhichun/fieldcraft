@@ -401,7 +401,10 @@ fn layered_shells_keep_their_plies_laminae_and_element_orientations() {
     assert_eq!(sections.len(), 1);
     assert!(sections[0].material.is_empty());
     let SectionKind::Composite { plies, offset, orientation } = &sections[0].kind else { panic!("{:?}", sections[0].kind) };
-    assert_eq!(plies.iter().map(|p| (p.material.as_str(), p.angle, p.points)).collect::<Vec<_>>(), [("FACE", 0.0, 3), ("CORE", 0.0, 3), ("FACE", 45.0, 3)]);
+    assert_eq!(
+        plies.iter().map(|p| (p.material.as_str(), p.angle, p.points)).collect::<Vec<_>>(),
+        [("FACE", 0.0, 3), ("CORE", 0.0, 3), ("FACE", 45.0, 3)]
+    );
     assert!((plies[1].thickness - 0.019).abs() < 1e-15, "SI metres: {}", plies[1].thickness);
     assert_eq!(*offset, -0.25);
     assert_eq!(orientation.rotation, 15.0);

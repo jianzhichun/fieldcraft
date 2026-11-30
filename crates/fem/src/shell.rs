@@ -235,7 +235,8 @@ impl ShellSection {
             }
             (shear, stress, inertia)
         };
-        let section = ShellSection { thickness: t, eccentricity: e, abd, shear, shear_stress, drilling: DRILLING * abd[2][2], inertia, plies: out_plies };
+        let section =
+            ShellSection { thickness: t, eccentricity: e, abd, shear, shear_stress, drilling: DRILLING * abd[2][2], inertia, plies: out_plies };
         if !(section.shear.iter().all(|h| *h > 0.0 && h.is_finite()) && section.drilling > 0.0) {
             return Err(Error::Invalid("the layered shell section has no transverse shear or in-plane shear stiffness".into()));
         }

@@ -546,7 +546,13 @@ pub static CATALOGUE: &[Capability] = &[
         "Solid, shell, composite (layered shell), beam, rod or 2D (plane stress, plane strain, axisymmetric) section assigned to a set, with its element formulation",
         &["model.section.edit", "model.section.delete", "model.section.inspect"],
     ),
-    ready("model.section.orientation", "Orientation", Properties, "Sections", "Where a composite section's material axis lies on each element: a rule or one direction per element"),
+    ready(
+        "model.section.orientation",
+        "Orientation",
+        Properties,
+        "Sections",
+        "Where a composite section's material axis lies on each element: a rule or one direction per element",
+    ),
     ready_more(
         "model.set.create",
         "Set",

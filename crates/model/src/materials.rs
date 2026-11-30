@@ -725,7 +725,8 @@ impl Model {
 
     /// The definitions that refer to a material, as `kind \`name\`` strings.
     pub fn material_users(&self, name: &str) -> Vec<String> {
-        let mut users: Vec<String> = self.sections.iter().filter(|(_, s)| s.materials().contains(&name)).map(|(n, _)| format!("section `{n}`")).collect();
+        let mut users: Vec<String> =
+            self.sections.iter().filter(|(_, s)| s.materials().contains(&name)).map(|(n, _)| format!("section `{n}`")).collect();
         users.extend(self.fluid_domains_of_material(name).map(|n| format!("fluid domain `{n}`")));
         users
     }

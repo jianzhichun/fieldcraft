@@ -303,8 +303,16 @@ pub enum Section {
     /// A layered shell: its plies (bottom to top, shared by the section's elements), offset,
     /// the direction projected onto this element as its material 1-axis and the extra rotation
     /// about the normal (radians).
-    Layered { plies: Arc<[Lamina]>, offset: f64, axis: [f64; 3], rotation: f64 },
-    Beam { section: BeamSection, orientation: [f64; 3] },
+    Layered {
+        plies: Arc<[Lamina]>,
+        offset: f64,
+        axis: [f64; 3],
+        rotation: f64,
+    },
+    Beam {
+        section: BeamSection,
+        orientation: [f64; 3],
+    },
 }
 
 /// A shell or beam element ready for its kernel: six degrees of freedom per node.
@@ -530,12 +538,15 @@ impl Mesh {
                     let elastic =
                         material.elastic.as_ref().ok_or_else(|| Error::Invalid(format!("material `{}` has no elastic constants", ply.material)))?;
                     massive |= material.density.is_some();
-                    laminae.push(Lamina::new(ply.thickness, ply.angle, elastic, material.density.unwrap_or(0.0)).map_err(|e| {
-                        Error::Invalid(format!("section `{name}`, ply {} (material `{}`): {e}", i + 1, ply.material))
-                    })?);
+                    laminae.push(
+                        Lamina::new(ply.thickness, ply.angle, elastic, material.density.unwrap_or(0.0))
+                            .map_err(|e| Error::Invalid(format!("section `{name}`, ply {} (material `{}`): {e}", i + 1, ply.material)))?,
+                    );
                 }
                 if section.formulation.integration == Integration::Reduced {
-                    warnings.push(format!("section `{name}`: shells are MITC elements with full integration; reduced integration is solved the same way"));
+                    warnings.push(format!(
+                        "section `{name}`: shells are MITC elements with full integration; reduced integration is solved the same way"
+                    ));
                 }
                 let laminae: Arc<[Lamina]> = laminae.into();
                 let set = resolved.sets.get(&section.set).ok_or_else(|| Error::Invalid(format!("set `{}` is not resolved", section.set)))?;

@@ -18,7 +18,9 @@ mod types;
 use crate::Result;
 use fieldcraft_model::progress;
 use fieldcraft_model::units::{Preset, Quantity};
-use fieldcraft_model::{BeamProfile, DisplaySystem, Elastic, ElementEdge, ElementFace, Material, MaterialAxis, Model, Ply, Section, SectionKind, Set};
+use fieldcraft_model::{
+    BeamProfile, DisplaySystem, Elastic, ElementEdge, ElementFace, Material, MaterialAxis, Model, Ply, Section, SectionKind, Set,
+};
 use lex::{Block, canonical, error, fields, unquote};
 use std::collections::{BTreeMap, BTreeSet};
 use types::{Family, Type};
@@ -625,9 +627,14 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
                         "COMPOSITE" if value.is_none() => {}
                         "ELSET" | "OFFSET" | "ORIENTATION" if given => {}
                         "CONTROLS" if given => warnings.push(format!(
-                            "line {line}: *SHELL SECTION CONTROLS is not used: FieldZ's shells are fully integrated MITC elements"
+                            "line {line}: *SHELL SECTION CONTROLS is not used: FieldCraft's shells are fully integrated MITC elements"
                         )),
-                        _ => return Err(error(line, format!("*SHELL SECTION, COMPOSITE parameter {param} is not supported; no data imported from this block"))),
+                        _ => {
+                            return Err(error(
+                                line,
+                                format!("*SHELL SECTION, COMPOSITE parameter {param} is not supported; no data imported from this block"),
+                            ));
+                        }
                     }
                 }
                 let set = key(block.required("ELSET")?, line)?;
@@ -929,7 +936,9 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
         }
         let set = names.get(&section.set).ok_or_else(|| error(line, "missing section set spelling"))?;
         let name = format!("Section{}", model.sections().len() + 1);
-        model.add_section(&name, Section { set: set.clone(), material, kind, formulation: typ.formulation }).map_err(|e| error(line, e.to_string()))?;
+        model
+            .add_section(&name, Section { set: set.clone(), material, kind, formulation: typ.formulation })
+            .map_err(|e| error(line, e.to_string()))?;
     }
     for c in composites {
         progress::check()?;
@@ -959,7 +968,12 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
                 .get(&p.material)
                 .filter(|name| model.material(name).is_some())
                 .ok_or_else(|| error(p.line, format!("ply names missing material `{}`", p.material)))?;
-            plies.push(Ply { material: material.clone(), thickness: quantity(&units, Quantity::Length, p.thickness, p.line)?, angle: p.angle, points: p.points });
+            plies.push(Ply {
+                material: material.clone(),
+                thickness: quantity(&units, Quantity::Length, p.thickness, p.line)?,
+                angle: p.angle,
+                points: p.points,
+            });
         }
         let mut axis = MaterialAxis::default();
         if let Some(name) = &c.orientation {
@@ -968,10 +982,10 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
             match &o.source {
                 OrientationSource::Axis(a) => axis.axis = *a,
                 OrientationSource::Distribution(d) => {
-                    let dist =
-                        distributions.get(d).ok_or_else(|| error(o.line, format!("orientation `{name}` names missing distribution `{d}`")))?;
-                    let (columns, table_line) =
-                        tables.get(&dist.table).ok_or_else(|| error(dist.line, format!("distribution `{d}` names missing table `{}`", dist.table)))?;
+                    let dist = distributions.get(d).ok_or_else(|| error(o.line, format!("orientation `{name}` names missing distribution `{d}`")))?;
+                    let (columns, table_line) = tables
+                        .get(&dist.table)
+                        .ok_or_else(|| error(dist.line, format!("distribution `{d}` names missing table `{}`", dist.table)))?;
                     if columns.first().map(String::as_str) != Some("COORD3D") {
                         return Err(error(*table_line, "an orientation distribution's table starts with COORD3D (point a of each element)"));
                     }
