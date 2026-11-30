@@ -438,7 +438,7 @@ fn a_written_deck_with_layers_equations_and_pressure_fields_solves_the_same() {
             d.push_str(&format!("{}, {}., {}., 0.\n", 1 + i + 5 * j, 100 * i, 50 * j));
         }
     }
-    d.push_str("100, 450., 50., 0.\n*ELEMENT, TYPE=S4R, ELSET=PLATE\n");
+    d.push_str("100, 450., 50., 0.\n101, 350., 50., 10.\n*ELEMENT, TYPE=S4R, ELSET=PLATE\n");
     for j in 0..2 {
         for i in 0..4 {
             let n = 1 + i + 5 * j;
@@ -455,17 +455,22 @@ fn a_written_deck_with_layers_equations_and_pressure_fields_solves_the_same() {
         "*NSET, NSET=ROOT\n1, 6, 11\n*BOUNDARY\nROOT, ENCASTRE\n",
         // Node 100 rides on node 10 at r = (50, 0, 0): u = u₁₀ + θ₁₀ × r.
         "*EQUATION\n2\n100, 1, 1., 10, 1, -1.\n3\n100, 2, 1., 10, 2, -1., 10, 6, -50.\n3\n100, 3, 1., 10, 3, -1., 10, 5, 50.\n",
-        "*STEP, NAME=LOAD\n*STATIC\n*CLOAD\n100, 3, -10.\n*DLOAD\n2, P, 0.002\n7, P, -0.001\n8, P, 0.003\n*END STEP\n",
+        // A coupling in the form Abaqus/CAE writes: a node surface, *COUPLING, *DISTRIBUTING.
+        "*SURFACE, TYPE=NODE, NAME=TIPS\n4, 1.\n5, 1.\n14\n15, 1.\n*COUPLING, CONSTRAINT NAME=Tip-1, REF NODE=101, SURFACE=TIPS\n*DISTRIBUTING, WEIGHTING METHOD=UNIFORM\n1, 3\n4, 6\n",
+        "*STEP, NAME=LOAD\n*STATIC\n*CLOAD\n100, 3, -10.\n101, 2, 5.\n*DLOAD\n2, P, 0.002\n7, P, -0.001\n8, P, 0.003\n*END STEP\n",
     ));
     let dir = folder();
     let first = dir.join("layers.inp");
     std::fs::write(&first, d).unwrap();
     let solve = |path: &PathBuf| -> (Session, Vec<f64>) {
         let mut s = Session::default();
-        s.execute("deck.read", &json!({"format": "abaqus", "path": path, "units": "mm-t-s-N-MPa"})).unwrap();
+        let read = s.execute("deck.read", &json!({"format": "abaqus", "path": path, "units": "mm-t-s-N-MPa"})).unwrap();
+        assert_eq!((read["couplings"].as_u64(), read["equations"].as_u64()), (Some(1), Some(3)), "{read}");
+        let tip = s.model.couplings().values().next().unwrap();
+        assert_eq!((tip.kind, tip.reference_node, tip.dofs.list().len()), (fieldcraft_model::CouplingKind::Distributing, Some(101), 6));
         let r = s.execute("solve.static", &json!({"step": "LOAD"})).unwrap();
         assert!(r["energy"]["residual"].as_f64().unwrap() < 1e-9, "{r}");
-        let p = s.execute("solve.probe", &json!({"step": "LOAD", "nodes": (1..=15).chain([100]).collect::<Vec<u32>>()})).unwrap();
+        let p = s.execute("solve.probe", &json!({"step": "LOAD", "nodes": (1..=15).chain([100, 101]).collect::<Vec<u32>>()})).unwrap();
         let mut u = Vec::new();
         for n in p["nodes"].as_array().unwrap() {
             for key in ["displacement", "rotation"] {
@@ -498,7 +503,7 @@ fn a_written_deck_with_layers_equations_and_pressure_fields_solves_the_same() {
     let edges = dir.join("edges.inp");
     s.execute("deck.write", &json!({"format": "abaqus", "path": edges, "units": "mm-t-s-N-MPa"})).unwrap();
     s.execute("solve.static", &json!({"step": "LOAD"})).unwrap();
-    let p = s.execute("solve.probe", &json!({"step": "LOAD", "nodes": (1..=15).chain([100]).collect::<Vec<u32>>()})).unwrap();
+    let p = s.execute("solve.probe", &json!({"step": "LOAD", "nodes": (1..=15).chain([100, 101]).collect::<Vec<u32>>()})).unwrap();
     let mut want = Vec::new();
     for n in p["nodes"].as_array().unwrap() {
         for key in ["displacement", "rotation"] {
