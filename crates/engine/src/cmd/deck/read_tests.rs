@@ -426,3 +426,85 @@ fn perturbation_steps_read_element_pressures_gravity_and_general_beam_sections()
         assert!(r["energy"]["residual"].as_f64().unwrap() < 1e-9, "{n}: {r}");
     }
 }
+
+/// A layered plate (plies of their own angles, an element distribution of material axes turned
+/// about the normal, an offset), a rigid arm by equations to a node of no element, pressures per
+/// element and a force: the Abaqus deck written from it reads back to the same answers.
+#[test]
+fn a_written_deck_with_layers_equations_and_pressure_fields_solves_the_same() {
+    let mut d = String::from("*NODE\n");
+    for j in 0..3 {
+        for i in 0..5 {
+            d.push_str(&format!("{}, {}., {}., 0.\n", 1 + i + 5 * j, 100 * i, 50 * j));
+        }
+    }
+    d.push_str("100, 450., 50., 0.\n*ELEMENT, TYPE=S4R, ELSET=PLATE\n");
+    for j in 0..2 {
+        for i in 0..4 {
+            let n = 1 + i + 5 * j;
+            d.push_str(&format!("{}, {n}, {}, {}, {}\n", 1 + i + 4 * j, n + 1, n + 6, n + 5));
+        }
+    }
+    d.push_str(concat!(
+        "*MATERIAL, NAME=CFRP\n*ELASTIC, TYPE=LAMINA\n140000., 10000., 0.3, 5000., 5000., 3500.\n*DENSITY\n1.6e-9\n",
+        "*MATERIAL, NAME=CORE\n*ELASTIC, TYPE=LAMINA\n100., 100., 0.3, 40., 40., 40.\n*DENSITY\n1e-10\n",
+        "*DISTRIBUTION TABLE, NAME=AXES\nCOORD3D, COORD3D\n",
+        "*DISTRIBUTION, LOCATION=ELEMENT, NAME=DIST, TABLE=AXES\n, 1., 0., 0., 0., 1., 0.\n3, 0.8, 0.6, 0., 0., 0., 1.\n6, 0., 1., 0., 1., 0., 0.\n",
+        "*ORIENTATION, NAME=OR\nDIST\n3, 15.\n",
+        "*SHELL SECTION, COMPOSITE, ELSET=PLATE, OFFSET=-0.25, ORIENTATION=OR\n1., 3, CFRP, 0.\n4., 3, CORE, 45.\n1., 3, CFRP, 90.\n",
+        "*NSET, NSET=ROOT\n1, 6, 11\n*BOUNDARY\nROOT, ENCASTRE\n",
+        // Node 100 rides on node 10 at r = (50, 0, 0): u = u₁₀ + θ₁₀ × r.
+        "*EQUATION\n2\n100, 1, 1., 10, 1, -1.\n3\n100, 2, 1., 10, 2, -1., 10, 6, -50.\n3\n100, 3, 1., 10, 3, -1., 10, 5, 50.\n",
+        "*STEP, NAME=LOAD\n*STATIC\n*CLOAD\n100, 3, -10.\n*DLOAD\n2, P, 0.002\n7, P, -0.001\n8, P, 0.003\n*END STEP\n",
+    ));
+    let dir = folder();
+    let first = dir.join("layers.inp");
+    std::fs::write(&first, d).unwrap();
+    let solve = |path: &PathBuf| -> (Session, Vec<f64>) {
+        let mut s = Session::default();
+        s.execute("deck.read", &json!({"format": "abaqus", "path": path, "units": "mm-t-s-N-MPa"})).unwrap();
+        let r = s.execute("solve.static", &json!({"step": "LOAD"})).unwrap();
+        assert!(r["energy"]["residual"].as_f64().unwrap() < 1e-9, "{r}");
+        let p = s.execute("solve.probe", &json!({"step": "LOAD", "nodes": (1..=15).chain([100]).collect::<Vec<u32>>()})).unwrap();
+        let mut u = Vec::new();
+        for n in p["nodes"].as_array().unwrap() {
+            for key in ["displacement", "rotation"] {
+                u.extend(n[key].as_array().into_iter().flatten().map(|x| x.as_f64().unwrap()));
+            }
+        }
+        (s, u)
+    };
+    let (mut s, want) = solve(&first);
+    let second = dir.join("written.inp");
+    s.execute("deck.write", &json!({"format": "abaqus", "path": second, "units": "mm-t-s-N-MPa"})).unwrap();
+    let text = std::fs::read_to_string(&second).unwrap();
+    for needle in ["*SHELL SECTION, ELSET=PLATE, COMPOSITE, OFFSET=-0.25, ORIENTATION=ORI-", "*DISTRIBUTION, LOCATION=ELEMENT", "*EQUATION", ", P, "]
+    {
+        assert!(text.contains(needle), "{needle} missing:\n{text}");
+    }
+    let same = |got: &[f64], want: &[f64]| {
+        assert_eq!(got.len(), want.len());
+        let scale = want.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+        assert!(scale > 1e-3, "{want:?}");
+        for (k, (g, w)) in got.iter().zip(want).enumerate() {
+            assert!((g - w).abs() <= 1e-9 * scale, "{k}: {g} against {w}");
+        }
+    };
+    let (_, got) = solve(&second);
+    same(&got, &want);
+    // Material axes along each element's first edge are written out per element.
+    let section = s.model.sections().keys().next().unwrap().clone();
+    s.execute("model.section.orientation", &json!({"name": section, "rule": "first_edge", "clear": true})).unwrap();
+    let edges = dir.join("edges.inp");
+    s.execute("deck.write", &json!({"format": "abaqus", "path": edges, "units": "mm-t-s-N-MPa"})).unwrap();
+    s.execute("solve.static", &json!({"step": "LOAD"})).unwrap();
+    let p = s.execute("solve.probe", &json!({"step": "LOAD", "nodes": (1..=15).chain([100]).collect::<Vec<u32>>()})).unwrap();
+    let mut want = Vec::new();
+    for n in p["nodes"].as_array().unwrap() {
+        for key in ["displacement", "rotation"] {
+            want.extend(n[key].as_array().into_iter().flatten().map(|x| x.as_f64().unwrap()));
+        }
+    }
+    let (_, got) = solve(&edges);
+    same(&got, &want);
+}

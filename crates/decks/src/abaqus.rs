@@ -64,7 +64,10 @@
 //! - Forces, moments and tractions are written as concentrated loads from the model's resolved
 //!   nodal values (the same distribution every writer and the solver use), summed per node and
 //!   degree of freedom so loads sharing a node add up.
-//! - Pressure is a surface load on the set's element-face surface, summed per set.
+//! - Pressure is a surface load on the set's element-face surface, summed per set. A pressure
+//!   field is element loads, one `*DLOAD` line per face (`P1`–`P6` on solids; on shells `P`,
+//!   positive along the element normal, so a pressure on face 1 (the positive side, pushing in)
+//!   is written negative), summed per face.
 //! - Gravity and body forces are element loads on element sets (the section sets when gravity acts
 //!   on the whole model); when two active loads of one kind share elements they are summed and
 //!   written per element.
@@ -119,8 +122,20 @@
 //! `H` marks the hybrid variant. A four-node tetrahedron integrates at one point either way, so
 //! reduced integration writes C3D4. Not expressible: reduced integration of ten-node tetrahedra and
 //! six-node wedges, full integration of eight-node shells, six-node triangular shells, orthotropic
-//! materials outside solid sections (shell and beam material axes need orientations), and
+//! materials in homogeneous shell and beam sections (their material axes need orientations), and
 //! distributing couplings that leave a translation free.
+//!
+//! # Layered shells and linear equations
+//!
+//! A composite section is `*SHELL SECTION, COMPOSITE` with one line per ply (thickness, points,
+//! material, angle). Its material axis is Abaqus's default (global X projected, global Z within
+//! 0.1° of the normal) when it is global X with no rotation; otherwise an `*ORIENTATION` named
+//! `ORI-<section>`: the axis as point a (b any direction off it: only local 1 is projected onto a
+//! shell), or a `*DISTRIBUTION, LOCATION=ELEMENT` (`ORI-<section>-DIST`, table
+//! `ORI-<section>-TABLE`) when elements have directions of their own or the rule is the first
+//! edge (each element's edge written out); the rotation about the normal is the second line.
+//! Equations are `*EQUATION` in the model's terms (reference points by their labels), ahead of
+//! the symmetry planes' own.
 //!
 //! # Materials
 //!
@@ -150,6 +165,7 @@ use std::fmt::Write as _;
 use fieldcraft_model::{
     BeamProfile, BoundaryCondition, ContactSurfaces, CouplingKind, Elastic, Element, ElementKind, Hardening, Hyperelastic, InitialPenetration,
     Integration, Load, Model, OutputVariable, Plastic, Procedure, Resolved, Section, SectionKind, Step, Target,
+    sections::{MaterialAxis, OrientationRule},
 };
 
 use fieldcraft_model::units::Preset;
@@ -195,7 +211,7 @@ pub fn write_resolved(model: &Model, r: &Resolved, units: Preset) -> Result<Stri
     d.discrete_elements(&discrete);
     d.sets(model, r)?;
     d.materials(model)?;
-    d.sections(model)?;
+    d.sections(model, r)?;
     d.discrete_properties(&discrete)?;
     d.couplings(model, r);
     d.contacts(model, r)?;
@@ -246,13 +262,15 @@ pub fn element_type(kind: ElementKind, section: &Section) -> std::result::Result
         (S::Solid {}, K::Pyramid5, ..) => "C3D5",
         (S::Solid {}, K::Hex8, r, _) => ["C3D8", "C3D8R"][usize::from(r)],
         (S::Solid {}, K::Hex20, r, _) => ["C3D20", "C3D20R"][usize::from(r)],
-        (S::Shell { .. }, K::Tri3, r, _) => ["S3", "S3R"][usize::from(r)],
-        (S::Shell { .. }, K::Quad4, r, _) => ["S4", "S4R"][usize::from(r)],
-        (S::Shell { .. }, K::Quad8, true, _) => "S8R",
-        (S::Shell { .. }, K::Quad8, false, _) => {
+        (S::Shell { .. } | S::Composite { .. }, K::Tri3, r, _) => ["S3", "S3R"][usize::from(r)],
+        (S::Shell { .. } | S::Composite { .. }, K::Quad4, r, _) => ["S4", "S4R"][usize::from(r)],
+        (S::Shell { .. } | S::Composite { .. }, K::Quad8, true, _) => "S8R",
+        (S::Shell { .. } | S::Composite { .. }, K::Quad8, false, _) => {
             return Err("full integration of quad8 shells (Abaqus's eight-node shell, S8R, uses reduced integration)".into());
         }
-        (S::Shell { .. }, K::Tri6, ..) => return Err("tri6 shells (Abaqus has no general-purpose six-node triangular shell)".into()),
+        (S::Shell { .. } | S::Composite { .. }, K::Tri6, ..) => {
+            return Err("tri6 shells (Abaqus has no general-purpose six-node triangular shell)".into());
+        }
         (S::Beam { .. }, K::Beam2, ..) => "B31",
         (S::Rod { .. }, K::Rod2, ..) => "T3D2",
         (S::Rod { .. }, K::Rod3, ..) => "T3D3",
@@ -335,11 +353,14 @@ fn check_expressible(model: &Model) -> Result<()> {
     for step in model.steps().iter().filter(|s| matches!(s.procedure, Procedure::ExplicitDynamic(_))) {
         bad.insert(format!("step `{}`: explicit dynamic steps (not written to Abaqus input yet)", step.name));
     }
-    for name in model.equations().keys() {
-        bad.insert(format!("equation `{name}` (linear equations are not written yet)"));
-    }
-    for (name, _) in model.loads().iter().filter(|(_, l)| matches!(l, Load::PressureField { .. })) {
-        bad.insert(format!("load `{name}`: a pressure field (not written yet)"));
+    for (name, load) in model.loads() {
+        let Load::PressureField { faces } = load else { continue };
+        for f in faces {
+            if model.element(f.face.element).and_then(|e| pressure_label(e.kind, f.face.face)).is_none() {
+                bad.insert(format!("load `{name}`: element {} has no face {} to load", f.face.element, f.face.face));
+                break;
+            }
+        }
     }
     if has_nonlinear_step(model)
         && let Some(material) = model.hyperelastic_in_use().into_iter().next()
@@ -542,6 +563,33 @@ pub fn face_id(kind: ElementKind, face: u8) -> Option<&'static str> {
     }
 }
 
+/// A direction off `a` (point b of an orientation whose point a is `a`): the global axis least
+/// along it.
+fn off_axis(a: [f64; 3]) -> [f64; 3] {
+    let i = (0..3).min_by(|&i, &j| a[i].abs().total_cmp(&a[j].abs())).unwrap_or(1);
+    let mut b = [0.0; 3];
+    b[i] = 1.0;
+    b
+}
+
+/// The element-based `*DLOAD` label of a pressure on face `face` (1-based) of an element of
+/// `kind`, and the sign its magnitude takes: `P1`–`P6` on solids (positive pushing in, as the
+/// model's); on shells `P`, positive along the element normal, so the positive side's (face 1)
+/// pressure pushing in is negative.
+fn pressure_label(kind: ElementKind, face: u8) -> Option<(&'static str, f64)> {
+    const SOLID: [&str; 6] = ["P1", "P2", "P3", "P4", "P5", "P6"];
+    let i = usize::from(face).checked_sub(1)?;
+    if i >= kind.faces().len() {
+        return None;
+    }
+    match (kind.dimension(), i) {
+        (3, _) => SOLID.get(i).map(|l| (*l, 1.0)),
+        (2, 0) => Some(("P", -1.0)),
+        (2, 1) => Some(("P", 1.0)),
+        _ => None,
+    }
+}
+
 /// The surface identifier of edge `edge` (1-based) of a 2D element: `S1`… in the model's edge
 /// order (which is Abaqus's face order for plane and axisymmetric elements).
 pub fn edge_id(kind: ElementKind, edge: u8) -> Option<&'static str> {
@@ -653,6 +701,8 @@ struct StepLoads<'a> {
     concentrated: BTreeMap<(u32, u8), f64>,
     /// Surface (set name) → summed pressure.
     pressure: BTreeMap<&'a str, f64>,
+    /// Pressure fields: per element and *DLOAD label, the summed magnitude.
+    faces: BTreeMap<(u32, &'static str), f64>,
     element: Vec<(ElementTarget<'a>, BodyKind, [f64; 3])>,
     centrifugal: Vec<Centrifugal<'a>>,
     /// Body forces of axisymmetric elements are radial and axial (`BR`, `BZ`).
@@ -677,6 +727,14 @@ impl<'a> StepLoads<'a> {
         for name in &step.loads {
             match model.load(name) {
                 Some(Load::Pressure { set, magnitude }) => *s.pressure.entry(set.as_str()).or_default() += magnitude,
+                Some(Load::PressureField { faces }) => {
+                    for f in faces {
+                        let Some(kind) = model.element(f.face.element).map(|e| e.kind) else { continue };
+                        if let Some((label, sign)) = pressure_label(kind, f.face.face) {
+                            *s.faces.entry((f.face.element, label)).or_default() += sign * f.magnitude;
+                        }
+                    }
+                }
                 Some(Load::Gravity { acceleration, set: Some(set) }) => gravity.push(ElementLoad::on_set(r, set, *acceleration)),
                 Some(Load::Gravity { acceleration, set: None }) => {
                     gravity.push(ElementLoad { elsets: everything.0.clone(), elements: &everything.1, vector: *acceleration })
@@ -693,6 +751,7 @@ impl<'a> StepLoads<'a> {
             }
         }
         s.pressure.retain(|_, p| *p != 0.0);
+        s.faces.retain(|_, p| *p != 0.0);
         element_loads(&gravity, BodyKind::Gravity, &mut s.element);
         element_loads(&body, BodyKind::Force, &mut s.element);
         s
@@ -702,7 +761,7 @@ impl<'a> StepLoads<'a> {
         Written {
             concentrated: !self.concentrated.is_empty(),
             pressure: !self.pressure.is_empty(),
-            element: !self.element.is_empty() || !self.centrifugal.is_empty(),
+            element: !self.element.is_empty() || !self.centrifugal.is_empty() || !self.faces.is_empty(),
         }
     }
 }
@@ -950,7 +1009,7 @@ impl Deck {
         Ok(())
     }
 
-    fn sections(&mut self, model: &Model) -> Result<()> {
+    fn sections(&mut self, model: &Model, r: &Resolved) -> Result<()> {
         if model.sections().is_empty() {
             return Ok(());
         }
@@ -959,11 +1018,17 @@ impl Deck {
             self.comment(&format!("section {name}"));
             let (set, material) = (&s.set, &s.material);
             match s.kind {
-                SectionKind::Composite { .. } => {
-                    return Err(Error::Unsupported {
-                        format: FORMAT,
-                        what: format!("the composite section `{name}` (layered shells are not written yet)"),
-                    });
+                SectionKind::Composite { ref plies, offset, ref orientation } => {
+                    let axis = self.material_axis(model, r, name, set, orientation)?;
+                    let offset = if offset == 0.0 { String::new() } else { format!(", OFFSET={}", number(offset)?) };
+                    let axis = axis.map(|a| format!(", ORIENTATION={a}")).unwrap_or_default();
+                    self.line(&format!("*SHELL SECTION, ELSET={set}, COMPOSITE{offset}{axis}"));
+                    for p in plies {
+                        push_number(&mut self.out, p.thickness)?;
+                        let _ = write!(self.out, ", {}, {}, ", p.points, p.material);
+                        push_number(&mut self.out, p.angle)?;
+                        self.out.push('\n');
+                    }
                 }
                 SectionKind::Solid {} | SectionKind::Axisymmetric {} => {
                     self.line(&format!("*SOLID SECTION, ELSET={set}, MATERIAL={material}"));
@@ -1008,6 +1073,60 @@ impl Deck {
             }
         }
         Ok(())
+    }
+
+    /// The `*ORIENTATION` a layered section's material axis needs, written ahead of the section
+    /// (with its element distribution when it has one); `None` for Abaqus's default axis.
+    fn material_axis(&mut self, model: &Model, r: &Resolved, section: &str, set: &str, a: &MaterialAxis) -> Result<Option<String>> {
+        let uniform = a.rule == OrientationRule::Vector && a.elements.is_empty();
+        let along_x = a.axis[0] > 0.0 && a.axis[1] == 0.0 && a.axis[2] == 0.0;
+        if uniform && along_x && a.rotation == 0.0 {
+            return Ok(None);
+        }
+        let name = format!("ORI-{section}");
+        let point_a = if uniform {
+            let mut v = a.axis.to_vec();
+            v.extend(off_axis(a.axis));
+            v
+        } else {
+            let (table, dist) = (format!("ORI-{section}-TABLE"), format!("ORI-{section}-DIST"));
+            self.line(&format!("*DISTRIBUTION TABLE, NAME={table}"));
+            self.line("COORD3D, COORD3D");
+            self.line(&format!("*DISTRIBUTION, LOCATION=ELEMENT, NAME={dist}, TABLE={table}"));
+            let mut row = |head: &str, d: [f64; 3]| -> Result<()> {
+                let mut v = d.to_vec();
+                v.extend(off_axis(d));
+                self.out.push_str(head);
+                for x in v {
+                    self.out.push_str(", ");
+                    push_number(&mut self.out, x)?;
+                }
+                self.out.push('\n');
+                Ok(())
+            };
+            row("", a.axis)?;
+            for &label in r.sets.get(set).map(|s| s.elements.as_slice()).unwrap_or_default() {
+                let own = a.elements.get(&label).copied();
+                let d = match (own, a.rule) {
+                    (Some(d), _) => d,
+                    (None, OrientationRule::Vector) => continue,
+                    (None, OrientationRule::FirstEdge) => {
+                        let Some(el) = model.element(label) else { continue };
+                        let at = |i: usize| el.nodes.get(i).and_then(|n| model.node(*n)).map_or([0.0; 3], |n| n.xyz);
+                        a.direction(label, at(0), at(1))
+                    }
+                };
+                row(&label.to_string(), d)?;
+            }
+            self.line(&format!("*ORIENTATION, NAME={name}"));
+            self.line(&dist);
+            self.line(&format!("3, {}", number(a.rotation)?));
+            return Ok(Some(name));
+        };
+        self.line(&format!("*ORIENTATION, NAME={name}"));
+        self.numbers_line("", &point_a)?;
+        self.line(&format!("3, {}", number(a.rotation)?));
+        Ok(Some(name))
     }
 
     fn couplings(&mut self, model: &Model, r: &Resolved) {
@@ -1159,6 +1278,30 @@ impl Deck {
     /// eliminates; it is chosen among the degrees of freedom no boundary condition, coupling
     /// or tie constrains ([`crate::symmetry_equations`]).
     fn equations(&mut self, model: &Model, r: &Resolved) -> Result<()> {
+        if !model.equations().is_empty() {
+            self.comment("Linear equations: the first term's degree of freedom is eliminated");
+        }
+        for (name, e) in model.equations() {
+            self.comment(&format!("equation {name}"));
+            self.line("*EQUATION");
+            self.line(&e.terms.len().to_string());
+            let mut fields = Vec::new();
+            for t in &e.terms {
+                let node = match (&t.node, &t.reference_point) {
+                    (Some(n), _) => *n,
+                    (None, Some(p)) => *r.reference_point_nodes.get(p).ok_or_else(|| Error::Unsupported {
+                        format: FORMAT,
+                        what: format!("equation `{name}`: reference point `{p}` has no label"),
+                    })?,
+                    (None, None) => return Err(Error::Unsupported { format: FORMAT, what: format!("equation `{name}`: a term with no node") }),
+                };
+                fields.push(format!("{node}, {}, {}", t.dof, number(t.coefficient)?));
+            }
+            // Four terms to a line.
+            for chunk in fields.chunks(4) {
+                self.line(&chunk.join(", "));
+            }
+        }
         let inclined = inclined_symmetries(model);
         if inclined.is_empty() {
             return Ok(());
@@ -1192,6 +1335,7 @@ impl Deck {
                 dependent.extend((1..=6).map(|d| (node, d)));
             }
         }
+        dependent.extend(model.equations().values().filter_map(|e| e.terms.first()).filter_map(|t| t.node.map(|n| (n, t.dof))));
         let state = |node: u32, dof: u8| {
             if dependent.contains(&(node, dof)) {
                 return crate::Held::Sometimes;
@@ -1254,7 +1398,10 @@ impl Deck {
                 self.numbers_line(&format!("{surface}, P"), &[*p])?;
             }
         }
-        if self.op_new("*DLOAD", !loads.element.is_empty() || !loads.centrifugal.is_empty(), before.element) {
+        if self.op_new("*DLOAD", !loads.element.is_empty() || !loads.centrifugal.is_empty() || !loads.faces.is_empty(), before.element) {
+            for ((element, label), p) in &loads.faces {
+                self.numbers_line(&format!("{element}, {label}"), &[*p])?;
+            }
             for (target, kind, v) in &loads.element {
                 let target = match target {
                     ElementTarget::Set(s) => s.to_string(),

@@ -413,8 +413,8 @@ Tests:
 
 - Couplings and ties are small-displacement (linear) constraints in nonlinear steps; couplings
   give a warning.
-- Equations are in global axes; deck writers refuse them (Abaqus, Nastran, LS-DYNA), and explicit
-  dynamics refuses them.
+- Equations are in global axes; the Abaqus writer writes them as `*EQUATION`, the Nastran and
+  LS-DYNA writers refuse them, and explicit dynamics refuses them.
 - Explicit dynamics refuses couplings, ties, boundary conditions and loads on reference points,
   discrete elements on reference points, rotary inertia and rotational springs.
 - Ties take linear faces only (tri3, quad4 of tet4, wedge6, hex8) in 3D models, for heat as for
