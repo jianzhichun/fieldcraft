@@ -2064,6 +2064,53 @@ pub const PLANAR: &[Field] = &[
     int("max_elements", "Max elements", 1, 4_000_000).help("Cap on the elements created."),
 ];
 
+/// Most points of a `mesh.shell.faces` outline or hole.
+const SHELL_POINTS: usize = 100_000;
+/// One hole of a plate.
+const SHELL_HOLE: Field = table("", "Hole", D::Length, &["x", "y", "z"], SHELL_POINTS);
+/// One plate of `mesh.shell.faces`.
+const SHELL_PLATE: &[Field] = &[
+    text("name", "Name").help("The plate's face name in the shell body.").hint("Plate1, Plate2, …"),
+    table("outline", "Outline", D::Length, &["x", "y", "z"], SHELL_POINTS)
+        .help("Three or more points on one plane, in order round the plate; the order gives its normal (counterclockwise about it).")
+        .req(),
+    list("holes", "Holes", &SHELL_HOLE, 10_000).help("Holes in the plate, each three or more x, y, z points on its plane."),
+    table("points", "Hard points", D::Length, &["x", "y", "z"], SHELL_POINTS)
+        .help("Points on the plate that get a node of their own (fasteners, couplings), each at the middle of a 2 × 2 patch."),
+];
+
+/// The parts `mesh.shell.faces` takes midsurfaces of.
+const SHELL_MID: &[Field] = &[
+    references("bodies", "Bodies", C::Body).help("Bodies of the design; every body when empty.").hint("every body"),
+    text("surfaces", "Imported surfaces").help("`all`, or a list of imported surface indices, instead of bodies.").hint("all"),
+    num("fill_holes", "Fill holes below", D::Length).help("Holes of a smaller diameter are filled; 0 keeps them all.").def("0"),
+    flag("grid", "Cut along openings").help("Cut panels along their openings' edge extensions into blocks.").def("false"),
+    int("min_across", "Elements across", 0, 100).help("At least this many divisions on each plate's short sides, so a narrow plate has that many elements across; 0 asks nothing.").def("0"),
+];
+
+pub const SHELL_FACES: &[Field] = &[
+    positive("size", "Element size", D::Length).help("Target element edge length.").req(),
+    choice("kind", "Element", &[("quad4", "quad4"), ("tri3", "tri3")]).help("The shell element type.").def("\"quad4\""),
+    reference("body", "Body", C::Body).help("A body of the open design whose planar faces to mesh.").hint("or plates"),
+    list("faces", "Faces", &BREP_FACE, 100_000).help("The body's planar faces to mesh; every planar face when empty.").hint("every planar face"),
+    positive("tolerance", "Tolerance", D::Length)
+        .help("A body: the chordal tolerance of its tessellation. Plates: points closer than this are one, and every outline point lies within it of its plane.")
+        .hint("from the part's size"),
+    group("midsurface", "Midsurfaces", SHELL_MID)
+        .help("Mesh the midsurfaces of thin flat parts instead: bodies of the design, or imported surfaces.")
+        .hint("instead of a body or plates"),
+    rows_up_to("plates", "Plates", SHELL_PLATE, fieldcraft_mesh::shell::MAX_PLATES)
+        .help("Planar plates in 3D to mesh instead of a body; the edges they share are joined.")
+        .hint("instead of a body"),
+    text("name", "Body name").help("Name of the shell body the plates make.").hint("Shell"),
+    choice("improve", "Improve against", &[("hm-4.9", "hm-4.9 criteria"), ("shape", "Corner angles and edge ratio"), ("none", "No improvement")])
+        .help("The acceptance criteria each plate's mesh is improved against; boundary nodes never move.")
+        .def("\"hm-4.9\""),
+    int("max_triangles", "Triangles per plate", 0, 1000).help("Quadrilaterals no move can fix may become two triangles, up to this many per plate.").def("0"),
+    flag("decompose", "Blocks").help("Cut a plate meshed on its own into mapped and O-grid blocks round its holes when that is better.").def("true"),
+    int("max_elements", "Max elements", 1, 4_000_000).help("Cap on the elements created."),
+];
+
 /// A shell quality profile: acceptance thresholds and gates instead of the metrics.
 const QUALITY_PROFILE: Field = choice("profile", "Profile", &[("hm-4.9", "HyperMesh criteria 4.9")])
     .help("Count tri3 and quad4 shells against a profile's eleven thresholds and the normal and coincident-node gates instead of the metrics; empty for the metrics.");

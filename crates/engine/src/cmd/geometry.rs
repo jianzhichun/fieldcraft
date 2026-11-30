@@ -441,7 +441,7 @@ fn centre(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"point": point, "from": "centroid"}))
 }
 
-fn body<'a>(s: &'a Session, p: &Value) -> Result<&'a Shape> {
+pub(crate) fn body<'a>(s: &'a Session, p: &Value) -> Result<&'a Shape> {
     let name = p.get("body").and_then(Value::as_str).ok_or_else(|| EngineError::param("body", ProblemKind::NotAName))?;
     s.design.as_deref().and_then(|d| d.body(name)).ok_or_else(|| EngineError::Params(format!("no body `{name}` (open a design first)")))
 }

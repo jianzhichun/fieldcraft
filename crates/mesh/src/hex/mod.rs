@@ -45,22 +45,22 @@
 //! (the volume differs from the boundary surface's by no more than the gap between the mesh
 //! boundary and the surface accounts for).
 
-mod arrangement;
-mod brep;
+pub(crate) mod arrangement;
+pub(crate) mod brep;
 mod cells;
-mod decompose;
+pub(crate) mod decompose;
 mod extrude_to;
 pub(crate) mod geom;
-mod interval;
-mod layered;
+pub(crate) mod interval;
+pub(crate) mod layered;
 mod mapped;
-mod region;
-mod section;
+pub(crate) mod region;
+pub(crate) mod section;
 mod sweep;
 mod tie;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::collections::HashMap;
 

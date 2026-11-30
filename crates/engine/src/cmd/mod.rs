@@ -54,6 +54,7 @@ mod render;
 pub mod replace;
 mod results;
 pub(crate) mod seeds;
+pub(crate) mod shell;
 pub(crate) mod sizes;
 pub(crate) mod solve;
 pub(crate) mod stitch;
@@ -128,6 +129,7 @@ pub static ALL: &[CommandSpec] = &[
     mesh::DELAUNAY_POINTS,
     mesh::SURFACE_CHECK,
     mesh::PLANAR,
+    shell::SHELL_FACES,
     mesh::TET_GENERATE,
     octree::HEX_OCTREE,
     block::BLOCK,
