@@ -192,6 +192,7 @@ fn shell_faces(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let (complex, unjoined) = PlateComplex::from_outlines(&outlines, tol).map_err(|e| EngineError::of_body(&name, e))?;
         let field = sizing.field(&name, size)?;
+        let opts = ShellOptions { skip_failed: true, ..opts };
         let m = mesh_plates(&complex, &field, &opts).map_err(|e| EngineError::of_body(&name, e))?;
         return write(s, &name, &complex, &m, &Source::Mid { unjoined, thickness, not_plates });
     }
@@ -297,14 +298,23 @@ fn midsurfaces(s: &Session, mid: &Value, tolerance: Option<f64>) -> Result<(Vec<
     let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
     for input in &inputs {
         let options = super::mesh::surface_options(&json!({}), &input.mesh)?;
-        let surface = super::hex::hex_surface(&options, input).map_err(|e| EngineError::of_body(&input.name, e))?;
+        // A part whose surface does not bound a solid cleanly (open, self-intersecting) is no
+        // plate this can take a midsurface of; it is listed, the rest go on.
+        let Ok(surface) = super::hex::hex_surface(&options, input) else {
+            not_plates.push((input.name.clone(), "its surface does not bound a solid (open or self-intersecting)"));
+            continue;
+        };
         for q in surface.points() {
             for k in 0..3 {
                 lo[k] = lo[k].min(q[k]);
                 hi[k] = hi[k].max(q[k]);
             }
         }
-        match midplate(&surface, &input.surfaces, &input.name).map_err(|e| EngineError::of_body(&input.name, e))? {
+        let Ok(found) = midplate(&surface, &input.surfaces, &input.name) else {
+            not_plates.push((input.name.clone(), "its faces could not be recovered"));
+            continue;
+        };
+        match found {
             Ok(m) => plates.push(m),
             Err(NotAPlate::NoPair) => not_plates.push((input.name.clone(), "no two parallel planar faces close together")),
             Err(NotAPlate::NoSection) => not_plates.push((input.name.clone(), "its midplane cuts no closed section")),
@@ -314,6 +324,19 @@ fn midsurfaces(s: &Session, mid: &Value, tolerance: Option<f64>) -> Result<(Vec<
         return Err(EngineError::Params("none of the parts is a flat plate".into()));
     }
     join_midplates(&mut plates, 0.75);
+    // A midplate whose outline is degenerate (no area, too few points, bent) is listed, not meshed.
+    let tol =
+        tolerance.unwrap_or_else(|| (THICKNESS_TOLERANCE * plates.iter().map(|m| m.thickness).fold(f64::INFINITY, f64::min)).max(f64::MIN_POSITIVE));
+    plates.retain(|m| {
+        let ok = PlateComplex::from_outlines(std::slice::from_ref(&m.outline), tol).is_ok();
+        if !ok {
+            not_plates.push((m.outline.name.clone(), "its midsurface outline is degenerate"));
+        }
+        ok
+    });
+    if plates.is_empty() {
+        return Err(EngineError::Params("none of the parts has a usable midsurface".into()));
+    }
     let thickness = plates.iter().map(|m| (m.outline.name.clone(), m.thickness)).collect();
     let diag = (0..3).map(|k| (hi[k] - lo[k]).powi(2)).sum::<f64>().sqrt();
     Ok((plates.into_iter().map(|m| m.outline).collect(), thickness, not_plates, diag))
@@ -431,6 +454,7 @@ fn write(s: &mut Session, body: &str, complex: &PlateComplex, m: &ShellMesh, sou
         "plates": plates,
         "edges": edges,
         "points": m.point_nodes.len(),
+        "failed": m.failed.iter().map(|(k, e)| json!({"plate": plate_name(*k), "error": crate::units::mesh_error_text(e, s.units())})).collect::<Vec<_>>(),
     });
     match source {
         Source::Body { face_names, skipped, .. } => {
