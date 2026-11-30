@@ -30,8 +30,14 @@
 //!   general nonlinear analysis*, Engineering Computations 1(1):77–88, 1984; in the flat-plate
 //!   form of K.-J. Bathe, E. N. Dvorkin, *A four-node plate bending element based on
 //!   Mindlin/Reissner plate theory and a mixed interpolation*, IJNME 21(2):367–383, 1985). This
-//!   removes shear locking while passing the patch tests; membrane and bending use the bilinear
-//!   fields, all integrated with 2 × 2 Gauss points.
+//!   removes shear locking while passing the patch tests; bending uses the bilinear fields, all
+//!   integrated with 2 × 2 Gauss points.
+//! - **Membrane, quadrilateral.** The bilinear displacements and four incompatible modes,
+//!   (1 − r²) and (1 − s²) for each of u and v, condensed out element by element (Wilson et al.
+//!   1973; with Taylor, Beresford and Wilson's centre Jacobian, 1976, so that the patch test
+//!   passes): without them the bilinear membrane bends in its plane only through parasitic shear
+//!   and is several times too stiff on coarse meshes; with them a rectangle bends in its plane
+//!   exactly, as Abaqus's S4 and S4R do.
 //! - **Transverse shear, triangle (MITC3).** The covariant shear strains are tied at the three
 //!   mid-sides: ẽ_rt = e_rt⁽¹⁾ + c s, ẽ_st = e_st⁽²⁾ − c r with c = e_rt⁽³⁾ − e_rt⁽¹⁾ − e_st⁽³⁾ +
 //!   e_st⁽²⁾, tying points (½, 0), (0, ½) and (½, ½), which keeps the tangential shear strain of
@@ -371,6 +377,39 @@ struct Map {
 /// Most degrees of freedom of a shell element (quad4).
 const MAX_DOFS: usize = 4 * NODE_DOFS;
 
+/// The quadrilateral's incompatible membrane modes.
+const MODES: usize = 4;
+
+/// The inverse of a symmetric positive definite 4 × 4 matrix (Gauss–Jordan with partial pivots).
+fn invert4(a: [[f64; MODES]; MODES]) -> Result<[[f64; MODES]; MODES]> {
+    let mut m = a;
+    let mut inv: [[f64; MODES]; MODES] = std::array::from_fn(|i| std::array::from_fn(|j| if i == j { 1.0 } else { 0.0 }));
+    let scale = (0..MODES).map(|i| m[i][i].abs()).fold(0.0, f64::max);
+    for c in 0..MODES {
+        let p = (c..MODES).max_by(|x, y| m[*x][c].abs().total_cmp(&m[*y][c].abs())).unwrap_or(c);
+        if !(m[p][c].abs() > 1e-14 * scale) {
+            return Err(Error::Degenerate("a shell element's incompatible modes are singular".into()));
+        }
+        m.swap(c, p);
+        inv.swap(c, p);
+        let d = m[c][c];
+        for j in 0..MODES {
+            m[c][j] /= d;
+            inv[c][j] /= d;
+        }
+        for r in 0..MODES {
+            if r != c {
+                let f = m[r][c];
+                for j in 0..MODES {
+                    m[r][j] -= f * m[c][j];
+                    inv[r][j] -= f * inv[c][j];
+                }
+            }
+        }
+    }
+    Ok(inv)
+}
+
 /// A row of a strain operator over the element's local degrees of freedom (zero past them).
 type Row = [f64; MAX_DOFS];
 
@@ -577,6 +616,54 @@ impl Shell {
         Ok((b, m))
     }
 
+    /// The membrane strain rows (ε_x, ε_y, γ_xy) at (r, s) of the quadrilateral's incompatible
+    /// modes u = a₁ (1 − r²) + a₂ (1 − s²), v = a₃ (1 − r²) + a₄ (1 − s²) (E. L. Wilson et al.,
+    /// *Incompatible displacement models*, 1973), with their derivatives taken through the
+    /// Jacobian at the centre and scaled by det J₀ / det J, so that a constant strain state leaves
+    /// them idle and the patch test passes (R. L. Taylor, P. J. Beresford, E. L. Wilson, *A
+    /// non-conforming element for stress analysis*, IJNME 10(6):1211–1219, 1976).
+    /// The fourth row is their part of the drilling row θ_z − ω, −ω = −½ (v,x − u,y): with it a
+    /// node's drilling rotation can follow the membrane's true rotation in in-plane bending, so a
+    /// coupling holding θ_z does not stiffen the element.
+    fn incompatible(centre: &Map, m: &Map, r: f64, s: f64) -> [[f64; MODES]; 4] {
+        let scale = centre.det / m.det;
+        let cart =
+            |d: [f64; 2]| [(centre.inv[0][0] * d[0] + centre.inv[0][1] * d[1]) * scale, (centre.inv[1][0] * d[0] + centre.inv[1][1] * d[1]) * scale];
+        let (g5, g6) = (cart([-2.0 * r, 0.0]), cart([0.0, -2.0 * s]));
+        [[g5[0], g6[0], 0.0, 0.0], [0.0, 0.0, g5[1], g6[1]], [g5[1], g6[1], g5[0], g6[0]], [0.5 * g5[1], 0.5 * g6[1], -0.5 * g5[0], -0.5 * g6[0]]]
+    }
+
+    /// For a quadrilateral, the coupling of the element's unknowns to its incompatible membrane
+    /// modes, K_ci (n × 4), and K_ii⁻¹ (4 × 4), both in the element's axes: the modes are
+    /// condensed out element by element.
+    fn condensation(&self, tying: &Tying) -> Result<Option<(Vec<[f64; MODES]>, [[f64; MODES]; MODES])>> {
+        if self.kind != ElementKind::Quad4 {
+            return Ok(None);
+        }
+        let abd = self.section.abd;
+        let drill = self.section.drilling;
+        let centre = self.map(0.0, 0.0)?;
+        let n = self.size();
+        let mut kci = vec![[0.0; MODES]; n];
+        let mut kii = [[0.0; MODES]; MODES];
+        for p in self.rule().points() {
+            let (b, m) = self.operator(tying, p.xi[0], p.xi[1])?;
+            let w = m.det * p.weight;
+            let bi = Self::incompatible(&centre, &m, p.xi[0], p.xi[1]);
+            for q in 0..MODES {
+                // ABD times the mode's generalized strain (membrane rows only).
+                let c: [f64; 6] = std::array::from_fn(|a| (0..3).map(|d| abd[a][d] * bi[d][q]).sum());
+                for (i, row) in kci.iter_mut().enumerate() {
+                    row[q] += w * ((0..6).map(|a| b[a][i] * c[a]).sum::<f64>() + drill * b[8][i] * bi[3][q]);
+                }
+                for (q2, line) in kii.iter_mut().enumerate() {
+                    line[q] += w * ((0..3).map(|a| bi[a][q2] * c[a]).sum::<f64>() + drill * bi[3][q2] * bi[3][q]);
+                }
+            }
+        }
+        Ok(Some((kci, invert4(kii)?)))
+    }
+
     /// The stiffness matrix in global axes, 6n × 6n, degrees of freedom node by node.
     pub fn stiffness(&self) -> Result<Matrix> {
         let n = self.size();
@@ -600,6 +687,19 @@ impl Shell {
                         if i != j {
                             k.add(j, i, w * v);
                         }
+                    }
+                }
+            }
+        }
+        // K_cc − K_ci K_ii⁻¹ K_ic: the membrane free of the bilinear field's parasitic shear in
+        // in-plane bending.
+        if let Some((kci, inv)) = self.condensation(&tying)? {
+            for i in 0..n {
+                let t: [f64; MODES] = std::array::from_fn(|q| (0..MODES).map(|r| kci[i][r] * inv[r][q]).sum());
+                for j in 0..n {
+                    let v: f64 = (0..MODES).map(|q| t[q] * kci[j][q]).sum();
+                    if v != 0.0 {
+                        k.add(i, j, -v);
                     }
                 }
             }
@@ -683,9 +783,23 @@ impl Shell {
         }
         let ul = rotate_to_local(u, &self.axes);
         let tying = self.tying()?;
+        // The incompatible modes' amplitudes, α = −K_ii⁻¹ K_ic u.
+        let modes = self.condensation(&tying)?.map(|(kci, inv)| {
+            let f: [f64; MODES] = std::array::from_fn(|q| kci.iter().zip(&ul).map(|(row, x)| row[q] * x).sum());
+            let alpha: [f64; MODES] = std::array::from_fn(|q| -(0..MODES).map(|r| inv[q][r] * f[r]).sum::<f64>());
+            alpha
+        });
+        let centre = if modes.is_some() { Some(self.map(0.0, 0.0)?) } else { None };
         let strains = |r: f64, s: f64| -> Result<[f64; 8]> {
-            let (b, _) = self.operator(&tying, r, s)?;
-            Ok(std::array::from_fn(|a| b[a].iter().zip(&ul).map(|(x, y)| x * y).sum()))
+            let (b, m) = self.operator(&tying, r, s)?;
+            let mut e: [f64; 8] = std::array::from_fn(|a| b[a].iter().zip(&ul).map(|(x, y)| x * y).sum());
+            if let (Some(alpha), Some(c0)) = (&modes, &centre) {
+                let bi = Self::incompatible(c0, &m, r, s);
+                for (a, row) in bi.iter().take(3).enumerate() {
+                    e[a] += row.iter().zip(alpha).map(|(x, y)| x * y).sum::<f64>();
+                }
+            }
+            Ok(e)
         };
         let nodal: Vec<[f64; 8]> = if self.kind == ElementKind::Tri3 {
             [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]].iter().map(|c| strains(c[0], c[1])).collect::<Result<_>>()?
@@ -748,6 +862,41 @@ mod tests {
                 d
             })
             .collect()
+    }
+
+    /// A rectangle bent in its plane (u = κ x y, v = −κ x²/2, ν = 0: ε_x = κ y, no shear) stores
+    /// exactly the beam's energy ½ E t κ² ∫ y² dA with the incompatible modes, where the bilinear
+    /// membrane alone adds parasitic shear; a constant strain state is untouched (patch test).
+    #[test]
+    fn the_membrane_bends_in_its_plane_exactly_and_passes_the_patch_test() {
+        let elastic = Elastic::Isotropic { young: 1000.0, poisson: 0.0 };
+        let section = ShellSection::new(0.1, 0.0, &elastic).unwrap();
+        let (a, b) = (4.0, 1.0);
+        let xyz = [[-a / 2.0, -b / 2.0, 0.0], [a / 2.0, -b / 2.0, 0.0], [a / 2.0, b / 2.0, 0.0], [-a / 2.0, b / 2.0, 0.0]];
+        let shell = Shell::new(ElementKind::Quad4, &xyz, section.clone()).unwrap();
+        let k = shell.stiffness().unwrap();
+        let kappa = 0.01;
+        // Drilling rotations at the true rotation ω = ½ (v,x − u,y) = −κ x.
+        let u: Vec<f64> = xyz.iter().flat_map(|p| [kappa * p[0] * p[1], -kappa * p[0] * p[0] / 2.0, 0.0, 0.0, 0.0, -kappa * p[0]]).collect();
+        let energy = 0.5 * u.iter().zip(k.mul_vec(&u)).map(|(x, y)| x * y).sum::<f64>();
+        let exact = 0.5 * 1000.0 * 0.1 * kappa * kappa * a * b.powi(3) / 12.0;
+        assert!((energy - exact).abs() <= 1e-9 * exact, "{energy} against {exact}");
+        // A distorted element under a constant membrane strain (no rotation): its forces, in the
+        // element's axes, are the strain's turned into them.
+        let skew = [[0.0, 0.0, 0.0], [2.0, 0.3, 0.0], [2.4, 1.9, 0.0], [-0.3, 1.2, 0.0]];
+        let shell = Shell::new(ElementKind::Quad4, &skew, section).unwrap();
+        let (ex, ey, gxy) = (1e-3, -4e-4, 6e-4);
+        let u: Vec<f64> = skew.iter().flat_map(|p| [ex * p[0] + 0.5 * gxy * p[1], 0.5 * gxy * p[0] + ey * p[1], 0.0, 0.0, 0.0, 0.0]).collect();
+        let s = shell.stresses(&u).unwrap();
+        let ax = shell.axes();
+        let strain = [[ex, 0.5 * gxy, 0.0], [0.5 * gxy, ey, 0.0], [0.0, 0.0, 0.0]];
+        let local = |i: usize, j: usize| -> f64 { (0..3).map(|a| (0..3).map(|b| ax[i][a] * strain[a][b] * ax[j][b]).sum::<f64>()).sum() };
+        let want = [1000.0 * 0.1 * local(0, 0), 1000.0 * 0.1 * local(1, 1), 500.0 * 0.1 * 2.0 * local(0, 1)];
+        for f in &s.forces {
+            for c in 0..3 {
+                assert!((f[c] - want[c]).abs() <= 1e-9 * 0.1, "{f:?} against {want:?}");
+            }
+        }
     }
 
     #[test]

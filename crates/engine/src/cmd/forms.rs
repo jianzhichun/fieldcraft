@@ -2085,7 +2085,9 @@ const SHELL_MID: &[Field] = &[
     text("surfaces", "Imported surfaces").help("`all`, or a list of imported surface indices, instead of bodies.").hint("all"),
     num("fill_holes", "Fill holes below", D::Length).help("Holes of a smaller diameter are filled; 0 keeps them all.").def("0"),
     flag("grid", "Cut along openings").help("Cut panels along their openings' edge extensions into blocks.").def("false"),
-    int("min_across", "Elements across", 0, 100).help("At least this many divisions on each plate's short sides, so a narrow plate has that many elements across; 0 asks nothing.").def("0"),
+    int("min_across", "Elements across", 0, 100)
+        .help("At least this many divisions on each plate's short sides, so a narrow plate has that many elements across; 0 asks nothing.")
+        .def("0"),
 ];
 
 pub const SHELL_FACES: &[Field] = &[
