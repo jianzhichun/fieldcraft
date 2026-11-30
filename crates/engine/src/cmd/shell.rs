@@ -13,7 +13,7 @@ use crate::{CommandKind, CommandSpec, EngineError, Result, Session};
 pub const SHELL_FACES: CommandSpec = CommandSpec {
     id: "mesh.shell.faces",
     label: "Shell Faces",
-    params: r#"{"size": 10, "kind": "quad4|tri3" (default quad4), and one of "midsurface": {"bodies": ["Floor", …] (default every body of the design)} or {"surfaces": "all" | [0, 1, …] (imported surfaces)}, with optional "fill_holes": 0 (holes of a smaller diameter are filled) and "grid": true (panels cut along their openings' edge extensions into blocks) with optional "name": "Midsurface", "body": "Body1" with optional "faces": ["F2", …] (persistent face names; default every planar face) and "tolerance" (chordal, default 1e-3 of the diagonal), or "plates": [{"name": "Floor", "outline": [[x, y, z], …], "holes": [[[x, y, z], …], …], "points": [[x, y, z], …]}, …] with optional "name": "Shell" (the body name the plates' tags use) and "tolerance" (points closer than this are one, and an outline's points must lie within it of its plane; default 1e-6 of the diagonal); optional "improve": "hm-4.9" (default) | "shape" | "none", "max_triangles": 0 (per plate, 0..=1000), "decompose": true, "max_elements": 1000000 (1..=4000000)} — a shell mesh (quad4 or tri3) of planar plates in any orientation: every curve the plates share is divided once in 3D, so the mesh conforms at L and T joints; the counts of all curves are chosen together so each plate meshes (mapped on four-sided plates, O-grids on rings and disks, free all-quad elsewhere); edge seeds (mesh.seed.edge) and local sizes (mesh.size.set) hold. A plate meshed on its own (no edge shared) is cut into mapped and O-grid blocks round its holes and notches when that is better than a free mesh (`decompose`). Each plate is then improved against acceptance criteria (`improve`: the hm-4.9 profile — Jacobian ≥ 0.7, aspect ≤ 5, skew ≤ 60°, warp ≤ 15°, taper ≤ 0.5, quad angles 45°–135°, triangle angles 20°–120° — or corner angles and edge ratio alone): interior nodes move only where no element gets worse, failing pairs are reconnected, and up to `max_triangles` triangles replace quadrilaterals no move fixes; boundary nodes never move. A body's planar faces keep their outward normals; a plate's normal follows its outline's order (counterclockwise about it). With `midsurface`, every thin flat part (its two largest planar faces parallel, facing apart, close for their size) becomes a plate halfway between them, its outline the part's section there; plates reach each other's midplanes where their parts meet (a wall on a floor, two walls at a corner), so they join; the reply gives each part's `thickness` and the `not_plates`. A plate's hard `points` (fasteners, coupling points) each get a node of their own, tagged as vertex `p1`, `p2`, … in order, at the middle of a 2 × 2 patch of quadrilaterals (the point and its eight neighbours). Elements are tagged with their face (a plate: face `name` of the body), element edges on curves with their edge (a body's B-rep edge name; plates: `e1`, `e2`, … in curve order, with corner nodes `v1`, …), so sets on them carry loads and supports. Replaces the body's mesh. Replies per plate its layout (`whole`; `grid`: cut along its holes' edges; `blocks`: medial-axis cuts), the schemes of its pieces, its element count and the elements failing the criteria before and after improvement, per edge its plates and divisions, the faces skipped (not planar) and the plate edges that lie on another plate without sharing its nodes (`unjoined`). A plate another stands on (a wall on the middle of a floor) is split along the foot's line, extended to its outline, into pieces named `Floor#0`, `Floor#1` (a set on `Floor` takes them all); it is reported unjoined only where that line would cross a hole"#,
+    params: r#"{"size": 10, "kind": "quad4|tri3" (default quad4), and one of "midsurface": {"bodies": ["Floor", …] (default every body of the design)} or {"surfaces": "all" | [0, 1, …] (imported surfaces)}, with optional "fill_holes": 0 (holes of a smaller diameter are filled) and "grid": false (true: panels cut along their openings' edge extensions into blocks) with optional "name": "Midsurface", "body": "Body1" with optional "faces": ["F2", …] (persistent face names; default every planar face) and "tolerance" (chordal, default 1e-3 of the diagonal), or "plates": [{"name": "Floor", "outline": [[x, y, z], …], "holes": [[[x, y, z], …], …], "points": [[x, y, z], …]}, …] with optional "name": "Shell" (the body name the plates' tags use) and "tolerance" (points closer than this are one, and an outline's points must lie within it of its plane; default 1e-6 of the diagonal); optional "improve": "hm-4.9" (default) | "shape" | "none", "max_triangles": 0 (per plate, 0..=1000), "decompose": true, "max_elements": 1000000 (1..=4000000)} — a shell mesh (quad4 or tri3) of planar plates in any orientation: every curve the plates share is divided once in 3D, so the mesh conforms at L and T joints; the counts of all curves are chosen together so each plate meshes (mapped on four-sided plates, O-grids on rings and disks, free all-quad elsewhere); edge seeds (mesh.seed.edge) and local sizes (mesh.size.set) hold. A plate meshed on its own (no edge shared) is cut into mapped and O-grid blocks round its holes and notches when that is better than a free mesh (`decompose`). Each plate is then improved against acceptance criteria (`improve`: the hm-4.9 profile — Jacobian ≥ 0.7, aspect ≤ 5, skew ≤ 60°, warp ≤ 15°, taper ≤ 0.5, quad angles 45°–135°, triangle angles 20°–120° — or corner angles and edge ratio alone): interior nodes move only where no element gets worse, failing pairs are reconnected, and up to `max_triangles` triangles replace quadrilaterals no move fixes; boundary nodes never move. A body's planar faces keep their outward normals; a plate's normal follows its outline's order (counterclockwise about it). With `midsurface`, every thin flat part (its two largest planar faces parallel, facing apart, close for their size) becomes a plate halfway between them, its outline the part's section there; plates reach each other's midplanes where their parts meet (a wall on a floor, two walls at a corner), so they join; the reply gives each part's `thickness` and the `not_plates`. A plate's hard `points` (fasteners, coupling points) each get a node of their own, tagged as vertex `p1`, `p2`, … in order, at the middle of a 2 × 2 patch of quadrilaterals (the point and its eight neighbours). Elements are tagged with their face (a plate: face `name` of the body), element edges on curves with their edge (a body's B-rep edge name; plates: `e1`, `e2`, … in curve order, with corner nodes `v1`, …), so sets on them carry loads and supports. Replaces the body's mesh. Replies per plate its layout (`whole`; `grid`: cut along its holes' edges; `blocks`: medial-axis cuts), the schemes of its pieces, its element count and the elements failing the criteria before and after improvement, per edge its plates and divisions, the faces skipped (not planar) and the plate edges that lie on another plate without sharing its nodes (`unjoined`). A plate another stands on (a wall on the middle of a floor) is split along the foot's line, extended to its outline, into pieces named `Floor#0`, `Floor#1` (a set on `Floor` takes them all); it is reported unjoined only where that line would cross a hole"#,
     form: Some(super::forms::SHELL_FACES),
     kind: CommandKind::Model,
     requires: &[],
@@ -199,8 +199,8 @@ fn shell_faces(s: &mut Session, p: &Value) -> Result<Value> {
             Some(v) => v.as_f64().filter(|x| *x >= 0.0 && x.is_finite()).ok_or_else(|| EngineError::param("fill_holes", ProblemKind::NotPositive))?,
         };
         let (outlines, thickness, not_plates, diag) = midsurfaces(s, mid, tolerance, size, fill)?;
-        // Panels cut along their openings' edge extensions, unless `grid` is false.
-        let outlines = if mid.get("grid").and_then(Value::as_bool).unwrap_or(true) {
+        // Panels cut along their openings' edge extensions when `grid` is true.
+        let outlines = if mid.get("grid").and_then(Value::as_bool).unwrap_or(false) {
             fieldcraft_mesh::shell::grid_split::split_on_extensions(&outlines, size)
         } else {
             outlines
@@ -239,6 +239,11 @@ fn shell_faces(s: &mut Session, p: &Value) -> Result<Value> {
                                 Some(k) => name = &name[..k],
                                 None => break,
                             }
+                        }
+                        // Pieces renumbered across the part: the whole part goes.
+                        if outlines.len() == before {
+                            let base = c.split('#').next().unwrap_or(c);
+                            outlines.retain(|o| o.name.split('#').next().unwrap_or(&o.name) != base);
                         }
                     }
                     tries += 1;
@@ -376,7 +381,7 @@ fn midsurfaces(
                 flat,
                 &input.name,
             ) {
-                Ok(Ok(m)) => plates.push(m),
+                Ok(Ok(m)) => plates.extend(fieldcraft_mesh::shell::midsurface::split_islands(m)),
                 _ => not_plates.push((input.name.clone(), "its surface does not bound a solid (open or self-intersecting)".to_string())),
             }
             continue;
@@ -399,7 +404,7 @@ fn midsurfaces(
             continue;
         };
         match found {
-            Ok(m) => plates.push(m),
+            Ok(m) => plates.extend(fieldcraft_mesh::shell::midsurface::split_islands(m)),
             Err(NotAPlate::NoPair) => not_plates.push((input.name.clone(), "no two parallel planar faces close together".to_string())),
             Err(NotAPlate::NoSection) => not_plates.push((input.name.clone(), "its midplane cuts no closed section".to_string())),
         }
