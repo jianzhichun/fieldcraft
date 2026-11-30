@@ -187,7 +187,12 @@ fn join_pass(plates: &mut [MidPlate], reach: f64) {
             lo = lo.min(s);
             hi = hi.max(s);
         }
-        lo > -reach * tb || hi < reach * tb
+        let r = if base(&pa.outline.name) == base(&originals.get(b).map(|m| m.outline.name.clone()).unwrap_or_default()) {
+            BEND_REACH.max(reach)
+        } else {
+            reach
+        };
+        lo > -r * tb || hi < r * tb
     };
     for (a, plate) in plates.iter_mut().enumerate() {
         let Some(Some((_, na))) = planes.get(a).copied() else { continue };
@@ -206,7 +211,9 @@ fn join_pass(plates: &mut [MidPlate], reach: f64) {
                     }
                     let w = scale(w, 1.0 / wl);
                     let s = dot(sub(*v, pb), nb);
-                    if s.abs() > reach * other.thickness || s.abs() == 0.0 {
+                    let same_part = base(&other.outline.name) == base(&originals[a].outline.name);
+                    let r = if same_part { BEND_REACH.max(reach) } else { reach };
+                    if s.abs() > r * other.thickness || s.abs() == 0.0 {
                         continue;
                     }
                     let moved = sub(*v, scale(w, s / dot(nb, w)));
@@ -230,6 +237,11 @@ fn join_pass(plates: &mut [MidPlate], reach: f64) {
             }
         }
     }
+}
+
+/// A flange's part name (before its `#k`).
+fn base(name: &str) -> &str {
+    name.split('#').next().unwrap_or(name)
 }
 
 fn plate_thickness_of(plates: &[MidPlate], a: usize) -> f64 {
@@ -360,4 +372,196 @@ fn douglas_peucker(pts: &[P], tol: f64) -> Vec<P> {
         }
     }
     pts.iter().zip(&keep).filter(|(_, k)| **k).map(|(p, _)| *p).collect()
+}
+
+/// The midplate of a part from its raw face-tagged triangles, without the closed-solid checks of
+/// [`crate::surface::BoundarySurface`]: for tessellations that touch or cross themselves somewhere
+/// (a fillet's triangles through a neighbour's), which a midsurface does not depend on. Vertices are
+/// welded within `weld` (absolute); faces are planar when their vertices lie within `flat` of the
+/// plane through their area-weighted normal.
+pub fn midplate_lenient(
+    positions: &[P],
+    triangles: &[[u32; 3]],
+    tri_face: &[u32],
+    weld: f64,
+    flat: f64,
+    name: &str,
+) -> Result<std::result::Result<MidPlate, NotAPlate>> {
+    if tri_face.len() != triangles.len() || triangles.iter().flatten().any(|&v| v as usize >= positions.len()) {
+        return Err(Error::Invalid("a face tag per triangle and vertices in range are needed".into()));
+    }
+    let w = crate::surface::weld::weld(positions, triangles, 0.0, weld)?;
+    // Faces: area-weighted normal, a point, the area, and whether flat.
+    let mut faces: BTreeMap<u32, (P, P, f64, Vec<u32>)> = BTreeMap::new();
+    for (t, tri) in w.triangles.iter().enumerate() {
+        let src = w.source_triangle.get(t).copied().unwrap_or(0) as usize;
+        let tag = tri_face.get(src).copied().unwrap_or(0);
+        let [a, b, c] = tri.map(|v| w.points.get(v as usize).copied().unwrap_or_default());
+        let n = cross(sub(b, a), sub(c, a));
+        let e = faces.entry(tag).or_insert(([0.0; 3], a, 0.0, Vec::new()));
+        e.0 = add(e.0, n);
+        e.2 += 0.5 * norm(n);
+        e.3.extend(tri);
+    }
+    let mut planar: Vec<(u32, P, P, f64)> = Vec::new();
+    for (&tag, (nsum, p, area, verts)) in &faces {
+        let l = norm(*nsum);
+        if !(l > 0.0) {
+            continue;
+        }
+        let n = scale(*nsum, 1.0 / l);
+        if verts.iter().all(|&v| w.points.get(v as usize).is_some_and(|q| dot(sub(*q, *p), n).abs() <= flat)) {
+            planar.push((tag, *p, n, *area));
+        }
+    }
+    let mut best: Option<(f64, usize, usize, f64)> = None;
+    for (a, &(_, pi, ni, ai)) in planar.iter().enumerate() {
+        for (b, &(_, pj, nj, aj)) in planar.iter().enumerate().skip(a + 1) {
+            if dot(ni, nj) > OPPOSITE {
+                continue;
+            }
+            let d = dot(sub(pi, pj), ni).abs();
+            let area = ai.min(aj);
+            if !(d > 0.0) || d > THIN * area.sqrt() {
+                continue;
+            }
+            if best.is_none_or(|x| area > x.0) {
+                best = Some((area, a, b, d));
+            }
+        }
+    }
+    let Some((_, i, j, d)) = best else { return Ok(Err(NotAPlate::NoPair)) };
+    let (Some(&(ti, pi, ni, _)), Some(&(tj, pj, _, _))) = (planar.get(i), planar.get(j)) else { return Ok(Err(NotAPlate::NoPair)) };
+    let mid = add(pi, scale(ni, 0.5 * dot(sub(pj, pi), ni)));
+    let Ok(loops) = section(&w.points, &w.triangles, mid, ni) else { return Ok(Err(NotAPlate::NoSection)) };
+    if loops.is_empty() {
+        return Ok(Err(NotAPlate::NoSection));
+    }
+    let mut loops = loops;
+    loops.sort_by(|a, b| area_about(b, ni).abs().total_cmp(&area_about(a, ni).abs()));
+    for (k, lp) in loops.iter_mut().enumerate() {
+        let a = area_about(lp, ni);
+        if (k == 0) != (a > 0.0) {
+            lp.reverse();
+        }
+    }
+    Ok(Ok(MidPlate { outline: Outline { name: name.to_string(), loops, points: Vec::new() }, thickness: d, faces: [ti, tj] }))
+}
+
+/// The midplates of a folded sheet (a channel, an angle, a box of bent flanges): its sheet
+/// thickness is the area-weighted commonest gap among planar faces that face apart, parallel and
+/// overlapping; every such pair of faces about that far apart (within a fifth) gives a flange's
+/// midplate, its outline the larger face's boundary projected onto the plane halfway. Flanges are
+/// named `name#0`, `name#1`, … and joined across their bends by [`join_midplates`] with a reach of
+/// [`BEND_REACH`] sheet thicknesses. A part with one pair is a flat plate, as [`midplate`] gives it.
+pub fn sheet_midplates(surface: &BoundarySurface, surfaces: &[Option<Surface>], name: &str) -> Result<Vec<MidPlate>> {
+    let brep = Brep::new(surface, surfaces)?;
+    let planar: Vec<(usize, P, P, f64)> =
+        brep.faces.iter().enumerate().filter_map(|(i, f)| f.plane.map(|(p, n)| (i, p, n, f.area))).filter(|x| x.3 > 0.0).collect();
+    // Candidate pairs: opposite, close for their size, each face's centroid over the other.
+    let centroid = |f: usize| -> P {
+        let Some(face) = brep.faces.get(f) else { return [0.0; 3] };
+        let pts: Vec<P> = face.vertices.iter().map(|&v| brep.point(v)).collect();
+        scale(pts.iter().fold([0.0; 3], |s, &p| add(s, p)), 1.0 / pts.len().max(1) as f64)
+    };
+    let mut pairs: Vec<(usize, usize, f64, f64)> = Vec::new();
+    for (a, &(i, pi, ni, ai)) in planar.iter().enumerate() {
+        for &(j, pj, nj, aj) in planar.iter().skip(a + 1) {
+            if dot(ni, nj) > OPPOSITE {
+                continue;
+            }
+            let d = dot(sub(pi, pj), ni).abs();
+            let area = ai.min(aj);
+            if !(d > 0.0) || d > THIN * area.sqrt() {
+                continue;
+            }
+            // Overlapping: the smaller face's centroid, moved onto the larger's plane, lies within
+            // the larger face's box.
+            let (big, small) = if ai >= aj { (i, j) } else { (j, i) };
+            if !over_face(&brep, big, centroid(small)) {
+                continue;
+            }
+            pairs.push((big, small, d, area));
+        }
+    }
+    if pairs.is_empty() {
+        return Ok(Vec::new());
+    }
+    // The sheet thickness: the gap with the most pair area within a fifth of it.
+    let t = pairs
+        .iter()
+        .map(|&(_, _, d, _)| (d, pairs.iter().filter(|p| (p.2 - d).abs() <= SAME_GAP * d).map(|p| p.3).sum::<f64>()))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map_or(0.0, |x| x.0);
+    let mut used = vec![false; brep.faces.len()];
+    let mut out = Vec::new();
+    let mut chosen: Vec<&(usize, usize, f64, f64)> = pairs.iter().filter(|p| (p.2 - t).abs() <= SAME_GAP * t).collect();
+    chosen.sort_by(|a, b| b.3.total_cmp(&a.3));
+    for &&(big, small, d, _) in &chosen {
+        if used.get(big).copied().unwrap_or(true) || used.get(small).copied().unwrap_or(true) {
+            continue;
+        }
+        let (Some(fb), Some(fs)) = (brep.faces.get(big), brep.faces.get(small)) else { continue };
+        let (Some((pb, nb)), Some((ps, _))) = (fb.plane, fs.plane) else { continue };
+        let mid = add(pb, scale(nb, 0.5 * dot(sub(ps, pb), nb)));
+        // The larger face's loops, projected onto the plane halfway.
+        let mut loops: Vec<Vec<P>> = Vec::with_capacity(fb.loops.len());
+        for lp in &fb.loops {
+            let mut pts: Vec<P> = Vec::new();
+            for &(e, fwd) in lp {
+                let mut chain = brep.edge_points(e, fwd);
+                chain.pop();
+                pts.extend(chain.into_iter().map(|p| sub(p, scale(nb, dot(sub(p, mid), nb)))));
+            }
+            if pts.len() >= 3 {
+                loops.push(pts);
+            }
+        }
+        if loops.is_empty() {
+            continue;
+        }
+        loops.sort_by(|a, b| area_about(b, nb).abs().total_cmp(&area_about(a, nb).abs()));
+        for (k, lp) in loops.iter_mut().enumerate() {
+            if (k == 0) != (area_about(lp, nb) > 0.0) {
+                lp.reverse();
+            }
+        }
+        if let Some(u) = used.get_mut(big) {
+            *u = true;
+        }
+        if let Some(u) = used.get_mut(small) {
+            *u = true;
+        }
+        out.push(MidPlate { outline: Outline { name: String::new(), loops, points: Vec::new() }, thickness: d, faces: [fb.id, fs.id] });
+    }
+    let many = out.len() > 1;
+    for (k, m) in out.iter_mut().enumerate() {
+        m.outline.name = if many { format!("{name}#{k}") } else { name.to_string() };
+    }
+    Ok(out)
+}
+
+/// A point within this fraction of a face's box diagonal of the box is over the face.
+const BOX_PAD: f64 = 1e-6; // unit-factors: relative to the face's box
+/// Pairs whose gaps differ by less than this fraction are one sheet thickness.
+const SAME_GAP: f64 = 0.2;
+/// Flanges of one sheet reach each other's midplanes across bends up to this many thicknesses.
+pub const BEND_REACH: f64 = 3.0;
+
+/// Whether `q`, moved onto face `f`'s plane, lies within the box of the face's vertices there.
+fn over_face(brep: &Brep, f: usize, q: P) -> bool {
+    let Some(face) = brep.faces.get(f) else { return false };
+    let Some((p, n)) = face.plane else { return false };
+    let q = sub(q, scale(n, dot(sub(q, p), n)));
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for &v in &face.vertices {
+        let x = brep.point(v);
+        for i in 0..3 {
+            lo[i] = lo[i].min(x[i]);
+            hi[i] = hi[i].max(x[i]);
+        }
+    }
+    let pad = BOX_PAD * crate::vec3::dist(lo, hi);
+    (0..3).all(|i| q[i] >= lo[i] - pad && q[i] <= hi[i] + pad)
 }

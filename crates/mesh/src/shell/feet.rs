@@ -45,13 +45,22 @@ pub(crate) fn split_on_feet(outlines: &[Outline], tolerance: f64) -> Vec<Outline
             }
         }
     }
-    // Pieces of one plate are named as a split face's pieces are: `name#0`, `name#1`, …
-    for o in outlines {
-        let count = plates.iter().filter(|x| x.name == o.name).count();
-        if count > 1 {
-            for (k, x) in plates.iter_mut().filter(|x| x.name == o.name).enumerate() {
-                x.name = format!("{}#{k}", o.name);
-            }
+    // Pieces of one part are named as a split face's pieces are, `name#0`, `name#1`, … by the part's
+    // name before any `#` (pieces of pieces too), so the part's name selects them all.
+    let base = |n: &str| n.split('#').next().unwrap_or(n).to_string();
+    let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for x in &plates {
+        *counts.entry(base(&x.name)).or_default() += 1;
+    }
+    let mut next: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for x in plates.iter_mut() {
+        let b = base(&x.name);
+        if counts.get(&b).copied().unwrap_or(0) > 1 {
+            let k = next.entry(b.clone()).or_default();
+            x.name = format!("{b}#{k}");
+            *k += 1;
+        } else {
+            x.name = b;
         }
     }
     plates

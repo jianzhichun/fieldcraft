@@ -688,3 +688,49 @@ mod midsurfaces {
         assert!((area(&mesh) - (100.0 * 60.0 + 60.0 * 42.5)).abs() < 1e-6, "{}", area(&mesh));
     }
 }
+
+#[test]
+fn a_joined_wall_with_a_door_is_cut_into_blocks_and_stays_joined() {
+    // The open box with a door in the front wall, cut along the door's edges.
+    let mut outlines = open_box(100.0, 60.0, 40.0);
+    outlines[1].loops.push(vec![[30.0, 0.0, 10.0], [70.0, 0.0, 10.0], [70.0, 0.0, 30.0], [30.0, 0.0, 30.0]]);
+    let split = crate::shell::grid_split::split_on_extensions(&outlines, 5.0);
+    let front: Vec<&Outline> = split.iter().filter(|o| o.name.starts_with("Front")).collect();
+    assert_eq!(front.len(), 8, "{:?}", front.iter().map(|o| &o.name).collect::<Vec<_>>());
+    let c = complex(&split);
+    let opts = ShellOptions {
+        improve: Some(crate::shell::Improvement { criteria: crate::shell::Criteria::Hm49, options: OptimizeOptions::default() }),
+        ..ShellOptions::default()
+    };
+    let m = mesh_plates(&c, &UniformSize(5.0), &opts).unwrap();
+    check_planes(&c, &m);
+    assert!(edge_uses(&m).values().all(|&u| u <= 2));
+    let want = 100.0 * 60.0 + 2.0 * 100.0 * 40.0 + 2.0 * 60.0 * 40.0 - 40.0 * 20.0;
+    assert!((area(&m) - want).abs() < 1e-6, "{} vs {want}", area(&m));
+    let failing: usize = m.plates.iter().map(|p| p.failing_after).sum();
+    assert_eq!(failing, 0, "{:?}", m.plates);
+}
+
+#[test]
+fn a_folded_channel_has_a_midplate_per_flange_joined_across_its_bends() {
+    use crate::shell::midsurface::{join_midplates, sheet_midplates};
+    // A U-channel of 2 mm sheet: a web 100 × 60 on z ∈ [0, 2] and two flanges 30 high, as one
+    // closed polyhedron (sharp bends).
+    let s = crate::hex::tests::prism(
+        &[[0.0, 0.0], [60.0, 0.0], [60.0, 32.0], [58.0, 32.0], [58.0, 2.0], [2.0, 2.0], [2.0, 32.0], [0.0, 32.0]],
+        0.0,
+        100.0,
+    );
+    let mut flanges = sheet_midplates(&s, &[], "Channel").unwrap();
+    assert_eq!(flanges.len(), 3, "{:?}", flanges.iter().map(|m| (&m.outline.name, m.thickness)).collect::<Vec<_>>());
+    assert!(flanges.iter().all(|m| (m.thickness - 2.0).abs() < 1e-9));
+    join_midplates(&mut flanges, 0.75);
+    let outlines: Vec<Outline> = flanges.iter().map(|m| m.outline.clone()).collect();
+    let c = complex(&outlines);
+    let m = mesh_plates(&c, &UniformSize(5.0), &ShellOptions::default()).unwrap();
+    check_planes(&c, &m);
+    // The web 58 wide between the flanges' midplanes, the flanges 31 high above the web's: × 100.
+    let want = (58.0 + 2.0 * 31.0) * 100.0;
+    assert!((area(&m) - want).abs() < 1e-6, "{} vs {want}", area(&m));
+    assert_eq!(c.curves.iter().filter(|k| k.plates.len() == 2).count(), 2, "joined at both bends");
+}

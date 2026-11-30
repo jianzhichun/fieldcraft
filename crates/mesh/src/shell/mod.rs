@@ -39,6 +39,7 @@
 mod decompose;
 mod faces;
 mod feet;
+pub mod grid_split;
 mod mesher;
 pub mod midsurface;
 pub mod optimize;
