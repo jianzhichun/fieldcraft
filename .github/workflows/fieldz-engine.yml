@@ -15,7 +15,8 @@ jobs:
       matrix:
         include:
           - { os: windows-latest, target: x86_64-pc-windows-msvc, platform: windows-x64, exe: .exe, pack: zip }
-          - { os: macos-15, target: aarch64-apple-darwin, platform: macos-aarch64, exe: '', pack: zip }
+          # aarch64 cross-compiled on the Intel image: the arm64 runner pool kept refusing jobs for capacity (12-01).
+          - { os: macos-15-intel, target: aarch64-apple-darwin, platform: macos-aarch64, exe: '', pack: zip }
           - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, platform: linux-x86_64, exe: '', pack: tar.gz }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 150
