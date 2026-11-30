@@ -299,7 +299,7 @@ struct SolidEntry {
 /// What a shell or beam element is made of.
 #[derive(Debug, Clone)]
 pub enum Section {
-    Shell(ShellSection),
+    Shell(Box<ShellSection>),
     /// A layered shell: its plies (bottom to top, shared by the section's elements), offset,
     /// the direction projected onto this element as its material 1-axis and the extra rotation
     /// about the normal (radians).
@@ -322,7 +322,7 @@ pub struct Structural {
 /// The kernel of a shell or beam element.
 #[derive(Debug, Clone)]
 pub enum StructuralKernel {
-    Shell(Shell),
+    Shell(Box<Shell>),
     Beam(Beam),
 }
 
@@ -332,9 +332,9 @@ impl Structural {
 
     pub fn kernel(&self) -> Result<StructuralKernel> {
         let k = match &self.section {
-            Section::Shell(s) => Shell::new(self.kind, &self.xyz, s.clone()).map(StructuralKernel::Shell),
+            Section::Shell(s) => Shell::new(self.kind, &self.xyz, (**s).clone()).map(|s| StructuralKernel::Shell(Box::new(s))),
             Section::Layered { plies, offset, axis, rotation } => {
-                Shell::layered(self.kind, &self.xyz, plies, *offset, *axis, *rotation).map(StructuralKernel::Shell)
+                Shell::layered(self.kind, &self.xyz, plies, *offset, *axis, *rotation).map(|s| StructuralKernel::Shell(Box::new(s)))
             }
             Section::Beam { section, orientation } => Beam::new(&self.xyz, *orientation, *section).map(StructuralKernel::Beam),
         };
@@ -572,7 +572,7 @@ impl Mesh {
                             "section `{name}`: shells are MITC elements with full integration; reduced integration is solved the same way"
                         ));
                     }
-                    Some(Section::Shell(ShellSection::new(*thickness, *offset, elastic).map_err(bad)?))
+                    Some(Section::Shell(Box::new(ShellSection::new(*thickness, *offset, elastic).map_err(bad)?)))
                 }
                 SectionKind::Beam { profile, orientation } => {
                     Some(Section::Beam { section: BeamSection::new(profile, elastic).map_err(bad)?, orientation: *orientation })
