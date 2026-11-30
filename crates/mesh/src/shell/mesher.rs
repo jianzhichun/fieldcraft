@@ -143,6 +143,8 @@ pub struct ShellMesh {
     pub edges: Vec<(usize, u8, usize)>,
     /// The node at each vertex of the complex: (node, vertex).
     pub vertex_nodes: Vec<(u32, u32)>,
+    /// The node at each hard point: (node, point index in the complex's order).
+    pub point_nodes: Vec<(u32, usize)>,
     /// The division count of each curve.
     pub divisions: Vec<usize>,
     pub plates: Vec<PlateReport>,
@@ -189,6 +191,8 @@ pub(super) struct PlateData {
     pub failing_before: usize,
     pub failing_after: usize,
     pub triangles: usize,
+    /// The local node at each hard point: (node, point index).
+    pub point_nodes: Vec<(u32, usize)>,
 }
 
 /// Improve a plate's mesh in place under `gate` ([`super::optimize`]).
@@ -242,7 +246,9 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
         .plates
         .iter()
         .enumerate()
-        .map(|(p, plate)| quads && plate.loops.iter().flatten().all(|&(c, _)| complex.curves.get(c).is_some_and(|x| x.plates == [p])))
+        .map(|(p, plate)| {
+            quads && plate.points.is_empty() && plate.loops.iter().flatten().all(|&(c, _)| complex.curves.get(c).is_some_and(|x| x.plates == [p]))
+        })
         .collect();
     let mut goals = Vec::with_capacity(polylines.len());
     for poly in &polylines {
@@ -370,6 +376,7 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
     let mut elements: Vec<Vec<u32>> = Vec::new();
     let mut plate_of = Vec::new();
     let mut reports = Vec::with_capacity(complex.plates.len());
+    let mut point_nodes: Vec<(u32, usize)> = Vec::new();
     for (p, plate) in complex.plates.iter().enumerate() {
         let fail = |e: Error| if e.is_limit() { e } else { Error::failed(crate::message![format!("plate `{}`: ", plate.name)].then(e.detail())) };
         let data = if standalone.get(p).copied().unwrap_or(false) {
@@ -417,6 +424,13 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
         if elements.len() + data.elements.len() > opts.max_elements {
             return Err(Error::Limit(format!("the shell mesh would have more than {} elements", opts.max_elements)));
         }
+        for &(k, index) in &data.point_nodes {
+            if let Some(&g) = global.get(k as usize)
+                && g != u32::MAX
+            {
+                point_nodes.push((g, index));
+            }
+        }
         for &(a, b, c) in &data.curve_edges {
             if let (Some(&ga), Some(&gb)) = (global.get(a as usize), global.get(b as usize))
                 && ga != u32::MAX
@@ -457,7 +471,7 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
         }
     }
     let vertex_nodes = vertex_node.iter().map(|(&v, &n)| (n, v)).collect();
-    let mut mesh = ShellMesh { kind: opts.kind, nodes, elements, plate_of, edges, vertex_nodes, divisions, plates: reports };
+    let mut mesh = ShellMesh { kind: opts.kind, nodes, elements, plate_of, edges, vertex_nodes, point_nodes, divisions, plates: reports };
     compact(&mut mesh);
     if mesh.elements.iter().flatten().any(|&n| n as usize >= mesh.nodes.len()) {
         return Err(Error::Failed("a node index is out of range after compaction".into()));
@@ -500,6 +514,9 @@ fn whole_plate(
         starts.push(st);
     }
     let plane = PlaneField { field, frame: plate.frame, h: 0.0 };
+    if quads && !plate.points.is_empty() {
+        return patched_plate(plate, &loops2, &starts, &owner, &plane, quad);
+    }
     if quads
         && rings
         && let Some(d) = ringed_plate(scheme, &loops2, &starts, &owner, &plane, quad)?
@@ -535,6 +552,7 @@ fn whole_plate(
         failing_before: 0,
         failing_after: 0,
         triangles: 0,
+        point_nodes: Vec::new(),
     })
 }
 
@@ -643,7 +661,108 @@ fn ringed_plate(
         failing_before: 0,
         failing_after: 0,
         triangles: 0,
+        point_nodes: Vec::new(),
     }))
+}
+
+/// A plate with hard points: round each, a square two elements wide (the size at the point) with
+/// the point at its centre, meshed as a 2 × 2 mapped patch whose middle node is the point (the
+/// point and its eight neighbours: a 3 × 3 lattice); the rest of the plate is meshed on the squares
+/// as holes. A point closer to the boundary or to another point than the square needs is an error.
+fn patched_plate(
+    plate: &super::Plate,
+    loops2: &[Vec<Q>],
+    starts: &[Vec<usize>],
+    owner: &[u32],
+    plane: &PlaneField,
+    quad: &QuadOptions,
+) -> Result<PlateData> {
+    let segments: Vec<(Q, Q)> =
+        loops2.iter().flat_map(|l| (0..l.len()).filter_map(move |k| Some((*l.get(k)?, *l.get((k + 1) % l.len())?)))).collect();
+    let mut mesh_loops: Vec<Vec<Q>> = loops2.to_vec();
+    let mut mesh_starts: Vec<Vec<usize>> = starts.to_vec();
+    let mut mesh_owner: Vec<u32> = owner.to_vec();
+    let mut centres: Vec<(Q, usize)> = Vec::new();
+    let mut squares: Vec<usize> = Vec::new(); // offset of each square's 8 nodes in the boundary
+    for &(p3, index) in &plate.points {
+        let q = plate.coords(p3);
+        let a = plane.size([q[0], q[1], 0.0]);
+        if !(a > 0.0 && a.is_finite()) {
+            return Err(Error::Failed("no element size at a hard point".into()));
+        }
+        // Clear of the boundary and of the other squares by half an element beyond the square.
+        let reach = a * std::f64::consts::SQRT_2 + 0.5 * a;
+        let clear = segments.iter().all(|&(s, t)| segment_distance(q, s, t) > reach)
+            && centres.iter().all(|(c, _)| (c[0] - q[0]).abs().max((c[1] - q[1]).abs()) > 2.0 * a + 0.5 * a);
+        if !clear {
+            return Err(Error::invalid(crate::message![
+                format!("hard point {} of plate `{}` at ", index + 1, plate.name),
+                crate::message::point(p3),
+                " is too close to the plate's edge or to another point for its patch; use a smaller size there"
+            ]));
+        }
+        squares.push(mesh_owner.len());
+        let ring: Vec<Q> = [[-1.0, -1.0], [0.0, -1.0], [1.0, -1.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [-1.0, 1.0], [-1.0, 0.0]]
+            .iter()
+            .map(|d: &[f64; 2]| [q[0] + a * d[0], q[1] + a * d[1]])
+            .collect();
+        mesh_loops.push(ring);
+        mesh_starts.push(vec![0, 2, 4, 6]);
+        mesh_owner.extend(std::iter::repeat_n(u32::MAX, 8));
+        centres.push((q, index));
+    }
+    let (m, used) = region::mesh(&mesh_loops, &mesh_starts, Scheme::Free, plane, quad)?;
+    let nb = m.boundary_nodes;
+    if nb != mesh_owner.len() {
+        return Err(Error::Failed("the mesher changed the plate's boundary".into()));
+    }
+    let nc = centres.len();
+    let mut nodes: Vec<Q> = m.nodes.iter().take(nb).copied().collect();
+    nodes.extend(centres.iter().map(|c| c.0));
+    nodes.extend(m.nodes.iter().skip(nb).copied());
+    let mut own = mesh_owner;
+    own.resize(nodes.len(), u32::MAX);
+    let shift = |i: u32| if (i as usize) < nb { i } else { i + nc as u32 };
+    let mut elements: Vec<Vec<u32>> = m.quads.iter().map(|q| q.iter().map(|&i| shift(i)).collect()).collect();
+    let mut point_nodes = Vec::with_capacity(nc);
+    for (s, (&off, &(_, index))) in squares.iter().zip(&centres).enumerate() {
+        let r = |k: usize| (off + k % 8) as u32;
+        let centre = (nb + s) as u32;
+        for k in [0usize, 2, 4, 6] {
+            let mut e = vec![r(k), r(k + 1), centre, r(k + 7)];
+            let pts: Vec<Q> = e.iter().map(|&i| nodes.get(i as usize).copied().unwrap_or_default()).collect();
+            let area: f64 = (0..4).map(|a| pts[a][0] * pts[(a + 1) % 4][1] - pts[(a + 1) % 4][0] * pts[a][1]).sum();
+            if area < 0.0 {
+                e.reverse();
+            }
+            elements.push(e);
+        }
+        point_nodes.push((centre, index));
+    }
+    Ok(PlateData {
+        nodes,
+        owner: own,
+        // The boundary, the squares and the points stay put.
+        fixed: nb + nc,
+        elements,
+        schemes: vec![scheme_name(used), "mapped"],
+        min_scaled_jacobian: m.stats.min_scaled_jacobian,
+        curve_edges: Vec::new(),
+        divisions: Vec::new(),
+        layout: "points",
+        failing_before: 0,
+        failing_after: 0,
+        triangles: 0,
+        point_nodes,
+    })
+}
+
+/// The distance from `p` to segment `ab`.
+fn segment_distance(p: Q, a: Q, b: Q) -> f64 {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let l2 = dx * dx + dy * dy;
+    let t = if l2 > 0.0 { (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l2).clamp(0.0, 1.0) } else { 0.0 };
+    libm::hypot(p[0] - a[0] - t * dx, p[1] - a[1] - t * dy)
 }
 
 /// Drop the nodes no element uses (a standalone plate's curves are divided in its own layout, so
@@ -672,6 +791,10 @@ fn compact(m: &mut ShellMesh) {
         }
     }
     m.vertex_nodes.retain_mut(|(n, _)| {
+        *n = remap.get(*n as usize).copied().unwrap_or(u32::MAX);
+        *n != u32::MAX
+    });
+    m.point_nodes.retain_mut(|(n, _)| {
         *n = remap.get(*n as usize).copied().unwrap_or(u32::MAX);
         *n != u32::MAX
     });

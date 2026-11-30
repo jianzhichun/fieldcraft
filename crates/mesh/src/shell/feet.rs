@@ -166,7 +166,8 @@ fn split(plate: &Outline, a: P, b: P, n: P, tolerance: f64) -> Option<(Outline, 
             b_loops.push(h.clone());
         }
     }
-    Some((Outline { name: plate.name.clone(), loops: a_loops }, Outline { name: plate.name.clone(), loops: b_loops }))
+    let (pa, pb): (Vec<P>, Vec<P>) = plate.points.iter().partition(|&&p| (side(p) > 0.0) == (side_first > 0.0));
+    Some((Outline { name: plate.name.clone(), loops: a_loops, points: pa }, Outline { name: plate.name.clone(), loops: b_loops, points: pb }))
 }
 
 /// Whether `q` (on the polygon's plane, normal `n`) is inside it: the winding of the polygon round

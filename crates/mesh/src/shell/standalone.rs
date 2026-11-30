@@ -328,5 +328,6 @@ fn mesh_blocks(
         failing_before: 0,
         failing_after: 0,
         triangles: 0,
+        point_nodes: Vec::new(),
     })
 }

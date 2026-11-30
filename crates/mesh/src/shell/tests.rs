@@ -9,7 +9,7 @@ use crate::size::UniformSize;
 use crate::vec3::{add, cross, dot, norm, scale, sub};
 
 fn outline(name: &str, loops: Vec<Vec<[f64; 3]>>) -> Outline {
-    Outline { name: name.into(), loops }
+    Outline { name: name.into(), loops, points: Vec::new() }
 }
 
 /// An open-top box `[0, a] × [0, b] × [0, c]`: the floor and four walls, normals outwards.
@@ -346,6 +346,48 @@ fn a_round_hole_in_a_joined_plate_is_ringed() {
     let ngon = 0.5 * n as f64 * 12.0 * 12.0 * libm::sin(2.0 * std::f64::consts::PI / n as f64);
     let exact = 100.0 * 60.0 + 2.0 * 100.0 * 40.0 + 2.0 * 60.0 * 40.0 - ngon;
     assert!((area(&m) - exact).abs() < 1e-9 * exact, "{} vs {exact}", area(&m));
+}
+
+#[test]
+fn hard_points_get_their_own_node_at_the_middle_of_a_lattice() {
+    let mut outlines = open_box(100.0, 60.0, 40.0);
+    outlines[1].points = vec![[30.0, 0.0, 20.0], [70.0, 0.0, 22.5]];
+    let c = complex(&outlines);
+    let opts = ShellOptions {
+        improve: Some(crate::shell::Improvement { criteria: crate::shell::Criteria::Hm49, options: OptimizeOptions::default() }),
+        ..ShellOptions::default()
+    };
+    let m = mesh_plates(&c, &UniformSize(5.0), &opts).unwrap();
+    check_planes(&c, &m);
+    assert_eq!(m.plates[1].layout, "points");
+    assert_eq!(m.point_nodes.len(), 2);
+    for (k, &(n, index)) in m.point_nodes.iter().enumerate() {
+        assert_eq!(index, k);
+        let p = node(&m, n);
+        let want = outlines[1].points[k];
+        assert!((0..3).all(|i| (p[i] - want[i]).abs() < 1e-9), "{p:?} vs {want:?}");
+        // Four quadrilaterals round it, and its eight neighbours on a square two elements wide.
+        let round: Vec<&Vec<u32>> = m.elements.iter().filter(|e| e.contains(&n)).collect();
+        assert_eq!(round.len(), 4);
+        let mut lattice: Vec<u32> = round.iter().flat_map(|e| e.iter().copied()).filter(|&x| x != n).collect();
+        lattice.sort_unstable();
+        lattice.dedup();
+        assert_eq!(lattice.len(), 8);
+        assert!(lattice.iter().all(|&x| {
+            let q = node(&m, x);
+            (q[0] - p[0]).abs().max((q[2] - p[2]).abs()) <= 5.0 + 1e-9
+        }));
+    }
+    assert!(edge_uses(&m).values().all(|&u| u <= 2));
+    assert!((area(&m) - (100.0 * 60.0 + 2.0 * 100.0 * 40.0 + 2.0 * 60.0 * 40.0)).abs() < 1e-6);
+    // Too near an edge for its patch.
+    let mut near = open_box(100.0, 60.0, 40.0);
+    near[1].points = vec![[30.0, 0.0, 2.0]];
+    assert!(mesh_plates(&complex(&near), &UniformSize(5.0), &ShellOptions::default()).is_err());
+    // Off the plate's plane.
+    let mut off = open_box(100.0, 60.0, 40.0);
+    off[1].points = vec![[30.0, 3.0, 20.0]];
+    assert!(PlateComplex::from_outlines(&off, 1e-6).is_err());
 }
 
 #[test]

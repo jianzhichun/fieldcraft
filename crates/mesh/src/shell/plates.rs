@@ -16,6 +16,9 @@ use crate::{Error, Result, message};
 pub struct Outline {
     pub name: String,
     pub loops: Vec<Vec<[f64; 3]>>,
+    /// Hard points on the plate (fasteners, couplings): each gets a node of its own, at the centre
+    /// of a 2 × 2 patch of quadrilaterals (a 3 × 3 lattice of nodes round it).
+    pub points: Vec<[f64; 3]>,
 }
 
 /// A free edge of one plate that lies on another plate, away from that plate's boundary: the two
@@ -53,7 +56,9 @@ impl PlateComplex {
         if total > MAX_OUTLINE_POINTS {
             return Err(Error::Limit(format!("{total} outline points; the limit is {MAX_OUTLINE_POINTS}")));
         }
-        if let Some(o) = outlines.iter().find(|o| o.loops.iter().flatten().any(|p| p.iter().any(|x| !x.is_finite() || x.abs() > MAX_COORD))) {
+        if let Some(o) =
+            outlines.iter().find(|o| o.loops.iter().flatten().chain(&o.points).any(|p| p.iter().any(|x| !x.is_finite() || x.abs() > MAX_COORD)))
+        {
             return Err(Error::Invalid(format!("plate `{}` has a point that is not finite or beyond the model limit", o.name)));
         }
         // Plates another plate stands on are split along its foot ([`super::feet`]).
@@ -115,13 +120,24 @@ impl PlateComplex {
             }
         }
         let mut plates = Vec::with_capacity(outlines.len());
+        let mut next_point = 0usize;
         for (p, (loops, (point, normal))) in cycles.iter().zip(&planes).enumerate() {
             let mut out = Vec::with_capacity(loops.len());
             for lp in loops {
                 out.push(loop_uses(lp, &curves, &by_segment).map_err(|e| context(outlines, p, e))?);
             }
-            let plate = Plate::new(name(outlines, p), p as u32, *point, *normal, out)
+            let mut plate = Plate::new(name(outlines, p), p as u32, *point, *normal, out)
                 .ok_or_else(|| Error::Invalid(format!("plate `{}` has no normal", name(outlines, p))))?;
+            for &q in outlines.get(p).map(|o| o.points.as_slice()).unwrap_or(&[]) {
+                if dot(sub(q, *point), *normal).abs() > tolerance {
+                    return Err(Error::invalid(message![
+                        format!("a hard point of plate `{}` is off its plane: ", name(outlines, p)),
+                        message::point(q)
+                    ]));
+                }
+                plate.points.push((q, next_point));
+                next_point += 1;
+            }
             plates.push(plate);
         }
         let curves: Vec<ShellCurve> = curves

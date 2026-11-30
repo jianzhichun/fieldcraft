@@ -79,6 +79,8 @@ pub struct Plate {
     /// The outer loop, then the holes: `(curve, forward)` uses, the plate on the left of the
     /// outer loop seen from the normal's side.
     pub loops: Vec<Vec<(usize, bool)>>,
+    /// Hard points on its plane, each with its index among all the complex's hard points.
+    pub points: Vec<([f64; 3], usize)>,
     frame: Frame,
 }
 
@@ -109,7 +111,7 @@ pub struct PlateComplex {
 impl Plate {
     fn new(name: String, tag: u32, point: P, normal: P, loops: Vec<Vec<(usize, bool)>>) -> Option<Plate> {
         let frame = Frame::translate(point, normal)?;
-        Some(Plate { name, tag, point, normal, loops, frame })
+        Some(Plate { name, tag, point, normal, loops, points: Vec::new(), frame })
     }
 
     /// Plane coordinates of a point.
