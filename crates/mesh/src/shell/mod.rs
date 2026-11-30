@@ -40,6 +40,7 @@ mod decompose;
 mod faces;
 mod feet;
 mod mesher;
+pub mod midsurface;
 pub mod optimize;
 mod plates;
 mod standalone;

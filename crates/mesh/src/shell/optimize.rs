@@ -38,6 +38,9 @@ use crate::{Error, Result};
 type Q = [f64; 2];
 type P = [f64; 3];
 
+/// The edge-ratio term of a violation is capped here (a degenerate edge would make it infinite).
+const MAX_RATIO_TERM: f64 = 1e6; // unit-factors: a cap on a dimensionless term
+
 /// How an element stands against the acceptance criteria.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Verdict {
@@ -95,7 +98,7 @@ impl Gate for ShapeGate {
         let ratio = if emin > 0.0 { emax / emin } else { f64::INFINITY };
         let violation = (self.quad_min_angle - lo).max(0.0) / 30.0
             + (hi - self.quad_max_angle).max(0.0) / 30.0
-            + ((ratio - self.quad_max_edge_ratio).max(0.0) / self.quad_max_edge_ratio).min(1e6);
+            + ((ratio - self.quad_max_edge_ratio).max(0.0) / self.quad_max_edge_ratio).min(MAX_RATIO_TERM);
         let margin =
             ((lo - self.quad_min_angle).min(self.quad_max_angle - hi) / 45.0).min((self.quad_max_edge_ratio - ratio) / self.quad_max_edge_ratio);
         Verdict { violation, margin }

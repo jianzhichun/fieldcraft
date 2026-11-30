@@ -27,6 +27,14 @@ type Q = [f64; 2];
 /// Turns sharper than this (radians) are corners whose edges are extended: the corner angle of
 /// the plate complex's curves.
 const CORNER: f64 = std::f64::consts::PI / 6.0;
+/// Points of a layout this close, relative to the plate's smallest curve (or its extent), are one.
+const SNAP: f64 = 1e-9; // unit-factors: relative to the plate's smallest curve
+/// Two curves with the same ends this close, relative to the smallest curve, are one.
+const COINCIDE: f64 = 1e-7;
+/// A cut already made covers a new one whose middle lies this many snaps from it.
+const ALONG: f64 = 1e3; // unit-factors: a multiple of the snapping distance
+/// A ray and a segment are parallel below this sine; a crossing this close to a segment's end is on it.
+const PARALLEL: f64 = 1e-12; // unit-factors: a sine, and a fraction of the segment
 
 /// A plate laid out in pieces.
 #[derive(Debug, Clone)]
@@ -43,7 +51,7 @@ pub(crate) struct PlateBlocks {
 fn tolerances(boundary: &[Vec<Q>]) -> (f64, f64) {
     let small = boundary.iter().map(|c| c.windows(2).map(|w| dist(w[0], w[1])).sum::<f64>()).fold(f64::INFINITY, f64::min);
     let scale = if small.is_finite() && small > 0.0 { small } else { 1.0 };
-    (1e-9 * scale, 1e-7 * scale)
+    (SNAP * scale, COINCIDE * scale)
 }
 
 fn dist(a: Q, b: Q) -> f64 {
@@ -96,7 +104,7 @@ pub(crate) fn extension_cuts(loops: &[Vec<Vec<Q>>], obstacles: &[Vec<Q>]) -> Vec
         loops.iter().flatten().chain(obstacles).flat_map(|c| c.windows(2).map(|w| (w[0], w[1])).collect::<Vec<_>>()).collect();
     let polygons: Vec<Vec<Q>> = loops.iter().map(|lp| lp.iter().flat_map(|c| c.iter().take(c.len().saturating_sub(1)).copied()).collect()).collect();
     let size = polygons.iter().flatten().fold(0.0f64, |m, p| m.max(p[0].abs()).max(p[1].abs())).max(1.0);
-    let eps = 1e-9 * size;
+    let eps = SNAP * size;
     let inside = |q: Q| -> bool {
         let mut it = polygons.iter();
         it.next().is_some_and(|outer| crossing(outer, q)) && !it.any(|h| crossing(h, q))
@@ -130,7 +138,7 @@ pub(crate) fn extension_cuts(loops: &[Vec<Vec<Q>>], obstacles: &[Vec<Q>]) -> Vec
                     continue;
                 }
                 // Not along a cut already made.
-                if out.iter().any(|c| matches!(c.as_slice(), [p, q] if on_segment(mid, *p, *q, 1e3 * eps))) {
+                if out.iter().any(|c| matches!(c.as_slice(), [p, q] if on_segment(mid, *p, *q, ALONG * eps))) {
                     continue;
                 }
                 out.push(vec![corner, hit]);
@@ -152,7 +160,7 @@ fn straight_end(curve: &[Q], at_start: bool) -> bool {
         _ => return false,
     };
     let cr = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]);
-    cr.abs() <= 1e-9 * dist(a, b) * dist(b, c)
+    cr.abs() <= SNAP * dist(a, b) * dist(b, c)
 }
 
 /// The nearest point where the ray from `p` along `d` meets a segment (beyond `eps`).
@@ -166,13 +174,13 @@ fn ray(p: Q, d: Q, segments: &[(Q, Q)], eps: f64) -> Option<Q> {
     for &(a, b) in segments {
         let e = [b[0] - a[0], b[1] - a[1]];
         let den = d[0] * e[1] - d[1] * e[0];
-        if den.abs() <= 1e-12 * libm::hypot(e[0], e[1]) {
+        if den.abs() <= PARALLEL * libm::hypot(e[0], e[1]) {
             continue;
         }
         let w = [a[0] - p[0], a[1] - p[1]];
         let t = (w[0] * e[1] - w[1] * e[0]) / den;
         let s = (w[0] * d[1] - w[1] * d[0]) / den;
-        if t > eps && (-1e-12..=1.0 + 1e-12).contains(&s) && best.is_none_or(|b| t < b) {
+        if t > eps && (-PARALLEL..=1.0 + PARALLEL).contains(&s) && best.is_none_or(|b| t < b) {
             best = Some(t);
         }
     }

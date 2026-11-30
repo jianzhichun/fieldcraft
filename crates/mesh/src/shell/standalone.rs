@@ -21,6 +21,11 @@ use crate::{Error, Result};
 
 type Q = [f64; 2];
 
+/// A layout curve starts where its boundary curve does within this, relative to the coordinates.
+const SAME_START: f64 = 1e-6; // unit-factors: relative to the coordinates
+/// A layout point is a complex vertex within this, relative to the plate's extent.
+const SAME_VERTEX: f64 = 1e-9; // unit-factors: relative to the plate's extent
+
 /// The best layout's mesh of plate `p` of `complex`: `own[c]` is the seed on complex curve `c`,
 /// `vertices` the complex's vertex nodes on the plate (plane point, node).
 pub(super) fn mesh_standalone(
@@ -109,7 +114,7 @@ fn seed_of(
     // The arrangement's curve runs as the complex curve does when it starts at its start.
     let start = complex.curves.get(k)?.points.first().map(|&p| plate.coords(p))?;
     let first = curve_polyline(b, c).first().copied()?;
-    let same = libm::hypot(start[0] - first[0], start[1] - first[1]) <= 1e-6 * libm::hypot(start[0], start[1]).max(1.0);
+    let same = libm::hypot(start[0] - first[0], start[1] - first[1]) <= SAME_START * libm::hypot(start[0], start[1]).max(1.0);
     Some((s, if same { rev } else { !rev }))
 }
 
@@ -216,7 +221,7 @@ fn mesh_blocks(
         scratch.len() as u32 - 1
     };
     let scale = vertices.iter().fold(0.0f64, |m, (q, _)| m.max(q[0].abs()).max(q[1].abs())).max(1.0);
-    let owner_at = |q: Q| vertices.iter().find(|(v, _)| libm::hypot(v[0] - q[0], v[1] - q[1]) <= 1e-9 * scale).map_or(u32::MAX, |(_, n)| *n);
+    let owner_at = |q: Q| vertices.iter().find(|(v, _)| libm::hypot(v[0] - q[0], v[1] - q[1]) <= SAME_VERTEX * scale).map_or(u32::MAX, |(_, n)| *n);
     let mut point_node: BTreeMap<usize, u32> = BTreeMap::new();
     let mut curve_nodes: Vec<Vec<u32>> = Vec::with_capacity(arr.curves.len());
     let mut curve_edges: Vec<(u32, u32, usize)> = Vec::new();

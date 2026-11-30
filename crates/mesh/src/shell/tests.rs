@@ -597,3 +597,46 @@ mod hm49 {
         assert!((area(&m) - exact).abs() < 0.01 * exact, "the holes stay open: {} vs {exact}", area(&m));
     }
 }
+
+mod midsurfaces {
+    use super::*;
+    use crate::shell::midsurface::{NotAPlate, join_midplates, midplate};
+
+    fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<[f64; 2]> {
+        vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+    }
+
+    #[test]
+    fn a_thick_plate_has_its_midplane_and_thickness() {
+        let s = crate::hex::tests::prism(&rect(0.0, 0.0, 100.0, 60.0), 0.0, 5.0);
+        let m = midplate(&s, &[], "Floor").unwrap().unwrap();
+        assert!((m.thickness - 5.0).abs() < 1e-9);
+        assert_eq!(m.outline.loops.len(), 1);
+        assert!(m.outline.loops[0].iter().all(|p| (p[2] - 2.5).abs() < 1e-9));
+        let c = complex(std::slice::from_ref(&m.outline));
+        let mesh = mesh_plates(&c, &UniformSize(10.0), &ShellOptions::default()).unwrap();
+        assert!((area(&mesh) - 6000.0).abs() < 1e-6);
+        // A cube is not a plate.
+        let cube = crate::hex::tests::prism(&rect(0.0, 0.0, 10.0, 10.0), 0.0, 10.0);
+        assert_eq!(midplate(&cube, &[], "Cube").unwrap(), Err(NotAPlate::NoPair));
+    }
+
+    #[test]
+    fn a_wall_on_a_floor_reaches_its_middle_and_joins_it() {
+        // A floor 100 × 60 × 5 and a wall 5 thick standing on its top across it.
+        let floor = crate::hex::tests::prism(&rect(0.0, 0.0, 100.0, 60.0), 0.0, 5.0);
+        let wall = crate::hex::tests::prism(&rect(47.5, 0.0, 52.5, 60.0), 5.0, 45.0);
+        let mut plates = vec![midplate(&floor, &[], "Floor").unwrap().unwrap(), midplate(&wall, &[], "Wall").unwrap().unwrap()];
+        assert!((plates[1].thickness - 5.0).abs() < 1e-9);
+        join_midplates(&mut plates, 0.75);
+        // The wall's foot came down to the floor's middle.
+        let low = plates[1].outline.loops[0].iter().map(|p| p[2]).fold(f64::INFINITY, f64::min);
+        assert!((low - 2.5).abs() < 1e-9, "{low}");
+        let outlines: Vec<Outline> = plates.iter().map(|m| m.outline.clone()).collect();
+        let c = complex(&outlines);
+        assert!(c.curves.iter().any(|k| k.plates.len() == 3), "the floor's halves and the wall share the foot");
+        let mesh = mesh_plates(&c, &UniformSize(5.0), &ShellOptions::default()).unwrap();
+        check_planes(&c, &mesh);
+        assert!((area(&mesh) - (100.0 * 60.0 + 60.0 * 42.5)).abs() < 1e-6, "{}", area(&mesh));
+    }
+}
