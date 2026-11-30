@@ -565,3 +565,79 @@ fn over_face(brep: &Brep, f: usize, q: P) -> bool {
     let pad = BOX_PAD * crate::vec3::dist(lo, hi);
     (0..3).all(|i| q[i] >= lo[i] - pad && q[i] <= hi[i] + pad)
 }
+
+/// A midplate whose section has several separate regions (two tabs of one part, a frame cut in two)
+/// as one plate per region: a loop inside an even number of others is a region's outline, one
+/// inside an odd number a hole of the smallest outline round it. Regions are named `name#0`, … when
+/// there are several.
+pub fn split_islands(m: MidPlate) -> Vec<MidPlate> {
+    let Some((_, n)) = plane(&m.outline) else { return vec![m] };
+    let loops = m.outline.loops.clone();
+    if loops.len() < 2 {
+        return vec![m];
+    }
+    let k = if n[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+    let e1 = {
+        let v = cross(n, k);
+        scale(v, 1.0 / norm(v))
+    };
+    let e2 = cross(n, e1);
+    let flat = |lp: &[P]| -> Vec<[f64; 2]> { lp.iter().map(|&p| [dot(p, e1), dot(p, e2)]).collect() };
+    let polys: Vec<Vec<[f64; 2]>> = loops.iter().map(|l| flat(l)).collect();
+    let inside = |poly: &[[f64; 2]], q: [f64; 2]| -> bool {
+        let mut w = false;
+        for i in 0..poly.len() {
+            let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+            if (a[1] > q[1]) != (b[1] > q[1]) && q[0] < a[0] + (q[1] - a[1]) / (b[1] - a[1]) * (b[0] - a[0]) {
+                w = !w;
+            }
+        }
+        w
+    };
+    let area = |l: &[P]| area_about(l, n).abs();
+    // Containers of each loop (by a point of it), and the depth.
+    let containers: Vec<Vec<usize>> = (0..loops.len())
+        .map(|i| {
+            let q = polys.get(i).and_then(|p| p.first()).copied().unwrap_or_default();
+            (0..loops.len()).filter(|&j| j != i && area(&loops[j]) > area(&loops[i]) && inside(&polys[j], q)).collect()
+        })
+        .collect();
+    let mut islands: Vec<(usize, Vec<usize>)> = Vec::new();
+    for (i, c) in containers.iter().enumerate() {
+        if c.len() % 2 == 0 {
+            islands.push((i, Vec::new()));
+        }
+    }
+    for (i, c) in containers.iter().enumerate() {
+        if c.len() % 2 == 1 {
+            // The smallest container is the island it is a hole of.
+            if let Some(&parent) = c.iter().min_by(|&&a, &&b| area(&loops[a]).total_cmp(&area(&loops[b])))
+                && let Some(isl) = islands.iter_mut().find(|(o, _)| *o == parent)
+            {
+                isl.1.push(i);
+            }
+        }
+    }
+    if islands.len() < 2 {
+        return vec![m];
+    }
+    islands.sort_by(|a, b| area(&loops[b.0]).total_cmp(&area(&loops[a.0])));
+    islands
+        .into_iter()
+        .enumerate()
+        .map(|(k, (outer, holes))| {
+            let mut ls = vec![loops[outer].clone()];
+            ls.extend(holes.into_iter().map(|h| loops[h].clone()));
+            for (j, lp) in ls.iter_mut().enumerate() {
+                if (j == 0) != (area_about(lp, n) > 0.0) {
+                    lp.reverse();
+                }
+            }
+            MidPlate {
+                outline: Outline { name: format!("{}#{k}", m.outline.name), loops: ls, points: Vec::new() },
+                thickness: m.thickness,
+                faces: m.faces,
+            }
+        })
+        .collect()
+}

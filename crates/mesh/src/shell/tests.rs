@@ -734,3 +734,18 @@ fn a_folded_channel_has_a_midplate_per_flange_joined_across_its_bends() {
     assert!((area(&m) - want).abs() < 1e-6, "{} vs {want}", area(&m));
     assert_eq!(c.curves.iter().filter(|k| k.plates.len() == 2).count(), 2, "joined at both bends");
 }
+
+#[test]
+fn a_section_of_two_regions_makes_two_plates() {
+    use crate::shell::midsurface::{MidPlate, split_islands};
+    let sq = |x0: f64, s: f64| vec![[x0, 0.0, 0.0], [x0 + s, 0.0, 0.0], [x0 + s, s, 0.0], [x0, s, 0.0]];
+    let hole = vec![[3.0, 3.0, 0.0], [3.0, 5.0, 0.0], [5.0, 5.0, 0.0], [5.0, 3.0, 0.0]];
+    let m = MidPlate { outline: outline("Tab", vec![sq(0.0, 10.0), sq(20.0, 6.0), hole]), thickness: 1.0, faces: [0, 1] };
+    let parts = split_islands(m);
+    assert_eq!(parts.len(), 2);
+    assert_eq!((parts[0].outline.loops.len(), parts[1].outline.loops.len()), (2, 1), "the hole stays with the larger tab");
+    assert_eq!(parts[0].outline.name, "Tab#0");
+    let c = complex(&parts.iter().map(|p| p.outline.clone()).collect::<Vec<_>>());
+    let mesh = mesh_plates(&c, &UniformSize(1.0), &ShellOptions::default()).unwrap();
+    assert!((area(&mesh) - (100.0 + 36.0 - 4.0)).abs() < 1e-9);
+}
