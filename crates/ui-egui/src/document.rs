@@ -84,6 +84,7 @@ impl ModelApp {
             prebuilt: _,
             prepared,
             prepared_job: _,
+            reframe_when_prepared: _,
             scene: _,
             symbols: _,
             step_glyphs: _,

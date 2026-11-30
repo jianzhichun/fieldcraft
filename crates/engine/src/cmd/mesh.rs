@@ -71,7 +71,7 @@ pub const ELEMENT_REMOVE: CommandSpec = CommandSpec {
 pub const QUALITY: CommandSpec = CommandSpec {
     id: "mesh.quality",
     label: "Mesh Quality",
-    params: r#"{"elements": [labels] (optional, default all), "bins": 10 (1..=1000)} — certified validity (det J > 0 everywhere), volume, and min/max/mean/worst/histogram per metric (angles in degrees; histograms over each metric's fixed range, out-of-range values in the end bins)"#,
+    params: r#"{"elements": [labels] (optional, default all), "bins": 10 (1..=1000), "profile"?: "hm-4.9"} — certified validity (det J > 0 everywhere), volume, and min/max/mean/worst/histogram per metric (angles in degrees; histograms over each metric's fixed range, out-of-range values in the end bins). With `profile`, the tri3 and quad4 shells counted as HyperMesh-aligned acceptance checks count them instead: `thresholds`, the eleven of HyperMesh's criteria 4.9 in order (Jacobian ≥ 0.7, aspect ≤ 5, skew ≤ 60°, warpage ≤ 15°, quad angles 45°–135°, taper ≤ 0.5 over quads; tria angles 20°–120°; edge length 7.5–20 millimetres over both), each {key, label, limit, minimum, failing, total}; `first_pass` (no shape threshold failed; lengths are counted, not charged); `gates`: `normal_consistency` (normals 170° or more apart across a shared edge within one planar cluster) and `shared_nodes` (unmerged node pairs in tiers of 0.1, 0.5, 1 and 2 millimetres, keyed le_0.1mm … le_2.0mm; in the 1 millimetre band slivers of one element apart from false connections), `pass` with no flip, no pair within 0.1 millimetre and no false connection"#,
     form: Some(super::forms::QUALITY),
     kind: CommandKind::Model,
     requires: &[Requirement::Mesh],
@@ -81,7 +81,7 @@ pub const QUALITY: CommandSpec = CommandSpec {
 pub const QUALITY_MARK: CommandSpec = CommandSpec {
     id: "mesh.quality.mark",
     label: "Mark Bad Elements",
-    params: r#"{"limits"?: {"scaled_jacobian": 0.2, "min_dihedral": 10, "max_dihedral": 165, "aspect_ratio": 10, "min_angle": 15, "max_angle": 165} (the defaults; given limits are merged over them, null drops one; any metric of mesh.quality may be limited: a floor for those where higher is better, a ceiling for max_dihedral, aspect_ratio, edge_ratio, max_angle and skew; angles in degrees), "elements"?: [labels] (default all)} — after meshing, marks the elements that fail a limit (and every solid not proven valid) as the element set `quality_marked`, replaced on every run and removed when none fail; the viewport and `fieldcraft-cli snapshot` draw its elements in the marker colour. Replies `summary`, `measured`, `marked`, `invalid`, the `limits` used and `elements` (worst first: not valid, then lowest scaled Jacobian; at most 1000, `truncated` says when more): each `label`, `kind`, `body`, `at` (its centroid), `valid` and `failed` ({metric, value, limit} per limit it fails). One undo step"#,
+    params: r#"{"limits"?: {"scaled_jacobian": 0.2, "min_dihedral": 10, "max_dihedral": 165, "aspect_ratio": 10, "min_angle": 15, "max_angle": 165} (the defaults; given limits are merged over them, null drops one; any metric of mesh.quality may be limited: a floor for those where higher is better, a ceiling for max_dihedral, aspect_ratio, edge_ratio, max_angle and skew; angles in degrees), "elements"?: [labels] (default all), "profile"?: "hm-4.9"} — after meshing, marks the elements that fail a limit (and every solid not proven valid) as the element set `quality_marked`, replaced on every run and removed when none fail; the viewport and `fieldcraft-cli snapshot` draw its elements in the marker colour. Replies `summary`, `measured`, `marked`, `invalid`, the `limits` used and `elements` (worst first: not valid, then lowest scaled Jacobian; at most 1000, `truncated` says when more): each `label`, `kind`, `body`, `at` (its centroid), `valid` and `failed` ({metric, value, limit} per limit it fails). With `"profile": "hm-4.9"` (not with `limits`), marks the tri3 and quad4 shells that fail the profile first time, each listed with the threshold keys it fails (mesh.quality's). One undo step"#,
     form: Some(super::forms::QUALITY_MARK),
     kind: CommandKind::Model,
     requires: &[Requirement::Mesh],
@@ -708,8 +708,11 @@ fn element_selection(p: &Value) -> Result<Option<Vec<u32>>> {
 }
 
 fn quality_report(s: &mut Session, p: &Value) -> Result<Value> {
-    let bins = bins_param(p)?;
     let selection = element_selection(p)?;
+    if let Some(profile) = super::opt::<String>(p, "profile")? {
+        return super::hm_quality::report(s, &profile, selection.as_deref());
+    }
+    let bins = bins_param(p)?;
     let r: QualityReport = quality::quality_report(&s.model, selection.as_deref(), bins)?;
     Ok(Value::Object(report_json(&r)))
 }
@@ -798,7 +801,12 @@ fn limits_param(p: &Value) -> Result<Vec<(quality::Metric, f64)>> {
 
 /// Keeps `marked` as the element set [`MARKED_SET`], replacing it; removes it when empty.
 fn keep_marked(s: &mut Session, marked: &[quality::Marked]) -> Result<()> {
-    let set = fieldcraft_model::Set { elements: marked.iter().map(|m| m.label).collect(), ..Default::default() };
+    keep_marked_labels(s, marked.iter().map(|m| m.label).collect())
+}
+
+/// The set `quality_marked` holds `labels` (removed when there are none).
+fn keep_marked_labels(s: &mut Session, labels: Vec<u32>) -> Result<()> {
+    let set = fieldcraft_model::Set { elements: labels, ..Default::default() };
     if set.elements.is_empty() {
         if s.model.set(MARKED_SET).is_some() {
             s.model.remove_set(MARKED_SET)?;
@@ -833,8 +841,25 @@ fn marked_json(s: &Session, marked: &[quality::Marked], max: usize) -> Vec<Value
 }
 
 fn quality_mark(s: &mut Session, p: &Value) -> Result<Value> {
-    let limits = limits_param(p)?;
     let selection = element_selection(p)?;
+    if let Some(profile) = super::opt::<String>(p, "profile")? {
+        if p.get("limits").is_some_and(|l| !l.is_null()) {
+            return Err(EngineError::invalid("limits", "a profile sets its own limits; give one or the other"));
+        }
+        let (measured, failing) = super::hm_quality::failing(s, &profile, selection.as_deref())?;
+        keep_marked_labels(s, failing.iter().map(|(l, _)| *l).collect())?;
+        let listed: Vec<Value> = failing.iter().take(MAX_MARKED_LISTED).map(|(l, keys)| json!({"label": l, "failed": keys})).collect();
+        return Ok(json!({
+            "summary": format!("{} of {measured} shells fail {profile} first time{}", failing.len(), if failing.is_empty() { String::new() } else { format!(" (set {MARKED_SET})") }),
+            "profile": profile,
+            "set": (!failing.is_empty()).then_some(MARKED_SET),
+            "measured": measured,
+            "marked": failing.len(),
+            "elements": listed,
+            "truncated": failing.len() > MAX_MARKED_LISTED,
+        }));
+    }
+    let limits = limits_param(p)?;
     let (measured, marked) = quality::mark_elements(&s.model, selection.as_deref(), &limits)?;
     keep_marked(s, &marked)?;
     let invalid = marked.iter().filter(|m| m.is_invalid()).count();

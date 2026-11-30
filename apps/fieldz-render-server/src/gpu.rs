@@ -126,14 +126,16 @@ impl Painter for Gpu {
         self.dark = dark;
     }
 
-    fn paint(&mut self, primitives: &[egui::ClippedPrimitive], textures: egui::TexturesDelta, pixels_per_point: f32) -> Result<Vec<u8>, String> {
+    fn paint(&mut self, primitives: &[egui::ClippedPrimitive], mut textures: egui::TexturesDelta, pixels_per_point: f32) -> Result<Vec<u8>, String> {
+        // Taken out of the delta, which egui expects empty when it is dropped.
+        let (set, free) = (std::mem::take(&mut textures.set), std::mem::take(&mut textures.free));
         let (device, queue) = (&self.rs.device, &self.rs.queue);
         let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [self.width, self.height], pixels_per_point };
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("fieldz-render-server pass") });
         {
             let mut renderer = self.rs.renderer.write();
             // `TexturesDelta::set` holds every delta of a texture id, applied in order.
-            for (id, deltas) in &textures.set {
+            for (id, deltas) in &set {
                 for delta in deltas {
                     renderer.update_texture(device, queue, *id, delta);
                 }
@@ -164,7 +166,7 @@ impl Painter for Gpu {
             }
             user.push(encoder.finish());
             queue.submit(user);
-            for id in &textures.free {
+            for id in &free {
                 renderer.free_texture(id);
             }
         }

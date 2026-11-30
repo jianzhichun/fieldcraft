@@ -42,6 +42,7 @@ pub const MATERIAL_LIBRARY: &[Field] = &[
 pub const SECTION_DELETE: &[Field] = existing!("Section", C::Section);
 pub const REFERENCE_POINT_DELETE: &[Field] = existing!("Reference point", C::ReferencePoint);
 pub const COUPLING_DELETE: &[Field] = existing!("Coupling", C::Coupling);
+pub const EQUATION_DELETE: &[Field] = existing!("Equation", C::Equation);
 pub const MASS_DELETE: &[Field] = existing!("Point mass", C::Mass);
 pub const SPRING_DELETE: &[Field] = existing!("Spring", C::Spring);
 pub const BOUNDARY_CONDITION_DELETE: &[Field] = existing!("Boundary condition", C::BoundaryCondition);
@@ -271,7 +272,7 @@ pub const MATERIAL: &[Field] = &[
     NAME,
     ELASTIC,
     positive("density", "Density", D::Density)
-        .help("Mass per volume; needed for dynamics, frequencies and gravity. Steel ≈ 7850 kg/m³, aluminium ≈ 2700 kg/m³."),
+        .help("Mass per volume; needed for dynamics, frequencies and gravity (0: massless). Steel ≈ 7850 kg/m³, aluminium ≈ 2700 kg/m³."),
     PLASTIC,
     HYPERELASTIC,
     DAMAGE,
@@ -398,16 +399,65 @@ const PROFILE: Field = variants(
                 positive("thickness", "Wall", D::Length).help("Wall thickness of the box.").req(),
             ],
         ),
+        variant(
+            "general",
+            "General",
+            &[
+                above_zero("area", "Area", D::Area).help("Cross-section area (also the shear area: shear factor 1).").req(),
+                above_zero("iy", "I_y", D::Of(Quantity::SecondMomentOfArea)).help("∫ z² dA: bending along the section's second axis.").req(),
+                above_zero("iz", "I_z", D::Of(Quantity::SecondMomentOfArea)).help("∫ y² dA: bending along the section's first axis.").req(),
+                above_zero("torsion", "J", D::Of(Quantity::SecondMomentOfArea)).help("Saint-Venant torsion constant.").req(),
+            ],
+        ),
     ],
 )
 .help("The beam's cross-section shape.")
 .req()
 .def(r#"{"type": "rectangle"}"#);
 
+/// One ply of a composite section.
+const PLY: &[Field] = &[
+    reference("material", "Material", C::Material)
+        .help("The ply's material: isotropic, or orthotropic in the ply's axes (E1, E2, ν12, G12 in its plane, G13 and G23 across it).")
+        .req(),
+    positive("thickness", "Thickness", D::Length).help("Ply thickness.").req(),
+    num("angle", "Angle", D::None).help("The ply's 1-axis about the element normal from the section's material 1-axis, in degrees.").def("0"),
+    int("points", "Integration points", 1, 15).help("Points through the ply.").def("3"),
+];
+
+pub const SECTION_ORIENTATION: &[Field] = &[
+    reference("name", "Section", C::Section).help("A composite section.").req(),
+    choice("rule", "Rule", &[("vector", "Axis projected"), ("first_edge", "First element edge")])
+        .help("Where the material 1-axis lies on an element without its own direction: the axis projected onto it, or along its first edge (node 1 to node 2).")
+        .hint("unchanged"),
+    xyz("axis", "Axis", D::None).help("The direction projected onto each element (rule: axis projected).").hint("unchanged"),
+    num("rotation", "Rotation", D::None).help("An extra turn of the material axes about the element normal, in degrees.").hint("unchanged"),
+    path("path", "Directions file", false).help("One `label, x, y, z` line per element: replaces the per-element directions."),
+    flag("clear", "Clear per-element directions").help("Drop every element's own direction.").def("false"),
+];
+
+pub const MASS_PROPERTIES: &[Field] = &[];
+
+pub const RESULTANT: &[Field] = &[
+    reference("step", "Step", C::Step).help("A static step; the only one when empty.").hint("the static step"),
+    xyz("about", "About", D::Length).help("The point the moment is taken about.").hint("the origin"),
+];
+
+pub const PRESSURE_FIELD: &[Field] = &[
+    NAME,
+    path("path", "File", false).help("A CSV of element, face, pressure lines (face 1–6, or SPOS / SNEG for a shell's sides).").req(),
+    num("scale", "Scale", D::None).help("A factor on every pressure.").def("1"),
+];
+
+pub const SECTION_INSPECT: &[Field] = &[
+    reference("name", "Section", C::Section).help("The section to read back.").req(),
+    labels("elements", "Elements", LabelOf::Element).help("Elements whose material axes and ply angles to report.").hint("none"),
+];
+
 pub const SECTION: &[Field] = &[
     NAME,
     reference("set", "Region", C::Set).help("The set of elements the section applies to.").req(),
-    reference("material", "Material", C::Material).help("The material of the section.").req(),
+    reference("material", "Material", C::Material).help("The material of the section; a composite names one per ply instead."),
     variants(
         "kind",
         "Kind",
@@ -425,6 +475,28 @@ pub const SECTION: &[Field] = &[
                     int("points", "Integration points", 1, 15)
                         .help("Points through the thickness. 5 is usual; more for plasticity through the thickness.")
                         .def("5"),
+                ],
+            ),
+            variant(
+                "composite",
+                "Composite",
+                &[
+                    rows_up_to("plies", "Plies", PLY, 500).help("The plies from the bottom (opposite the element normal) to the top.").req(),
+                    range("offset", "Offset", D::None, -0.5, 0.5)
+                        .help("Where the reference surface sits, as a fraction of the total thickness: 0 mid-surface, ±0.5 top or bottom.")
+                        .def("0")
+                        .hint("fraction of the thickness"),
+                    group(
+                        "orientation",
+                        "Material orientation",
+                        &[
+                            xyz("axis", "Axis", D::None)
+                                .help("The direction projected onto each element as the material 1-axis (global Z, then global X, when it is along the normal).")
+                                .def("[1, 0, 0]"),
+                            num("rotation", "Rotation", D::None).help("An extra turn of the material axes about the element normal, in degrees.").def("0"),
+                        ],
+                    )
+                    .help("Where the plies' angles count from on each element."),
                 ],
             ),
             variant(
@@ -483,10 +555,29 @@ const DOFS: Field = multi("dofs", "Degrees of freedom", &[("1", "UX"), ("2", "UY
     .help("Which of the six DOFs to couple (1–3 translations, 4–6 rotations); all when empty.")
     .hint("all");
 
+/// One term of an equation.
+const EQUATION_TERM: &[Field] = &[
+    int("node", "Node", 1, 999_999_999).help("A mesh node (or give a reference point)."),
+    reference("reference_point", "Reference point", C::ReferencePoint).help("A reference point (or give a node)."),
+    int("dof", "Degree of freedom", 1, 6).help("1–3 translations along X, Y, Z; 4–6 rotations about them.").req(),
+    num("coefficient", "Coefficient", D::EquationCoefficient)
+        .help("Its coefficient: a number on a translation, a length on a rotation (each term is a length); the first term's must not be zero.")
+        .req(),
+];
+
+pub const EQUATION: &[Field] = &[
+    NAME,
+    rows("terms", "Terms", EQUATION_TERM)
+        .help("Σ coefficient × degree of freedom = 0; the first term's degree of freedom is the one eliminated, so it must be free.")
+        .req(),
+];
+
 pub const COUPLING: &[Field] = &[
     NAME,
-    reference("reference_point", "Reference point", C::ReferencePoint).help("The reference point the region follows.").req(),
-    reference("set", "Region", C::Set).help("The nodes or faces coupled to the reference point.").req(),
+    reference("reference_point", "Reference point", C::ReferencePoint).help("The reference point the region follows (or give a reference node)."),
+    int("reference_node", "Reference node", 1, 999_999_999)
+        .help("A node of shells or beams, or of no element, as the reference instead of a reference point."),
+    reference("set", "Region", C::Set).help("The nodes or faces coupled to the reference.").req(),
     choice("kind", "Kind", &[("kinematic", "Kinematic"), ("distributing", "Distributing")])
         .help("Kinematic: the region moves rigidly with the point. Distributing: forces spread over the region, which stays free to deform.")
         .req()
@@ -627,6 +718,13 @@ pub const LOAD: &[Field] = &[
                         .req()
                         .hint("positive pushes in"),
                 ],
+            ),
+            variant(
+                "pressure_field",
+                "Pressure Field",
+                &[table("faces", "Faces", D::FacePressure, &["element", "face", "pressure"], fieldcraft_model::MAX_FIELD_FACES)
+                    .help("One element, face (1–6; a shell's 1 is its positive side) and pressure per row; positive pushes in. A CSV file: Pressure Field.")
+                    .req()],
             ),
             variant(
                 "traction",
@@ -1966,9 +2064,63 @@ pub const PLANAR: &[Field] = &[
     int("max_elements", "Max elements", 1, 4_000_000).help("Cap on the elements created."),
 ];
 
+/// Most points of a `mesh.shell.faces` outline or hole.
+const SHELL_POINTS: usize = 100_000;
+/// One hole of a plate.
+const SHELL_HOLE: Field = table("", "Hole", D::Length, &["x", "y", "z"], SHELL_POINTS);
+/// One plate of `mesh.shell.faces`.
+const SHELL_PLATE: &[Field] = &[
+    text("name", "Name").help("The plate's face name in the shell body.").hint("Plate1, Plate2, …"),
+    table("outline", "Outline", D::Length, &["x", "y", "z"], SHELL_POINTS)
+        .help("Three or more points on one plane, in order round the plate; the order gives its normal (counterclockwise about it).")
+        .req(),
+    list("holes", "Holes", &SHELL_HOLE, 10_000).help("Holes in the plate, each three or more x, y, z points on its plane."),
+    table("points", "Hard points", D::Length, &["x", "y", "z"], SHELL_POINTS)
+        .help("Points on the plate that get a node of their own (fasteners, couplings), each at the middle of a 2 × 2 patch."),
+];
+
+/// The parts `mesh.shell.faces` takes midsurfaces of.
+const SHELL_MID: &[Field] = &[
+    references("bodies", "Bodies", C::Body).help("Bodies of the design; every body when empty.").hint("every body"),
+    text("surfaces", "Imported surfaces").help("`all`, or a list of imported surface indices, instead of bodies.").hint("all"),
+    num("fill_holes", "Fill holes below", D::Length).help("Holes of a smaller diameter are filled; 0 keeps them all.").def("0"),
+    flag("grid", "Cut along openings").help("Cut panels along their openings' edge extensions into blocks.").def("false"),
+    int("min_across", "Elements across", 0, 100)
+        .help("At least this many divisions on each plate's short sides, so a narrow plate has that many elements across; 0 asks nothing.")
+        .def("0"),
+];
+
+pub const SHELL_FACES: &[Field] = &[
+    positive("size", "Element size", D::Length).help("Target element edge length.").req(),
+    choice("kind", "Element", &[("quad4", "quad4"), ("tri3", "tri3")]).help("The shell element type.").def("\"quad4\""),
+    reference("body", "Body", C::Body).help("A body of the open design whose planar faces to mesh.").hint("or plates"),
+    list("faces", "Faces", &BREP_FACE, 100_000).help("The body's planar faces to mesh; every planar face when empty.").hint("every planar face"),
+    positive("tolerance", "Tolerance", D::Length)
+        .help("A body: the chordal tolerance of its tessellation. Plates: points closer than this are one, and every outline point lies within it of its plane.")
+        .hint("from the part's size"),
+    group("midsurface", "Midsurfaces", SHELL_MID)
+        .help("Mesh the midsurfaces of thin flat parts instead: bodies of the design, or imported surfaces.")
+        .hint("instead of a body or plates"),
+    rows_up_to("plates", "Plates", SHELL_PLATE, fieldcraft_mesh::shell::MAX_PLATES)
+        .help("Planar plates in 3D to mesh instead of a body; the edges they share are joined.")
+        .hint("instead of a body"),
+    text("name", "Body name").help("Name of the shell body the plates make.").hint("Shell"),
+    choice("improve", "Improve against", &[("hm-4.9", "hm-4.9 criteria"), ("shape", "Corner angles and edge ratio"), ("none", "No improvement")])
+        .help("The acceptance criteria each plate's mesh is improved against; boundary nodes never move.")
+        .def("\"hm-4.9\""),
+    int("max_triangles", "Triangles per plate", 0, 1000).help("Quadrilaterals no move can fix may become two triangles, up to this many per plate.").def("0"),
+    flag("decompose", "Blocks").help("Cut a plate meshed on its own into mapped and O-grid blocks round its holes when that is better.").def("true"),
+    int("max_elements", "Max elements", 1, 4_000_000).help("Cap on the elements created."),
+];
+
+/// A shell quality profile: acceptance thresholds and gates instead of the metrics.
+const QUALITY_PROFILE: Field = choice("profile", "Profile", &[("hm-4.9", "HyperMesh criteria 4.9")])
+    .help("Count tri3 and quad4 shells against a profile's eleven thresholds and the normal and coincident-node gates instead of the metrics; empty for the metrics.");
+
 pub const QUALITY: &[Field] = &[
     labels("elements", "Elements", LabelOf::Element).help("The elements to measure; all when empty.").hint("all"),
     int("bins", "Histogram bins", 1, 1000).help("Number of bars in the quality histogram.").def("10"),
+    QUALITY_PROFILE,
 ];
 
 /// The quality limits of `mesh.quality.mark` and `mesh.verify`.
@@ -1989,7 +2141,7 @@ const QUALITY_LIMITS: Field = group(
 .help("Elements worse than a limit are marked; a limit left empty keeps its default.");
 
 pub const QUALITY_MARK: &[Field] =
-    &[labels("elements", "Elements", LabelOf::Element).help("The elements to check; all when empty.").hint("all"), QUALITY_LIMITS];
+    &[labels("elements", "Elements", LabelOf::Element).help("The elements to check; all when empty.").hint("all"), QUALITY_LIMITS, QUALITY_PROFILE];
 
 pub const VERIFY: &[Field] = &[
     reference("set", "Set", C::Set)
@@ -2728,8 +2880,13 @@ pub const DECK: &[Field] = &[
 ];
 
 pub const DECK_READ: &[Field] = &[
-    choice("format", "Format", &[("abaqus", "Abaqus input (.inp)")]).help("The model-data input format to read.").req().def("\"abaqus\""),
-    path("path", "Input deck", false).help("Flat Abaqus model data; replaces the current model only after a successful read.").req(),
+    choice("format", "Format", &[("abaqus", "Abaqus input (.inp)")])
+        .help("The Abaqus model-data and writer-linear-history input format to read.")
+        .req()
+        .def("\"abaqus\""),
+    path("path", "Input deck", false)
+        .help("Abaqus model data plus writer linear history; replaces the current model only after a successful read.")
+        .req(),
     choice(
         "units",
         "Input units",
@@ -3279,6 +3436,7 @@ mod tests {
         "FIELDCRAFT_CRASH_TEST",
         "no relaxation field",
         "no saved view",
+        "material orientations belong to composite sections",
         "no render",
     ];
 

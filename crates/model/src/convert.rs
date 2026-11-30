@@ -145,6 +145,11 @@ impl Quantities for Section {
         match kind {
             SectionKind::Solid {} | SectionKind::Axisymmetric {} => {}
             SectionKind::Shell { thickness, offset: _, points: _ } => f(Q::Length, thickness),
+            SectionKind::Composite { plies, offset: _, orientation: _ } => {
+                for ply in plies {
+                    f(Q::Length, &mut ply.thickness);
+                }
+            }
             SectionKind::Beam { profile, orientation: _ } => match profile {
                 BeamProfile::Rectangle { width, height } => {
                     f(Q::Length, width);
@@ -163,6 +168,12 @@ impl Quantities for Section {
                 BeamProfile::Box { width, height, thickness } => {
                     for v in [width, height, thickness] {
                         f(Q::Length, v);
+                    }
+                }
+                BeamProfile::General { area, iy, iz, torsion } => {
+                    f(Q::Area, area);
+                    for v in [iy, iz, torsion] {
+                        f(Q::SecondMomentOfArea, v);
                     }
                 }
             },
@@ -232,6 +243,7 @@ impl Quantities for Load {
             Load::Moment { target: _, vector, distribution: _ } => each(vector, Q::Moment, f),
             Load::Traction { set: _, vector } => each(vector, Q::Pressure, f),
             Load::Pressure { set: _, magnitude } => f(Q::Pressure, magnitude),
+            Load::PressureField { faces } => faces.iter_mut().for_each(|p| f(Q::Pressure, &mut p.magnitude)),
             Load::Gravity { acceleration, set: _ } => each(acceleration, Q::Acceleration, f),
             Load::BodyForce { set: _, vector } => each(vector, Q::ForcePerVolume, f),
             Load::Centrifugal { angular_velocity, point, axis: _, set: _ } => {
@@ -572,6 +584,7 @@ impl Model {
             sections,
             reference_points,
             couplings: _,
+            equations,
             contacts,
             ties,
             masses,
@@ -601,6 +614,10 @@ impl Model {
         sections.values_mut().for_each(|x| x.quantities(f));
         for rp in reference_points.values_mut() {
             each(&mut rp.xyz, Q::Length, f);
+        }
+        // Each term is a length: a rotation's coefficient is one (see `Equation`).
+        for t in equations.values_mut().flat_map(|e| e.terms.iter_mut()).filter(|t| t.dof > 3) {
+            f(Q::Length, &mut t.coefficient);
         }
         contacts.values_mut().for_each(|c| c.friction.quantities(f));
         for t in ties.values_mut() {

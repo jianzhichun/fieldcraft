@@ -338,11 +338,7 @@ pub fn show(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
         let units = Some(app.session.units());
         match reply.command.as_str() {
             "deck.read" => {
-                kit::status_line(
-                    ui,
-                    crate::words::ts("Model data only. Analysis history was not imported; review unread keywords and warnings before solving."),
-                    kit::StatusTone::Dim,
-                );
+                kit::status_line(ui, &deck_read_notice(&reply.value), kit::StatusTone::Dim);
                 value(ui, t, egui::Id::unique("fc_deck_read"), &reply.value, 0);
             }
             "model.check" => diagnostics(app, ui, &reply.value, &mut acts),
@@ -403,6 +399,20 @@ pub fn show(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
                 let _ = set_defeature(app, &name, all);
             }
         }
+    }
+}
+
+fn deck_read_notice(reply: &Value) -> String {
+    let steps = reply.get("steps").and_then(Value::as_u64).unwrap_or(0);
+    if steps == 0 {
+        crate::words::ts("Model data only. Analysis history was not imported; review unread keywords and warnings before solving.").into()
+    } else if solidcraft_ui_text::language() == "zh" {
+        format!("已导入模型数据和 {steps} 个分析步；求解前请检查未读关键字和警告。")
+    } else {
+        format!(
+            "Model data and {steps} analysis {} imported; review unread keywords and warnings before solving.",
+            if steps == 1 { "step" } else { "steps" }
+        )
     }
 }
 
@@ -1345,6 +1355,30 @@ mod tests {
         assert_eq!(summary("any", &json!({"summary": "a\nb"})), "a b");
         assert_eq!(summary("any", &json!({})), "done");
         assert!(summary("any", &json!({"s": "x".repeat(500)})).chars().count() <= MAX_LINE + 1);
+    }
+
+    #[test]
+    fn deck_read_notice_describes_imported_history() {
+        assert_eq!(
+            deck_read_notice(&serde_json::json!({"steps": 1})),
+            "Model data and 1 analysis step imported; review unread keywords and warnings before solving."
+        );
+        assert_eq!(
+            deck_read_notice(&serde_json::json!({"steps": 3})),
+            "Model data and 3 analysis steps imported; review unread keywords and warnings before solving."
+        );
+    }
+
+    #[test]
+    fn deck_read_notice_keeps_model_only_text_without_history() {
+        assert_eq!(
+            deck_read_notice(&serde_json::json!({"steps": 0})),
+            "Model data only. Analysis history was not imported; review unread keywords and warnings before solving."
+        );
+        assert_eq!(
+            deck_read_notice(&serde_json::json!({"history_imported": false})),
+            "Model data only. Analysis history was not imported; review unread keywords and warnings before solving."
+        );
     }
 
     #[test]

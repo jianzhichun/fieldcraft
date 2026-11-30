@@ -447,9 +447,9 @@ impl Host {
         if params.get("probe").and_then(Value::as_bool).unwrap_or(false) {
             let _language = solidcraft_ui_text::scope(lang);
             let catalogue: serde_json::Map<String, Value> =
-                PROBE_IDS.iter().map(|id| ((*id).to_string(), json!(solidcraft_ui_text::tr(*id)))).collect();
+                PROBE_IDS.iter().map(|id| ((*id).to_string(), json!(solidcraft_ui_text::tr(id)))).collect();
             let chrome: serde_json::Map<String, Value> =
-                PROBE_CHROME.iter().map(|text| ((*text).to_string(), json!(fieldcraft_ui_egui::words::ts(*text)))).collect();
+                PROBE_CHROME.iter().map(|text| ((*text).to_string(), json!(fieldcraft_ui_egui::words::ts(text)))).collect();
             result["catalogue"] = Value::Object(catalogue);
             result["chrome"] = Value::Object(chrome);
         }
@@ -860,7 +860,8 @@ mod tests {
             self.h = h;
             Ok(())
         }
-        fn paint(&mut self, primitives: &[egui::ClippedPrimitive], _textures: egui::TexturesDelta, _ppp: f32) -> Result<Vec<u8>, String> {
+        fn paint(&mut self, primitives: &[egui::ClippedPrimitive], mut textures: egui::TexturesDelta, _ppp: f32) -> Result<Vec<u8>, String> {
+            textures.clear();
             self.frames += 1;
             let mut img = vec![0u8; (self.w * self.h * 4) as usize];
             for px in img.chunks_mut(4) {
@@ -883,7 +884,8 @@ mod tests {
         fn resize(&mut self, _w: u32, _h: u32) -> Result<(), String> {
             Ok(())
         }
-        fn paint(&mut self, _primitives: &[egui::ClippedPrimitive], _textures: egui::TexturesDelta, _ppp: f32) -> Result<Vec<u8>, String> {
+        fn paint(&mut self, _primitives: &[egui::ClippedPrimitive], mut textures: egui::TexturesDelta, _ppp: f32) -> Result<Vec<u8>, String> {
+            textures.clear();
             // The sender is alive for the whole call, so this is a timeout, not a disconnect.
             let _keep = &self.tx;
             crate::readback::wait_for_map(&self.rx, crate::readback::WAIT_TIMEOUT, |_| Ok(wgpu::PollStatus::Poll)).map(|()| Vec::new())

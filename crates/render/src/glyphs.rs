@@ -495,6 +495,24 @@ impl Builder<'_> {
 
     /// The faces of a set (its element faces, else the edges of its 2D elements) with their
     /// centres, and how many it has.
+    /// The listed element faces as glyph faces (a sample of a long list, as for a set).
+    fn face_list(&self, faces: &[fieldcraft_model::ElementFace]) -> Vec<(Face, Vec3)> {
+        let model = self.model;
+        let mut found = Vec::new();
+        for &f in scan(faces) {
+            let Some(labels) = face_corners(model, f) else { continue };
+            let Some(p) = labels.iter().map(|&n| xyz(model, n)).collect::<Option<Vec<Vec3>>>() else { continue };
+            if let Some(n) = polygon_normal(&p) {
+                let mut corners = [0u32; 4];
+                for (slot, l) in corners.iter_mut().zip(&labels) {
+                    *slot = *l;
+                }
+                found.push((Face { corners, count: labels.len().min(4), outward: n }, centre(&p)));
+            }
+        }
+        found
+    }
+
     fn faces(&mut self, set: &str) -> (Vec<(Face, Vec3)>, usize) {
         let model = self.model;
         let Some(r) = self.set(set) else { return (Vec::new(), 0) };
@@ -618,6 +636,12 @@ impl Builder<'_> {
                 }
                 let (faces, total) = self.faces(set);
                 self.group(owner, Shape::Pressure { onto: *magnitude > 0.0 }, Vec::new(), faces, total, 1.8);
+            }
+            Load::PressureField { faces } => {
+                let listed: Vec<fieldcraft_model::ElementFace> = faces.iter().map(|p| p.face).collect();
+                let onto = faces.iter().map(|p| p.magnitude).sum::<f64>() >= 0.0;
+                let found = self.face_list(&listed);
+                self.group(owner, Shape::Pressure { onto }, Vec::new(), found, listed.len(), 1.8);
             }
             Load::Traction { set, vector } => {
                 let Some(dir) = Vec3::from(*vector).normalized() else { return };
@@ -1606,8 +1630,11 @@ mod tests {
     fn reference_points_couplings_contact_and_gravity() {
         let mut m = bar(4);
         m.add_reference_point("RP-1", ReferencePoint { xyz: [6.0, 0.5, 0.5], label: 0 }).unwrap();
-        m.add_coupling("Tie", Coupling { reference_point: "RP-1".into(), set: "tip".into(), kind: CouplingKind::Kinematic, dofs: Dofs::all() })
-            .unwrap();
+        m.add_coupling(
+            "Tie",
+            Coupling { reference_node: None, reference_point: "RP-1".into(), set: "tip".into(), kind: CouplingKind::Kinematic, dofs: Dofs::all() },
+        )
+        .unwrap();
         m.add_load("g", Load::Gravity { acceleration: [0.0, 0.0, -9810.0], set: None }).unwrap();
         m.add_set("end", Set { faces: vec![ElementFace { element: 4, face: 4 }], ..Set::default() }).unwrap();
         m.add_set("start", Set { faces: vec![ElementFace { element: 1, face: 6 }], ..Set::default() }).unwrap();

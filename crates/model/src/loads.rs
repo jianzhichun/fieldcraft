@@ -51,6 +51,31 @@ pub enum Distribution {
     PerNode,
 }
 
+/// One face's pressure in a [`Load::PressureField`]: element, face (1-based, as [`ElementFace`];
+/// a shell's 1 is its positive side, 2 its negative) and magnitude. Written `[element, face,
+/// magnitude]`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(from = "(u32, u8, f64)", into = "(u32, u8, f64)")]
+pub struct FacePressure {
+    pub face: crate::ElementFace,
+    pub magnitude: f64,
+}
+
+impl From<(u32, u8, f64)> for FacePressure {
+    fn from((element, face, magnitude): (u32, u8, f64)) -> FacePressure {
+        FacePressure { face: crate::ElementFace { element, face }, magnitude }
+    }
+}
+
+impl From<FacePressure> for (u32, u8, f64) {
+    fn from(p: FacePressure) -> (u32, u8, f64) {
+        (p.face.element, p.face.face, p.magnitude)
+    }
+}
+
+/// Most faces of one pressure field.
+pub const MAX_FIELD_FACES: usize = 10_000_000;
+
 /// A load.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -76,6 +101,10 @@ pub enum Load {
     /// Uniform pressure on the set's element faces, positive pushing into the elements (against
     /// the outward normal).
     Pressure { set: String, magnitude: f64 },
+    /// A pressure of its own on each listed element face (an Abaqus `*DLOAD` written element by
+    /// element), positive pushing into the elements, as [`Load::Pressure`]. A face listed twice
+    /// takes the sum.
+    PressureField { faces: Vec<FacePressure> },
     /// Gravity: an acceleration of the mass of the set's elements, or of the whole model when no
     /// set is given.
     Gravity {
@@ -132,6 +161,7 @@ impl Load {
             Load::Moment { .. } => "moment",
             Load::Traction { .. } => "traction",
             Load::Pressure { .. } => "pressure",
+            Load::PressureField { .. } => "pressure_field",
             Load::Gravity { .. } => "gravity",
             Load::BodyForce { .. } => "body_force",
             Load::Centrifugal { .. } => "centrifugal",
@@ -161,6 +191,7 @@ impl Load {
             | Load::Radiation { set, .. }
             | Load::HeatSource { set, .. } => Some(set),
             Load::Gravity { set, .. } | Load::Centrifugal { set, .. } => set.as_deref(),
+            Load::PressureField { .. } => None,
         }
     }
 
@@ -178,6 +209,18 @@ impl Load {
             Load::Gravity { acceleration, .. } => acceleration,
             Load::Pressure { magnitude, .. } => {
                 finite("pressure", *magnitude)?;
+                return Ok(());
+            }
+            Load::PressureField { faces } => {
+                if faces.is_empty() || faces.len() > MAX_FIELD_FACES {
+                    return Err(Error::Invalid(format!("a pressure field has 1 to {MAX_FIELD_FACES} faces, got {}", faces.len())));
+                }
+                for p in faces {
+                    finite("pressure", p.magnitude)?;
+                    if p.face.face == 0 {
+                        return Err(Error::Invalid(format!("element {}: faces count from 1", p.face.element)));
+                    }
+                }
                 return Ok(());
             }
             Load::Centrifugal { angular_velocity, point, axis, .. } => {

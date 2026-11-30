@@ -1,0 +1,39 @@
+{
+ "title": "Sandwich strip, simply supported, central line load (shear about 3 % of the deflection)",
+ "kind": "theory",
+ "source": "H. G. Allen, Analysis and Design of Structural Sandwich Panels, Pergamon 1969, ch. 2: a simply supported sandwich beam under a central load deflects w = P L³/(48 D) + P L/(4 S), D the faces' and core's bending stiffness, S = G_c b d²/c with d the distance between the faces' centroids",
+ "quantities": [
+  {
+   "id": "w_mid",
+   "quantity": "mid-span deflection u_z",
+   "measure": {
+    "command": "solve.probe",
+    "params": {
+     "step": "Load",
+     "nodes": [
+      101
+     ]
+    },
+    "pointer": "/nodes/0/displacement/2"
+   },
+   "value": -1.172443998536396,
+   "tolerance": {
+    "relative": 0.005
+   },
+   "reason": "Allen's thin-face sandwich theory against layered MITC4 shells (100 elements); the shell keeps the faces' own shear and the core's bending, which Allen's S leaves out, by less than 0.05 %"
+  },
+  {
+   "id": "reaction",
+   "quantity": "total reaction z",
+   "measure": {
+    "from": "solve",
+    "pointer": "/reaction_total/2"
+   },
+   "value": 1.0,
+   "tolerance": {
+    "relative": 1e-09
+   },
+   "reason": "equilibrium holds to rounding"
+  }
+ ]
+}

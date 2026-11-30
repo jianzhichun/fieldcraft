@@ -79,6 +79,8 @@ pub enum Source {
     Symmetry,
     /// A tie: its secondary node follows a weighted average of main nodes.
     Tie,
+    /// A linear equation of the model: its first term's degree of freedom is eliminated.
+    Equation,
 }
 
 impl Source {
@@ -87,6 +89,7 @@ impl Source {
             Source::Coupling => "coupling",
             Source::Symmetry => "boundary condition",
             Source::Tie => "tie",
+            Source::Equation => "equation",
         }
     }
 }
@@ -125,13 +128,68 @@ fn mat_mul(a: &[[f64; 3]; 3], b: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
     c
 }
 
+/// The constraint rows of the model's linear equations, by name; each eliminates its first term's
+/// degree of freedom.
+pub fn equation_rows<'m>(model: &'m Model, mesh: &Mesh) -> Result<Vec<Row<'m>>> {
+    let mut rows = Vec::with_capacity(model.equations().len());
+    for (name, e) in model.equations() {
+        let mut terms = Vec::with_capacity(e.terms.len());
+        // A zero coefficient (an input may list a rotation it does not use) asks for nothing.
+        for t in e.terms.iter().filter(|t| t.coefficient != 0.0) {
+            let (slot, what) = match (&t.node, &t.reference_point) {
+                (Some(label), _) => (
+                    mesh.node(*label).ok_or_else(|| {
+                        Error::Invalid(format!(
+                            "equation `{name}`: node {label} belongs to no element, so it has no degrees of freedom; put a reference point there"
+                        ))
+                    })?,
+                    format!("node {label}"),
+                ),
+                (None, Some(p)) => {
+                    let point = mesh.point(p).ok_or_else(|| Error::Internal(format!("reference point `{p}`")))?;
+                    (mesh.layout.point_slot(point), format!("reference point `{p}`"))
+                }
+                (None, None) => return Err(Error::Invalid(format!("equation `{name}`: a term names neither a node nor a reference point"))),
+            };
+            let kind = DofKind::from_direction(usize::from(t.dof.saturating_sub(1)))
+                .ok_or_else(|| Error::Invalid(format!("equation `{name}`: degree of freedom {} is not 1 to 6", t.dof)))?;
+            let dof = mesh.dof(slot, kind).map_err(|_| {
+                Error::Invalid(format!(
+                    "equation `{name}`: {what} has no degree of freedom {} (the nodes of solid elements have no rotations)",
+                    t.dof
+                ))
+            })?;
+            terms.push((dof, t.coefficient));
+        }
+        let pivot = terms.first().map(|t| t.0).ok_or_else(|| Error::Invalid(format!("equation `{name}` has no terms")))?;
+        rows.push(Row { terms, pivot, coupling: name, source: Source::Equation });
+    }
+    Ok(rows)
+}
+
 /// The constraint rows of every coupling: couplings by name, nodes by label, directions in order.
 pub fn coupling_rows<'m>(model: &'m Model, resolved: &Resolved, mesh: &Mesh) -> Result<Vec<Row<'m>>> {
     let mut rows = Vec::new();
     for (name, c) in model.couplings() {
-        let point = mesh.point(&c.reference_point).ok_or_else(|| Error::Internal(format!("reference point `{}`", c.reference_point)))?;
-        let xr = mesh.points.get(point).map(|p| p.xyz).ok_or_else(|| Error::Internal("reference point index".into()))?;
-        let slot = mesh.layout.point_slot(point);
+        // The reference: a reference point, or a node of the model with a shell node's six
+        // degrees of freedom.
+        let (slot, xr) = match c.reference_node {
+            Some(label) => {
+                let n =
+                    mesh.node(label).ok_or_else(|| Error::Invalid(format!("coupling `{name}`: its reference node {label} is not in the mesh")))?;
+                if !mesh.layout.kinds(n).includes(DofSet::STRUCTURAL) {
+                    return Err(Error::Invalid(format!(
+                        "coupling `{name}`: its reference node {label} has no rotations (a node of solid elements); use a reference point there"
+                    )));
+                }
+                (n, mesh.xyz.get(n).copied().unwrap_or_default())
+            }
+            None => {
+                let point = mesh.point(&c.reference_point).ok_or_else(|| Error::Internal(format!("reference point `{}`", c.reference_point)))?;
+                let xr = mesh.points.get(point).map(|p| p.xyz).ok_or_else(|| Error::Internal("reference point index".into()))?;
+                (mesh.layout.point_slot(point), xr)
+            }
+        };
         // Reference point direction c (0–5), and translation k of mesh node n.
         let rp = |c: usize| DofKind::from_direction(c).ok_or_else(|| Error::Internal("direction".into())).and_then(|kind| mesh.dof(slot, kind));
         let u = |n: usize, k: usize| DofKind::translation(k).ok_or_else(|| Error::Internal("axis".into())).and_then(|kind| mesh.dof(n, kind));
@@ -293,11 +351,17 @@ pub fn symmetry_rows<'m>(model: &Model, resolved: &Resolved, mesh: &Mesh, step: 
     Ok(rows)
 }
 
-/// The degrees of freedom that exist: every mesh node's, and the reference point directions
-/// some constraint row or `extra` (the discrete elements') involves.
-fn active_dofs(layout: &DofLayout, extra: impl Iterator<Item = usize>, rows: &[Row]) -> Vec<bool> {
+/// The degrees of freedom that exist: every mesh node's but the `optional` ones, and the
+/// reference point and optional directions some constraint row or `extra` (the discrete
+/// elements') involves.
+fn active_dofs(layout: &DofLayout, extra: impl Iterator<Item = usize>, optional: &[usize], rows: &[Row]) -> Vec<bool> {
     let mut active = vec![false; layout.dofs()];
     active.iter_mut().take(layout.node_dofs()).for_each(|a| *a = true);
+    for &dof in optional {
+        if let Some(a) = active.get_mut(dof) {
+            *a = false;
+        }
+    }
     for dof in extra {
         if let Some(a) = active.get_mut(dof) {
             *a = true;
@@ -469,6 +533,7 @@ impl Reduction {
     pub fn new(
         layout: &DofLayout,
         extra: impl Iterator<Item = usize>,
+        optional: &[usize],
         order: &[usize],
         rows: &[Row],
         prescribed: impl FnOnce(&[bool]) -> Result<Vec<Option<f64>>>,
@@ -476,7 +541,7 @@ impl Reduction {
     ) -> Result<Reduction> {
         let n = layout.dofs();
         let mesh_dofs = layout.node_dofs();
-        let active = active_dofs(layout, extra, rows);
+        let active = active_dofs(layout, extra, optional, rows);
         let prescribed = prescribed(&active)?;
         let mut state: Vec<State> = (0..n)
             .map(|d| match (active.get(d).copied().unwrap_or(false), prescribed.get(d).copied().flatten()) {
@@ -584,6 +649,22 @@ impl Reduction {
                     "tie `{}` conflicts with {}: they hold the same nodes almost alike (a node secondary in two ties, or two ties on one interface), which over-constrains the model; keep one of them there",
                     row.coupling,
                     if others.is_empty() { "the constraints before it".to_string() } else { others.join(", ") }
+                )));
+            }
+            // An equation eliminates its first term, as Abaqus does: held already (by a boundary
+            // condition or another constraint), that term cannot be eliminated, and choosing
+            // another would change what the equation means for the reactions and the deck.
+            if row.source == Source::Equation && intended.is_none() {
+                let held = match state.get(row.pivot) {
+                    Some(State::Fixed) => "a boundary condition holds it".to_string(),
+                    Some(State::Dependent(e)) => {
+                        made_by.get(*e).map_or("another constraint eliminates it".to_string(), |(k, n)| format!("{} `{n}` eliminates it", k.what()))
+                    }
+                    _ => "its coefficient is negligible after the constraints before it".to_string(),
+                };
+                return Err(Error::Invalid(format!(
+                    "equation `{}`: its first term is the degree of freedom it eliminates, but {held}; put a free degree of freedom first",
+                    row.coupling
                 )));
             }
             let Some(&(pivot, cp)) = intended.or(largest) else {
@@ -905,6 +986,7 @@ mod tests {
         Reduction::new(
             &layout,
             std::iter::empty(),
+            &[],
             &[0, 1],
             rows,
             |active| Ok((0..active.len()).map(|d| held.contains(&d).then_some(if d == 1 { one } else { 0.0 })).collect()),

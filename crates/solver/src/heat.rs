@@ -507,7 +507,7 @@ fn run(model: &Model, resolved: &Resolved, step: &Step, limits: &Limits) -> Resu
     let held = fixed.iter().flatten().fold(0.0_f64, |m, v| m.max(*v));
     let order = fill_reducing_order(&mesh.xyz, &graph.adjacency);
     let budget = Budget { max_bytes: limits.max_factor_entries.saturating_mul(8), pattern_entries: graph.entries(&mesh.layout), matrices: 1 };
-    let eqs = Reduction::new(&mesh.layout, std::iter::empty(), &order, &rows, |_| Ok(fixed), budget)?;
+    let eqs = Reduction::new(&mesh.layout, std::iter::empty(), &[], &order, &rows, |_| Ok(fixed), budget)?;
     if eqs.neq() == 0 {
         return Err(Error::Invalid("every temperature is prescribed; there is nothing to solve".into()));
     }

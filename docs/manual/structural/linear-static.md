@@ -169,6 +169,7 @@ The reply (in the display units):
 | `max_von_mises` | `{node, value}`: the largest nodal von Mises stress |
 | `applied_total`, `reaction_total` | force sums along X, Y, Z (moments excluded); a component below 10⁻⁹ of the sum of the terms' magnitudes is set to 0 |
 | `reference_points` | per coupled reference point: `name`, `label`, `displacement` (3 translations, 3 rotations), `reaction` (forces, moments) |
+| `energy` | `strain_energy` ½ uᵀK u, `external_work` ½ uᵀf, `residual` ‖K u − f‖/‖f‖ (linear steps; not stored with the result) |
 | `max_temperature` | coupled steps: `{node, value}` |
 | `warnings` | what was ignored or left out (dashpots, plasticity, shells under temperature, balance) |
 
@@ -179,8 +180,19 @@ stresses; per beam end forces. `solve.probe` reads them at nodes (`nodes`, `set`
 nodes to points `at`) with the principal stresses, and with `elements` per element.
 `results.contour` draws `displacement`, `displacement_x/y/z`, `von_mises`,
 `max/mid/min_principal` and `stress_xx` … `stress_yz`; `results.reactions` sums reaction forces
-and moments over sets about a point; `results.export.vtu` writes displacement, rotation, reaction,
-stress and von Mises for ParaView.
+and moments over sets about a point, Σ (x − about) × R + M with the reaction moments M of shell
+and beam nodes, and its total adds the reference points' reactions (listed one by one); a
+nonlinear frame keeps the nodes' reaction forces only. `results.export.vtu` writes displacement,
+rotation, reaction, stress and von Mises for ParaView.
+
+`model.mass_properties` (no step needed) weighs the model as the solver assembles it: the
+rigid-body mass matrix Rᵀ M R of the consistent mass matrix, R the six rigid motions about the
+origin (Nastran's grid point weight generator), gives `mass` along X, Y, Z, the `centre` of mass
+and the `inertia` tensor about the origin and about the centre. Shells and beams add their rotary
+inertia through their rotations (a plate of thickness t: m t²/12 about its in-plane axes); point
+masses and inertias are included; reference points and nodes of no element carry no mass. Every
+element needs a density. Test: `crates/engine/src/cmd/mass.rs` (a quad4 plate and a point mass
+against ρ t a b, the centre and m(b² + t²)/12, m(a² + t²)/12, the parallel-axis terms, 10⁻⁹).
 
 ## Worked example
 

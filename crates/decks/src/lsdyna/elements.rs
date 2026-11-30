@@ -115,6 +115,7 @@ pub(crate) fn elform(kind: ElementKind, section: &SectionKind, f: Formulation, s
     let reduced = f.integration == Integration::Reduced;
     let no = |what: &str| Err(format!("section `{section_name}`: {what} {}", kind.name()));
     match section {
+        SectionKind::Composite { .. } => Err(format!("section `{section_name}`: layered (composite) shells are not written to LS-DYNA decks yet")),
         SectionKind::Solid {} => {
             if f.hybrid {
                 return match kind {

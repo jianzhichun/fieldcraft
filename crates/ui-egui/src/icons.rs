@@ -45,6 +45,7 @@ pub const ALIASES: &[(&str, &str, &str)] = &[
     ("geometry.partition", "split_body", ""),
     ("geometry.stitch", "stitch", ""),
     ("mesh.mirror", "mirror", ""),
+    ("mesh.shell.faces", "shell", ""),
     ("mesh.node.move", "move", ""),
     ("ui.search", "zoom", ""),
     ("view.show_all", "eye", ""),
@@ -67,6 +68,10 @@ pub const ALIASES: &[(&str, &str, &str)] = &[
     ("results.export.vtu", "export", ""),
     ("results.animate", "play", ""),
     ("solve.probe", "measure", ""),
+    ("model.mass_properties", "measure", ""),
+    ("model.step.resultant", "measure", ""),
+    ("model.equation.create", "joint", ""),
+    ("model.load.pressure_field", "import", ""),
 ];
 
 /// SolidCraft's icons with FieldCraft's masters and aliases over them.

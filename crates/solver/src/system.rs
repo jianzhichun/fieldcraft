@@ -14,7 +14,7 @@ use fieldcraft_fem::element::{Formulation, Solid, ThermalStrain};
 use fieldcraft_fem::finite::{Kinematics, Temperature};
 use fieldcraft_fem::plane::{Plane, Theory};
 use fieldcraft_fem::plasticity::J2;
-use fieldcraft_fem::shell::{Shell, ShellSection};
+use fieldcraft_fem::shell::{Lamina, Shell, ShellSection};
 use fieldcraft_fem::truss::{Truss, young_modulus};
 use fieldcraft_fem::{DofKind, DofLayout, DofSet, Elasticity, ElementDofs, PointStress, elasticity, face, plane};
 use fieldcraft_model::nodal::edge_pressure;
@@ -297,10 +297,22 @@ struct SolidEntry {
 }
 
 /// What a shell or beam element is made of.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum Section {
-    Shell(ShellSection),
-    Beam { section: BeamSection, orientation: [f64; 3] },
+    Shell(Box<ShellSection>),
+    /// A layered shell: its plies (bottom to top, shared by the section's elements), offset,
+    /// the direction projected onto this element as its material 1-axis and the extra rotation
+    /// about the normal (radians).
+    Layered {
+        plies: Arc<[Lamina]>,
+        offset: f64,
+        axis: [f64; 3],
+        rotation: f64,
+    },
+    Beam {
+        section: BeamSection,
+        orientation: [f64; 3],
+    },
 }
 
 /// A shell or beam element ready for its kernel: six degrees of freedom per node.
@@ -318,7 +330,7 @@ pub struct Structural {
 /// The kernel of a shell or beam element.
 #[derive(Debug, Clone)]
 pub enum StructuralKernel {
-    Shell(Shell),
+    Shell(Box<Shell>),
     Beam(Beam),
 }
 
@@ -327,9 +339,12 @@ impl Structural {
     pub const KINDS: DofSet = DofSet::STRUCTURAL;
 
     pub fn kernel(&self) -> Result<StructuralKernel> {
-        let k = match self.section {
-            Section::Shell(s) => Shell::new(self.kind, &self.xyz, s).map(StructuralKernel::Shell),
-            Section::Beam { section, orientation } => Beam::new(&self.xyz, orientation, section).map(StructuralKernel::Beam),
+        let k = match &self.section {
+            Section::Shell(s) => Shell::new(self.kind, &self.xyz, (**s).clone()).map(|s| StructuralKernel::Shell(Box::new(s))),
+            Section::Layered { plies, offset, axis, rotation } => {
+                Shell::layered(self.kind, &self.xyz, plies, *offset, *axis, *rotation).map(|s| StructuralKernel::Shell(Box::new(s)))
+            }
+            Section::Beam { section, orientation } => Beam::new(&self.xyz, *orientation, *section).map(StructuralKernel::Beam),
         };
         k.map_err(|e| Error::element(self.label, e))
     }
@@ -414,6 +429,10 @@ pub struct Mesh {
     pub warnings: Vec<String>,
     /// Point masses, springs and dashpots ([`crate::discrete`]).
     pub discrete: crate::discrete::Discrete,
+    /// Mesh nodes of no element that couplings and equations use (an Abaqus `REF NODE`, the
+    /// nodes of a rigid link), sorted: they have a shell node's six degrees of freedom, each
+    /// existing only where a constraint uses it, like a reference point's.
+    pub constraint_nodes: Vec<usize>,
 }
 
 impl Mesh {
@@ -499,7 +518,7 @@ impl Mesh {
                 SectionKind::Rod { area } => Some(area),
                 _ => None,
             };
-            let shell_or_beam = matches!(section.kind, SectionKind::Shell { .. } | SectionKind::Beam { .. });
+            let shell_or_beam = matches!(section.kind, SectionKind::Shell { .. } | SectionKind::Composite { .. } | SectionKind::Beam { .. });
             if shell_or_beam && planar.is_some() {
                 return Err(Error::NotSupported(format!("{} sections in 2D models (section `{name}`)", section.kind.name())));
             }
@@ -511,6 +530,39 @@ impl Mesh {
             }
             if theory.is_some() != planar.is_some() && rod.is_none() {
                 return Err(Error::NotSupported("2D and solid sections in one model".into()));
+            }
+            if let SectionKind::Composite { plies, offset, orientation } = &section.kind {
+                // Each ply's own material; the section's mass is in its plies (density 1 below).
+                let mut massive = false;
+                let mut laminae = Vec::with_capacity(plies.len());
+                for (i, ply) in plies.iter().enumerate() {
+                    let material = model
+                        .material(&ply.material)
+                        .ok_or_else(|| Error::Invalid(format!("section `{name}`, ply {}: material `{}` is missing", i + 1, ply.material)))?;
+                    let elastic =
+                        material.elastic.as_ref().ok_or_else(|| Error::Invalid(format!("material `{}` has no elastic constants", ply.material)))?;
+                    massive |= material.density.is_some();
+                    laminae.push(
+                        Lamina::new(ply.thickness, ply.angle, elastic, material.density.unwrap_or(0.0))
+                            .map_err(|e| Error::Invalid(format!("section `{name}`, ply {} (material `{}`): {e}", i + 1, ply.material)))?,
+                    );
+                }
+                if section.formulation.integration == Integration::Reduced {
+                    warnings.push(format!(
+                        "section `{name}`: shells are MITC elements with full integration; reduced integration is solved the same way"
+                    ));
+                }
+                let laminae: Arc<[Lamina]> = laminae.into();
+                let set = resolved.sets.get(&section.set).ok_or_else(|| Error::Invalid(format!("set `{}` is not resolved", section.set)))?;
+                let rotation = orientation.rotation.to_radians();
+                for &label in &set.elements {
+                    let el = model.element(label).ok_or_else(|| Error::Invalid(format!("element {label} is missing")))?;
+                    let at = |i: usize| el.nodes.get(i).and_then(|n| model.node(*n)).map_or([0.0; 3], |n| n.xyz);
+                    let axis = orientation.direction(label, at(0), at(1));
+                    let body = Section::Layered { plies: laminae.clone(), offset: *offset, axis, rotation };
+                    structural.push((label, el.kind, el.nodes.clone(), massive.then_some(1.0), body));
+                }
+                continue;
             }
             let material = model
                 .material(&section.material)
@@ -535,7 +587,7 @@ impl Mesh {
                             "section `{name}`: shells are MITC elements with full integration; reduced integration is solved the same way"
                         ));
                     }
-                    Some(Section::Shell(ShellSection::new(*thickness, *offset, elastic).map_err(bad)?))
+                    Some(Section::Shell(Box::new(ShellSection::new(*thickness, *offset, elastic).map_err(bad)?)))
                 }
                 SectionKind::Beam { profile, orientation } => {
                     Some(Section::Beam { section: BeamSection::new(profile, elastic).map_err(bad)?, orientation: *orientation })
@@ -545,7 +597,7 @@ impl Mesh {
             if let Some(body) = shared {
                 for &label in &set.elements {
                     let el = model.element(label).ok_or_else(|| Error::Invalid(format!("element {label} is missing")))?;
-                    structural.push((label, el.kind, el.nodes.clone(), material.density, body));
+                    structural.push((label, el.kind, el.nodes.clone(), material.density, body.clone()));
                 }
                 continue;
             }
@@ -606,7 +658,17 @@ impl Mesh {
         labels.extend(needs.iter().map(|n| n.0).filter(|l| model.node(*l).is_some()));
         labels.sort_unstable();
         labels.dedup();
-        let mut coupled: BTreeSet<&str> = model.couplings().values().map(|c| c.reference_point.as_str()).collect();
+        // Nodes of no element that a coupling or an equation uses.
+        let mut constrained: BTreeSet<u32> = model.equations().values().flat_map(|e| e.terms.iter().filter_map(|t| t.node)).collect();
+        for c in model.couplings().values() {
+            constrained.extend(c.reference_node);
+            constrained.extend(resolved.sets.get(&c.set).map(|s| s.nodes.as_slice()).unwrap_or_default());
+        }
+        let constraint_labels: Vec<u32> = constrained.into_iter().filter(|l| labels.binary_search(l).is_err() && model.node(*l).is_some()).collect();
+        labels.extend(&constraint_labels);
+        labels.sort_unstable();
+        let mut coupled: BTreeSet<&str> = model.couplings().values().map(|c| c.reference_point.as_str()).filter(|n| !n.is_empty()).collect();
+        coupled.extend(model.equations().values().flat_map(|e| e.reference_points()));
         let discrete_labels: BTreeSet<u32> = needs.iter().map(|n| n.0).collect();
         coupled.extend(model.reference_points().iter().filter(|(_, p)| discrete_labels.contains(&p.label)).map(|(n, _)| n.as_str()));
         let points: Vec<Point> = coupled
@@ -628,6 +690,9 @@ impl Mesh {
         }
         for (label, kinds) in needs.iter().filter(|n| model.node(n.0).is_some()) {
             layout.node(*label, *kinds);
+        }
+        for &label in &constraint_labels {
+            layout.node(label, if planar.is_some() { translations } else { DofSet::STRUCTURAL });
         }
         for p in &points {
             layout.point(p.label, DofSet::STRUCTURAL);
@@ -652,7 +717,9 @@ impl Mesh {
             structural: Vec::with_capacity(structural.len()),
             warnings,
             discrete: crate::discrete::Discrete::default(),
+            constraint_nodes: Vec::new(),
         };
+        mesh.constraint_nodes = constraint_labels.iter().filter_map(|l| mesh.node(*l)).collect();
         for e in elements {
             let idx: Vec<usize> = e.nodes.iter().filter_map(|n| mesh.node(*n)).collect();
             let exyz: Vec<[f64; 3]> = idx.iter().filter_map(|i| mesh.xyz.get(*i).copied()).collect();
@@ -682,6 +749,12 @@ impl Mesh {
         }
         mesh.discrete = crate::discrete::Discrete::new(&mesh, resolved)?;
         Ok(mesh)
+    }
+
+    /// The degrees of freedom of [`Self::constraint_nodes`]: they exist only where a constraint
+    /// uses them.
+    pub fn constraint_dofs(&self) -> Vec<usize> {
+        self.constraint_nodes.iter().flat_map(|&n| self.layout.kinds(n).iter().filter_map(move |k| self.layout.dof(n, k))).collect()
     }
 
     /// The layout slots (mesh nodes, reference points) every element and discrete element
@@ -807,6 +880,21 @@ fn add(f: &mut [f64], dofs: &[usize], v: [f64; 3]) {
     }
 }
 
+/// Add the consistent nodal forces of `magnitude` pressing on element face `fc` (load `name`).
+fn face_pressure(f: &mut [f64], model: &Model, mesh: &Mesh, name: &str, fc: fieldcraft_model::ElementFace, magnitude: f64) -> Result<()> {
+    let labels = model.face_nodes(fc).ok_or_else(|| Error::Invalid(format!("load `{name}`: element {} face {} is missing", fc.element, fc.face)))?;
+    let idx: Vec<usize> = labels
+        .iter()
+        .map(|l| mesh.node(*l).ok_or_else(|| Error::Invalid(format!("load `{name}`: node {l} belongs to no solid element"))))
+        .collect::<Result<_>>()?;
+    let xyz: Vec<[f64; 3]> = idx.iter().filter_map(|i| mesh.xyz.get(*i).copied()).collect();
+    let forces = face::pressure(&xyz, magnitude).map_err(|e| Error::element(fc.element, e))?;
+    for (i, v) in idx.iter().zip(forces) {
+        add(f, &translations(mesh, *i)?, v);
+    }
+    Ok(())
+}
+
 /// The translations (or rotations) of layout slot `slot`, if it has them: X, Y, Z, or X and Y
 /// for a node of a 2D model.
 fn vector_dofs(mesh: &Mesh, slot: usize, rotation: bool) -> Option<Vec<usize>> {
@@ -886,18 +974,15 @@ pub fn loads(model: &Model, resolved: &Resolved, mesh: &Mesh, step: &Step, activ
             Load::Pressure { set, magnitude } => {
                 let faces = resolved.sets.get(set).map(|s| s.faces.as_slice()).unwrap_or_default();
                 for fc in faces {
-                    let labels = model
-                        .face_nodes(*fc)
-                        .ok_or_else(|| Error::Invalid(format!("load `{name}`: element {} face {} is missing", fc.element, fc.face)))?;
-                    let idx: Vec<usize> = labels
-                        .iter()
-                        .map(|l| mesh.node(*l).ok_or_else(|| Error::Invalid(format!("load `{name}`: node {l} belongs to no solid element"))))
-                        .collect::<Result<_>>()?;
-                    let xyz: Vec<[f64; 3]> = idx.iter().filter_map(|i| mesh.xyz.get(*i).copied()).collect();
-                    let forces = face::pressure(&xyz, *magnitude).map_err(|e| Error::element(fc.element, e))?;
-                    for (i, v) in idx.iter().zip(forces) {
-                        add(&mut f, &translations(mesh, *i)?, v);
-                    }
+                    face_pressure(&mut f, model, mesh, name, *fc, *magnitude)?;
+                }
+            }
+            Load::PressureField { .. } if mesh.theory.is_some() => {
+                return Err(Error::NotSupported(format!("load `{name}`: a pressure field in a 2D model")));
+            }
+            Load::PressureField { faces } => {
+                for p in faces {
+                    face_pressure(&mut f, model, mesh, name, p.face, p.magnitude)?;
                 }
             }
             Load::Gravity { acceleration, set } => {

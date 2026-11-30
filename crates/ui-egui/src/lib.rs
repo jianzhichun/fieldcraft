@@ -468,6 +468,10 @@ pub struct ModelApp {
     shape_shown: Option<(String, usize)>,
     /// The framing the viewport does when it next draws ([`framing::Reframe`]).
     reframe: Option<framing::Reframe>,
+    /// The framing to do when the results plot being prepared off the window's thread lands: a
+    /// fit asked for meanwhile, or the check after another step or mode was shown (the shape
+    /// and the legend drawn until then are the last plot's).
+    reframe_when_prepared: Option<framing::Reframe>,
     /// The session's camera requests seen ([`Session::camera_requests`]: a saved view shown).
     camera_seen: u64,
     /// The open document ([`Session::opened`]) the view was framed for.
@@ -637,6 +641,7 @@ impl ModelApp {
             results_shown: false,
             shape_shown: None,
             reframe: None,
+            reframe_when_prepared: None,
             camera_seen: 0,
             framed_document: None,
             bodies: (None, Vec::new()),
@@ -763,7 +768,7 @@ impl ModelApp {
             Ok(()) => {
                 let value = self.session.display_report();
                 self.follow_stage(id);
-                self.set_status(reply::done(id, &label, &params, &value), false);
+                self.set_status(reply::done(id, label, &params, &value), false);
                 Ok(value)
             }
             Err(e) => {
@@ -1369,6 +1374,11 @@ impl ModelApp {
                 Ok(prepared) if Some(&job_key) == still.as_ref() => {
                     self.prepared = (Some(job_key), prepared.unwrap_or_default());
                     self.plot.0 = None;
+                    if let Some(r) = self.reframe_when_prepared.take() {
+                        self.reframe = framing::Reframe::merge(self.reframe, r);
+                        // The legend takes the new values' size a frame or two later.
+                        self.viewport.recheck = framing::RECHECK_FRAMES;
+                    }
                 }
                 Ok(_) => {}
                 Err(std::sync::mpsc::TryRecvError::Empty) => self.prepared_job = Some((job_key, inbox)),
@@ -1378,8 +1388,11 @@ impl ModelApp {
         if self.plot.0 != key {
             self.display();
         }
-        if self.prepared.0 != still && self.prepared_job.is_none() {
-            if let Some(k) = still.clone() {
+        if self.prepared.0 != still
+            && self.prepared_job.is_none()
+            && let Some(k) = still.clone()
+        {
+            {
                 let pick = key.as_ref().map(|k| k.pick).unwrap_or_default();
                 let bodies: Vec<String> = self.pick.names.iter().map(|n| n.name.clone()).collect();
                 let session = self.session.clone();
@@ -1397,6 +1410,10 @@ impl ModelApp {
                     self.prepared_job = Some((k, rx));
                 }
             }
+        }
+        if self.prepared_job.is_none() {
+            // Nothing is coming: the framing was done on what is drawn.
+            self.reframe_when_prepared = None;
         }
         if self.plot.0 != key {
             let frame = key.as_ref().and_then(|k| k.frame);
@@ -2218,6 +2235,7 @@ impl ModelApp {
         // A view asked for replaces one still waiting to be done.
         self.reframe = None;
         self.scene();
+        self.reframe_when_prepared = self.prepared_job.as_ref().map(|_| framing::Reframe::Fit);
         let b = self.drawn_bounds();
         let (aspect, free) = self.free_part();
         self.cam.fit_in(&b, aspect, free);
@@ -2383,6 +2401,7 @@ impl ModelApp {
         let shape = self.session.results_view.as_ref().map(|v| (v.step.clone(), v.mode));
         if shape.is_some() && shape != self.shape_shown {
             self.viewport.recheck = framing::RECHECK_FRAMES;
+            self.reframe_when_prepared = framing::Reframe::merge(self.reframe_when_prepared, framing::Reframe::IfOffscreen);
         }
         self.shape_shown = shape;
         self.check_selection();
@@ -3894,6 +3913,15 @@ mod tests {
             app.run("results.deformed", json!({"show": true, "scale": 200})).unwrap();
             draw(&mut app, &ctx, w, h);
             app.fit_view();
+            // The plot is prepared off the window's thread: once it lands the fit is done again
+            // with the deformed shape's bounds.
+            for _ in 0..500 {
+                draw(&mut app, &ctx, w, h);
+                if app.prepared_job.is_none() && app.reframe.is_none() && app.viewport.recheck == 0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
             assert!(app.framed(), "{w}×{h} deformed");
             let view = app.viewport.rect.unwrap();
             let b = app.drawn_bounds();

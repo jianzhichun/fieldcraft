@@ -48,10 +48,18 @@ springs, dashpots and point masses with rotary inertia.
 | Field | Value | Default | Meaning |
 |---|---|---|---|
 | `name` | text | required | |
-| `reference_point` | name | required | The point coupled. |
-| `set` | node set | required | The nodes it is coupled to. |
+| `reference_point` | name | one of the two | The point coupled. |
+| `reference_node` | node label | one of the two | A node of the model as the reference instead: of shells or beams, or of no element (an Abaqus `REF NODE`). It needs rotations, so not a node of solids only. |
+| `set` | node set | required | The nodes it is coupled to (nodes of no element among them get the degrees of freedom the coupling uses). |
 | `kind` | `"kinematic"` \| `"distributing"` | required | Rigid link, or least-squares interpolation constraint. |
 | `dofs` | subset of 1–6 | all | The coupled degrees of freedom (1–3 translations, 4–6 rotations, global axes). |
+
+**Equation** (`model.equation.create`, `.edit`, `.delete`):
+
+| Field | Value | Default | Meaning |
+|---|---|---|---|
+| `name` | text | required | |
+| `terms` | 2 to 10 000 of `{"node" \| "reference_point", "dof", "coefficient"}` | required | Σ cᵢ uᵢ = 0 in global axes; `dof` 1–3 translations, 4–6 rotations. The first term's degree of freedom is the one eliminated: it must be free (no boundary condition, no other constraint eliminating it) and its coefficient non-zero. Each term is a length, so a rotation's coefficient is a length: a rigid arm u₁ = u₂ + r θ₂ is u₁ − u₂ − r θ₂ = 0. Zero coefficients are ignored. |
 
 **Tie** (`interaction.tie`, `interaction.tie.edit`):
 
@@ -130,6 +138,17 @@ carry a rotation about that line: an error when rotations are coupled, their mea
 otherwise.
 
 ![Kinematic and distributing couplings of a reference point to an end face](../../media/manual/constraints-and-connectors-1.svg)
+
+### Equations and nodes of no element
+
+An equation is one row Σ cᵢ uᵢ = 0 taken as written, its first term's degree of freedom the
+pivot (Abaqus's `*EQUATION` convention, *Analysis User's Guide* §35.2.1). A term may name a node
+or a reference point. Since every term is a length, a rotation's coefficient converts as a length
+between unit systems; an equation among rotations only is scaled as a whole, which leaves it
+unchanged. A node of no element that a coupling (as its reference node or in its set) or an
+equation uses gets a shell node's six degrees of freedom, each existing only where a constraint
+uses it, like a reference point's; boundary conditions on the others are ignored and loads on
+them refused.
 
 ### Elimination
 
@@ -371,6 +390,16 @@ Tests:
   solves to the turned displacements of the unturned half and of the whole (10⁻⁹, 10⁻⁸), the
   plane's reactions balancing the load; an eighth of a simply supported plate cut on the diagonal
   matches the quarter (10⁻⁹; first frequency 10⁻⁸) and Navier's series (1 %); conflicts.
+- `crates/engine/src/cmd/constraint_tests.rs`: two cantilevers whose tips one equation ties carry
+  half the load each (10⁻⁹) with the total reaction; a rigid arm to a node of no element by three
+  equations with rotation terms, by a kinematic coupling with the tip as its reference node, and
+  with the root held through a coupled reference point, all equal the arm's resultant applied at
+  the tip (10⁻⁹), the arm's end following u_T + θ_T × r, the reaction sums balancing the load
+  about the origin with the root's reaction moment and the reference point's reaction; an
+  equation whose first term is held, a reference node without rotations, both or neither
+  reference, refused by name. `crates/engine/src/cmd/deck/read_tests.rs`: the same arm read from
+  Abaqus input (`*SYSTEM`, `*KINEMATIC COUPLING`, `*EQUATION`, model-level `*BOUNDARY`) equals its
+  resultant (10⁻⁹).
 - `crates/solver/tests/one_d.rs`: spring–mass frequency √(k/m) and static stretch (10⁻¹²);
   springs along skew vectors (10⁻¹⁰); a two-mass chain against the characteristic equation
   (10⁻⁸); a bar with a tip mass (10⁻⁹); a torsional pendulum √(k_t/J) on a reference point
@@ -384,6 +413,8 @@ Tests:
 
 - Couplings and ties are small-displacement (linear) constraints in nonlinear steps; couplings
   give a warning.
+- Equations are in global axes; deck writers refuse them (Abaqus, Nastran, LS-DYNA), and explicit
+  dynamics refuses them.
 - Explicit dynamics refuses couplings, ties, boundary conditions and loads on reference points,
   discrete elements on reference points, rotary inertia and rotational springs.
 - Ties take linear faces only (tri3, quad4 of tet4, wedge6, hex8) in 3D models, for heat as for
@@ -396,7 +427,9 @@ Tests:
 
 ## Implementation
 
-- `crates/model/src/constraints.rs`: `ReferencePoint`, `Coupling`, `CouplingKind`, label policy.
+- `crates/model/src/constraints.rs`: `ReferencePoint`, `Coupling` (reference point or node),
+  `CouplingKind`, `Equation`, `EquationTerm`, label policy. `crates/solver/src/constraints.rs`:
+  `equation_rows`, `coupling_rows`; `crates/solver/src/system.rs`: `Mesh::constraint_nodes`.
 - `crates/model/src/tie.rs`: `Tie`. `crates/model/src/bcs.rs`: `Symmetry` (`from_normal`, `dofs`,
   `inclined`, `in_plane`). `crates/model/src/discrete.rs`: `PointMass`, `Spring`.
 - `crates/solver/src/constraints.rs`: coupling rows, `symmetry_rows`, `Reduction` (the

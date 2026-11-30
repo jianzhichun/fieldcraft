@@ -78,7 +78,11 @@ fn cantilever_modes() -> Model {
     let f = Formulation { incompatible_modes: true, ..Formulation::default() };
     m.add_section("beam", Section { set: "all".into(), material: "Ply".into(), kind: SectionKind::Solid {}, formulation: f }).unwrap();
     m.add_reference_point("RP", ReferencePoint { xyz: [5.0, 0.5, 0.5], label: 0 }).unwrap();
-    m.add_coupling("pad", Coupling { reference_point: "RP".into(), set: "tip".into(), kind: CouplingKind::Kinematic, dofs: Dofs::all() }).unwrap();
+    m.add_coupling(
+        "pad",
+        Coupling { reference_node: None, reference_point: "RP".into(), set: "tip".into(), kind: CouplingKind::Kinematic, dofs: Dofs::all() },
+    )
+    .unwrap();
     m.add_load("twist", Load::Moment { target: Target::ReferencePoint("RP".into()), vector: [250.0, 0.0, 0.0], distribution: Distribution::Total })
         .unwrap();
     m.add_load("push", Load::Force { target: Target::ReferencePoint("RP".into()), vector: [0.0, -10.0, 0.0], distribution: Distribution::Total })
@@ -169,8 +173,11 @@ fn solids() -> Model {
     // Face 2 of the hex20 is its top (nodes 5-8 and their mid-sides).
     m.add_set("lid", Set { faces: vec![ElementFace { element: 4, face: 2 }], ..Set::default() }).unwrap();
     m.add_reference_point("RP", ReferencePoint { xyz: [6.5, 0.5, 2.0], label: 0 }).unwrap();
-    m.add_coupling("spider", Coupling { reference_point: "RP".into(), set: "lid".into(), kind: CouplingKind::Distributing, dofs: Dofs::all() })
-        .unwrap();
+    m.add_coupling(
+        "spider",
+        Coupling { reference_node: None, reference_point: "RP".into(), set: "lid".into(), kind: CouplingKind::Distributing, dofs: Dofs::all() },
+    )
+    .unwrap();
     m.add_boundary_condition("hold", BoundaryCondition::Fixed { target: Target::Set("base".into()) }).unwrap();
     m.add_boundary_condition(
         "lift",
@@ -716,7 +723,13 @@ fn what_lsdyna_cannot_take_is_named() {
     let mut m = cantilever_modes();
     m.replace_coupling(
         "pad",
-        Coupling { reference_point: "RP".into(), set: "tip".into(), kind: CouplingKind::Kinematic, dofs: Dofs::try_from(vec![1, 2, 3]).unwrap() },
+        Coupling {
+            reference_node: None,
+            reference_point: "RP".into(),
+            set: "tip".into(),
+            kind: CouplingKind::Kinematic,
+            dofs: Dofs::try_from(vec![1, 2, 3]).unwrap(),
+        },
     )
     .unwrap();
     unsupported(&m, "coupling `pad`");
