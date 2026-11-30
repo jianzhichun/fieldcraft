@@ -1,14 +1,15 @@
 //! A plate meshed on its own (none of its curves shared with another plate): several layouts are
 //! meshed and improved, and the one with the fewest elements failing the criteria is kept — the
-//! whole plate with its region scheme, the plate cut along the extensions of its holes' edges, the
-//! plate cut along its medial axis ([`super::decompose`]). Each layout's curves get their division
+//! whole plate with its region scheme, the plate cut along the extensions of its holes' edges,
+//! ringed round its round holes (alone or with the extensions), cut along its medial axis
+//! ([`super::decompose`]). Each layout's curves get their division
 //! counts on their own (the plate's boundary belongs to it alone); an edge seed on a boundary curve
 //! holds on every layout that keeps the curve whole.
 
 use std::collections::BTreeMap;
 
 use super::PlateComplex;
-use super::decompose::{PlateBlocks, curve_polyline, extension_cuts, is_cut, layout, medial_cuts};
+use super::decompose::{PlateBlocks, curve_polyline, extension_cuts, is_cut, layout, medial_cuts, ring_cuts};
 use super::mesher::{PlateData, PlateGate, ShellOptions, count_failing, improve, plane_loops, scheme_name};
 use super::optimize::ShapeGate;
 use crate::hex::interval::Intervals;
@@ -38,9 +39,17 @@ pub(super) fn mesh_standalone(
     let locked: Vec<bool> = uses.iter().map(|&c| own.get(c).copied().flatten().is_some()).collect();
     let mut candidates: Vec<(&'static str, Vec<Vec<Q>>)> = vec![("whole", Vec::new())];
     if opts.decompose {
-        let grid = extension_cuts(&loops);
+        let grid = extension_cuts(&loops, &[]);
         if !grid.is_empty() {
-            candidates.push(("grid", grid));
+            candidates.push(("grid", grid.clone()));
+        }
+        let (rings, _) = ring_cuts(&loops, &plane);
+        if !rings.is_empty() {
+            candidates.push(("rings", rings.clone()));
+            let around = extension_cuts(&loops, &rings);
+            if !around.is_empty() {
+                candidates.push(("rings+grid", rings.into_iter().chain(around).collect()));
+            }
         }
         match medial_cuts(&loops, &locked, &plane, &opts.quad) {
             Ok(m) if !m.is_empty() => candidates.push(("blocks", m)),

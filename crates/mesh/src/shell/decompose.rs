@@ -1,7 +1,7 @@
 //! Layouts of a plate meshed on its own: its boundary laid out as a planar arrangement with cut
 //! lines, so each piece is meshed with a structured scheme where one fits.
 //!
-//! Two ways of cutting, compared by the mesh they give (see [`super::standalone`]):
+//! Three ways of cutting, compared by the mesh they give (see [`super::standalone`]):
 //! - **Medial-axis cuts** ([`crate::hex::decompose`]: holes split apart, O-grids round one hole,
 //!   cuts from concave corners, quality-scored, kept only when they do no harm; Tam and Armstrong,
 //!   Advances in Engineering Software 13(5–6):313–324, 1991).
@@ -10,6 +10,8 @@
 //!   lines an analyst draws round a rectangular opening, which leave rectangular pieces to map
 //!   (submapping's corner classification, Whiteley, White, Benzley, Blacker, Engineering with
 //!   Computers 12:144–154, 1996).
+//! - **Rings** round round holes ([`ring_cuts`]): a circle one element out from each, so the hole
+//!   is ringed by an O-grid layer of quadrilaterals; the edge extensions then stop at the rings.
 //!
 //! The cuts exist only inside the mesher. A plate's boundary curves belong to it alone, so a cut
 //! may end on one without another plate having to divide it alike.
@@ -87,9 +89,11 @@ pub(crate) fn medial_cuts(loops: &[Vec<Vec<Q>>], locked: &[bool], field: &dyn Si
 }
 
 /// The edge-extension cuts of a plate whose loops (outer first) are given as polylines of curves.
-pub(crate) fn extension_cuts(loops: &[Vec<Vec<Q>>]) -> Vec<Vec<Q>> {
+/// The rays also stop at `obstacles` (other cuts, such as rings round holes).
+pub(crate) fn extension_cuts(loops: &[Vec<Vec<Q>>], obstacles: &[Vec<Q>]) -> Vec<Vec<Q>> {
     // Every boundary segment, for the rays to stop at.
-    let segments: Vec<(Q, Q)> = loops.iter().flatten().flat_map(|c| c.windows(2).map(|w| (w[0], w[1])).collect::<Vec<_>>()).collect();
+    let segments: Vec<(Q, Q)> =
+        loops.iter().flatten().chain(obstacles).flat_map(|c| c.windows(2).map(|w| (w[0], w[1])).collect::<Vec<_>>()).collect();
     let polygons: Vec<Vec<Q>> = loops.iter().map(|lp| lp.iter().flat_map(|c| c.iter().take(c.len().saturating_sub(1)).copied()).collect()).collect();
     let size = polygons.iter().flatten().fold(0.0f64, |m, p| m.max(p[0].abs()).max(p[1].abs())).max(1.0);
     let eps = 1e-9 * size;
@@ -211,4 +215,63 @@ pub(crate) fn is_cut(blocks: &PlateBlocks, c: usize) -> bool {
 /// The polyline of arrangement curve `c` in the plate's plane.
 pub(crate) fn curve_polyline(blocks: &PlateBlocks, c: usize) -> Vec<Q> {
     blocks.arr.curves.get(c).map(|cv| cv.points.iter().map(|&p| blocks.arr.points.get(p).copied().unwrap_or_default()).collect()).unwrap_or_default()
+}
+
+/// Rings round the plate's round holes: for each hole that is one smooth closed curve, a circle
+/// about its centre one element (the size at its rim) wider, when it clears the rest of the
+/// boundary by half an element. The ring between them is an annulus (an O-grid of quadrilaterals
+/// whose radial lines join the hole's nodes to the circle's), the drawing of washer layers round
+/// fastener holes. Returns the circles (closed polylines) and, per loop, whether it got one.
+pub(crate) fn ring_cuts(loops: &[Vec<Vec<Q>>], field: &dyn SizeField) -> (Vec<Vec<Q>>, Vec<bool>) {
+    let segments: Vec<(Q, Q)> = loops.iter().flatten().flat_map(|c| c.windows(2).map(|w| (w[0], w[1])).collect::<Vec<_>>()).collect();
+    let mut out = Vec::new();
+    let mut ringed = vec![false; loops.len()];
+    for (l, lp) in loops.iter().enumerate().skip(1) {
+        let [curve] = lp.as_slice() else { continue };
+        if curve.len() < 4 || curve.first() != curve.last() {
+            continue;
+        }
+        let pts = &curve[..curve.len() - 1];
+        let n = pts.len() as f64;
+        let c = [pts.iter().map(|p| p[0]).sum::<f64>() / n, pts.iter().map(|p| p[1]).sum::<f64>() / n];
+        let radii: Vec<f64> = pts.iter().map(|&p| dist(c, p)).collect();
+        let r = radii.iter().sum::<f64>() / n;
+        // Round: every point within 2% of the mean radius.
+        if !(r > 0.0) || radii.iter().any(|&x| (x - r).abs() > 0.02 * r) {
+            continue;
+        }
+        let h = field.size([pts[0][0], pts[0][1], 0.0]);
+        if !(h > 0.0 && h.is_finite()) {
+            continue;
+        }
+        let big = r + h;
+        // Clear of every other boundary segment by half an element.
+        let clear = segments.iter().filter(|(a, b)| !pts.contains(a) || !pts.contains(b)).all(|&(a, b)| segment_distance(c, a, b) > big + 0.5 * h);
+        if !clear {
+            continue;
+        }
+        let k = pts.len().max(32);
+        let mut circle: Vec<Q> = (0..k)
+            .map(|i| {
+                let t = 2.0 * std::f64::consts::PI * i as f64 / k as f64;
+                [c[0] + big * libm::cos(t), c[1] + big * libm::sin(t)]
+            })
+            .collect();
+        if let Some(&f) = circle.first() {
+            circle.push(f);
+        }
+        out.push(circle);
+        if let Some(slot) = ringed.get_mut(l) {
+            *slot = true;
+        }
+    }
+    (out, ringed)
+}
+
+/// The distance from `p` to segment `ab`.
+fn segment_distance(p: Q, a: Q, b: Q) -> f64 {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let l2 = dx * dx + dy * dy;
+    let t = if l2 > 0.0 { (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l2).clamp(0.0, 1.0) } else { 0.0 };
+    libm::hypot(p[0] - a[0] - t * dx, p[1] - a[1] - t * dy)
 }
