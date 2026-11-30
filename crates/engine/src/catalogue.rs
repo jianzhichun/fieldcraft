@@ -547,6 +547,13 @@ pub static CATALOGUE: &[Capability] = &[
         &["model.section.edit", "model.section.delete", "model.section.inspect"],
     ),
     ready(
+        "model.mass_properties",
+        "Mass Properties",
+        Properties,
+        "Sections",
+        "The model's mass, centre of mass and inertia from its mass matrix",
+    ),
+    ready(
         "model.section.orientation",
         "Orientation",
         Properties,
@@ -652,6 +659,14 @@ pub static CATALOGUE: &[Capability] = &[
         "Constraints",
         "Kinematic or distributing coupling of a set to a reference point",
         &["model.coupling.edit", "model.coupling.delete"],
+    ),
+    ready_more(
+        "model.equation.create",
+        "Equation",
+        Interactions,
+        "Constraints",
+        "A linear multi-point constraint Σ cᵢ uᵢ = 0 among node and reference-point degrees of freedom",
+        &["model.equation.edit", "model.equation.delete"],
     ),
     ready_more(
         "interaction.tie",

@@ -7,7 +7,7 @@
 //! existing definition, `delete` refuses while another definition refers to it.
 
 use fieldcraft_model::{
-    BoundaryCondition, Coupling, FaceCondition, FluidBoundary, FluidDomain, Load, Material, Model, PointMass, ReferencePoint, Section, Set, Spring,
+    BoundaryCondition, Coupling, Equation, FaceCondition, FluidBoundary, FluidDomain, Load, Material, Model, PointMass, ReferencePoint, Section, Set, Spring,
     Step, ThermalCondition,
 };
 use serde::de::DeserializeOwned;
@@ -244,6 +244,24 @@ definition_commands!(
 );
 
 definition_commands!(
+    "equation",
+    Equation,
+    "equation",
+    "Equation",
+    r#"{"name": "hinge", "terms": [{"node": 12 | "reference_point": "RP", "dof": 1 (1–3 translations along X, Y, Z; 4–6 rotations about them), "coefficient": 1.0}, …]} — a linear multi-point constraint Σ cᵢ uᵢ = 0 in the global axes (two or more terms; each term is a length, so a rotation's coefficient is a length: a rigid arm u₁ = u₂ + r θ₂ is u₁ − u₂ − r θ₂ = 0); the first term's degree of freedom is the one eliminated, so it must be held by no boundary condition and eliminated by no other constraint (as an Abaqus *EQUATION)"#,
+    super::forms::EQUATION,
+    super::forms::EQUATION_DELETE,
+    add_equation,
+    replace_equation,
+    remove_equation,
+    EQUATION_CREATE,
+    EQUATION_EDIT,
+    EQUATION_DELETE,
+    requires: &[Requirement::Nodes],
+    exists: Equation
+);
+
+definition_commands!(
     "reference point",
     ReferencePoint,
     "reference_point",
@@ -266,7 +284,7 @@ definition_commands!(
     Coupling,
     "coupling",
     "Coupling",
-    r#"{"name": "pad", "reference_point": "RP", "set": "hole", "kind": "kinematic|distributing", "dofs": [1, 2, 3, 4, 5, 6] (default all)}"#,
+    r#"{"name": "pad", "reference_point": "RP" | "reference_node": 12, "set": "hole", "kind": "kinematic|distributing", "dofs": [1, 2, 3, 4, 5, 6] (default all)} — the reference is a reference point or a node of the model (a node of shells or beams, or of no element: an Abaqus REF NODE); a node of no element in the set or as the reference has the degrees of freedom the constraints use"#,
     super::forms::COUPLING,
     super::forms::COUPLING_DELETE,
     add_coupling,
@@ -275,7 +293,7 @@ definition_commands!(
     COUPLING_CREATE,
     COUPLING_EDIT,
     COUPLING_DELETE,
-    requires: &[Requirement::ReferencePoint, Requirement::Set],
+    requires: &[Requirement::Set],
     exists: Coupling
 );
 

@@ -42,6 +42,7 @@ pub const MATERIAL_LIBRARY: &[Field] = &[
 pub const SECTION_DELETE: &[Field] = existing!("Section", C::Section);
 pub const REFERENCE_POINT_DELETE: &[Field] = existing!("Reference point", C::ReferencePoint);
 pub const COUPLING_DELETE: &[Field] = existing!("Coupling", C::Coupling);
+pub const EQUATION_DELETE: &[Field] = existing!("Equation", C::Equation);
 pub const MASS_DELETE: &[Field] = existing!("Point mass", C::Mass);
 pub const SPRING_DELETE: &[Field] = existing!("Spring", C::Spring);
 pub const BOUNDARY_CONDITION_DELETE: &[Field] = existing!("Boundary condition", C::BoundaryCondition);
@@ -425,6 +426,8 @@ pub const SECTION_ORIENTATION: &[Field] = &[
     flag("clear", "Clear per-element directions").help("Drop every element's own direction.").def("false"),
 ];
 
+pub const MASS_PROPERTIES: &[Field] = &[];
+
 pub const SECTION_INSPECT: &[Field] = &[
     reference("name", "Section", C::Section).help("The section to read back.").req(),
     labels("elements", "Elements", LabelOf::Element).help("Elements whose material axes and ply angles to report.").hint("none"),
@@ -531,10 +534,29 @@ const DOFS: Field = multi("dofs", "Degrees of freedom", &[("1", "UX"), ("2", "UY
     .help("Which of the six DOFs to couple (1–3 translations, 4–6 rotations); all when empty.")
     .hint("all");
 
+/// One term of an equation.
+const EQUATION_TERM: &[Field] = &[
+    int("node", "Node", 1, 999_999_999).help("A mesh node (or give a reference point)."),
+    reference("reference_point", "Reference point", C::ReferencePoint).help("A reference point (or give a node)."),
+    int("dof", "Degree of freedom", 1, 6).help("1–3 translations along X, Y, Z; 4–6 rotations about them.").req(),
+    num("coefficient", "Coefficient", D::EquationCoefficient)
+        .help("Its coefficient: a number on a translation, a length on a rotation (each term is a length); the first term's must not be zero.")
+        .req(),
+];
+
+pub const EQUATION: &[Field] = &[
+    NAME,
+    rows("terms", "Terms", EQUATION_TERM)
+        .help("Σ coefficient × degree of freedom = 0; the first term's degree of freedom is the one eliminated, so it must be free.")
+        .req(),
+];
+
 pub const COUPLING: &[Field] = &[
     NAME,
-    reference("reference_point", "Reference point", C::ReferencePoint).help("The reference point the region follows.").req(),
-    reference("set", "Region", C::Set).help("The nodes or faces coupled to the reference point.").req(),
+    reference("reference_point", "Reference point", C::ReferencePoint).help("The reference point the region follows (or give a reference node)."),
+    int("reference_node", "Reference node", 1, 999_999_999)
+        .help("A node of shells or beams, or of no element, as the reference instead of a reference point."),
+    reference("set", "Region", C::Set).help("The nodes or faces coupled to the reference.").req(),
     choice("kind", "Kind", &[("kinematic", "Kinematic"), ("distributing", "Distributing")])
         .help("Kinematic: the region moves rigidly with the point. Distributing: forces spread over the region, which stays free to deform.")
         .req()

@@ -546,6 +546,7 @@ fn two_dimensional_results_are_deterministic_and_errors_name_the_problem() {
             "c",
             fieldcraft_model::Coupling {
                 reference_point: "RP".into(),
+                reference_node: None,
                 set: "bottom".into(),
                 kind: fieldcraft_model::CouplingKind::Kinematic,
                 dofs: fieldcraft_model::Dofs::all(),

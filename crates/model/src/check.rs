@@ -41,6 +41,9 @@ impl std::fmt::Display for Diagnostic {
     }
 }
 
+/// The check's error for a model with no step.
+const NO_STEP: &str = "there is no analysis step";
+
 /// A set resolved against the mesh. Every list is sorted and has no repeats.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedSet {
@@ -172,8 +175,19 @@ impl Model {
 
     /// Resolve the model for writing or solving. Fails with every error the check finds.
     pub fn resolve(&self) -> Result<Resolved> {
+        self.resolve_where(|_| true)
+    }
+
+    /// Resolve the model to weigh it: as [`Self::resolve`], but a model with no step yet is not
+    /// an error.
+    pub fn resolve_without_steps(&self) -> Result<Resolved> {
+        self.resolve_where(|d| !(d.subject == "model" && d.message == NO_STEP))
+    }
+
+    fn resolve_where(&self, counts: impl Fn(&Diagnostic) -> bool) -> Result<Resolved> {
         let (mut resolved, diagnostics) = self.analyze();
-        let errors: Vec<String> = diagnostics.iter().filter(|d| d.severity == Severity::Error).map(ToString::to_string).collect();
+        let errors: Vec<String> =
+            diagnostics.iter().filter(|d| d.severity == Severity::Error && counts(d)).map(ToString::to_string).collect();
         if !errors.is_empty() {
             return Err(Error::Invalid(format!("the model is not ready for analysis: {}", errors.join("; "))));
         }
@@ -443,6 +457,19 @@ impl Model {
             if set_of(&c.set).nodes.is_empty() {
                 d.error(format!("coupling `{name}`"), format!("set `{}` has no nodes", c.set));
             }
+            if let Some(n) = c.reference_node {
+                if !self.nodes.contains_key(&n) {
+                    d.error(format!("coupling `{name}`"), format!("its reference node {n} is not in the mesh"));
+                } else if set_of(&c.set).nodes.binary_search(&n).is_ok() {
+                    d.error(format!("coupling `{name}`"), format!("its reference node {n} is also in set `{}`", c.set));
+                }
+            }
+        }
+        for (name, e) in &self.equations {
+            let missing: Vec<u32> = e.terms.iter().filter_map(|t| t.node).filter(|n| !self.nodes.contains_key(n)).collect();
+            if !missing.is_empty() {
+                d.error(format!("equation `{name}`"), format!("nodes {} are not in the mesh", first_labels(&missing)));
+            }
         }
 
         // Contacts: their surfaces are element faces of solids, or edges of 2D elements.
@@ -550,7 +577,7 @@ impl Model {
 
         // Steps and the activity table.
         if self.steps.is_empty() {
-            d.error("model", "there is no analysis step");
+            d.error("model", NO_STEP);
         }
         let idle: BTreeSet<&str> = self.idle_steps().map(|s| s.name.as_str()).collect();
         for s in &self.steps {

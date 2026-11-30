@@ -335,6 +335,9 @@ fn check_expressible(model: &Model) -> Result<()> {
     for step in model.steps().iter().filter(|s| matches!(s.procedure, Procedure::ExplicitDynamic(_))) {
         bad.insert(format!("step `{}`: explicit dynamic steps (not written to Abaqus input yet)", step.name));
     }
+    for name in model.equations().keys() {
+        bad.insert(format!("equation `{name}` (linear equations are not written yet)"));
+    }
     if has_nonlinear_step(model)
         && let Some(material) = model.hyperelastic_in_use().into_iter().next()
     {
@@ -1003,7 +1006,7 @@ impl Deck {
         let surfaces = coupling_surfaces(model, r);
         self.comment("Couplings: every node of the set weighted equally");
         for (name, c) in model.couplings() {
-            let (Some(surface), Some(node)) = (surfaces.get(name), r.reference_point_nodes.get(&c.reference_point)) else { continue };
+            let (Some(surface), Some(node)) = (surfaces.get(name), c.reference_label(&r.reference_point_nodes)) else { continue };
             self.line(&format!("*SURFACE, TYPE=NODE, NAME={surface}"));
             self.line(&format!("{}, 1.0", c.set));
             self.line(&format!("*COUPLING, CONSTRAINT NAME={name}, REF NODE={node}, SURFACE={surface}"));

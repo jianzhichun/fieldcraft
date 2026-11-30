@@ -352,6 +352,9 @@ impl<'m> Deck<'m> {
         for name in self.model.ties().keys() {
             self.problems.insert(format!("tie `{name}` (this writer does not write glued contact yet)"));
         }
+        for name in self.model.equations().keys() {
+            self.problems.insert(format!("equation `{name}` (this writer does not write MPC yet)"));
+        }
         for sub in &mut self.subcases {
             if matches!(sub.step.procedure, Procedure::Frequency { .. }) {
                 sub.method = Some(next_id(&mut self.next_sid)?);
@@ -538,7 +541,9 @@ impl<'m> Deck<'m> {
             self.rigid.push((next, name.as_str(), c));
             let dependents: &[u32] = match c.kind {
                 CouplingKind::Kinematic => r.sets.get(&c.set).map(|s| s.nodes.as_slice()).unwrap_or_default(),
-                CouplingKind::Distributing => r.reference_point_nodes.get(&c.reference_point).map(std::slice::from_ref).unwrap_or_default(),
+                CouplingKind::Distributing => {
+                    c.reference_node.as_ref().or_else(|| r.reference_point_nodes.get(&c.reference_point)).map(std::slice::from_ref).unwrap_or_default()
+                }
             };
             for &node in dependents {
                 match self.dependent.get(&node).copied() {
@@ -874,7 +879,7 @@ impl<'m> Deck<'m> {
             comment(out, "couplings");
         }
         for (eid, name, c) in &self.rigid {
-            let rp = self.r.reference_point_nodes.get(&c.reference_point).copied().unwrap_or_default();
+            let rp = c.reference_label(&self.r.reference_point_nodes).unwrap_or_default();
             let nodes = self.r.sets.get(&c.set).map(|s| s.nodes.as_slice()).unwrap_or_default();
             let card = match c.kind {
                 CouplingKind::Kinematic => Card::new("RBE2").int(*eid).int(rp).int(component(c.dofs)).ints(nodes.iter().copied()),

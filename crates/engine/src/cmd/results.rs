@@ -64,7 +64,7 @@ pub const FRAME: CommandSpec = CommandSpec {
 pub const REACTIONS: CommandSpec = CommandSpec {
     id: "results.reactions",
     label: "Reaction Sums",
-    params: r#"{"step": "Load", "sets": ["root"], "about": [0, 0, 0], "frame": 3} — reaction force and moment (about the point) summed over each node set, and over the whole model; `sets` (none or empty) defaults to the sets the step's boundary conditions hold; `frame` (nonlinear static steps, from 0 as in results.frame; default the final state) reads the reactions of that converged increment and adds its `load_factor` (solve.history gives every frame's sums at once)"#,
+    params: r#"{"step": "Load", "sets": ["root"], "about": [0, 0, 0], "frame": 3} — reaction force and moment (about the point) summed over each node set, and over the whole model; the moments include the reaction moments of shell and beam nodes, and the total includes the reference points' reactions (each listed under `reference_points`) — a frame keeps the nodes' reaction forces only; `sets` (none or empty) defaults to the sets the step's boundary conditions hold; `frame` (nonlinear static steps, from 0 as in results.frame; default the final state) reads the reactions of that converged increment and adds its `load_factor` (solve.history gives every frame's sums at once)"#,
     form: Some(super::forms::REACTIONS),
     kind: CommandKind::Session,
     requires: &[Requirement::Result],
@@ -637,10 +637,12 @@ fn reactions(s: &mut Session, p: &Value) -> Result<Value> {
         Some(k) => Some(nonlinear_frame(&step, r, k)?),
     };
     let sets = reaction_sets(s, &step, p)?;
-    let reaction = |i: usize| -> Option<[f64; 3]> {
+    // A frame keeps the nodes' reaction forces only; the linear solution also their moments
+    // (shell and beam nodes) and the reference points' reactions.
+    let reaction = |i: usize| -> Option<([f64; 3], [f64; 3])> {
         match frame {
-            Some(f) => Some(f.reaction_at(i)),
-            None => r.reaction.get(i).copied(),
+            Some(f) => Some((f.reaction_at(i), [0.0; 3])),
+            None => r.reaction.get(i).map(|f| (*f, r.reaction_moment.get(i).copied().unwrap_or_default())),
         }
     };
     let mut per_set = Vec::with_capacity(sets.len());
@@ -650,8 +652,28 @@ fn reactions(s: &mut Session, p: &Value) -> Result<Value> {
         row["set"] = json!(name);
         per_set.push(row);
     }
-    let total = reaction_sum(s, r, &reaction, &mut r.nodes.iter().copied(), about);
+    let mut total = reaction_sum(s, r, &reaction, &mut r.nodes.iter().copied(), about);
+    let mut points = Vec::new();
+    if frame.is_none() {
+        let (mut force, mut moment) = (vec3(&total["force"]), vec3(&total["moment"]));
+        for pr in r.reference_points.iter().filter(|pr| pr.reaction.iter().any(|x| *x != 0.0)) {
+            let Some(xyz) = s.model.reference_point(&pr.name).map(|p| p.xyz) else { continue };
+            let f = [pr.reaction[0], pr.reaction[1], pr.reaction[2]];
+            let m = moment_about(xyz, about, f, [pr.reaction[3], pr.reaction[4], pr.reaction[5]]);
+            for k in 0..3 {
+                force[k] += f[k];
+                moment[k] += m[k];
+            }
+            points.push(json!({"reference_point": pr.name, "force": f, "moment": m}));
+        }
+        total["force"] = json!(force);
+        total["moment"] = json!(moment);
+        total["reference_points"] = json!(points.len());
+    }
     let mut out = json!({"step": step, "stale": !current, "about": about, "sets": per_set, "total": total});
+    if !points.is_empty() {
+        out["reference_points"] = json!(points);
+    }
     match (frame_index, frame) {
         (Some(k), Some(f)) => {
             out["frame"] = json!(k);
@@ -699,26 +721,35 @@ pub(crate) fn reaction_sets(s: &Session, step: &str, p: &Value) -> Result<Vec<St
     })
 }
 
-/// Σ R and Σ (x − about) × R over `nodes` (undeformed positions), the reaction of the node of
-/// index `i` in the result's order being `reaction(i)`: {nodes, force, moment}.
+/// The moment about `about` of force `f` and moment `m` acting at `x`: (x − about) × f + m.
+fn moment_about(x: [f64; 3], about: [f64; 3], f: [f64; 3], m: [f64; 3]) -> [f64; 3] {
+    let d = [x[0] - about[0], x[1] - about[1], x[2] - about[2]];
+    [d[1] * f[2] - d[2] * f[1] + m[0], d[2] * f[0] - d[0] * f[2] + m[1], d[0] * f[1] - d[1] * f[0] + m[2]]
+}
+
+fn vec3(v: &Value) -> [f64; 3] {
+    std::array::from_fn(|k| v.get(k).and_then(Value::as_f64).unwrap_or(0.0))
+}
+
+/// Σ R and Σ (x − about) × R + M over `nodes` (undeformed positions), the reaction force and
+/// moment of the node of index `i` in the result's order being `reaction(i)`: {nodes, force,
+/// moment}.
 pub(crate) fn reaction_sum(
     s: &Session,
     r: &fieldcraft_solver::StaticResult,
-    reaction: &dyn Fn(usize) -> Option<[f64; 3]>,
+    reaction: &dyn Fn(usize) -> Option<([f64; 3], [f64; 3])>,
     nodes: &mut dyn Iterator<Item = u32>,
     about: [f64; 3],
 ) -> Value {
     let (mut force, mut moment, mut count) = ([0.0; 3], [0.0; 3], 0usize);
     for label in nodes {
         let (Ok(i), Some(node)) = (r.nodes.binary_search(&label), s.model.node(label)) else { continue };
-        let Some(f) = reaction(i) else { continue };
-        let d = [node.xyz[0] - about[0], node.xyz[1] - about[1], node.xyz[2] - about[2]];
+        let Some((f, m)) = reaction(i) else { continue };
+        let about_node = moment_about(node.xyz, about, f, m);
         for k in 0..3 {
             force[k] += f[k];
+            moment[k] += about_node[k];
         }
-        moment[0] += d[1] * f[2] - d[2] * f[1];
-        moment[1] += d[2] * f[0] - d[0] * f[2];
-        moment[2] += d[0] * f[1] - d[1] * f[0];
         count += 1;
     }
     json!({"nodes": count, "force": force, "moment": moment})
@@ -1203,6 +1234,9 @@ fn reactions_table(r: &Value, display: &fieldcraft_model::DisplaySystem) -> Tabl
         .flatten()
         .map(|e| row(e.get("set").and_then(Value::as_str).unwrap_or_default(), e))
         .collect();
+    for p in r.get("reference_points").and_then(Value::as_array).into_iter().flatten() {
+        rows.push(row(p.get("reference_point").and_then(Value::as_str).unwrap_or_default(), p));
+    }
     rows.push(row("total", r.get("total").unwrap_or(&Value::Null)));
     if let Some(applied) = r.get("applied").filter(|a| a.is_array()) {
         rows.push(row("applied", &json!({"force": applied})));

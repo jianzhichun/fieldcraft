@@ -491,6 +491,15 @@ pub const REPLIES: &[(&str, &[(&str, Dim)])] = &[
         ],
     ),
     (
+        "model.mass_properties",
+        &[
+            ("/mass", Dim::Mass),
+            ("/centre", Dim::Length),
+            ("/inertia/about_origin/*", Dim::Of(Quantity::RotaryInertia)),
+            ("/inertia/about_centre/*", Dim::Of(Quantity::RotaryInertia)),
+        ],
+    ),
+    (
         "model.section.inspect",
         &[
             ("/thickness", Dim::Length),
@@ -609,6 +618,8 @@ pub const REPLIES: &[(&str, &[(&str, Dim)])] = &[
             ("/sets/*/moment", Dim::Moment),
             ("/total/force", Dim::Force),
             ("/total/moment", Dim::Moment),
+            ("/reference_points/*/force", Dim::Force),
+            ("/reference_points/*/moment", Dim::Moment),
             ("/applied", Dim::Force),
         ],
     ),

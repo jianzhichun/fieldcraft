@@ -32,7 +32,10 @@ pub use plan::untagged_faces;
 pub use relax::{Preview as RelaxPreview, preview as relax_preview, sphere as relax_sphere};
 pub use solve::{FluidEstimate, fluid_estimate};
 mod fluid_measure;
+#[cfg(test)]
+mod constraint_tests;
 mod layup;
+mod mass;
 mod library;
 mod mirror;
 mod model;
@@ -173,12 +176,16 @@ pub static ALL: &[CommandSpec] = &[
     define::SECTION_DELETE,
     layup::ORIENTATION,
     layup::INSPECT,
+    mass::MASS_PROPERTIES,
     define::REFERENCE_POINT_CREATE,
     define::REFERENCE_POINT_EDIT,
     define::REFERENCE_POINT_DELETE,
     define::COUPLING_CREATE,
     define::COUPLING_EDIT,
     define::COUPLING_DELETE,
+    define::EQUATION_CREATE,
+    define::EQUATION_EDIT,
+    define::EQUATION_DELETE,
     contact::PAIR,
     contact::GENERAL,
     contact::EDIT,

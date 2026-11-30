@@ -429,6 +429,10 @@ pub struct Mesh {
     pub warnings: Vec<String>,
     /// Point masses, springs and dashpots ([`crate::discrete`]).
     pub discrete: crate::discrete::Discrete,
+    /// Mesh nodes of no element that couplings and equations use (an Abaqus `REF NODE`, the
+    /// nodes of a rigid link), sorted: they have a shell node's six degrees of freedom, each
+    /// existing only where a constraint uses it, like a reference point's.
+    pub constraint_nodes: Vec<usize>,
 }
 
 impl Mesh {
@@ -654,7 +658,18 @@ impl Mesh {
         labels.extend(needs.iter().map(|n| n.0).filter(|l| model.node(*l).is_some()));
         labels.sort_unstable();
         labels.dedup();
-        let mut coupled: BTreeSet<&str> = model.couplings().values().map(|c| c.reference_point.as_str()).collect();
+        // Nodes of no element that a coupling or an equation uses.
+        let mut constrained: BTreeSet<u32> = model.equations().values().flat_map(|e| e.terms.iter().filter_map(|t| t.node)).collect();
+        for c in model.couplings().values() {
+            constrained.extend(c.reference_node);
+            constrained.extend(resolved.sets.get(&c.set).map(|s| s.nodes.as_slice()).unwrap_or_default());
+        }
+        let constraint_labels: Vec<u32> = constrained.into_iter().filter(|l| labels.binary_search(l).is_err() && model.node(*l).is_some()).collect();
+        labels.extend(&constraint_labels);
+        labels.sort_unstable();
+        let mut coupled: BTreeSet<&str> =
+            model.couplings().values().map(|c| c.reference_point.as_str()).filter(|n| !n.is_empty()).collect();
+        coupled.extend(model.equations().values().flat_map(|e| e.reference_points()));
         let discrete_labels: BTreeSet<u32> = needs.iter().map(|n| n.0).collect();
         coupled.extend(model.reference_points().iter().filter(|(_, p)| discrete_labels.contains(&p.label)).map(|(n, _)| n.as_str()));
         let points: Vec<Point> = coupled
@@ -676,6 +691,9 @@ impl Mesh {
         }
         for (label, kinds) in needs.iter().filter(|n| model.node(n.0).is_some()) {
             layout.node(*label, *kinds);
+        }
+        for &label in &constraint_labels {
+            layout.node(label, if planar.is_some() { translations } else { DofSet::STRUCTURAL });
         }
         for p in &points {
             layout.point(p.label, DofSet::STRUCTURAL);
@@ -700,7 +718,9 @@ impl Mesh {
             structural: Vec::with_capacity(structural.len()),
             warnings,
             discrete: crate::discrete::Discrete::default(),
+            constraint_nodes: Vec::new(),
         };
+        mesh.constraint_nodes = constraint_labels.iter().filter_map(|l| mesh.node(*l)).collect();
         for e in elements {
             let idx: Vec<usize> = e.nodes.iter().filter_map(|n| mesh.node(*n)).collect();
             let exyz: Vec<[f64; 3]> = idx.iter().filter_map(|i| mesh.xyz.get(*i).copied()).collect();
@@ -730,6 +750,12 @@ impl Mesh {
         }
         mesh.discrete = crate::discrete::Discrete::new(&mesh, resolved)?;
         Ok(mesh)
+    }
+
+    /// The degrees of freedom of [`Self::constraint_nodes`]: they exist only where a constraint
+    /// uses them.
+    pub fn constraint_dofs(&self) -> Vec<usize> {
+        self.constraint_nodes.iter().flat_map(|&n| self.layout.kinds(n).iter().filter_map(move |k| self.layout.dof(n, k))).collect()
     }
 
     /// The layout slots (mesh nodes, reference points) every element and discrete element

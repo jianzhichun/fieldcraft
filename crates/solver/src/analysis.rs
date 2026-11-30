@@ -12,7 +12,7 @@ use serde::Serialize;
 use fieldcraft_parallel as parallel;
 
 use crate::cholesky::{Factor, FactorError, UpperColumns};
-use crate::constraints::{Budget, Reduction, coupling_rows, symmetry_rows};
+use crate::constraints::{Budget, Reduction, coupling_rows, equation_rows, symmetry_rows};
 use crate::eigen::{Operator, Wanted, lanczos};
 use crate::ldlt::{Kind, Symmetric};
 use crate::ordering::fill_reducing_order;
@@ -191,7 +191,7 @@ pub struct FrequencyOptions {
 /// The assembled matrices and the model's mass.
 pub(crate) struct Assembled {
     pub(crate) k: Csr,
-    m: Option<Csr>,
+    pub(crate) m: Option<Csr>,
 }
 
 /// Elements whose matrices are computed together before they are added.
@@ -375,16 +375,21 @@ pub(crate) struct Setup<'a> {
 pub(crate) fn reduction(s: &Setup, values: bool, order: &[usize], budget: Budget, warnings: &mut Vec<String>) -> Result<Reduction> {
     let mut rows = coupling_rows(s.model, s.resolved, s.mesh)?;
     rows.extend(crate::tie::rows(s.model, s.resolved, s.mesh, warnings)?);
-    // Reference point directions exist when a coupling, tie or discrete element uses them.
+    rows.extend(equation_rows(s.model, s.mesh)?);
+    // Reference point directions exist when a coupling, tie, equation or discrete element uses them.
     let used: std::collections::BTreeSet<usize> = rows.iter().flat_map(|r| r.terms.iter().map(|t| t.0)).chain(s.mesh.discrete.dofs()).collect();
     let node_dofs = s.mesh.layout.node_dofs();
+    let optional = s.mesh.constraint_dofs();
+    let optional_set: std::collections::BTreeSet<usize> = optional.iter().copied().collect();
     // Boundary conditions first, as the elimination takes them.
-    let mut symmetry = symmetry_rows(s.model, s.resolved, s.mesh, s.step, |d| d < node_dofs || used.contains(&d))?;
+    let mut symmetry =
+        symmetry_rows(s.model, s.resolved, s.mesh, s.step, |d| (d < node_dofs && !optional_set.contains(&d)) || used.contains(&d))?;
     symmetry.append(&mut rows);
     let rows = symmetry;
     Reduction::new(
         &s.mesh.layout,
         s.mesh.discrete.dofs(),
+        &optional,
         order,
         &rows,
         |active| prescribed(s.model, s.resolved, s.mesh, s.step, values, active, warnings),

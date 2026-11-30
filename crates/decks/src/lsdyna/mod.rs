@@ -250,6 +250,7 @@ fn plan<'a>(model: &'a Model, r: &Resolved) -> Result<Plan<'a>> {
     let materials: BTreeMap<&str, u32> = used.into_iter().enumerate().map(|(i, m)| Ok((m, id(i)?))).collect::<Result<_>>()?;
     // Everything LS-DYNA cannot express, reported at once.
     let mut refused = crate::thermal_items(model);
+    refused.extend(model.equations().keys().map(|name| format!("equation `{name}` (linear equations are not written yet)")));
     let mut parts = Vec::new();
     let mut hourglasses: BTreeMap<Hourglass, u32> = BTreeMap::new();
     for (name, sec) in model.sections() {
@@ -753,8 +754,7 @@ fn couplings(d: &mut Deck, model: &Model, r: &Resolved, plan: &Plan) -> Result<(
     let mut next_part = id(plan.parts.len())?;
     let mut next_interpolation = 1u32;
     for (name, c) in model.couplings() {
-        let rp =
-            r.reference_point_nodes.get(&c.reference_point).copied().ok_or_else(|| broken(format!("coupling `{name}`: no reference point node")))?;
+        let rp = c.reference_label(&r.reference_point_nodes).ok_or_else(|| broken(format!("coupling `{name}`: no reference point node")))?;
         let nodes = r.sets.get(&c.set).map(|s| s.nodes.as_slice()).unwrap_or_default();
         match c.kind {
             CouplingKind::Kinematic => {

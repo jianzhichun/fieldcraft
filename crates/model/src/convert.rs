@@ -577,6 +577,7 @@ impl Model {
             sections,
             reference_points,
             couplings: _,
+            equations,
             contacts,
             ties,
             masses,
@@ -606,6 +607,10 @@ impl Model {
         sections.values_mut().for_each(|x| x.quantities(f));
         for rp in reference_points.values_mut() {
             each(&mut rp.xyz, Q::Length, f);
+        }
+        // Each term is a length: a rotation's coefficient is one (see `Equation`).
+        for t in equations.values_mut().flat_map(|e| e.terms.iter_mut()).filter(|t| t.dof > 3) {
+            f(Q::Length, &mut t.coefficient);
         }
         contacts.values_mut().for_each(|c| c.friction.quantities(f));
         for t in ties.values_mut() {

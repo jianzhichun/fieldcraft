@@ -246,6 +246,7 @@ pub enum Collection {
     Section,
     ReferencePoint,
     Coupling,
+    Equation,
     Contact,
     Tie,
     Mass,
@@ -297,6 +298,7 @@ impl Collection {
             Collection::Section => "section",
             Collection::ReferencePoint => "reference point",
             Collection::Coupling => "coupling",
+            Collection::Equation => "equation",
             Collection::Contact => "contact",
             Collection::Tie => "tie",
             Collection::Mass => "point mass",
@@ -336,6 +338,7 @@ impl Session {
             Collection::Section => Box::new(m.sections().keys().map(String::as_str)),
             Collection::ReferencePoint => Box::new(m.reference_points().keys().map(String::as_str)),
             Collection::Coupling => Box::new(m.couplings().keys().map(String::as_str)),
+            Collection::Equation => Box::new(m.equations().keys().map(String::as_str)),
             Collection::Contact => Box::new(m.contacts().keys().map(String::as_str)),
             Collection::Tie => Box::new(m.ties().keys().map(String::as_str)),
             Collection::Mass => Box::new(m.masses().keys().map(String::as_str)),
@@ -418,6 +421,9 @@ pub enum Dim {
     Reaction,
     /// A displacement along the `direction` beside it: a length, or an angle for 4 to 6.
     DofDisplacement,
+    /// An equation term's coefficient: dimensionless on a translation, a length on a rotation
+    /// (its `dof` 4 to 6), so that every term is a length.
+    EquationCoefficient,
     /// A fan curve's `[flow, pressure rise]` rows.
     FanCurve,
     /// A geometry check finding's `value` or `limit`: an area for a `small_face`, else a length.
@@ -437,6 +443,7 @@ impl Dim {
             | Dim::Motion
             | Dim::Reaction
             | Dim::DofDisplacement
+            | Dim::EquationCoefficient
             | Dim::FanCurve
             | Dim::Finding => {
                 return None;
@@ -500,6 +507,7 @@ impl Dim {
             Dim::DofDisplacement => {
                 Some(if parent.and_then(|p| p.get("direction")).and_then(Value::as_u64).is_some_and(|d| d >= 4) { Q::Angle } else { Q::Length })
             }
+            Dim::EquationCoefficient => dof("dof").is_some_and(|d| d >= 4).then_some(Q::Length),
             Dim::FanCurve => Some(if index == 0 { Q::VolumeFlow } else { Q::Pressure }),
             Dim::Finding => Some(if parent.and_then(|p| p.get("kind")).and_then(Value::as_str) == Some("small_face") { Q::Area } else { Q::Length }),
             d => d.quantity(),
@@ -515,6 +523,7 @@ impl Dim {
             Dim::Motion => "displacement",
             Dim::Reaction => "force",
             Dim::DofDisplacement => "displacement",
+            Dim::EquationCoefficient => "length",
             Dim::FanCurve => "volume flow and pressure",
             Dim::Finding => "length",
             d => d.quantity().map(Quantity::name)?,
