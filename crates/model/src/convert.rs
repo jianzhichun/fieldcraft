@@ -145,6 +145,11 @@ impl Quantities for Section {
         match kind {
             SectionKind::Solid {} | SectionKind::Axisymmetric {} => {}
             SectionKind::Shell { thickness, offset: _, points: _ } => f(Q::Length, thickness),
+            SectionKind::Composite { plies, offset: _, orientation: _ } => {
+                for ply in plies {
+                    f(Q::Length, &mut ply.thickness);
+                }
+            }
             SectionKind::Beam { profile, orientation: _ } => match profile {
                 BeamProfile::Rectangle { width, height } => {
                     f(Q::Length, width);

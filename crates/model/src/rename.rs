@@ -194,6 +194,11 @@ impl Model {
             Kind::Material => {
                 for s in self.sections.values_mut() {
                     swap(&mut s.material, from, to);
+                    if let crate::SectionKind::Composite { plies, .. } = &mut s.kind {
+                        for ply in plies {
+                            swap(&mut ply.material, from, to);
+                        }
+                    }
                 }
                 for d in self.fluid_domains.values_mut() {
                     swap(&mut d.material, from, to);

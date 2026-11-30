@@ -14,7 +14,7 @@ use fieldcraft_fem::element::{Formulation, Solid, ThermalStrain};
 use fieldcraft_fem::finite::{Kinematics, Temperature};
 use fieldcraft_fem::plane::{Plane, Theory};
 use fieldcraft_fem::plasticity::J2;
-use fieldcraft_fem::shell::{Shell, ShellSection};
+use fieldcraft_fem::shell::{Lamina, Shell, ShellSection};
 use fieldcraft_fem::truss::{Truss, young_modulus};
 use fieldcraft_fem::{DofKind, DofLayout, DofSet, Elasticity, ElementDofs, PointStress, elasticity, face, plane};
 use fieldcraft_model::nodal::edge_pressure;
@@ -297,9 +297,13 @@ struct SolidEntry {
 }
 
 /// What a shell or beam element is made of.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum Section {
     Shell(ShellSection),
+    /// A layered shell: its plies (bottom to top, shared by the section's elements), offset,
+    /// the direction projected onto this element as its material 1-axis and the extra rotation
+    /// about the normal (radians).
+    Layered { plies: Arc<[Lamina]>, offset: f64, axis: [f64; 3], rotation: f64 },
     Beam { section: BeamSection, orientation: [f64; 3] },
 }
 
@@ -327,9 +331,12 @@ impl Structural {
     pub const KINDS: DofSet = DofSet::STRUCTURAL;
 
     pub fn kernel(&self) -> Result<StructuralKernel> {
-        let k = match self.section {
-            Section::Shell(s) => Shell::new(self.kind, &self.xyz, s).map(StructuralKernel::Shell),
-            Section::Beam { section, orientation } => Beam::new(&self.xyz, orientation, section).map(StructuralKernel::Beam),
+        let k = match &self.section {
+            Section::Shell(s) => Shell::new(self.kind, &self.xyz, s.clone()).map(StructuralKernel::Shell),
+            Section::Layered { plies, offset, axis, rotation } => {
+                Shell::layered(self.kind, &self.xyz, plies, *offset, *axis, *rotation).map(StructuralKernel::Shell)
+            }
+            Section::Beam { section, orientation } => Beam::new(&self.xyz, *orientation, *section).map(StructuralKernel::Beam),
         };
         k.map_err(|e| Error::element(self.label, e))
     }
@@ -499,7 +506,7 @@ impl Mesh {
                 SectionKind::Rod { area } => Some(area),
                 _ => None,
             };
-            let shell_or_beam = matches!(section.kind, SectionKind::Shell { .. } | SectionKind::Beam { .. });
+            let shell_or_beam = matches!(section.kind, SectionKind::Shell { .. } | SectionKind::Composite { .. } | SectionKind::Beam { .. });
             if shell_or_beam && planar.is_some() {
                 return Err(Error::NotSupported(format!("{} sections in 2D models (section `{name}`)", section.kind.name())));
             }
@@ -511,6 +518,34 @@ impl Mesh {
             }
             if theory.is_some() != planar.is_some() && rod.is_none() {
                 return Err(Error::NotSupported("2D and solid sections in one model".into()));
+            }
+            if let SectionKind::Composite { plies, offset, orientation } = &section.kind {
+                // Each ply's own material; the section's mass is in its plies (density 1 below).
+                let mut massive = false;
+                let mut laminae = Vec::with_capacity(plies.len());
+                for (i, ply) in plies.iter().enumerate() {
+                    let material = model
+                        .material(&ply.material)
+                        .ok_or_else(|| Error::Invalid(format!("section `{name}`, ply {}: material `{}` is missing", i + 1, ply.material)))?;
+                    let elastic =
+                        material.elastic.as_ref().ok_or_else(|| Error::Invalid(format!("material `{}` has no elastic constants", ply.material)))?;
+                    massive |= material.density.is_some();
+                    laminae.push(Lamina::new(ply.thickness, ply.angle, elastic, material.density.unwrap_or(0.0)).map_err(|e| {
+                        Error::Invalid(format!("section `{name}`, ply {} (material `{}`): {e}", i + 1, ply.material))
+                    })?);
+                }
+                if section.formulation.integration == Integration::Reduced {
+                    warnings.push(format!("section `{name}`: shells are MITC elements with full integration; reduced integration is solved the same way"));
+                }
+                let laminae: Arc<[Lamina]> = laminae.into();
+                let set = resolved.sets.get(&section.set).ok_or_else(|| Error::Invalid(format!("set `{}` is not resolved", section.set)))?;
+                let rotation = orientation.rotation.to_radians();
+                for &label in &set.elements {
+                    let el = model.element(label).ok_or_else(|| Error::Invalid(format!("element {label} is missing")))?;
+                    let body = Section::Layered { plies: laminae.clone(), offset: *offset, axis: orientation.direction(label), rotation };
+                    structural.push((label, el.kind, el.nodes.clone(), massive.then_some(1.0), body));
+                }
+                continue;
             }
             let material = model
                 .material(&section.material)
@@ -545,7 +580,7 @@ impl Mesh {
             if let Some(body) = shared {
                 for &label in &set.elements {
                     let el = model.element(label).ok_or_else(|| Error::Invalid(format!("element {label} is missing")))?;
-                    structural.push((label, el.kind, el.nodes.clone(), material.density, body));
+                    structural.push((label, el.kind, el.nodes.clone(), material.density, body.clone()));
                 }
                 continue;
             }

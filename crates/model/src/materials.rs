@@ -709,7 +709,7 @@ impl Model {
 
     /// The hyperelastic materials some section uses, by name.
     pub fn hyperelastic_in_use(&self) -> std::collections::BTreeSet<&str> {
-        self.sections.values().map(|s| s.material.as_str()).filter(|m| self.material(m).is_some_and(|m| m.hyperelastic.is_some())).collect()
+        self.sections.values().flat_map(|s| s.materials()).filter(|m| self.material(m).is_some_and(|m| m.hyperelastic.is_some())).collect()
     }
 
     pub fn add_material(&mut self, name: &str, material: Material) -> Result<()> {
@@ -725,7 +725,7 @@ impl Model {
 
     /// The definitions that refer to a material, as `kind \`name\`` strings.
     pub fn material_users(&self, name: &str) -> Vec<String> {
-        let mut users: Vec<String> = self.sections.iter().filter(|(_, s)| s.material == name).map(|(n, _)| format!("section `{n}`")).collect();
+        let mut users: Vec<String> = self.sections.iter().filter(|(_, s)| s.materials().contains(&name)).map(|(n, _)| format!("section `{n}`")).collect();
         users.extend(self.fluid_domains_of_material(name).map(|n| format!("fluid domain `{n}`")));
         users
     }

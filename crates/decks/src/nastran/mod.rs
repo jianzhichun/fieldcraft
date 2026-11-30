@@ -372,6 +372,8 @@ impl<'m> Deck<'m> {
                     u.shell = true
                 }
                 SectionKind::Beam { .. } | SectionKind::Rod { .. } => u.line = true,
+                // Refused in plan_sections: the plies' materials are not written.
+                SectionKind::Composite { .. } => {}
             }
         }
         let mut next_mid = 1u32;
@@ -431,6 +433,9 @@ impl<'m> Deck<'m> {
             let elements = r.sets.get(&sec.set).map(|s| s.elements.as_slice()).unwrap_or_default();
             let kind_of = |e: u32| model.element(e).map(|el| el.kind);
             match sec.kind {
+                SectionKind::Composite { .. } => {
+                    self.problems.insert(format!("section `{sname}`: layered (composite) shells (this writer does not write PCOMP yet)"));
+                }
                 SectionKind::Solid {} => {
                     let Some(mid) = ids.isotropic.or(ids.solid) else { continue };
                     // One property per integration rule the section's element kinds need.

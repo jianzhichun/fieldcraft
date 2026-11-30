@@ -30,17 +30,15 @@ open unchanged. No real-model data or names appear in this repository.
   Validation: at least one ply, positive finite thicknesses, |offset| ≤ 0.5, 1..=15 points per
   ply, every ply's material exists and has elastic constants usable in plane stress; checks,
   material rename and delete follow ply materials.
-- **Orientation.** `orientation` names a model orientation, or is absent (the global default).
-  `model.orientation.create {name, axis: [x, y, z]}` gives one reference direction;
-  `{name, elements: {label: [x, y, z]}, default: [x, y, z]}` gives one per element (an Abaqus
-  element distribution). On each element the material 1-axis is the reference direction
-  projected onto the element plane; when that projection is shorter than sin 0.1° of the vector
-  (the direction is nearly normal to the element), global Z projected is used, then global X —
-  Abaqus's default rule for shells. An extra rotation about the normal (`*ORIENTATION`'s second
-  line, axis 3) adds to every ply angle.
+- **Orientation.** Part of the composite section: `orientation: {axis, rotation, elements}`.
+  On each element the material 1-axis is the direction projected onto the element plane —
+  `elements[label]` when given (an Abaqus element distribution, imported in bulk by deck.read;
+  commands take only `axis` and `rotation`), else `axis` (global X by default); when that
+  projection is shorter than sin 0.1° of the vector, global Z projected is used, then global X,
+  Abaqus's rule for shells. `rotation` (degrees about the normal) adds to every ply angle.
 - **File format.** No format number change (keeps the fork mergeable with upstream). A file with
-  a composite section or an orientation is refused by an older engine with serde's
-  "unknown variant" error; files without them are byte-for-byte what they were.
+  a composite section is refused by an older engine with serde's "unknown variant" error; files
+  without one are byte-for-byte what they were.
 
 ### Element (crates/fem/src/shell.rs)
 
@@ -73,8 +71,8 @@ keeps the shared path for homogeneous sections).
 
 ### Commands, decks, documentation
 
-- `model.section.create` takes `kind: {type: "composite", plies, offset?, orientation?}`;
-  `model.orientation.create`/`delete`; `model.info` lists orientations.
+- `model.section.create` takes `kind: {type: "composite", plies, offset?, orientation?}` and no
+  section material.
 - Abaqus reading: `*ELASTIC, TYPE=LAMINA`; `*SHELL SECTION, COMPOSITE` with `ORIENTATION=` and
   `OFFSET=` (data lines: thickness, points, material, angle or orientation name); `*ORIENTATION`
   (rectangular system, or a distribution name) with the additional-rotation line;

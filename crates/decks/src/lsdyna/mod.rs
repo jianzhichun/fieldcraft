@@ -600,6 +600,10 @@ fn plastic_material(d: &mut Deck, name: &str, mid: u32, rho: f64, young: f64, po
 fn parts(d: &mut Deck, plan: &Plan) -> Result<()> {
     for p in &plan.parts {
         match p.section.kind {
+            // elform refuses them while planning.
+            SectionKind::Composite { .. } => {
+                return Err(Error::Unsupported { format: FORMAT, what: "layered (composite) shell sections".into() });
+            }
             SectionKind::Solid {} => {
                 d.line("*SECTION_SOLID");
                 d.header(&["secid", "elform"]);

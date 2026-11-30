@@ -404,10 +404,20 @@ const PROFILE: Field = variants(
 .req()
 .def(r#"{"type": "rectangle"}"#);
 
+/// One ply of a composite section.
+const PLY: &[Field] = &[
+    reference("material", "Material", C::Material)
+        .help("The ply's material: isotropic, or orthotropic in the ply's axes (E1, E2, ν12, G12 in its plane, G13 and G23 across it).")
+        .req(),
+    positive("thickness", "Thickness", D::Length).help("Ply thickness.").req(),
+    num("angle", "Angle", D::None).help("The ply's 1-axis about the element normal from the section's material 1-axis, in degrees.").def("0"),
+    int("points", "Integration points", 1, 15).help("Points through the ply.").def("3"),
+];
+
 pub const SECTION: &[Field] = &[
     NAME,
     reference("set", "Region", C::Set).help("The set of elements the section applies to.").req(),
-    reference("material", "Material", C::Material).help("The material of the section.").req(),
+    reference("material", "Material", C::Material).help("The material of the section; a composite names one per ply instead."),
     variants(
         "kind",
         "Kind",
@@ -425,6 +435,28 @@ pub const SECTION: &[Field] = &[
                     int("points", "Integration points", 1, 15)
                         .help("Points through the thickness. 5 is usual; more for plasticity through the thickness.")
                         .def("5"),
+                ],
+            ),
+            variant(
+                "composite",
+                "Composite",
+                &[
+                    rows_up_to("plies", "Plies", PLY, 500).help("The plies from the bottom (opposite the element normal) to the top.").req(),
+                    range("offset", "Offset", D::None, -0.5, 0.5)
+                        .help("Where the reference surface sits, as a fraction of the total thickness: 0 mid-surface, ±0.5 top or bottom.")
+                        .def("0")
+                        .hint("fraction of the thickness"),
+                    group(
+                        "orientation",
+                        "Material orientation",
+                        &[
+                            xyz("axis", "Axis", D::None)
+                                .help("The direction projected onto each element as the material 1-axis (global Z, then global X, when it is along the normal).")
+                                .def("[1, 0, 0]"),
+                            num("rotation", "Rotation", D::None).help("An extra turn of the material axes about the element normal, in degrees.").def("0"),
+                        ],
+                    )
+                    .help("Where the plies' angles count from on each element."),
                 ],
             ),
             variant(

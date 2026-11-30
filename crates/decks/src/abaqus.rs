@@ -953,6 +953,9 @@ impl Deck {
             self.comment(&format!("section {name}"));
             let (set, material) = (&s.set, &s.material);
             match s.kind {
+                SectionKind::Composite { .. } => {
+                    return Err(Error::Unsupported { format: FORMAT, what: format!("the composite section `{name}` (layered shells are not written yet)") });
+                }
                 SectionKind::Solid {} | SectionKind::Axisymmetric {} => {
                     self.line(&format!("*SOLID SECTION, ELSET={set}, MATERIAL={material}"));
                     self.line(",");
