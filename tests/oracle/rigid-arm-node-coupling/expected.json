@@ -1,0 +1,93 @@
+{
+ "title": "Cantilever loaded through a rigid arm made of a kinematic coupling to the tip node (its reference node)",
+ "kind": "theory",
+ "source": "Timoshenko beam theory (S. P. Timoshenko, J. M. Gere, Mechanics of Materials, 1972, \u00a79.9; shear coefficient G. R. Cowper, J. Appl. Mech. 33:335, 1966): a cantilever under a tip force P and moment M deflects w = P L\u00b3/(3EI) + P L/(\u03ba G A) + M L\u00b2/(2EI) and turns \u03b8 = P L\u00b2/(2EI) + M L/(EI); a rigid arm of length a carries P to the tip as P and M = a P, and its end moves w + a \u03b8",
+ "quantities": [
+  {
+   "id": "w_tip",
+   "quantity": "tip deflection u_z",
+   "measure": {
+    "command": "solve.probe",
+    "params": {
+     "step": "Load",
+     "nodes": [
+      11
+     ]
+    },
+    "pointer": "/nodes/0/displacement/2"
+   },
+   "value": -1.9363452380952382,
+   "tolerance": {
+    "relative": 1e-09
+   },
+   "reason": "the interdependent Timoshenko beam2 is exact for end loads at any number of elements, and the arm is an exact rigid link"
+  },
+  {
+   "id": "theta_tip",
+   "quantity": "tip rotation \u03b8_y",
+   "measure": {
+    "command": "solve.probe",
+    "params": {
+     "step": "Load",
+     "nodes": [
+      11
+     ]
+    },
+    "pointer": "/nodes/0/rotation/1"
+   },
+   "value": 0.0031249999999999997,
+   "tolerance": {
+    "relative": 1e-09
+   },
+   "reason": "the interdependent Timoshenko beam2 is exact for end loads at any number of elements, and the arm is an exact rigid link"
+  },
+  {
+   "id": "w_end",
+   "quantity": "the arm's end u_z (a node of no element)",
+   "measure": {
+    "command": "solve.probe",
+    "params": {
+     "step": "Load",
+     "nodes": [
+      500
+     ]
+    },
+    "pointer": "/nodes/0/displacement/2"
+   },
+   "value": -2.561345238095238,
+   "tolerance": {
+    "relative": 1e-09
+   },
+   "reason": "the interdependent Timoshenko beam2 is exact for end loads at any number of elements, and the arm is an exact rigid link"
+  },
+  {
+   "id": "reaction",
+   "quantity": "total reaction z",
+   "measure": {
+    "from": "solve",
+    "pointer": "/reaction_total/2"
+   },
+   "value": 100.0,
+   "tolerance": {
+    "relative": 1e-09
+   },
+   "reason": "equilibrium holds to rounding"
+  },
+  {
+   "id": "reaction_moment",
+   "quantity": "reaction moment about the origin, y (the root's reaction moment)",
+   "measure": {
+    "command": "results.reactions",
+    "params": {
+     "step": "Load"
+    },
+    "pointer": "/total/moment/1"
+   },
+   "value": -120000.0,
+   "tolerance": {
+    "relative": 1e-09
+   },
+   "reason": "equilibrium about the origin: the clamp's reaction moment balances P at x = L + a"
+  }
+ ]
+}

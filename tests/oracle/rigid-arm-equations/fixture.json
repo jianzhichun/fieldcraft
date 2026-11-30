@@ -1,0 +1,25 @@
+{
+  "note": "FieldCraft's accepted results for this case, written by `cargo xtask oracle --bless`. A result outside its band fails CI.",
+  "values": {
+    "reaction": {
+      "band": 1.000000000001619e-7,
+      "value": 100.00000000016189
+    },
+    "reaction_moment": {
+      "band": 0.00012000000000013221,
+      "value": -120000.0000001322
+    },
+    "theta_tip": {
+      "band": 3.1250000000025855e-12,
+      "value": 0.0031250000000025853
+    },
+    "w_end": {
+      "band": 2.5613452380975615e-9,
+      "value": -2.5613452380975614
+    },
+    "w_tip": {
+      "band": 1.9363452380970443e-9,
+      "value": -1.936345238097044
+    }
+  }
+}
