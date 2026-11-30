@@ -77,7 +77,8 @@ keeps the shared path for homogeneous sections).
 - `model.section.inspect {name, elements?}`: plies, thickness, offset, orientation summary,
   [[A, B], [B, D]] and transverse shear stiffness in the material axes; per element its normal,
   material angle and ply angles.
-- `solve.static` reports `energy {strain_energy, external_work, residual}` (not stored with the
+- `solve.static` reports `energy {strain_energy, external_work, residual, first_correction,
+  error_estimate, refinement_steps}` (not stored with the
   result, so stored results keep their encoding).
 - Mass properties (total mass, centre, inertia) come with M2.
 

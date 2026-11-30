@@ -563,6 +563,17 @@ pub fn face_id(kind: ElementKind, face: u8) -> Option<&'static str> {
     }
 }
 
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+/// The `*SECTION CONTROLS` reduced-integration shell sections name.
+const HOURGLASS_CONTROLS: &str = "HOURGLASS-ENHANCED";
+
 /// A direction off `a` (point b of an orientation whose point a is `a`): the global axis least
 /// along it.
 fn off_axis(a: [f64; 3]) -> [f64; 3] {
@@ -1014,7 +1025,18 @@ impl Deck {
             return Ok(());
         }
         self.comment("Sections");
+        // Reduced-integration shells (S4R) take enhanced hourglass control: the default
+        // stiffness-based control scales with an average shear modulus, far too soft on a layered
+        // section with a soft core (FieldCraft's shells are fully integrated and have no
+        // hourglass modes, so this keeps the deck's answers close to the model's).
+        let reduced_shells = model.sections().values().any(|s| {
+            matches!(s.kind, SectionKind::Shell { .. } | SectionKind::Composite { .. }) && s.formulation.integration == Integration::Reduced
+        });
+        if reduced_shells {
+            self.line(&format!("*SECTION CONTROLS, NAME={HOURGLASS_CONTROLS}, HOURGLASS=ENHANCED"));
+        }
         for (name, s) in model.sections() {
+            let controls = if s.formulation.integration == Integration::Reduced { format!(", CONTROLS={HOURGLASS_CONTROLS}") } else { String::new() };
             self.comment(&format!("section {name}"));
             let (set, material) = (&s.set, &s.material);
             match s.kind {
@@ -1022,7 +1044,7 @@ impl Deck {
                     let axis = self.material_axis(model, r, name, set, orientation)?;
                     let offset = if offset == 0.0 { String::new() } else { format!(", OFFSET={}", number(offset)?) };
                     let axis = axis.map(|a| format!(", ORIENTATION={a}")).unwrap_or_default();
-                    self.line(&format!("*SHELL SECTION, ELSET={set}, COMPOSITE{offset}{axis}"));
+                    self.line(&format!("*SHELL SECTION, ELSET={set}, COMPOSITE{offset}{axis}{controls}"));
                     for p in plies {
                         push_number(&mut self.out, p.thickness)?;
                         let _ = write!(self.out, ", {}, {}, ", p.points, p.material);
@@ -1044,7 +1066,7 @@ impl Deck {
                 }
                 SectionKind::Shell { thickness, offset, points } => {
                     let offset = if offset == 0.0 { String::new() } else { format!(", OFFSET={}", number(offset)?) };
-                    self.line(&format!("*SHELL SECTION, ELSET={set}, MATERIAL={material}{offset}"));
+                    self.line(&format!("*SHELL SECTION, ELSET={set}, MATERIAL={material}{offset}{controls}"));
                     push_number(&mut self.out, thickness)?;
                     let _ = writeln!(self.out, ", {points}");
                 }
@@ -1093,9 +1115,9 @@ impl Deck {
             self.line(&format!("*DISTRIBUTION TABLE, NAME={table}"));
             self.line("COORD3D, COORD3D");
             self.line(&format!("*DISTRIBUTION, LOCATION=ELEMENT, NAME={dist}, TABLE={table}"));
-            let mut row = |head: &str, d: [f64; 3]| -> Result<()> {
+            let mut row = |head: &str, d: [f64; 3], b: [f64; 3]| -> Result<()> {
                 let mut v = d.to_vec();
-                v.extend(off_axis(d));
+                v.extend(b);
                 self.out.push_str(head);
                 for x in v {
                     self.out.push_str(", ");
@@ -1104,19 +1126,24 @@ impl Deck {
                 self.out.push('\n');
                 Ok(())
             };
-            row("", a.axis)?;
+            row("", a.axis, off_axis(a.axis))?;
             for &label in r.sets.get(set).map(|s| s.elements.as_slice()).unwrap_or_default() {
-                let own = a.elements.get(&label).copied();
-                let d = match (own, a.rule) {
+                let Some(el) = model.element(label) else { continue };
+                let at = |i: usize| el.nodes.get(i).and_then(|n| model.node(*n)).map_or([0.0; 3], |n| n.xyz);
+                let d = match (a.elements.get(&label).copied(), a.rule) {
                     (Some(d), _) => d,
                     (None, OrientationRule::Vector) => continue,
-                    (None, OrientationRule::FirstEdge) => {
-                        let Some(el) = model.element(label) else { continue };
-                        let at = |i: usize| el.nodes.get(i).and_then(|n| model.node(*n)).map_or([0.0; 3], |n| n.xyz);
-                        a.direction(label, at(0), at(1))
-                    }
+                    (None, OrientationRule::FirstEdge) => a.direction(label, at(0), at(1)),
                 };
-                row(&label.to_string(), d)?;
+                // Point b = n × a puts local 3 = a × b on the element normal's side, as Abaqus
+                // expects of a shell orientation (it warns, and projects, otherwise).
+                let n = match el.nodes.len() {
+                    4 => cross(sub(at(2), at(0)), sub(at(3), at(1))),
+                    _ => cross(sub(at(1), at(0)), sub(at(2), at(0))),
+                };
+                let b = cross(n, d);
+                let b = if b.iter().any(|x| *x != 0.0) { b } else { off_axis(d) };
+                row(&label.to_string(), d, b)?;
             }
             self.line(&format!("*ORIENTATION, NAME={name}"));
             self.line(&dist);
@@ -1431,6 +1458,12 @@ impl Deck {
     }
 
     fn output(&mut self, step: &Step) {
+        if matches!(step.procedure, Procedure::Static {} | Procedure::NonlinearStatic(_)) {
+            // The whole model's strain energy and external work, for the energy balance.
+            self.line("*OUTPUT, HISTORY, OP=NEW");
+            self.line("*ENERGY OUTPUT");
+            self.line("ALLSE, ALLWK");
+        }
         let pick = |names: [(OutputVariable, &'static str); 2]| -> Vec<&'static str> {
             names.into_iter().filter(|(v, _)| step.output.contains(v)).map(|(_, n)| n).collect()
         };

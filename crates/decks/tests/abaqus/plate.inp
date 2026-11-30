@@ -41,8 +41,9 @@ FieldCraft model, units mm-t-s-N-MPa
 *DENSITY
 2.7E-9
 ** Sections
+*SECTION CONTROLS, NAME=HOURGLASS-ENHANCED, HOURGLASS=ENHANCED
 ** section plate
-*SHELL SECTION, ELSET=skin, MATERIAL=Aluminium, OFFSET=0.5
+*SHELL SECTION, ELSET=skin, MATERIAL=Aluminium, OFFSET=0.5, CONTROLS=HOURGLASS-ENHANCED
 2.0, 5
 ** Initial state: boundary conditions active in every step
 *BOUNDARY
@@ -59,6 +60,9 @@ mid, XSYMM
 top, P, 0.01
 *DLOAD, OP=NEW
 skin, GRAV, 9810.0, 0.0, 0.0, -1.0
+*OUTPUT, HISTORY, OP=NEW
+*ENERGY OUTPUT
+ALLSE, ALLWK
 *OUTPUT, FIELD, OP=NEW
 *NODE OUTPUT
 U, RF

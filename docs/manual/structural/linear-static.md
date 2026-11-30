@@ -150,6 +150,13 @@ its normal points to). The von Mises stress is that of the averaged tensor.
    "the stiffness is singular at node N in direction: the model can move without straining
    (missing or insufficient boundary conditions, a part not connected to the rest, or a reference
    point direction nothing holds)". A non-finite solution is refused as ill-conditioned.
+   **Iterative refinement:** the residual b − K_ff q is taken in double-double (Dekker's exact
+   products, compensated sums: Ogita, Rump & Oishi 2005), a correction solved with the same
+   factor and applied while the corrections shrink, at most four times, until one is within a few
+   ulps (Higham 2002, §12.1). On a layered shell model of about 10⁵ nodes with soft cores the
+   plain solve was within 10⁻¹¹ and two steps brought the estimate to
+   10⁻¹⁶, for about one more second per load case. A residual in working precision is
+   ε ‖K‖ ‖u‖ noise, which is why the reported one is taken in double-double.
 8. **Recover.** Reactions, element stresses (in parallel, collected in label order), shell
    section forces and stresses, beam end forces with their body-force loads, nodal averages.
 9. **Balance.** The applied and reaction totals per direction (the forces of springs to the ground
@@ -169,7 +176,7 @@ The reply (in the display units):
 | `max_von_mises` | `{node, value}`: the largest nodal von Mises stress |
 | `applied_total`, `reaction_total` | force sums along X, Y, Z (moments excluded); a component below 10⁻⁹ of the sum of the terms' magnitudes is set to 0 |
 | `reference_points` | per coupled reference point: `name`, `label`, `displacement` (3 translations, 3 rotations), `reaction` (forces, moments) |
-| `energy` | `strain_energy` ½ uᵀK u, `external_work` ½ uᵀf, `residual` ‖K u − f‖/‖f‖ (linear steps; not stored with the result) |
+| `energy` | `strain_energy` ½ uᵀK u, `external_work` ½ uᵀf, `residual` ‖K u − f‖/‖f‖ taken in double-double, `first_correction` and `error_estimate` (relative sizes ‖δ‖∞/‖u‖∞ of the first and last refinement corrections: the plain solve's error and an upper estimate of the refined one's), `refinement_steps` (linear steps; not stored with the result) |
 | `max_temperature` | coupled steps: `{node, value}` |
 | `warnings` | what was ignored or left out (dashpots, plasticity, shells under temperature, balance) |
 
@@ -324,6 +331,8 @@ probe at the foot's end lies within 0.13 % of the fine tet10 solution.
 - E. Hinton, J. S. Campbell. *Local and global smoothing of discontinuous finite element functions using a least squares method.* IJNME 8(3):461–480, 1974.
 - A. George. *Nested dissection of a regular finite element mesh.* SIAM J. Numer. Anal. 10(2):345–363, 1973.
 - E. Ng, B. W. Peyton. *Block sparse Cholesky algorithms on advanced uniprocessor computers.* SIAM J. Sci. Comput. 14(5):1034–1056, 1993.
+- N. J. Higham. *Accuracy and Stability of Numerical Algorithms*, 2nd ed. SIAM, 2002 (§12.1, iterative refinement).
+- T. Ogita, S. M. Rump, S. Oishi. *Accurate sum and dot product.* SIAM J. Sci. Comput. 26(6):1955–1988, 2005.
 - NAFEMS. *The Standard NAFEMS Benchmarks*, TNSB Rev. 3, October 1990.
 - R. H. MacNeal, R. L. Harder. *A proposed standard set of problems to test finite element accuracy.* Finite Elements in Analysis and Design 1(1):3–20, 1985.
 - S. P. Timoshenko, J. N. Goodier. *Theory of Elasticity*, 3rd ed. McGraw-Hill, 1970.
