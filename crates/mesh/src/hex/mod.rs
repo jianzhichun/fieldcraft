@@ -46,21 +46,21 @@
 //! boundary and the surface accounts for).
 
 mod arrangement;
-mod brep;
+pub(crate) mod brep;
 mod cells;
 mod decompose;
 mod extrude_to;
 pub(crate) mod geom;
-mod interval;
-mod layered;
+pub(crate) mod interval;
+pub(crate) mod layered;
 mod mapped;
-mod region;
+pub(crate) mod region;
 mod section;
 mod sweep;
 mod tie;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::collections::HashMap;
 
