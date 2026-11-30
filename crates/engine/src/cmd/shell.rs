@@ -13,7 +13,7 @@ use crate::{CommandKind, CommandSpec, EngineError, Result, Session};
 pub const SHELL_FACES: CommandSpec = CommandSpec {
     id: "mesh.shell.faces",
     label: "Shell Faces",
-    params: r#"{"size": 10, "kind": "quad4|tri3" (default quad4), and either "body": "Body1" with optional "faces": ["F2", …] (persistent face names; default every planar face) and "tolerance" (chordal, default 1e-3 of the diagonal), or "plates": [{"name": "Floor", "outline": [[x, y, z], …], "holes": [[[x, y, z], …], …]}, …] with optional "name": "Shell" (the body name the plates' tags use) and "tolerance" (points closer than this are one, and an outline's points must lie within it of its plane; default 1e-6 of the diagonal); optional "improve": "hm-4.9" (default) | "shape" | "none", "max_triangles": 0 (per plate, 0..=1000), "decompose": true, "max_elements": 1000000 (1..=4000000)} — a shell mesh (quad4 or tri3) of planar plates in any orientation: every curve the plates share is divided once in 3D, so the mesh conforms at L and T joints; the counts of all curves are chosen together so each plate meshes (mapped on four-sided plates, O-grids on rings and disks, free all-quad elsewhere); edge seeds (mesh.seed.edge) and local sizes (mesh.size.set) hold. A plate meshed on its own (no edge shared) is cut into mapped and O-grid blocks round its holes and notches when that is better than a free mesh (`decompose`). Each plate is then improved against acceptance criteria (`improve`: the hm-4.9 profile — Jacobian ≥ 0.7, aspect ≤ 5, skew ≤ 60°, warp ≤ 15°, taper ≤ 0.5, quad angles 45°–135°, triangle angles 20°–120° — or corner angles and edge ratio alone): interior nodes move only where no element gets worse, failing pairs are reconnected, and up to `max_triangles` triangles replace quadrilaterals no move fixes; boundary nodes never move. A body's planar faces keep their outward normals; a plate's normal follows its outline's order (counterclockwise about it). Elements are tagged with their face (a plate: face `name` of the body), element edges on curves with their edge (a body's B-rep edge name; plates: `e1`, `e2`, … in curve order, with corner nodes `v1`, …), so sets on them carry loads and supports. Replaces the body's mesh. Replies per plate its layout (`whole`; `grid`: cut along its holes' edges; `blocks`: medial-axis cuts), the schemes of its pieces, its element count and the elements failing the criteria before and after improvement, per edge its plates and divisions, the faces skipped (not planar) and the plate edges that lie on another plate without sharing its nodes (`unjoined`). A plate another stands on (a wall on the middle of a floor) is split along the foot's line, extended to its outline, into pieces named `Floor#0`, `Floor#1` (a set on `Floor` takes them all); it is reported unjoined only where that line would cross a hole"#,
+    params: r#"{"size": 10, "kind": "quad4|tri3" (default quad4), and either "body": "Body1" with optional "faces": ["F2", …] (persistent face names; default every planar face) and "tolerance" (chordal, default 1e-3 of the diagonal), or "plates": [{"name": "Floor", "outline": [[x, y, z], …], "holes": [[[x, y, z], …], …], "points": [[x, y, z], …]}, …] with optional "name": "Shell" (the body name the plates' tags use) and "tolerance" (points closer than this are one, and an outline's points must lie within it of its plane; default 1e-6 of the diagonal); optional "improve": "hm-4.9" (default) | "shape" | "none", "max_triangles": 0 (per plate, 0..=1000), "decompose": true, "max_elements": 1000000 (1..=4000000)} — a shell mesh (quad4 or tri3) of planar plates in any orientation: every curve the plates share is divided once in 3D, so the mesh conforms at L and T joints; the counts of all curves are chosen together so each plate meshes (mapped on four-sided plates, O-grids on rings and disks, free all-quad elsewhere); edge seeds (mesh.seed.edge) and local sizes (mesh.size.set) hold. A plate meshed on its own (no edge shared) is cut into mapped and O-grid blocks round its holes and notches when that is better than a free mesh (`decompose`). Each plate is then improved against acceptance criteria (`improve`: the hm-4.9 profile — Jacobian ≥ 0.7, aspect ≤ 5, skew ≤ 60°, warp ≤ 15°, taper ≤ 0.5, quad angles 45°–135°, triangle angles 20°–120° — or corner angles and edge ratio alone): interior nodes move only where no element gets worse, failing pairs are reconnected, and up to `max_triangles` triangles replace quadrilaterals no move fixes; boundary nodes never move. A body's planar faces keep their outward normals; a plate's normal follows its outline's order (counterclockwise about it). A plate's hard `points` (fasteners, coupling points) each get a node of their own, tagged as vertex `p1`, `p2`, … in order, at the middle of a 2 × 2 patch of quadrilaterals (the point and its eight neighbours). Elements are tagged with their face (a plate: face `name` of the body), element edges on curves with their edge (a body's B-rep edge name; plates: `e1`, `e2`, … in curve order, with corner nodes `v1`, …), so sets on them carry loads and supports. Replaces the body's mesh. Replies per plate its layout (`whole`; `grid`: cut along its holes' edges; `blocks`: medial-axis cuts), the schemes of its pieces, its element count and the elements failing the criteria before and after improvement, per edge its plates and divisions, the faces skipped (not planar) and the plate edges that lie on another plate without sharing its nodes (`unjoined`). A plate another stands on (a wall on the middle of a floor) is split along the foot's line, extended to its outline, into pieces named `Floor#0`, `Floor#1` (a set on `Floor` takes them all); it is reported unjoined only where that line would cross a hole"#,
     form: Some(super::forms::SHELL_FACES),
     kind: CommandKind::Model,
     requires: &[],
@@ -56,6 +56,22 @@ fn points3(v: &Value, what: &str) -> Result<Vec<[f64; 3]>> {
         .ok_or_else(bad)
 }
 
+/// A list of `[x, y, z]` points (any number up to the limit).
+fn points3_any(v: &Value, what: &str) -> Result<Vec<[f64; 3]>> {
+    let bad = || EngineError::Params(format!("`{what}` must be a list of at most {MAX_POINTS} [x, y, z] points"));
+    let raw = v.as_array().filter(|a| a.len() <= MAX_POINTS).ok_or_else(bad)?;
+    raw.iter()
+        .map(|p| match p.as_array().map(Vec::as_slice) {
+            Some([x, y, z]) => match (x.as_f64(), y.as_f64(), z.as_f64()) {
+                (Some(x), Some(y), Some(z)) if x.is_finite() && y.is_finite() && z.is_finite() => Some([x, y, z]),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(bad)
+}
+
 fn outlines(v: &Value) -> Result<Vec<Outline>> {
     let list = v
         .as_array()
@@ -78,7 +94,12 @@ fn outlines(v: &Value) -> Result<Vec<Outline>> {
                 loops.push(points3(hole, "holes")?);
             }
         }
-        out.push(Outline { name, loops });
+        let points = match plate.get("points") {
+            None => Vec::new(),
+            Some(v) if v.as_array().is_some_and(Vec::is_empty) => Vec::new(),
+            Some(v) => points3_any(v, "points")?,
+        };
+        out.push(Outline { name, loops, points });
     }
     Ok(out)
 }
@@ -262,6 +283,10 @@ fn write(s: &mut Session, body: &str, complex: &PlateComplex, m: &ShellMesh, sou
             s.model.tag_node(first_node + node, t)?;
         }
     }
+    for &(node, k) in &m.point_nodes {
+        let t = s.model.geometry_tag(&GeometryRef::new(body, Entity::Vertex(format!("p{}", k + 1)))?)?;
+        s.model.tag_node(first_node + node, t)?;
+    }
     let plate_name = |k: usize| complex.plates.get(k).map(|x| x.name.clone()).unwrap_or_default();
     let plates: Vec<Value> = m
         .plates
@@ -295,6 +320,7 @@ fn write(s: &mut Session, body: &str, complex: &PlateComplex, m: &ShellMesh, sou
         "first_element": first_element,
         "plates": plates,
         "edges": edges,
+        "points": m.point_nodes.len(),
     });
     match source {
         Source::Body { face_names, skipped, .. } => {
@@ -426,6 +452,18 @@ mod tests {
             .map(|p| p["elements"].as_u64().unwrap())
             .sum();
         assert_eq!(set["elements"]["count"].as_u64(), Some(floor), "{set}");
+    }
+
+    #[test]
+    fn hard_points_are_tagged_nodes() {
+        let mut s = Session::default();
+        let mut plates = open_box();
+        plates[1]["points"] = json!([[30, 0, 20], [70, 0, 20]]);
+        let r = s.execute("mesh.shell.faces", &json!({"plates": plates, "size": 5, "name": "Housing"})).unwrap();
+        assert_eq!(r["points"], 2, "{r}");
+        s.execute("model.set.create", &json!({"name": "pin", "geometry": [{"body": "Housing", "vertex": "p2"}]})).unwrap();
+        let set = s.execute("model.set.resolve", &json!({"name": "pin"})).unwrap();
+        assert_eq!(set["nodes"]["count"], 1, "{set}");
     }
 
     #[test]

@@ -1977,6 +1977,8 @@ const SHELL_PLATE: &[Field] = &[
         .help("Three or more points on one plane, in order round the plate; the order gives its normal (counterclockwise about it).")
         .req(),
     list("holes", "Holes", &SHELL_HOLE, 10_000).help("Holes in the plate, each three or more x, y, z points on its plane."),
+    table("points", "Hard points", D::Length, &["x", "y", "z"], SHELL_POINTS)
+        .help("Points on the plate that get a node of their own (fasteners, couplings), each at the middle of a 2 × 2 patch."),
 ];
 
 pub const SHELL_FACES: &[Field] = &[
