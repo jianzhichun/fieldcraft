@@ -483,8 +483,15 @@ fn a_written_deck_with_layers_equations_and_pressure_fields_solves_the_same() {
     let second = dir.join("written.inp");
     s.execute("deck.write", &json!({"format": "abaqus", "path": second, "units": "mm-t-s-N-MPa"})).unwrap();
     let text = std::fs::read_to_string(&second).unwrap();
-    for needle in ["*SHELL SECTION, ELSET=PLATE, COMPOSITE, OFFSET=-0.25, ORIENTATION=ORI-", "*DISTRIBUTION, LOCATION=ELEMENT", "*EQUATION", ", P, "]
-    {
+    for needle in [
+        "*SHELL SECTION, ELSET=PLATE, COMPOSITE, OFFSET=-0.25, ORIENTATION=ORI-",
+        "CONTROLS=HOURGLASS-ENHANCED",
+        "*SECTION CONTROLS, NAME=HOURGLASS-ENHANCED, HOURGLASS=ENHANCED",
+        "*DISTRIBUTION, LOCATION=ELEMENT",
+        "*EQUATION",
+        ", P, ",
+        "ALLSE, ALLWK",
+    ] {
         assert!(text.contains(needle), "{needle} missing:\n{text}");
     }
     let same = |got: &[f64], want: &[f64]| {

@@ -853,8 +853,12 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
                 }
             }
             "SOLIDSECTION" | "SHELLSECTION" | "BEAMSECTION" => {
+                if k == "SHELLSECTION" && block.value("CONTROLS").is_some() && warnings.len() < MAX_UNKNOWN_SHOWN {
+                    warnings
+                        .push(format!("line {line}: *SHELL SECTION CONTROLS is not used: FieldCraft's shells are fully integrated MITC elements"));
+                }
                 block.only(match k {
-                    "SHELLSECTION" => &["ELSET", "MATERIAL", "OFFSET"],
+                    "SHELLSECTION" => &["ELSET", "MATERIAL", "OFFSET", "CONTROLS"],
                     "BEAMSECTION" => &["ELSET", "MATERIAL", "SECTION"],
                     _ => &["ELSET", "MATERIAL"],
                 })?;

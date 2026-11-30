@@ -85,8 +85,60 @@ pub struct StaticEnergy {
     /// ½ uᵀ f: the work of the applied loads raised in proportion from zero; equal to the strain
     /// energy when no displacement is prescribed to a nonzero value.
     pub external_work: f64,
-    /// ‖K q − b‖ / ‖b‖ over the factored system's unknowns (round-off size for a sound solve).
+    /// ‖K q − b‖ / ‖b‖ over the factored system's unknowns, the residual taken in double-double
+    /// after refinement (round-off size for a sound solve).
     pub residual: f64,
+    /// The relative size ‖δ‖∞ / ‖q‖∞ of the first refinement correction: the error of the plain
+    /// solve, the factorization's round-off magnified by the system's conditioning.
+    #[serde(default)]
+    pub first_correction: f64,
+    /// The relative size of the last correction computed: the error left before the last step,
+    /// so an upper estimate of the refined solution's error (that step is applied when it
+    /// shrinks the correction).
+    #[serde(default)]
+    pub error_estimate: f64,
+    /// Refinement steps taken (corrections computed).
+    #[serde(default)]
+    pub refinement_steps: u32,
+}
+
+/// The most refinement steps a linear static solve takes.
+const REFINE_STEPS: usize = 4;
+
+/// Iterative refinement of x for A x = b with the factor of A: the residual in double-double
+/// ([`Csr::residual_accurate`]), a correction solved with the same factor, applied while the
+/// corrections shrink, until one is within a few ulps (Higham, *Accuracy and Stability of
+/// Numerical Algorithms*, 2nd ed., SIAM 2002, §12.1: with an accurate residual the refined
+/// solution is accurate to working precision while κ(A) ε stays well below 1). Returns the
+/// final relative residual, the first and last relative corrections and the steps taken.
+fn refine(a: &Csr, factor: &Factor, b: &[f64], x: &mut [f64]) -> Result<(f64, f64, f64, u32)> {
+    let size = |v: &[f64]| v.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+    let norm = |v: &[f64]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let mut r = vec![0.0; x.len()];
+    let (mut first, mut last, mut steps) = (0.0, 0.0, 0u32);
+    for _ in 0..REFINE_STEPS {
+        a.residual_accurate(x, b, &mut r);
+        let mut d = r.clone();
+        factor.solve(&mut d)?;
+        let c = size(&d) / size(x).max(f64::MIN_POSITIVE);
+        steps += 1;
+        if steps == 1 {
+            first = c;
+        }
+        let shrinks = steps == 1 || c < last;
+        last = c;
+        if !(c.is_finite() && shrinks) {
+            break;
+        }
+        x.iter_mut().zip(&d).for_each(|(xi, di)| *xi += di);
+        if c <= 4.0 * f64::EPSILON {
+            break;
+        }
+    }
+    a.residual_accurate(x, b, &mut r);
+    let scale = norm(b);
+    let miss = norm(&r);
+    Ok((if scale > 0.0 { miss / scale } else { miss }, first, last, steps))
 }
 
 /// The result of a static step.
@@ -459,14 +511,7 @@ pub(crate) fn static_on(setup: &Setup<'_>, limits: &Limits) -> Result<StaticResu
     let mut q = red.rhs(&f, &k);
     let b = q.clone();
     chol.solve(&mut q)?;
-    let residual = {
-        let mut kq = vec![0.0; q.len()];
-        kff.mul(&q, &mut kq);
-        let norm = |v: &mut dyn Iterator<Item = f64>| v.map(|x| x * x).sum::<f64>().sqrt();
-        let scale = norm(&mut b.iter().copied());
-        let miss = norm(&mut kq.iter().zip(&b).map(|(x, y)| x - y));
-        if scale > 0.0 { miss / scale } else { miss }
-    };
+    let (residual, first_correction, error_estimate, refinement_steps) = refine(&kff, &chol, &b, &mut q)?;
     drop(kff);
     let u = red.expand(&q, true);
     if u.iter().any(|x| !x.is_finite()) {
@@ -476,7 +521,14 @@ pub(crate) fn static_on(setup: &Setup<'_>, limits: &Limits) -> Result<StaticResu
         let mut ku = vec![0.0; u.len()];
         k.mul(&u, &mut ku);
         let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
-        StaticEnergy { strain_energy: 0.5 * dot(&u, &ku), external_work: 0.5 * dot(&u, &f), residual }
+        StaticEnergy {
+            strain_energy: 0.5 * dot(&u, &ku),
+            external_work: 0.5 * dot(&u, &f),
+            residual,
+            first_correction,
+            error_estimate,
+            refinement_steps,
+        }
     };
     let (displacement, rotation, point_motion) = split(&u, mesh);
     let reactions = red.reactions(&k, &u, &f);
@@ -808,6 +860,50 @@ impl StepResult {
 
 #[cfg(test)]
 mod tests {
+
+    /// A spring chain from a wall whose stiffnesses alternate between 1 and 2⁻³⁰ (κ ≈ 10¹²,
+    /// every number a power of two times a small integer, so b = A x is exact): the plain
+    /// Cholesky solve is off by about κ ε; refined with the double-double residual it is
+    /// accurate to round-off, and the reported corrections say both.
+    #[test]
+    fn refinement_recovers_the_digits_an_ill_conditioned_solve_loses() {
+        let n = 40;
+        let k: Vec<f64> = (0..n).map(|i| if i % 2 == 0 { 1.0 } else { 2f64.powi(-30) }).collect();
+        // Spring i joins node i - 1 (the wall for i = 0) and node i.
+        let mut rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+        for i in 0..n {
+            let right = k.get(i + 1).copied().unwrap_or(0.0);
+            if i > 0 {
+                rows[i].push((i - 1, -k[i]));
+            }
+            rows[i].push((i, k[i] + right));
+            if i + 1 < n {
+                rows[i].push((i + 1, -right));
+            }
+        }
+        let mut a = Csr { n, ptr: vec![0], idx: Vec::new(), val: Vec::new() };
+        for row in &rows {
+            for (c, v) in row {
+                a.idx.push(*c);
+                a.val.push(*v);
+            }
+            a.ptr.push(a.idx.len());
+        }
+        let truth: Vec<f64> = (0..n).map(|i| ((i * 7) % 11) as f64 - 5.0).collect();
+        let mut b = vec![0.0; n];
+        a.mul(&truth, &mut b);
+        let factor = factor_raw(&a, &Limits::default()).unwrap();
+        let mut x = b.clone();
+        factor.solve(&mut x).unwrap();
+        let error = |x: &[f64]| x.iter().zip(&truth).fold(0.0f64, |m, (p, q)| m.max((p - q).abs())) / 5.0;
+        let plain = error(&x);
+        assert!(plain > 1e-8, "the plain solve should lose digits here: {plain:e}");
+        let (residual, first, estimate, steps) = refine(&a, &factor, &b, &mut x).unwrap();
+        let refined = error(&x);
+        assert!(refined < 1e-13, "refined error {refined:e} (plain {plain:e}, steps {steps})");
+        assert!((first / plain - 1.0).abs() < 0.5, "the first correction {first:e} measures the plain error {plain:e}");
+        assert!(estimate <= first && estimate < 1e-10 && residual < 1e-15, "{estimate:e} {residual:e}");
+    }
     use super::*;
     use fieldcraft_model::{BoundaryCondition, Directional, Elastic, Formulation, Load, Material, Section, SectionKind, Set, Target, Thermal};
 

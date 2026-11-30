@@ -14,6 +14,27 @@ use crate::{Error, Result};
 /// Rows per parallel block of a product.
 const ROWS: usize = 4096;
 
+/// a + b = s + e exactly (Knuth's two-sum).
+fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b;
+    let bb = s - a;
+    (s, (a - (s - bb)) + (b - bb))
+}
+
+/// a b = p + e exactly for operands below about 1e300 (Dekker: each operand split into two
+/// halves of 26 bits by the factor 2^27 + 1).
+fn two_product(a: f64, b: f64) -> (f64, f64) {
+    const SPLIT: f64 = 134_217_729.0;
+    let split = |v: f64| {
+        let t = SPLIT * v;
+        let hi = t - (t - v);
+        (hi, v - hi)
+    };
+    let p = a * b;
+    let ((ah, al), (bh, bl)) = (split(a), split(b));
+    (p, ((ah * bh - p) + ah * bl + al * bh) + al * bl)
+}
+
 /// A square sparse matrix in compressed rows with sorted column indices.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Csr {
@@ -38,6 +59,31 @@ impl Csr {
             for (i, yr) in block.iter_mut().enumerate() {
                 let (cols, vals) = self.row(b * ROWS + i);
                 *yr = cols.iter().zip(vals).map(|(c, v)| v * x.get(*c).copied().unwrap_or(0.0)).sum();
+            }
+        });
+    }
+
+    /// r = b − A x, each row's sum carried in double-double and rounded once: products split
+    /// exactly (Dekker's two-product, by halving the operands' mantissas, so no fused
+    /// multiply–add or library call decides the result) and summed with their errors
+    /// compensated (Ogita, Rump and Oishi, "Accurate sum and dot product", SIAM J. Sci. Comput.
+    /// 26 (2005), Dot2). A residual computed in working precision is round-off noise about
+    /// ε ‖A‖ ‖x‖, which hides the error of an ill-conditioned solve; this one shows it. Rows in
+    /// parallel blocks, each in column order: the same bits on every thread count.
+    pub fn residual_accurate(&self, x: &[f64], b: &[f64], r: &mut [f64]) {
+        let n = self.n.min(r.len());
+        fieldcraft_parallel::chunks_mut(r.get_mut(..n).unwrap_or_default(), ROWS, |blk, block| {
+            for (i, rr) in block.iter_mut().enumerate() {
+                let row = blk * ROWS + i;
+                let (cols, vals) = self.row(row);
+                let (mut s, mut c) = (b.get(row).copied().unwrap_or(0.0), 0.0);
+                for (col, v) in cols.iter().zip(vals) {
+                    let (p, e) = two_product(-v, x.get(*col).copied().unwrap_or(0.0));
+                    let (t, z) = two_sum(s, p);
+                    s = t;
+                    c += z + e;
+                }
+                *rr = s + c;
             }
         });
     }
