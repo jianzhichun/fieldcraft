@@ -622,6 +622,37 @@ mod midsurfaces {
     }
 
     #[test]
+    fn a_corner_of_three_plates_meets_at_their_midplanes() {
+        // A floor 100 × 60 × 5, a left wall on it and a back wall on it against the left wall.
+        let floor = crate::hex::tests::prism(&rect(0.0, 0.0, 100.0, 60.0), 0.0, 5.0);
+        let left = crate::hex::tests::prism(&rect(0.0, 0.0, 5.0, 60.0), 5.0, 45.0);
+        let back = crate::hex::tests::prism(&rect(5.0, 55.0, 100.0, 60.0), 5.0, 45.0);
+        let mut plates: Vec<_> =
+            [(&floor, "Floor"), (&left, "Left"), (&back, "Back")].iter().map(|(s, n)| midplate(s, &[], n).unwrap().unwrap()).collect();
+        join_midplates(&mut plates, 0.75);
+        let corner = [2.5, 57.5, 2.5];
+        for m in &plates {
+            assert!(
+                m.outline.loops[0].iter().any(|p| (0..3).all(|i| (p[i] - corner[i]).abs() < 1e-9)),
+                "{} reaches the corner: {:?}",
+                m.outline.name,
+                m.outline.loops[0]
+            );
+        }
+        let outlines: Vec<Outline> = plates.iter().map(|m| m.outline.clone()).collect();
+        let c = complex(&outlines);
+        let m = mesh_plates(&c, &UniformSize(5.0), &ShellOptions::default()).unwrap();
+        check_planes(&c, &m);
+        // The three midplates: the floor 97.5 × 57.5, the walls 42.5 high, 57.5 and 97.5 long.
+        let want = 97.5 * 57.5 + 42.5 * 57.5 + 42.5 * 97.5;
+        assert!((area(&m) - want).abs() < 1e-6, "{} vs {want}", area(&m));
+        // Joined: the three edges along the corners are each shared by two plates.
+        assert_eq!(c.curves.iter().filter(|k| k.plates.len() == 2).count(), 3, "{:?}", c.curves.iter().map(|k| k.plates.clone()).collect::<Vec<_>>());
+        let d = edge_uses(&m);
+        assert!(d.values().all(|&u| u <= 2));
+    }
+
+    #[test]
     fn a_wall_on_a_floor_reaches_its_middle_and_joins_it() {
         // A floor 100 × 60 × 5 and a wall 5 thick standing on its top across it.
         let floor = crate::hex::tests::prism(&rect(0.0, 0.0, 100.0, 60.0), 0.0, 5.0);

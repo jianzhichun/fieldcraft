@@ -155,10 +155,24 @@ pub(crate) fn section(points: &[P], triangles: &[[u32; 3]], p: P, n: P) -> Resul
     Ok(loops)
 }
 
-/// Extend midplates to meet: every outline point of a plate within `reach` times its neighbour's
+/// Extend midplates to meet, in passes until nothing moves: every outline point of a plate within `reach` times its neighbour's
 /// thickness of a neighbour's plane, and near the neighbour's outline, moves along its own plane onto
 /// the neighbour's plane. Plates parallel to each other do not reach.
 pub fn join_midplates(plates: &mut [MidPlate], reach: f64) {
+    // A corner point may have to reach two planes (a floor's and a back wall's): a pass each.
+    for _ in 0..JOIN_PASSES {
+        let before: Vec<MidPlate> = plates.to_vec();
+        join_pass(plates, reach);
+        if plates.iter().zip(&before).all(|(a, b)| a == b) {
+            break;
+        }
+    }
+}
+
+/// The most joining passes: a point meets at most three planes at a corner.
+const JOIN_PASSES: usize = 3;
+
+fn join_pass(plates: &mut [MidPlate], reach: f64) {
     let planes: Vec<Option<(P, P)>> = plates.iter().map(|m| plane(&m.outline)).collect();
     let originals: Vec<MidPlate> = plates.to_vec();
     // Whether plate `a` lies on one side of plate `b`'s plane (beyond the reach on neither side
