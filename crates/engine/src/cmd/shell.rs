@@ -13,7 +13,7 @@ use crate::{CommandKind, CommandSpec, EngineError, Result, Session};
 pub const SHELL_FACES: CommandSpec = CommandSpec {
     id: "mesh.shell.faces",
     label: "Shell Faces",
-    params: r#"{"size": 10, "kind": "quad4|tri3" (default quad4), and either "body": "Body1" with optional "faces": ["F2", …] (persistent face names; default every planar face) and "tolerance" (chordal, default 1e-3 of the diagonal), or "plates": [{"name": "Floor", "outline": [[x, y, z], …], "holes": [[[x, y, z], …], …]}, …] with optional "name": "Shell" (the body name the plates' tags use) and "tolerance" (points closer than this are one, and an outline's points must lie within it of its plane; default 1e-6 of the diagonal); optional "max_elements": 1000000 (1..=4000000)} — a shell mesh (quad4 or tri3) of planar plates in any orientation: every curve the plates share is divided once in 3D, so the mesh conforms at L and T joints; the counts of all curves are chosen together so each plate meshes (mapped on four-sided plates, O-grids on rings and disks, free all-quad elsewhere); edge seeds (mesh.seed.edge) and local sizes (mesh.size.set) hold. A body's planar faces keep their outward normals; a plate's normal follows its outline's order (counterclockwise about it). Elements are tagged with their face (a plate: face `name` of the body), element edges on curves with their edge (a body's B-rep edge name; plates: `e1`, `e2`, … in curve order, with corner nodes `v1`, …), so sets on them carry loads and supports. Replaces the body's mesh. Replies per plate the scheme and element count, per edge its plates and divisions, the faces skipped (not planar) and the plate edges that lie on another plate without sharing its nodes (`unjoined`: split that plate there)"#,
+    params: r#"{"size": 10, "kind": "quad4|tri3" (default quad4), and either "body": "Body1" with optional "faces": ["F2", …] (persistent face names; default every planar face) and "tolerance" (chordal, default 1e-3 of the diagonal), or "plates": [{"name": "Floor", "outline": [[x, y, z], …], "holes": [[[x, y, z], …], …]}, …] with optional "name": "Shell" (the body name the plates' tags use) and "tolerance" (points closer than this are one, and an outline's points must lie within it of its plane; default 1e-6 of the diagonal); optional "improve": "hm-4.9" (default) | "shape" | "none", "max_triangles": 0 (per plate, 0..=1000), "decompose": true, "max_elements": 1000000 (1..=4000000)} — a shell mesh (quad4 or tri3) of planar plates in any orientation: every curve the plates share is divided once in 3D, so the mesh conforms at L and T joints; the counts of all curves are chosen together so each plate meshes (mapped on four-sided plates, O-grids on rings and disks, free all-quad elsewhere); edge seeds (mesh.seed.edge) and local sizes (mesh.size.set) hold. A plate meshed on its own (no edge shared) is cut into mapped and O-grid blocks round its holes and notches when that is better than a free mesh (`decompose`). Each plate is then improved against acceptance criteria (`improve`: the hm-4.9 profile — Jacobian ≥ 0.7, aspect ≤ 5, skew ≤ 60°, warp ≤ 15°, taper ≤ 0.5, quad angles 45°–135°, triangle angles 20°–120° — or corner angles and edge ratio alone): interior nodes move only where no element gets worse, failing pairs are reconnected, and up to `max_triangles` triangles replace quadrilaterals no move fixes; boundary nodes never move. A body's planar faces keep their outward normals; a plate's normal follows its outline's order (counterclockwise about it). Elements are tagged with their face (a plate: face `name` of the body), element edges on curves with their edge (a body's B-rep edge name; plates: `e1`, `e2`, … in curve order, with corner nodes `v1`, …), so sets on them carry loads and supports. Replaces the body's mesh. Replies per plate its layout (`whole`; `grid`: cut along its holes' edges; `blocks`: medial-axis cuts), the schemes of its pieces, its element count and the elements failing the criteria before and after improvement, per edge its plates and divisions, the faces skipped (not planar) and the plate edges that lie on another plate without sharing its nodes (`unjoined`: split that plate there)"#,
     form: Some(super::forms::SHELL_FACES),
     kind: CommandKind::Model,
     requires: &[],
@@ -25,6 +25,8 @@ const MAX_PLATES: usize = fieldcraft_mesh::shell::MAX_PLATES;
 const MAX_POINTS: usize = 100_000;
 const MAX_HOLES: usize = 10_000;
 const MAX_ELEMENTS: u64 = 4_000_000;
+/// Most triangles improvement may make in one plate.
+const MAX_TRIANGLES: u64 = 1000;
 /// Default plate tolerance, relative to the diagonal of the outlines' points.
 const RELATIVE_PLATE_TOLERANCE: f64 = 1e-6; // unit-factors: relative to the bounding-box diagonal
 
@@ -112,11 +114,27 @@ fn shell_faces(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let max_elements = super::mesh::optional_count(p, "max_elements", 1_000_000, 1..=MAX_ELEMENTS)?;
     let tolerance = super::hex::number(p, "tolerance")?;
+    let improve = match p.get("improve").map(Value::as_str) {
+        None | Some(Some("hm-4.9")) => Some(fieldcraft_mesh::shell::Criteria::Hm49),
+        Some(Some("shape")) => Some(fieldcraft_mesh::shell::Criteria::Shape(fieldcraft_mesh::shell::optimize::ShapeGate::default())),
+        Some(Some("none")) => None,
+        Some(_) => return Err(EngineError::param("improve", ProblemKind::NotAChoice)),
+    };
+    let max_triangles = super::mesh::optional_count(p, "max_triangles", 0, 0..=MAX_TRIANGLES)?;
+    let decompose = match p.get("decompose") {
+        None => true,
+        Some(v) => v.as_bool().ok_or_else(|| EngineError::Params("`decompose` must be true or false".into()))?,
+    };
     let sizing = super::sizes::sizing(s)?;
     let mut opts = ShellOptions {
         kind,
         max_elements,
         quad: fieldcraft_mesh::quad::QuadOptions { max_elements, ..Default::default() },
+        decompose,
+        improve: improve.map(|criteria| fieldcraft_mesh::shell::Improvement {
+            criteria,
+            options: fieldcraft_mesh::shell::optimize::OptimizeOptions { max_triangles, ..Default::default() },
+        }),
         ..ShellOptions::default()
     };
     let (body, complex, source, diag) = match (p.get("plates"), p.get("body")) {
@@ -212,7 +230,8 @@ fn write(s: &mut Session, body: &str, complex: &PlateComplex, m: &ShellMesh, sou
     let mut face_tags: BTreeMap<usize, u32> = BTreeMap::new();
     for (i, (nodes, &plate)) in m.elements.iter().zip(&m.plate_of).enumerate() {
         let label = first_element + i as u32;
-        s.model.set_element(label, m.kind, nodes.iter().map(|v| first_node + v).collect())?;
+        let kind = if nodes.len() == 3 { ElementKind::Tri3 } else { m.kind };
+        s.model.set_element(label, kind, nodes.iter().map(|v| first_node + v).collect())?;
         let tag = match face_tags.get(&plate) {
             Some(t) => *t,
             None => {
@@ -248,7 +267,17 @@ fn write(s: &mut Session, body: &str, complex: &PlateComplex, m: &ShellMesh, sou
         .plates
         .iter()
         .enumerate()
-        .map(|(k, r)| json!({"name": plate_name(k), "scheme": r.scheme, "elements": r.elements, "min_scaled_jacobian": r.min_scaled_jacobian}))
+        .map(|(k, r)| {
+            json!({
+                "name": plate_name(k),
+                "layout": r.layout,
+                "schemes": r.schemes,
+                "elements": r.elements,
+                "failing_before": r.failing_before,
+                "failing_after": r.failing_after,
+                "triangles": r.triangles,
+            })
+        })
         .collect();
     let edges: Vec<Value> = complex
         .curves
@@ -350,7 +379,7 @@ mod tests {
         let r = s.execute("mesh.shell.faces", &json!({"body": "Body1", "size": 5})).unwrap();
         let plates = r["plates"].as_array().unwrap();
         assert_eq!(plates.len(), 6);
-        assert!(plates.iter().all(|p| p["scheme"] == "mapped"), "{r}");
+        assert!(plates.iter().all(|p| p["schemes"] == json!(["mapped"])), "{r}");
         assert_eq!(r["skipped"].as_array().unwrap().len(), 0);
         let edges = r["edges"].as_array().unwrap();
         assert_eq!(edges.len(), 12);

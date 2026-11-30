@@ -1991,6 +1991,11 @@ pub const SHELL_FACES: &[Field] = &[
         .help("Planar plates in 3D to mesh instead of a body; the edges they share are joined.")
         .hint("instead of a body"),
     text("name", "Body name").help("Name of the shell body the plates make.").hint("Shell"),
+    choice("improve", "Improve against", &[("hm-4.9", "hm-4.9 criteria"), ("shape", "Corner angles and edge ratio"), ("none", "No improvement")])
+        .help("The acceptance criteria each plate's mesh is improved against; boundary nodes never move.")
+        .def("\"hm-4.9\""),
+    int("max_triangles", "Triangles per plate", 0, 1000).help("Quadrilaterals no move can fix may become two triangles, up to this many per plate.").def("0"),
+    flag("decompose", "Blocks").help("Cut a plate meshed on its own into mapped and O-grid blocks round its holes when that is better.").def("true"),
     int("max_elements", "Max elements", 1, 4_000_000).help("Cap on the elements created."),
 ];
 
