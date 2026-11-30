@@ -495,6 +495,24 @@ impl Builder<'_> {
 
     /// The faces of a set (its element faces, else the edges of its 2D elements) with their
     /// centres, and how many it has.
+    /// The listed element faces as glyph faces (a sample of a long list, as for a set).
+    fn face_list(&self, faces: &[fieldcraft_model::ElementFace]) -> Vec<(Face, Vec3)> {
+        let model = self.model;
+        let mut found = Vec::new();
+        for &f in scan(faces) {
+            let Some(labels) = face_corners(model, f) else { continue };
+            let Some(p) = labels.iter().map(|&n| xyz(model, n)).collect::<Option<Vec<Vec3>>>() else { continue };
+            if let Some(n) = polygon_normal(&p) {
+                let mut corners = [0u32; 4];
+                for (slot, l) in corners.iter_mut().zip(&labels) {
+                    *slot = *l;
+                }
+                found.push((Face { corners, count: labels.len().min(4), outward: n }, centre(&p)));
+            }
+        }
+        found
+    }
+
     fn faces(&mut self, set: &str) -> (Vec<(Face, Vec3)>, usize) {
         let model = self.model;
         let Some(r) = self.set(set) else { return (Vec::new(), 0) };
@@ -618,6 +636,12 @@ impl Builder<'_> {
                 }
                 let (faces, total) = self.faces(set);
                 self.group(owner, Shape::Pressure { onto: *magnitude > 0.0 }, Vec::new(), faces, total, 1.8);
+            }
+            Load::PressureField { faces } => {
+                let listed: Vec<fieldcraft_model::ElementFace> = faces.iter().map(|p| p.face).collect();
+                let onto = faces.iter().map(|p| p.magnitude).sum::<f64>() >= 0.0;
+                let found = self.face_list(&listed);
+                self.group(owner, Shape::Pressure { onto }, Vec::new(), found, listed.len(), 1.8);
             }
             Load::Traction { set, vector } => {
                 let Some(dir) = Vec3::from(*vector).normalized() else { return };

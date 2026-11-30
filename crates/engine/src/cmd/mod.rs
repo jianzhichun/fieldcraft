@@ -47,6 +47,7 @@ pub(crate) mod octree;
 mod orphan;
 mod path;
 pub(crate) mod plan;
+mod pressure_field;
 mod project;
 pub(crate) mod relax;
 mod render;
@@ -178,6 +179,8 @@ pub static ALL: &[CommandSpec] = &[
     layup::ORIENTATION,
     layup::INSPECT,
     mass::MASS_PROPERTIES,
+    mass::RESULTANT,
+    pressure_field::PRESSURE_FIELD,
     define::REFERENCE_POINT_CREATE,
     define::REFERENCE_POINT_EDIT,
     define::REFERENCE_POINT_DELETE,

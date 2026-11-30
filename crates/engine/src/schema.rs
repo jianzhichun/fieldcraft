@@ -424,6 +424,8 @@ pub enum Dim {
     /// An equation term's coefficient: dimensionless on a translation, a length on a rotation
     /// (its `dof` 4 to 6), so that every term is a length.
     EquationCoefficient,
+    /// A pressure field's `[element, face, pressure]` rows: only the third is a pressure.
+    FacePressure,
     /// A fan curve's `[flow, pressure rise]` rows.
     FanCurve,
     /// A geometry check finding's `value` or `limit`: an area for a `small_face`, else a length.
@@ -444,6 +446,7 @@ impl Dim {
             | Dim::Reaction
             | Dim::DofDisplacement
             | Dim::EquationCoefficient
+            | Dim::FacePressure
             | Dim::FanCurve
             | Dim::Finding => {
                 return None;
@@ -509,6 +512,7 @@ impl Dim {
             }
             // Without its term (a form's unit label) it shows the rotations' length.
             Dim::EquationCoefficient => (parent.is_none() || dof("dof").is_some_and(|d| d >= 4)).then_some(Q::Length),
+            Dim::FacePressure => (parent.is_none() || index == 2).then_some(Q::Pressure),
             Dim::FanCurve => Some(if index == 0 { Q::VolumeFlow } else { Q::Pressure }),
             Dim::Finding => Some(if parent.and_then(|p| p.get("kind")).and_then(Value::as_str) == Some("small_face") { Q::Area } else { Q::Length }),
             d => d.quantity(),
@@ -525,6 +529,7 @@ impl Dim {
             Dim::Reaction => "force",
             Dim::DofDisplacement => "displacement",
             Dim::EquationCoefficient => "length",
+            Dim::FacePressure => "pressure",
             Dim::FanCurve => "volume flow and pressure",
             Dim::Finding => "length",
             d => d.quantity().map(Quantity::name)?,

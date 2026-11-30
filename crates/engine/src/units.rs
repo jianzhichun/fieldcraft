@@ -490,6 +490,17 @@ pub const REPLIES: &[(&str, &[(&str, Dim)])] = &[
             ("/transition_temperature", Dim::Temperature),
         ],
     ),
+    ("model.load.pressure_field", &[("/force", Dim::Force)]),
+    (
+        "model.step.resultant",
+        &[
+            ("/about", Dim::Length),
+            ("/force", Dim::Force),
+            ("/moment", Dim::Moment),
+            ("/loads/*/force", Dim::Force),
+            ("/loads/*/moment", Dim::Moment),
+        ],
+    ),
     (
         "model.mass_properties",
         &[

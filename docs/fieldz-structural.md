@@ -147,3 +147,22 @@ cmd/mass.rs): a rigid arm by equations, by a coupling to the tip node, by a coup
 reference point, and read from an Abaqus deck all equal the arm's resultant at the tip to 10⁻⁹,
 and the reaction sums balance the load about the origin; two cantilevers tied by one equation
 share the load; a plate's mass, centre and inertia against ρ t a b and m(b² + t²)/12.
+
+## M3 (loads and steps of the production deck)
+
+- **Pressure field.** `Load::PressureField {faces: [[element, face, magnitude]]}`: a pressure of
+  its own on each element face (a shell's face 1 is its positive side), positive pushing in,
+  consistent nodal loads per face as a uniform pressure's. `model.load.pressure_field {name,
+  path, scale?}` reads `element, face, pressure` lines (face 1–6, SPOS, SNEG) in the display
+  pressure unit and replies the faces' total force; `model.load.create` takes it inline (rows of
+  three, only the third a pressure). Refused with nonlinear geometry (follower), in explicit
+  dynamics, in 2D models and by the deck writers for now.
+- **Resultant before solving.** `model.step.resultant {step, about?}`: the force and moment of
+  a static step's loads as the solver applies them, per load and in total; the applied side of
+  the comparison's equilibrium gate without a solve.
+- **General beam section.** `BeamProfile::General {area, iy, iz, torsion}` (shear factor 1);
+  the Abaqus writer writes it back as `*BEAM GENERAL SECTION`, Nastran refuses it for now.
+- **Massless materials.** A density of 0 is allowed (explicit dynamics still needs a positive
+  one).
+- **Abaqus reading.** `*DLOAD` (`P`, `P1`–`P6`, `GRAV`), `*STEP, PERTURBATION`, `*BEAM GENERAL
+  SECTION`, `*SECTION CONTROLS` (warned), in the linear history reader.

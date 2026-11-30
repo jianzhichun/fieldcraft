@@ -880,6 +880,21 @@ fn add(f: &mut [f64], dofs: &[usize], v: [f64; 3]) {
     }
 }
 
+/// Add the consistent nodal forces of `magnitude` pressing on element face `fc` (load `name`).
+fn face_pressure(f: &mut [f64], model: &Model, mesh: &Mesh, name: &str, fc: fieldcraft_model::ElementFace, magnitude: f64) -> Result<()> {
+    let labels = model.face_nodes(fc).ok_or_else(|| Error::Invalid(format!("load `{name}`: element {} face {} is missing", fc.element, fc.face)))?;
+    let idx: Vec<usize> = labels
+        .iter()
+        .map(|l| mesh.node(*l).ok_or_else(|| Error::Invalid(format!("load `{name}`: node {l} belongs to no solid element"))))
+        .collect::<Result<_>>()?;
+    let xyz: Vec<[f64; 3]> = idx.iter().filter_map(|i| mesh.xyz.get(*i).copied()).collect();
+    let forces = face::pressure(&xyz, magnitude).map_err(|e| Error::element(fc.element, e))?;
+    for (i, v) in idx.iter().zip(forces) {
+        add(f, &translations(mesh, *i)?, v);
+    }
+    Ok(())
+}
+
 /// The translations (or rotations) of layout slot `slot`, if it has them: X, Y, Z, or X and Y
 /// for a node of a 2D model.
 fn vector_dofs(mesh: &Mesh, slot: usize, rotation: bool) -> Option<Vec<usize>> {
@@ -959,18 +974,15 @@ pub fn loads(model: &Model, resolved: &Resolved, mesh: &Mesh, step: &Step, activ
             Load::Pressure { set, magnitude } => {
                 let faces = resolved.sets.get(set).map(|s| s.faces.as_slice()).unwrap_or_default();
                 for fc in faces {
-                    let labels = model
-                        .face_nodes(*fc)
-                        .ok_or_else(|| Error::Invalid(format!("load `{name}`: element {} face {} is missing", fc.element, fc.face)))?;
-                    let idx: Vec<usize> = labels
-                        .iter()
-                        .map(|l| mesh.node(*l).ok_or_else(|| Error::Invalid(format!("load `{name}`: node {l} belongs to no solid element"))))
-                        .collect::<Result<_>>()?;
-                    let xyz: Vec<[f64; 3]> = idx.iter().filter_map(|i| mesh.xyz.get(*i).copied()).collect();
-                    let forces = face::pressure(&xyz, *magnitude).map_err(|e| Error::element(fc.element, e))?;
-                    for (i, v) in idx.iter().zip(forces) {
-                        add(&mut f, &translations(mesh, *i)?, v);
-                    }
+                    face_pressure(&mut f, model, mesh, name, *fc, *magnitude)?;
+                }
+            }
+            Load::PressureField { .. } if mesh.theory.is_some() => {
+                return Err(Error::NotSupported(format!("load `{name}`: a pressure field in a 2D model")));
+            }
+            Load::PressureField { faces } => {
+                for p in faces {
+                    face_pressure(&mut f, model, mesh, name, p.face, p.magnitude)?;
                 }
             }
             Load::Gravity { acceleration, set } => {

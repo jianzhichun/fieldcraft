@@ -226,8 +226,8 @@ impl QualityProfile {
             taper_max: 0.5,
             tri_angle_min: 20.0,
             tri_angle_max: 120.0,
-            length_min: 0.0075, // unit-factors: the criteria's 7.5 mm, in metres
-            length_max: 0.020,  // unit-factors: the criteria's 20 mm, in metres
+            length_min: 0.0075,
+            length_max: 0.020,
         }
     }
 

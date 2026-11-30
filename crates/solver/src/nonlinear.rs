@@ -1229,7 +1229,7 @@ fn scheduled(
         let refused = match load {
             Load::Temperature { .. } => Some("a temperature load (the step's temperature field ramps as a whole)"),
             l if l.is_thermal() => Some("a heat load (the step's temperature field ramps as a whole)"),
-            Load::Pressure { .. } if settings.nonlinear_geometry => Some("a follower pressure"),
+            Load::Pressure { .. } | Load::PressureField { .. } if settings.nonlinear_geometry => Some("a follower pressure"),
             _ => None,
         };
         if let Some(what) = refused {
@@ -1249,6 +1249,9 @@ fn followers(model: &Model, resolved: &fieldcraft_model::Resolved, mesh: &Mesh, 
     let mut out = Vec::new();
     let mut dead = step.clone();
     for name in &step.loads {
+        if let Some(Load::PressureField { .. }) = model.load(name) {
+            return Err(Error::NotSupported(format!("a pressure field as a follower load with nonlinear geometry (load `{name}`)")));
+        }
         let Some(Load::Pressure { set, magnitude }) = model.load(name) else { continue };
         dead.loads.remove(name);
         let slots = |labels: Vec<u32>| -> Result<(Vec<usize>, Vec<[f64; 3]>, Vec<usize>)> {

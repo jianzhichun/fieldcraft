@@ -80,6 +80,17 @@ the current document; save existing work before running it in a session you are 
   four to a line; the first term is the one eliminated. Equations are named `EQUATION-1`, … in
   input order; rotation coefficients are lengths in the input's units. A node set of several nodes
   is refused.
+- `BEAM GENERAL SECTION` (`SECTION=GENERAL`): A, I11, I12, I22, J and n1, read as a general
+  beam profile (I11 is I_y about the profile's width axis, I22 is I_z; shear areas the area). A
+  non-zero I12 and warping constants are refused. A material `DENSITY` of 0 is a massless
+  material. `SECTION CONTROLS` is reported in the warnings and not used (the shells are fully
+  integrated).
+- `DLOAD` in a step: `P` on shells (their positive side) and `P1`–`P6` on solid faces, element by
+  element or on an element set, as one pressure-field load per step; `GRAV` on an element set
+  (magnitude and direction) as gravity. A target and face given twice in one step is refused;
+  `OP=NEW` clears pressures and gravity alike.
+- `STEP, PERTURBATION` on `STATIC`: the step's own loads about the base state's boundary
+  conditions; nothing of it carries into later steps.
 - The writer's linear history: `STEP` with `STATIC`, `FREQUENCY` or `BUCKLE`, plus `BOUNDARY`
   and `CLOAD`. Boundary targets may be node labels or node sets; supported fixed, symmetry,
   displacement and concentrated force/moment forms are converted to the corresponding model

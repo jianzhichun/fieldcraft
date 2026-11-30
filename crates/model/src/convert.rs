@@ -170,6 +170,12 @@ impl Quantities for Section {
                         f(Q::Length, v);
                     }
                 }
+                BeamProfile::General { area, iy, iz, torsion } => {
+                    f(Q::Area, area);
+                    for v in [iy, iz, torsion] {
+                        f(Q::SecondMomentOfArea, v);
+                    }
+                }
             },
             SectionKind::Rod { area } => f(Q::Area, area),
             SectionKind::PlaneStress { thickness } | SectionKind::PlaneStrain { thickness } => f(Q::Length, thickness),
@@ -237,6 +243,7 @@ impl Quantities for Load {
             Load::Moment { target: _, vector, distribution: _ } => each(vector, Q::Moment, f),
             Load::Traction { set: _, vector } => each(vector, Q::Pressure, f),
             Load::Pressure { set: _, magnitude } => f(Q::Pressure, magnitude),
+            Load::PressureField { faces } => faces.iter_mut().for_each(|p| f(Q::Pressure, &mut p.magnitude)),
             Load::Gravity { acceleration, set: _ } => each(acceleration, Q::Acceleration, f),
             Load::BodyForce { set: _, vector } => each(vector, Q::ForcePerVolume, f),
             Load::Centrifugal { angular_velocity, point, axis: _, set: _ } => {

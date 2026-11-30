@@ -86,3 +86,61 @@ pub fn mass_properties(model: &Model, limits: &Limits) -> Result<MassProperties>
         std::array::from_fn(|i| std::array::from_fn(|j| inertia_origin[i][j] - total * (if i == j { c2 } else { 0.0 } - centre[i] * centre[j])));
     Ok(MassProperties { mass, centre, inertia_origin, inertia_centre })
 }
+
+/// The resultant of a static step's loads as the solver applies them (consistent nodal loads,
+/// gravity on every element's mass): the force and its moment about `about`, in total and per
+/// load, before anything is solved.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Resultant {
+    pub force: [f64; 3],
+    pub moment: [f64; 3],
+    /// (load, force, moment) for each load of the step.
+    pub loads: Vec<(String, [f64; 3], [f64; 3])>,
+}
+
+/// The force and moment about `about` of load vector `f` on the mesh's degrees of freedom.
+fn resultant_of(mesh: &Mesh, f: &[f64], about: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let (mut force, mut moment) = ([0.0; 3], [0.0; 3]);
+    for (d, v) in f.iter().enumerate().filter(|(_, v)| **v != 0.0) {
+        let Some((slot, kind)) = mesh.layout.locate(d) else { continue };
+        let Some(c) = kind.direction() else { continue };
+        if c >= 3 {
+            moment[c - 3] += v;
+            continue;
+        }
+        force[c] += v;
+        let x = match mesh.xyz.get(slot) {
+            Some(x) => *x,
+            None => mesh.points.get(slot - mesh.labels.len()).map(|p| p.xyz).unwrap_or_default(),
+        };
+        let r = [x[0] - about[0], x[1] - about[1], x[2] - about[2]];
+        let mut e = [0.0; 3];
+        e[c] = *v;
+        moment[0] += r[1] * e[2] - r[2] * e[1];
+        moment[1] += r[2] * e[0] - r[0] * e[2];
+        moment[2] += r[0] * e[1] - r[1] * e[0];
+    }
+    (force, moment)
+}
+
+/// The resultant of static step `step`'s loads (see [`Resultant`]).
+pub fn resultant(model: &Model, step: Option<&str>, about: [f64; 3], limits: &Limits) -> Result<Resultant> {
+    use fieldcraft_model::Procedure;
+    let resolved = model.resolve()?;
+    let step = model.select_step(step, |p| matches!(p, Procedure::Static {}), "static")?;
+    let mesh = Mesh::new(model, &resolved, limits.max_dofs)?;
+    let active = vec![true; mesh.dofs()];
+    let mut total = Resultant { force: [0.0; 3], moment: [0.0; 3], loads: Vec::new() };
+    for name in &step.loads {
+        let mut alone = step.clone();
+        alone.loads = std::iter::once(name.clone()).collect();
+        let f = crate::system::loads(model, &resolved, &mesh, &alone, &active)?;
+        let (force, moment) = resultant_of(&mesh, &f, about);
+        for c in 0..3 {
+            total.force[c] += force[c];
+            total.moment[c] += moment[c];
+        }
+        total.loads.push((name.clone(), force, moment));
+    }
+    Ok(total)
+}

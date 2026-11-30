@@ -801,6 +801,22 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
             "SYSTEM" => system = constraints::system(block)?,
             "KINEMATICCOUPLING" => kinematic.push(constraints::kinematic(block)?),
             "EQUATION" => equation_list.extend(constraints::equations(block)?.into_iter().map(|e| (e, line))),
+            "BEAMGENERALSECTION" => {
+                block.only(&["ELSET", "MATERIAL", "SECTION"])?;
+                if block.value("SECTION").is_some_and(|s| canonical(s) != "GENERAL") {
+                    return Err(error(line, "*BEAM GENERAL SECTION: only SECTION=GENERAL (given properties) is read"));
+                }
+                let set = key(block.required("ELSET")?, line)?;
+                let material = key(block.required("MATERIAL")?, line)?;
+                sections.push(SectionRecord { set, material, keyword: k.to_string(), params: block.params.clone(), values: values(block)?, line });
+            }
+            // FieldCraft's shells are fully integrated MITC elements: hourglass controls of
+            // reduced-integration shells have nothing to act on.
+            "SECTIONCONTROLS" => {
+                if warnings.len() < MAX_UNKNOWN_SHOWN {
+                    warnings.push(format!("line {line}: *SECTION CONTROLS is not used: FieldCraft's shells are fully integrated MITC elements"));
+                }
+            }
             "SOLIDSECTION" | "SHELLSECTION" | "BEAMSECTION" => {
                 block.only(match k {
                     "SHELLSECTION" => &["ELSET", "MATERIAL", "OFFSET"],
@@ -1132,6 +1148,31 @@ fn section_kind(raw: &SectionRecord, typ: Type, units: &DisplaySystem) -> Result
             [v.get(count).copied().unwrap_or_default(), v.get(count + 1).copied().unwrap_or_default(), v.get(count + 2).copied().unwrap_or_default()]
         };
         return Ok(SectionKind::Beam { profile, orientation });
+    }
+    if raw.keyword == "BEAMGENERALSECTION" {
+        // SECTION=GENERAL (the default): A, I11, I12, I22, J, then n1. Local 1 is the profile's
+        // width (y), so I11 = ∫ x₂² dA is I_y and I22 is I_z.
+        if typ.family != Family::Beam {
+            return Err(error(line, "*BEAM GENERAL SECTION needs B31 elements"));
+        }
+        if v.len() != 5 && v.len() != 8 {
+            return Err(error(
+                line,
+                "*BEAM GENERAL SECTION data are A, I11, I12, I22, J and an optional n1 direction (warping constants are not read)",
+            ));
+        }
+        let at = |i: usize| v.get(i).copied().unwrap_or_default();
+        if at(2) != 0.0 {
+            return Err(error(line, "a general beam section with a product of inertia I12 is not read"));
+        }
+        let (area, iy, iz, torsion) = (
+            quantity(units, Quantity::Area, at(0), line)?,
+            quantity(units, Quantity::SecondMomentOfArea, at(1), line)?,
+            quantity(units, Quantity::SecondMomentOfArea, at(3), line)?,
+            quantity(units, Quantity::SecondMomentOfArea, at(4), line)?,
+        );
+        let orientation = if v.len() == 5 { [0., 0., -1.] } else { [at(5), at(6), at(7)] };
+        return Ok(SectionKind::Beam { profile: BeamProfile::General { area, iy, iz, torsion }, orientation });
     }
     if raw.keyword == "SHELLSECTION" {
         if typ.family != Family::Shell || v.is_empty() || v.len() > 2 {

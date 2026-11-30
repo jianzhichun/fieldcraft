@@ -652,8 +652,12 @@ impl Material {
                 h.validate(Hyperelastic::moduli(young, poisson).0)?;
             }
         }
-        if let Some(d) = self.density {
-            positive("density", d)?;
+        // Zero is a massless material (connection members whose mass is elsewhere); explicit
+        // dynamics refuses it.
+        if let Some(d) = self.density
+            && !(d >= 0.0 && d.is_finite())
+        {
+            return Err(Error::Invalid(format!("density must be zero or a positive number, got {d}")));
         }
         if let Some(p) = &self.plastic {
             if !matches!(self.elastic, Some(Elastic::Isotropic { .. })) {

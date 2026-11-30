@@ -2,7 +2,7 @@
 //! an agent checks a model's weight and balance by before solving.
 
 use fieldcraft_solver::Limits;
-use fieldcraft_solver::mass::mass_properties;
+use fieldcraft_solver::mass::{mass_properties, resultant};
 use serde_json::{Value, json};
 
 use crate::requirement::Requirement;
@@ -17,6 +17,28 @@ pub const MASS_PROPERTIES: CommandSpec = CommandSpec {
     requires: &[Requirement::Mesh],
     run,
 };
+
+pub const RESULTANT: CommandSpec = CommandSpec {
+    id: "model.step.resultant",
+    label: "Load Resultant",
+    params: r#"{"step": "Load" (a static step; optional when there is one), "about"?: [0, 0, 0]} — the force and its moment about the point of the step's loads as the solver applies them (consistent nodal loads of forces, pressures and pressure fields; gravity on every element's mass), in total and per load, without solving: what the reactions must balance"#,
+    form: Some(super::forms::RESULTANT),
+    kind: CommandKind::Session,
+    requires: &[Requirement::Step],
+    run: run_resultant,
+};
+
+fn run_resultant(s: &mut Session, p: &Value) -> Result<Value> {
+    let step: Option<String> = super::opt(p, "step")?;
+    let about = if p.get("about").is_some_and(|v| !v.is_null()) { super::xyz(p, "about")? } else { [0.0; 3] };
+    let r = resultant(&s.model, step.as_deref(), about, &Limits::default())?;
+    Ok(json!({
+        "about": about,
+        "force": r.force,
+        "moment": r.moment,
+        "loads": r.loads.iter().map(|(n, f, m)| json!({"name": n, "force": f, "moment": m})).collect::<Vec<_>>(),
+    }))
+}
 
 fn run(s: &mut Session, _: &Value) -> Result<Value> {
     let p = mass_properties(&s.model, &Limits::default())?;

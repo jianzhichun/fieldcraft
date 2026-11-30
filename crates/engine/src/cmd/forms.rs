@@ -272,7 +272,7 @@ pub const MATERIAL: &[Field] = &[
     NAME,
     ELASTIC,
     positive("density", "Density", D::Density)
-        .help("Mass per volume; needed for dynamics, frequencies and gravity. Steel ≈ 7850 kg/m³, aluminium ≈ 2700 kg/m³."),
+        .help("Mass per volume; needed for dynamics, frequencies and gravity (0: massless). Steel ≈ 7850 kg/m³, aluminium ≈ 2700 kg/m³."),
     PLASTIC,
     HYPERELASTIC,
     DAMAGE,
@@ -399,6 +399,16 @@ const PROFILE: Field = variants(
                 positive("thickness", "Wall", D::Length).help("Wall thickness of the box.").req(),
             ],
         ),
+        variant(
+            "general",
+            "General",
+            &[
+                above_zero("area", "Area", D::Area).help("Cross-section area (also the shear area: shear factor 1).").req(),
+                above_zero("iy", "I_y", D::Of(Quantity::SecondMomentOfArea)).help("∫ z² dA: bending along the section's second axis.").req(),
+                above_zero("iz", "I_z", D::Of(Quantity::SecondMomentOfArea)).help("∫ y² dA: bending along the section's first axis.").req(),
+                above_zero("torsion", "J", D::Of(Quantity::SecondMomentOfArea)).help("Saint-Venant torsion constant.").req(),
+            ],
+        ),
     ],
 )
 .help("The beam's cross-section shape.")
@@ -427,6 +437,17 @@ pub const SECTION_ORIENTATION: &[Field] = &[
 ];
 
 pub const MASS_PROPERTIES: &[Field] = &[];
+
+pub const RESULTANT: &[Field] = &[
+    reference("step", "Step", C::Step).help("A static step; the only one when empty.").hint("the static step"),
+    xyz("about", "About", D::Length).help("The point the moment is taken about.").hint("the origin"),
+];
+
+pub const PRESSURE_FIELD: &[Field] = &[
+    NAME,
+    path("path", "File", false).help("A CSV of element, face, pressure lines (face 1–6, or SPOS / SNEG for a shell's sides).").req(),
+    num("scale", "Scale", D::None).help("A factor on every pressure.").def("1"),
+];
 
 pub const SECTION_INSPECT: &[Field] = &[
     reference("name", "Section", C::Section).help("The section to read back.").req(),
@@ -697,6 +718,13 @@ pub const LOAD: &[Field] = &[
                         .req()
                         .hint("positive pushes in"),
                 ],
+            ),
+            variant(
+                "pressure_field",
+                "Pressure Field",
+                &[table("faces", "Faces", D::FacePressure, &["element", "face", "pressure"], fieldcraft_model::MAX_FIELD_FACES)
+                    .help("One element, face (1–6; a shell's 1 is its positive side) and pressure per row; positive pushes in. A CSV file: Pressure Field.")
+                    .req()],
             ),
             variant(
                 "traction",

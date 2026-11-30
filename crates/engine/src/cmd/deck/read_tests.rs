@@ -331,3 +331,95 @@ fn constraint_and_system_records_that_are_not_read_are_refused_with_their_line()
     let e = Session::default().execute("deck.read", &json!({"format": "abaqus", "path": path, "units": "mm-t-s-N-MPa"})).unwrap_err().to_string();
     assert!(e.contains("*SYSTEM"), "{e}");
 }
+
+/// A 20 × 10 mm steel plate of two S4R (t = 2) in z = 0, with a massless B31 link given by
+/// *BEAM GENERAL SECTION from its corner; two perturbation steps: element pressures, then gravity.
+const PERTURBED: &str = "*NODE
+1, 0., 0., 0.
+2, 10., 0., 0.
+3, 20., 0., 0.
+4, 0., 10., 0.
+5, 10., 10., 0.
+6, 20., 10., 0.
+7, 20., 0., -15.
+*ELEMENT, TYPE=S4R, ELSET=PLATE
+1, 1, 2, 5, 4
+2, 2, 3, 6, 5
+*ELEMENT, TYPE=B31, ELSET=LINK
+3, 3, 7
+*MATERIAL, NAME=STEEL
+*ELASTIC
+210000., 0.3
+*DENSITY
+7.85e-09
+*MATERIAL, NAME=MASSLESS
+*ELASTIC
+210000., 0.3
+*DENSITY
+0.0
+*SHELL SECTION, ELSET=PLATE, MATERIAL=STEEL
+2., 5
+*SECTION CONTROLS, NAME=SC, HOURGLASS=ENHANCED
+*BEAM GENERAL SECTION, ELSET=LINK, MATERIAL=MASSLESS
+13.63, 14.79, 0., 14.79, 29.57
+1., 0., 0.
+*NSET, NSET=BASE
+1, 4, 7
+*BOUNDARY
+BASE, 1, 6
+*STEP, NAME=PRESS, PERTURBATION
+*STATIC
+*DLOAD
+1, P, 0.5
+2, P, 0.25
+*NODE OUTPUT
+U
+*END STEP
+*STEP, NAME=WEIGHT, PERTURBATION
+*STATIC
+*DLOAD
+PLATE, GRAV, 9810., 0., 0., -1.
+*END STEP
+";
+
+#[test]
+fn perturbation_steps_read_element_pressures_gravity_and_general_beam_sections() {
+    let dir = folder();
+    let path = dir.join("perturbed.inp");
+    std::fs::write(&path, PERTURBED).unwrap();
+    let mut s = Session::default();
+    let read = s.execute("deck.read", &json!({"format": "abaqus", "path": path, "units": "mm-t-s-N-MPa"})).unwrap();
+    assert_eq!(read["steps"], 2, "{read}");
+    assert!(read["warnings"].to_string().contains("SECTION CONTROLS"), "{read}");
+    // Each perturbation step has its own loads only; both keep the model-level boundary.
+    let step = |n: &str| s.model.step(n).unwrap().clone();
+    let (press, weight) = (step("PRESS"), step("WEIGHT"));
+    assert_eq!((press.loads.len(), weight.loads.len()), (1, 1));
+    assert!(press.loads.is_disjoint(&weight.loads));
+    assert_eq!(press.boundary_conditions, weight.boundary_conditions);
+    let field = s.model.load(press.loads.iter().next().unwrap()).unwrap().clone();
+    let fieldcraft_model::Load::PressureField { faces } = &field else { panic!("{field:?}") };
+    assert_eq!(faces.len(), 2);
+    // 0.5 MPa on 100 mm² and 0.25 on 100 mm², against +z: −75 N (SI from here on).
+    let r = s.execute("model.step.resultant", &json!({"step": "PRESS"})).unwrap();
+    assert!((r["force"][2].as_f64().unwrap() + 75.0).abs() < 1e-9, "{r}");
+    // Gravity 9810 mm/s² down on the plate's 7.85e-9 × 2 × 200 t: m g, the massless link nothing.
+    let m = 7.85e-9 * 2.0 * 200.0;
+    let r = s.execute("model.step.resultant", &json!({"step": "WEIGHT"})).unwrap();
+    assert!((r["force"][2].as_f64().unwrap() + m * 9810.0).abs() < 1e-9 * m * 9810.0, "{r}");
+    let mass = s.execute("model.mass_properties", &json!({})).unwrap();
+    assert!((mass["mass"][0].as_f64().unwrap() - m).abs() < 1e-12 * m, "{mass}");
+    // The general section is read as given.
+    let link = s.model.sections().values().find(|sec| matches!(sec.kind, fieldcraft_model::SectionKind::Beam { .. })).unwrap();
+    let fieldcraft_model::SectionKind::Beam { profile: fieldcraft_model::BeamProfile::General { area, iy, iz, torsion }, .. } = link.kind else {
+        panic!()
+    };
+    for (got, want) in [(area, 13.63e-6), (iy, 14.79e-12), (iz, 14.79e-12), (torsion, 29.57e-12)] {
+        assert!((got - want).abs() < 1e-9 * want, "{got} {want}");
+    }
+    // Both steps solve.
+    for n in ["PRESS", "WEIGHT"] {
+        let r = s.execute("solve.static", &json!({"step": n})).unwrap();
+        assert!(r["energy"]["residual"].as_f64().unwrap() < 1e-9, "{n}: {r}");
+    }
+}

@@ -355,6 +355,9 @@ impl<'m> Deck<'m> {
         for name in self.model.equations().keys() {
             self.problems.insert(format!("equation `{name}` (this writer does not write MPC yet)"));
         }
+        for (name, _) in self.model.loads().iter().filter(|(_, l)| matches!(l, Load::PressureField { .. })) {
+            self.problems.insert(format!("load `{name}`: a pressure field (this writer does not write PLOAD4 per element yet)"));
+        }
         for sub in &mut self.subcases {
             if matches!(sub.step.procedure, Procedure::Frequency { .. }) {
                 sub.method = Some(next_id(&mut self.next_sid)?);
@@ -484,6 +487,9 @@ impl<'m> Deck<'m> {
                     // the mid-surface along the element normal.
                     let offset = (offset != 0.0).then_some(-offset * thickness);
                     self.add_property(sname, Property::Shell { mid, thickness, offset, mcid }, elements.iter().copied())?;
+                }
+                SectionKind::Beam { profile: BeamProfile::General { .. }, .. } => {
+                    self.problems.insert(format!("section `{sname}`: a general beam section (this writer does not write PBEAM properties yet)"));
                 }
                 SectionKind::Beam { profile, orientation } => {
                     let Some(mid) = ids.isotropic else { continue };
@@ -981,6 +987,8 @@ impl<'m> Deck<'m> {
                         entry(Card::new(card).int(*sid).int(*node).blank().real(1.0).reals(*v), out, &mut first)?;
                     }
                 }
+                // Refused before (plan).
+                Load::PressureField { .. } => {}
                 Load::Pressure { .. } if self.r.is_planar() => {
                     let forces = crate::edge_pressure_loads(self.model, self.r, [*name])?;
                     let mut by_node: BTreeMap<u32, [f64; 3]> = BTreeMap::new();
@@ -1070,6 +1078,8 @@ fn beam_dimensions(p: BeamProfile) -> (&'static str, Vec<f64>) {
         BeamProfile::Pipe { radius, .. } => ("ROD", vec![radius]),
         BeamProfile::I { height, width, web, flange } => ("I", vec![height, width, width, web, flange, flange]),
         BeamProfile::Box { width, height, thickness } => ("BOX", vec![width, height, thickness, thickness]),
+        // Refused before (plan_sections).
+        BeamProfile::General { .. } => ("BAR", Vec::new()),
     }
 }
 

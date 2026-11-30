@@ -149,6 +149,16 @@ fn motion(s: &mut Session, node: u32) -> [f64; 6] {
 #[test]
 fn a_rigid_arm_by_equations_by_a_node_coupling_and_by_its_resultant_agree() {
     let mut direct = arm(Arm::Direct);
+    // Before solving, the step's loads: F at the tip and its moment.
+    let pre = direct.execute("model.step.resultant", &json!({"step": "Load"})).unwrap();
+    assert!((pre["force"][2].as_f64().unwrap() - F[2]).abs() < 1e-12, "{pre}");
+    let mut through_arm = arm(Arm::Equations);
+    let arm_pre = through_arm.execute("model.step.resultant", &json!({"step": "Load", "about": [1000.0, 0.0, 0.0]})).unwrap();
+    // The load at the arm's end about the tip: r × F.
+    let m = [R[1] * F[2] - R[2] * F[1], R[2] * F[0] - R[0] * F[2], R[0] * F[1] - R[1] * F[0]];
+    for k in 0..3 {
+        assert!((arm_pre["moment"][k].as_f64().unwrap() - m[k]).abs() < 1e-9, "{arm_pre}");
+    }
     direct.execute("solve.static", &json!({})).unwrap();
     let want = motion(&mut direct, 11);
     let scale = want.iter().take(3).fold(0.0f64, |m, x| m.max(x.abs()));

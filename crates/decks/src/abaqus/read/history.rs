@@ -52,7 +52,7 @@
 use super::{Block, Limits, Read, canonical, check_work, error, label, lex, number, quantity, row_fields};
 use crate::{Error, Result};
 use fieldcraft_model::units::{DisplaySystem, Preset, Quantity};
-use fieldcraft_model::{BoundaryCondition, Distribution, Load, Model, Procedure, Set, Step, Symmetry, Target};
+use fieldcraft_model::{BoundaryCondition, Distribution, FacePressure, Load, Model, Procedure, Set, Step, Symmetry, Target};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -60,6 +60,11 @@ use std::sync::Arc;
 enum Family {
     Boundary,
     Force,
+    /// `*DLOAD` pressure: target the element label, "DOF" its face.
+    Pressure,
+    /// `*DLOAD` gravity: target the element set (empty: the whole model), "DOF" the component
+    /// 1–3 of g n.
+    Gravity,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -211,6 +216,9 @@ fn apply(
     frequency: bool,
     transformed_nodes: &BTreeSet<u32>,
 ) -> Result<()> {
+    if block.keyword == "DLOAD" {
+        return apply_dload(block, state, model, input_sets, limits, seen, clear_family, initial);
+    }
     let boundary = block.keyword == "BOUNDARY";
     allow(block, if boundary { &["OP", "TYPE"][..] } else { &["OP"][..] })?;
     if boundary && canonical(value(block, "TYPE", "DISPLACEMENT")?) != "DISPLACEMENT" {
@@ -347,6 +355,110 @@ fn apply(
     Ok(())
 }
 
+/// The elements a `*DLOAD` target names: a label, or an element set's elements.
+fn element_members(model: &Model, input_sets: &InputSets, target: &str, line: usize) -> Result<Vec<u32>> {
+    let target = lex::unquote(target, line)?;
+    if let Ok(label) = target.parse::<u32>() {
+        return model.element(label).map(|_| vec![label]).ok_or_else(|| error(line, format!("missing element {label}")));
+    }
+    let set_name = input_sets.get(&target.to_ascii_uppercase()).ok_or_else(|| error(line, format!("missing element set {target}")))?;
+    let elements = model.set(set_name).map(|set| set.elements.clone()).unwrap_or_default();
+    if elements.is_empty() {
+        return Err(error(line, format!("element set {target} has no elements")));
+    }
+    Ok(elements)
+}
+
+/// One `*DLOAD` block: pressures on shells (`P`, their positive side) and solid faces (`P1`–`P6`)
+/// element by element, and gravity (`GRAV`, magnitude then direction) on an element set.
+/// Following the CLOAD rule, a target and face (or component) given twice in one step is
+/// refused, and OP=NEW clears both pressure and gravity.
+#[allow(clippy::too_many_arguments)]
+fn apply_dload(
+    block: &Block<'_>,
+    state: &mut HistoryState,
+    model: &Model,
+    input_sets: &InputSets,
+    limits: Limits,
+    seen: &mut BTreeSet<StateKey>,
+    clear_family: bool,
+    initial: Option<usize>,
+) -> Result<()> {
+    allow(block, &["OP"])?;
+    let op = canonical(value(block, "OP", "MOD")?);
+    if !matches!(op.as_str(), "MOD" | "NEW") {
+        return Err(error(block.line, "OP must be NEW or MOD"));
+    }
+    if clear_family {
+        remove_family(state, Family::Pressure);
+        remove_family(state, Family::Gravity);
+    }
+    let mut work = 0usize;
+    for row in &block.rows {
+        check_work(work)?;
+        work = work.saturating_add(1);
+        let fields = row_fields(row.text, row.line)?;
+        let target_text = fields.first().map(String::as_str).unwrap_or_default();
+        let kind = canonical(fields.get(1).map(String::as_str).unwrap_or_default());
+        let magnitude = number(fields.get(2).map(String::as_str).unwrap_or_default(), row.line)?;
+        if kind == "GRAV" {
+            if fields.len() != 6 {
+                return Err(error(row.line, "GRAV expects target, GRAV, magnitude and a direction x, y, z"));
+            }
+            let mut direction = [0.0; 3];
+            for (k, d) in direction.iter_mut().enumerate() {
+                *d = number(fields.get(3 + k).map(String::as_str).unwrap_or_default(), row.line)?;
+            }
+            let length = direction.iter().map(|d| d * d).sum::<f64>().sqrt();
+            if !(length > 0.0 && length.is_finite()) {
+                return Err(error(row.line, "GRAV direction must not be zero"));
+            }
+            let target = if target_text.is_empty() {
+                String::new()
+            } else {
+                element_members(model, input_sets, target_text, row.line)?;
+                target_name(target_text, row.line)?
+            };
+            for (k, d) in direction.iter().enumerate() {
+                let key = (Family::Gravity, target.clone(), (k + 1) as u8);
+                if !seen.insert(key.clone()) {
+                    return Err(unsupported(row.line, "duplicate GRAV definition for the same target in one step"));
+                }
+                let driven = Driven { value: magnitude * d / length, line: row.line, boundary: None, members: 1, initial };
+                insert(state, key, driven, &[0], limits, row.line)?;
+            }
+            continue;
+        }
+        if fields.len() != 3 {
+            return Err(error(row.line, "a pressure *DLOAD expects element or element set, type and magnitude"));
+        }
+        let face_of = |e: u32| -> Result<u8> {
+            let element = model.element(e).ok_or_else(|| error(row.line, format!("missing element {e}")))?;
+            match kind.as_str() {
+                "P" if element.kind.dimension() == 2 => Ok(1),
+                "P" => Err(unsupported(row.line, format!("P on element {e}, not a shell (a solid's faces are P1 to P6)"))),
+                other => match other.strip_prefix('P').and_then(|n| n.parse::<u8>().ok()) {
+                    Some(n) if element.kind.dimension() == 3 && model.face_nodes(fieldcraft_model::ElementFace { element: e, face: n }).is_some() => {
+                        Ok(n)
+                    }
+                    Some(_) => Err(unsupported(row.line, format!("{other} on element {e} (solid faces only; edge pressures are not read)"))),
+                    None => Err(unsupported(row.line, format!("distributed load type {other}"))),
+                },
+            }
+        };
+        for e in element_members(model, input_sets, target_text, row.line)? {
+            let face = face_of(e)?;
+            let key = (Family::Pressure, e.to_string(), face);
+            if !seen.insert(key.clone()) {
+                return Err(unsupported(row.line, "duplicate pressure on the same element face in one step"));
+            }
+            let driven = Driven { value: magnitude, line: row.line, boundary: None, members: 1, initial };
+            insert(state, key, driven, &[0], limits, row.line)?;
+        }
+    }
+    Ok(())
+}
+
 fn family_mode(body: &[Block<'_>], keyword: &str) -> Result<Option<bool>> {
     let mut found = false;
     let mut has_new = false;
@@ -378,8 +490,15 @@ fn prepare(
     limits: Limits,
     target_ids: &mut TargetIds,
     transformed_nodes: &BTreeSet<u32>,
-) -> Result<(Procedure, HistoryState)> {
-    allow(block, &["NAME", "NLGEOM"])?;
+) -> Result<(Procedure, HistoryState, bool)> {
+    allow(block, &["NAME", "NLGEOM", "PERTURBATION"])?;
+    // A linear perturbation step: its loads alone act, about the base state's boundary
+    // conditions (Abaqus Analysis User's Guide 6.1.3); nothing of it carries forward.
+    let perturbation = match block.params.get("PERTURBATION") {
+        None => false,
+        Some(None) => true,
+        Some(Some(_)) => return Err(error(block.line, "PERTURBATION is a flag and takes no value")),
+    };
     if canonical(value(block, "NLGEOM", "NO")?) != "NO" {
         return Err(unsupported(block.line, "nonlinear geometry"));
     }
@@ -388,6 +507,7 @@ fn prepare(
     }
     let boundary_mode = family_mode(body, "BOUNDARY")?;
     let force_mode = family_mode(body, "CLOAD")?;
+    let distributed_mode = family_mode(body, "DLOAD")?;
     let mut procedure = None;
     let mut has_force_block = false;
     for part in body {
@@ -444,17 +564,26 @@ fn prepare(
                 });
             }
             "BOUNDARY" => {}
-            "CLOAD" => has_force_block = true,
+            "CLOAD" | "DLOAD" => has_force_block = true,
             "OUTPUT" | "NODEOUTPUT" | "ELEMENTOUTPUT" | "NODEPRINT" | "ELPRINT" | "ENERGYOUTPUT" | "PREPRINT" => {}
             _ => return Err(unsupported(part.line, format!("*{} in STEP", part.keyword))),
         }
     }
     let procedure = procedure.ok_or_else(|| unsupported(block.line, "STEP has no supported procedure"))?;
     if matches!(procedure, Procedure::Frequency { .. }) && has_force_block {
-        return Err(unsupported(block.line, "CLOAD has no effect in a frequency step"));
+        return Err(unsupported(block.line, "CLOAD and DLOAD have no effect in a frequency step"));
+    }
+    if perturbation && !matches!(procedure, Procedure::Static {}) {
+        return Err(unsupported(block.line, "PERTURBATION on a step other than STATIC"));
     }
     let frequency = matches!(procedure, Procedure::Frequency { .. });
     let mut next = state.clone();
+    if perturbation {
+        for family in [Family::Force, Family::Pressure, Family::Gravity] {
+            remove_family(&mut next, family);
+        }
+    }
+    let mut distributed_cleared = false;
     let mut seen = BTreeSet::new();
     let mut boundary_cleared = false;
     let mut force_cleared = false;
@@ -470,10 +599,15 @@ fn prepare(
                 apply(part, &mut next, model, input_sets, limits, &mut seen, target_ids, clear, None, false, transformed_nodes)?;
                 force_cleared |= clear;
             }
+            "DLOAD" => {
+                let clear = distributed_mode == Some(true) && !distributed_cleared;
+                apply(part, &mut next, model, input_sets, limits, &mut seen, target_ids, clear, None, false, transformed_nodes)?;
+                distributed_cleared |= clear;
+            }
             _ => {}
         }
     }
-    Ok((procedure, next))
+    Ok((procedure, next, perturbation))
 }
 
 fn reserve_model_names(model: &Model) -> BTreeSet<String> {
@@ -704,9 +838,30 @@ fn materialize(
     let mut load_nodes: BTreeMap<(bool, u32), LoadNode> = BTreeMap::new();
     let mut load_targets: BTreeMap<(String, bool), LoadGroup> = BTreeMap::new();
     let mut work = 0usize;
+    let mut pressures: Vec<FacePressure> = Vec::new();
+    let mut pressure_line = 0usize;
+    let mut gravity: BTreeMap<String, ([f64; 3], usize)> = BTreeMap::new();
     for ((family, target, dof), driven) in &state.values {
         check_work(work)?;
         work = work.saturating_add(1);
+        match family {
+            Family::Pressure | Family::Gravity if frequency => continue,
+            Family::Pressure => {
+                let element = target.parse::<u32>().map_err(|_| error(driven.line, "internal: a pressure target is not an element"))?;
+                let magnitude = quantity(units, Quantity::Pressure, driven.value, driven.line)?;
+                pressures.push(FacePressure { face: fieldcraft_model::ElementFace { element, face: *dof }, magnitude });
+                pressure_line = pressure_line.max(driven.line);
+                continue;
+            }
+            Family::Gravity => {
+                let entry = gravity.entry(target.clone()).or_insert(([0.0; 3], driven.line));
+                if let Some(slot) = entry.0.get_mut(usize::from(dof.saturating_sub(1))) {
+                    *slot = quantity(units, Quantity::Acceleration, driven.value, driven.line)?;
+                }
+                continue;
+            }
+            Family::Boundary | Family::Force => {}
+        }
         let nodes = cached_members(model, input_sets, target_cache, target, driven.line)?;
         match family {
             Family::Boundary => {
@@ -783,7 +938,7 @@ fn materialize(
                     *slot += value;
                 }
             }
-            Family::Force => {}
+            Family::Force | Family::Pressure | Family::Gravity => {}
         }
     }
 
@@ -864,6 +1019,34 @@ fn materialize(
             name.clone()
         } else {
             let name = allocate_name(reserved, &mut sequence, group.line)?;
+            definitions.loads.insert(key, name.clone());
+            loads.push((name.clone(), load));
+            name
+        };
+        step.loads.insert(name);
+    }
+    // One pressure field per distinct field, one gravity per element set; the same definition in
+    // several steps is one load.
+    let mut distributed: Vec<(String, Load, usize)> = Vec::new();
+    if !pressures.is_empty() {
+        let hash = pressures.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, p| {
+            [u64::from(p.face.element), u64::from(p.face.face), p.magnitude.to_bits()].iter().fold(h, |h, x| (h ^ x).wrapping_mul(0x0100_0000_01b3))
+        });
+        distributed.push((format!("pressure_field:{}:{hash:016x}", pressures.len()), Load::PressureField { faces: pressures }, pressure_line));
+    }
+    for (target, (vector, line)) in gravity {
+        if vector.iter().all(|v| *v == 0.0) {
+            continue;
+        }
+        let set = if target.is_empty() { None } else { Some(actual_set_name(input_sets, &target, line)?.to_string()) };
+        let key = format!("gravity:{target}:{:?}", vector.map(f64::to_bits));
+        distributed.push((key, Load::Gravity { acceleration: vector, set }, line));
+    }
+    for (key, load, line) in distributed {
+        let name = if let Some(name) = definitions.loads.get(&key) {
+            name.clone()
+        } else {
+            let name = allocate_name(reserved, &mut sequence, line)?;
             definitions.loads.insert(key, name.clone());
             loads.push((name.clone(), load));
             name
@@ -1127,13 +1310,14 @@ pub(super) fn import(text: &str, read: &mut Read, preset: Preset, limits: Limits
             )?;
             break;
         }
-        let (procedure, next) = match prepare(block, body, &state, &read.model, &input_sets, limits, &mut target_ids, &transformed_nodes) {
-            Ok(value) => value,
-            Err(error) => {
-                report_unread(read, error, block.line, "this and subsequent steps remain unread")?;
-                break;
-            }
-        };
+        let (procedure, next, perturbation) =
+            match prepare(block, body, &state, &read.model, &input_sets, limits, &mut target_ids, &transformed_nodes) {
+                Ok(value) => value,
+                Err(error) => {
+                    report_unread(read, error, block.line, "this and subsequent steps remain unread")?;
+                    break;
+                }
+            };
         if matches!(procedure, Procedure::Buckle { .. }) && seen_general_step {
             report_unread(
                 read,
@@ -1185,7 +1369,7 @@ pub(super) fn import(text: &str, read: &mut Read, preset: Preset, limits: Limits
         imported_step_names.insert(step_key);
         let initial_used: BTreeSet<usize> = visible.values.values().filter_map(|driven| driven.initial).collect();
         consumed.extend(initial_used);
-        if matches!(procedure, Procedure::Static {}) {
+        if matches!(procedure, Procedure::Static {}) && !perturbation {
             state = next;
             seen_general_step = true;
         }
@@ -1196,7 +1380,7 @@ pub(super) fn import(text: &str, read: &mut Read, preset: Preset, limits: Limits
         }
         consumed.extend(
             body.iter()
-                .filter(|part| matches!(part.keyword.as_str(), "STATIC" | "FREQUENCY" | "BUCKLE" | "BOUNDARY" | "CLOAD"))
+                .filter(|part| matches!(part.keyword.as_str(), "STATIC" | "FREQUENCY" | "BUCKLE" | "BOUNDARY" | "CLOAD" | "DLOAD"))
                 .map(|part| part.line),
         );
         index = end.saturating_add(1);

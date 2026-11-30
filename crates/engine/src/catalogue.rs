@@ -621,6 +621,14 @@ pub static CATALOGUE: &[Capability] = &[
         "Force, moment, pressure, traction, gravity or body force; initial temperature and residual stress mapped from another analysis",
         &["model.load.edit", "model.load.delete", "model.initial_field.map", "model.initial_field.delete"],
     ),
+    ready(
+        "model.step.resultant",
+        "Load Resultant",
+        Loads,
+        "Loads",
+        "The force and moment of a static step's loads as the solver applies them, before solving",
+    ),
+    ready("model.load.pressure_field", "Pressure Field", Loads, "Loads", "A pressure of its own on each element face, read from a CSV file"),
     ready_more(
         "model.fluid_domain.create",
         "Fluid Domain",

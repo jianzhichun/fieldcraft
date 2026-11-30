@@ -167,6 +167,16 @@ pub enum BeamProfile {
         height: f64,
         thickness: f64,
     },
+    /// Given properties instead of a shape (an Abaqus `*BEAM GENERAL SECTION`, a Nastran PBAR):
+    /// area, I_y = ∫ z² dA, I_z = ∫ y² dA (no product of inertia) and the torsion constant. The
+    /// shear areas are the area (shear factor 1, Abaqus's default for a general section without
+    /// transverse shear stiffness).
+    General {
+        area: f64,
+        iy: f64,
+        iz: f64,
+        torsion: f64,
+    },
 }
 
 impl BeamProfile {
@@ -178,6 +188,7 @@ impl BeamProfile {
             BeamProfile::Pipe { .. } => "pipe",
             BeamProfile::I { .. } => "i",
             BeamProfile::Box { .. } => "box",
+            BeamProfile::General { .. } => "general",
         }
     }
 
@@ -215,6 +226,11 @@ impl BeamProfile {
                     return Err(Error::Invalid("a box's walls must be thinner than half its width and height".into()));
                 }
             }
+            BeamProfile::General { area, iy, iz, torsion } => {
+                for (what, v) in [("area", area), ("iy", iy), ("iz", iz), ("torsion", torsion)] {
+                    positive(what, v)?;
+                }
+            }
         }
         Ok(())
     }
@@ -227,6 +243,7 @@ impl BeamProfile {
             BeamProfile::Pipe { radius, thickness } => std::f64::consts::PI * (radius * radius - (radius - thickness).powi(2)),
             BeamProfile::I { height, width, web, flange } => 2.0 * width * flange + (height - 2.0 * flange) * web,
             BeamProfile::Box { width, height, thickness } => width * height - (width - 2.0 * thickness) * (height - 2.0 * thickness),
+            BeamProfile::General { area, .. } => area,
         }
     }
 
@@ -281,6 +298,7 @@ impl BeamProfile {
                     shear_z: 2.0 * hm * t,
                 }
             }
+            BeamProfile::General { area, iy, iz, torsion } => BeamProperties { area, iy, iz, torsion, shear_y: area, shear_z: area },
         }
     }
 }

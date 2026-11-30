@@ -83,10 +83,10 @@ pub struct HmReport {
 
 /// The coincident-node tiers, in metres, and their names.
 pub const TIERS: [(f64, &str); 4] = [
-    (1e-4, "le_0.1mm"), // unit-factors: the caliber's 0.1 mm, in metres
-    (5e-4, "le_0.5mm"), // unit-factors: 0.5 mm
+    (1e-4, "le_0.1mm"),
+    (5e-4, "le_0.5mm"),
     (1e-3, "le_1.0mm"), // unit-factors: 1 mm
-    (2e-3, "le_2.0mm"), // unit-factors: 2 mm
+    (2e-3, "le_2.0mm"),
 ];
 /// The band whose pairs are false connections unless they are slivers (the 1 mm tier).
 const BAND: usize = 2;
@@ -290,7 +290,7 @@ mod tests {
         ShellElement { label, nodes: nodes.to_vec(), xyz: xyz.to_vec() }
     }
 
-    const MM1: f64 = 1e-3; // unit-factors: a millimetre, in metres
+    const MM1: f64 = 1e-3;
 
     #[test]
     fn the_report_counts_thresholds_and_gates_as_the_reference_does() {

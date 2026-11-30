@@ -183,6 +183,8 @@ impl Model {
                                 swap_opt(s, from, to);
                             }
                         }
+                        // Elements by label, no names.
+                        L::PressureField { .. } => {}
                     }
                 }
                 for m in self.masses.values_mut() {

@@ -555,6 +555,12 @@ impl Model {
                     d.error(&subject, format!("set `{set}` has no element faces (or 2D element edges) to press on"))
                 }
                 Load::BodyForce { set, .. } if set_of(set).elements.is_empty() => d.error(&subject, format!("set `{set}` has no elements")),
+                Load::PressureField { faces } => {
+                    let bad: Vec<u32> = faces.iter().filter(|p| self.face_nodes(p.face).is_none()).map(|p| p.face.element).collect();
+                    if !bad.is_empty() {
+                        d.error(&subject, format!("{} faces are not faces of mesh elements (elements {})", bad.len(), first_labels(&bad)));
+                    }
+                }
                 Load::Gravity { acceleration, set } => {
                     let g = acceleration.iter().map(|c| c * c).sum::<f64>().sqrt();
                     let check =
@@ -912,7 +918,7 @@ impl Model {
         let in_plane = match load {
             Load::Force { vector, .. } | Load::Traction { vector, .. } | Load::BodyForce { vector, .. } => vector[2] == 0.0,
             Load::Gravity { acceleration, .. } => acceleration[2] == 0.0,
-            Load::Moment { .. } | Load::Pressure { .. } => true,
+            Load::Moment { .. } | Load::Pressure { .. } | Load::PressureField { .. } => true,
             // Scalars.
             Load::SurfaceFlux { .. } | Load::Convection { .. } | Load::Radiation { .. } | Load::HeatSource { .. } | Load::Temperature { .. } => true,
             Load::Centrifugal { point, axis, .. } => {

@@ -251,6 +251,13 @@ fn plan<'a>(model: &'a Model, r: &Resolved) -> Result<Plan<'a>> {
     // Everything LS-DYNA cannot express, reported at once.
     let mut refused = crate::thermal_items(model);
     refused.extend(model.equations().keys().map(|name| format!("equation `{name}` (linear equations are not written yet)")));
+    refused.extend(
+        model
+            .loads()
+            .iter()
+            .filter(|(_, l)| matches!(l, Load::PressureField { .. }))
+            .map(|(name, _)| format!("load `{name}`: a pressure field (not written yet)")),
+    );
     let mut parts = Vec::new();
     let mut hourglasses: BTreeMap<Hourglass, u32> = BTreeMap::new();
     for (name, sec) in model.sections() {
@@ -374,7 +381,8 @@ fn plan<'a>(model: &'a Model, r: &Resolved) -> Result<Plan<'a>> {
                         uniform.insert(l.as_str(), (v, *sid));
                     }
                 }
-                Load::Traction { .. } => {}
+                // Refused before (a pressure field is not written yet).
+                Load::Traction { .. } | Load::PressureField { .. } => {}
                 Load::Pressure { .. } if r.is_planar() => {}
                 Load::Pressure { set, .. } => {
                     segment_sets.insert(set.as_str());
@@ -1064,6 +1072,8 @@ fn write_step(d: &mut Deck, model: &Model, r: &Resolved, plan: &Plan, step: &Ste
                     on_node_set(d, plan, name, matches!(load, Load::Moment { .. }), n);
                 }
                 Load::Force { .. } | Load::Moment { .. } | Load::Traction { .. } => pointwise.push(*name),
+                // Refused before.
+                Load::PressureField { .. } => {}
                 Load::Pressure { .. } if r.is_planar() => edge_pressures.push(name.as_str()),
                 Load::Pressure { set, magnitude } => {
                     let sid = plan.sets.get(set.as_str()).copied().unwrap_or_default();
