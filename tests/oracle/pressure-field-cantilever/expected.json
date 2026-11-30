@@ -1,0 +1,55 @@
+{
+ "title": "Cantilever strip under a pressure field falling linearly to zero at the tip, one value per element",
+ "kind": "theory",
+ "source": "Euler\u2013Bernoulli cantilever under a distributed load q(x) = q0 (1 \u2212 x/L): tip deflection q0 L\u2074/(30 E I) (W. C. Young, R. G. Budynas, Roark's Formulas for Stress and Strain, 7th ed., Table 8.1 case 2a)",
+ "quantities": [
+  {
+   "id": "w_tip",
+   "quantity": "tip deflection u_z",
+   "measure": {
+    "command": "solve.probe",
+    "params": {
+     "step": "Load",
+     "nodes": [
+      81
+     ]
+    },
+    "pointer": "/nodes/0/displacement/2"
+   },
+   "value": -2.0,
+   "tolerance": {
+    "relative": 0.005
+   },
+   "reason": "40 MITC4 shells with \u03bd = 0 and L/t = 100 bend as the thin beam; each element's constant pressure is the linear law at its middle, which keeps the load's resultant and moves its moment by O(1/N\u00b2)"
+  },
+  {
+   "id": "reaction",
+   "quantity": "total reaction z",
+   "measure": {
+    "from": "solve",
+    "pointer": "/reaction_total/2"
+   },
+   "value": 5.0,
+   "tolerance": {
+    "relative": 1e-09
+   },
+   "reason": "the reactions balance \u03a3 p A of the field to rounding"
+  },
+  {
+   "id": "applied",
+   "quantity": "load resultant z before solving",
+   "measure": {
+    "command": "model.step.resultant",
+    "params": {
+     "step": "Load"
+    },
+    "pointer": "/force/2"
+   },
+   "value": -5.0,
+   "tolerance": {
+    "relative": 1e-09
+   },
+   "reason": "the field's consistent nodal forces sum to \u2212\u03a3 p A n"
+  }
+ ]
+}
