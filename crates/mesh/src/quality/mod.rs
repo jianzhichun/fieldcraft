@@ -28,6 +28,7 @@ mod bernstein;
 pub mod conformity;
 mod hex8;
 pub mod hm;
+pub mod hm_report;
 pub mod jacobian;
 mod report;
 pub(crate) mod shape;
@@ -36,6 +37,7 @@ use fieldcraft_model::{ElementKind, admissible_jacobian, check_coordinates, tet4
 
 pub use conformity::{Conformity, conformity};
 pub use hm::{HmQuad, HmTri, QualityProfile, hm_quad, hm_tri};
+pub use hm_report::{HmReport, ShellElement, hm_report};
 pub use jacobian::{JacobianCheck, Validity};
 pub use report::{
     GateOptions, GateReport, Marked, MetricStats, QualityReport, VOLUME_TOLERANCE, enclosed_volume, mark_elements, quality_report, validity_gate,

@@ -733,7 +733,17 @@ const GEOMETRY_REPLIES: &[(&str, Numbers)] = &[
     ("geometry.datum.point", DATUM),
     ("geometry.datum.point.edit", DATUM),
     ("geometry.defeature.propose", &[("/candidates/*/size", Dim::Length)]),
-    ("mesh.quality", &[("/volume", Dim::Of(Quantity::Volume)), ("/area", Dim::Area)]),
+    (
+        "mesh.quality",
+        &[
+            ("/volume", Dim::Of(Quantity::Volume)),
+            ("/area", Dim::Area),
+            // A profile's length bounds (the last two thresholds) and its node pairs' distances.
+            ("/thresholds/9/limit", Dim::Length),
+            ("/thresholds/10/limit", Dim::Length),
+            ("/gates/shared_nodes/sample/*/distance", Dim::Length),
+        ],
+    ),
     ("mesh.quality.mark", &[("/elements/*/at", Dim::Length)]),
     ("mesh.verify", &[("/volume", Dim::Of(Quantity::Volume)), ("/area", Dim::Area), ("/elements/*/at", Dim::Length)]),
     (

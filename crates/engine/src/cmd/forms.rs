@@ -2036,9 +2036,14 @@ pub const PLANAR: &[Field] = &[
     int("max_elements", "Max elements", 1, 4_000_000).help("Cap on the elements created."),
 ];
 
+/// A shell quality profile: acceptance thresholds and gates instead of the metrics.
+const QUALITY_PROFILE: Field = choice("profile", "Profile", &[("hm-4.9", "HyperMesh criteria 4.9")])
+    .help("Count tri3 and quad4 shells against a profile's eleven thresholds and the normal and coincident-node gates instead of the metrics; empty for the metrics.");
+
 pub const QUALITY: &[Field] = &[
     labels("elements", "Elements", LabelOf::Element).help("The elements to measure; all when empty.").hint("all"),
     int("bins", "Histogram bins", 1, 1000).help("Number of bars in the quality histogram.").def("10"),
+    QUALITY_PROFILE,
 ];
 
 /// The quality limits of `mesh.quality.mark` and `mesh.verify`.
@@ -2059,7 +2064,7 @@ const QUALITY_LIMITS: Field = group(
 .help("Elements worse than a limit are marked; a limit left empty keeps its default.");
 
 pub const QUALITY_MARK: &[Field] =
-    &[labels("elements", "Elements", LabelOf::Element).help("The elements to check; all when empty.").hint("all"), QUALITY_LIMITS];
+    &[labels("elements", "Elements", LabelOf::Element).help("The elements to check; all when empty.").hint("all"), QUALITY_LIMITS, QUALITY_PROFILE];
 
 pub const VERIFY: &[Field] = &[
     reference("set", "Set", C::Set)

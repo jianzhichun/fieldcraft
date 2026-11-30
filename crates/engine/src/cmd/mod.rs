@@ -34,6 +34,7 @@ pub use solve::{FluidEstimate, fluid_estimate};
 #[cfg(test)]
 mod constraint_tests;
 mod fluid_measure;
+mod hm_quality;
 mod layup;
 mod library;
 mod mass;

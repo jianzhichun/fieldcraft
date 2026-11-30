@@ -83,6 +83,9 @@ pub struct HmQuad {
     /// False when the element is warped: its Jacobian is then the planar value of its projection,
     /// which HyperMesh does not report.
     pub jacobian_aligned: bool,
+    /// False when a line joining opposite edge midpoints has no length (a bowtie): HyperMesh
+    /// reports the skew as 90°, the acceptance count ([`super::hm_report`]) as 0°.
+    pub skew_defined: bool,
 }
 
 /// The quality of a three-node shell element.
@@ -122,6 +125,7 @@ pub fn hm_quad(p: &[P; 4]) -> HmQuad {
     let m1 = sub(scale(add(at(1), at(2)), 0.5), scale(add(at(0), at(3)), 0.5));
     let m2 = sub(scale(add(at(2), at(3)), 0.5), scale(add(at(0), at(1)), 0.5));
     let skew = skew_of(m1, m2, size);
+    let skew_defined = norm(m1) > NO_LENGTH * size && norm(m2) > NO_LENGTH * size;
     HmQuad {
         jacobian: planar_jacobian(p),
         aspect: edge_max / edge_min.max(EDGE_FLOOR),
@@ -133,6 +137,7 @@ pub fn hm_quad(p: &[P; 4]) -> HmQuad {
         edge_min,
         edge_max,
         jacobian_aligned: warp < PLANAR_WARP,
+        skew_defined,
     }
 }
 
@@ -186,7 +191,8 @@ pub fn hm_tri(p: &[P; 3]) -> HmTri {
 }
 
 /// Element quality gates. A quadrilateral is judged on Jacobian, aspect, skew, warp, angles and
-/// taper; a triangle on its angles. Edge lengths are reported, not judged.
+/// taper; a triangle on its angles. Edge lengths are counted against their bounds in the report
+/// but do not fail an element (a mesh is not repaired for them).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct QualityProfile {
     pub name: &'static str,
@@ -199,11 +205,15 @@ pub struct QualityProfile {
     pub taper_max: f64,
     pub tri_angle_min: f64,
     pub tri_angle_max: f64,
+    /// Edge length bounds, in metres (quadrilaterals and triangles alike).
+    pub length_min: f64,
+    pub length_max: f64,
 }
 
 impl QualityProfile {
     /// HyperMesh's quality criteria 4.9 defaults: Jacobian ≥ 0.7, aspect ≤ 5, skew ≤ 60°, warp ≤
-    /// 15°, quadrilateral angles 45°–135°, taper ≤ 0.5, triangle angles 20°–120°.
+    /// 15°, quadrilateral angles 45°–135°, taper ≤ 0.5, triangle angles 20°–120°, edges 7.5 to
+    /// 20 mm.
     pub fn hm_4_9() -> QualityProfile {
         QualityProfile {
             name: "hm-4.9",
@@ -216,6 +226,8 @@ impl QualityProfile {
             taper_max: 0.5,
             tri_angle_min: 20.0,
             tri_angle_max: 120.0,
+            length_min: 0.0075, // unit-factors: the criteria's 7.5 mm, in metres
+            length_max: 0.020,  // unit-factors: the criteria's 20 mm, in metres
         }
     }
 
