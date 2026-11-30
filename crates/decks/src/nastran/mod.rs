@@ -352,6 +352,12 @@ impl<'m> Deck<'m> {
         for name in self.model.ties().keys() {
             self.problems.insert(format!("tie `{name}` (this writer does not write glued contact yet)"));
         }
+        for name in self.model.equations().keys() {
+            self.problems.insert(format!("equation `{name}` (this writer does not write MPC yet)"));
+        }
+        for (name, _) in self.model.loads().iter().filter(|(_, l)| matches!(l, Load::PressureField { .. })) {
+            self.problems.insert(format!("load `{name}`: a pressure field (this writer does not write PLOAD4 per element yet)"));
+        }
         for sub in &mut self.subcases {
             if matches!(sub.step.procedure, Procedure::Frequency { .. }) {
                 sub.method = Some(next_id(&mut self.next_sid)?);
@@ -372,6 +378,8 @@ impl<'m> Deck<'m> {
                     u.shell = true
                 }
                 SectionKind::Beam { .. } | SectionKind::Rod { .. } => u.line = true,
+                // Refused in plan_sections: the plies' materials are not written.
+                SectionKind::Composite { .. } => {}
             }
         }
         let mut next_mid = 1u32;
@@ -431,6 +439,9 @@ impl<'m> Deck<'m> {
             let elements = r.sets.get(&sec.set).map(|s| s.elements.as_slice()).unwrap_or_default();
             let kind_of = |e: u32| model.element(e).map(|el| el.kind);
             match sec.kind {
+                SectionKind::Composite { .. } => {
+                    self.problems.insert(format!("section `{sname}`: layered (composite) shells (this writer does not write PCOMP yet)"));
+                }
                 SectionKind::Solid {} => {
                     let Some(mid) = ids.isotropic.or(ids.solid) else { continue };
                     // One property per integration rule the section's element kinds need.
@@ -476,6 +487,9 @@ impl<'m> Deck<'m> {
                     // the mid-surface along the element normal.
                     let offset = (offset != 0.0).then_some(-offset * thickness);
                     self.add_property(sname, Property::Shell { mid, thickness, offset, mcid }, elements.iter().copied())?;
+                }
+                SectionKind::Beam { profile: BeamProfile::General { .. }, .. } => {
+                    self.problems.insert(format!("section `{sname}`: a general beam section (this writer does not write PBEAM properties yet)"));
                 }
                 SectionKind::Beam { profile, orientation } => {
                     let Some(mid) = ids.isotropic else { continue };
@@ -533,7 +547,12 @@ impl<'m> Deck<'m> {
             self.rigid.push((next, name.as_str(), c));
             let dependents: &[u32] = match c.kind {
                 CouplingKind::Kinematic => r.sets.get(&c.set).map(|s| s.nodes.as_slice()).unwrap_or_default(),
-                CouplingKind::Distributing => r.reference_point_nodes.get(&c.reference_point).map(std::slice::from_ref).unwrap_or_default(),
+                CouplingKind::Distributing => c
+                    .reference_node
+                    .as_ref()
+                    .or_else(|| r.reference_point_nodes.get(&c.reference_point))
+                    .map(std::slice::from_ref)
+                    .unwrap_or_default(),
             };
             for &node in dependents {
                 match self.dependent.get(&node).copied() {
@@ -869,7 +888,7 @@ impl<'m> Deck<'m> {
             comment(out, "couplings");
         }
         for (eid, name, c) in &self.rigid {
-            let rp = self.r.reference_point_nodes.get(&c.reference_point).copied().unwrap_or_default();
+            let rp = c.reference_label(&self.r.reference_point_nodes).unwrap_or_default();
             let nodes = self.r.sets.get(&c.set).map(|s| s.nodes.as_slice()).unwrap_or_default();
             let card = match c.kind {
                 CouplingKind::Kinematic => Card::new("RBE2").int(*eid).int(rp).int(component(c.dofs)).ints(nodes.iter().copied()),
@@ -968,6 +987,8 @@ impl<'m> Deck<'m> {
                         entry(Card::new(card).int(*sid).int(*node).blank().real(1.0).reals(*v), out, &mut first)?;
                     }
                 }
+                // Refused before (plan).
+                Load::PressureField { .. } => {}
                 Load::Pressure { .. } if self.r.is_planar() => {
                     let forces = crate::edge_pressure_loads(self.model, self.r, [*name])?;
                     let mut by_node: BTreeMap<u32, [f64; 3]> = BTreeMap::new();
@@ -1057,6 +1078,8 @@ fn beam_dimensions(p: BeamProfile) -> (&'static str, Vec<f64>) {
         BeamProfile::Pipe { radius, .. } => ("ROD", vec![radius]),
         BeamProfile::I { height, width, web, flange } => ("I", vec![height, width, width, web, flange, flange]),
         BeamProfile::Box { width, height, thickness } => ("BOX", vec![width, height, thickness, thickness]),
+        // Refused before (plan_sections).
+        BeamProfile::General { .. } => ("BAR", Vec::new()),
     }
 }
 

@@ -16,7 +16,7 @@ use solidcraft_ui_kit::BackingTooltipExt as _;
 /// What is sent, event by event.
 pub const PRIVACY_URL: &str = "https://github.com/tangency-labs/fieldcraft/blob/main/docs/privacy.md";
 /// The question, as the first run asks it.
-pub const QUESTION: &str = "Help improve FieldCraft by sharing anonymous usage: which tools you use, nothing from your models.";
+pub const QUESTION: &str = "Help improve FieldZ by sharing anonymous usage: which tools you use, nothing from your models.";
 const DETAIL: &str = "Counted: the commands you run (their names, how long they took, whether they failed), the steps from a design to results, \
                       the samples you open, and the version, OS and a random id for this install. Never sent: file names or paths, geometry, model \
                       contents, parameter values or messages.";
@@ -130,13 +130,23 @@ impl ModelApp {
     /// a script or agent's request, opens nothing: the status names the link instead.
     pub(crate) fn open_link(&mut self, ctx: &egui::Context, url: &str) {
         if self.driven || self.session.origin.is_some_and(Origin::automated) {
-            self.set_status(format!("{url} opens in the browser only from a click in the window"), false);
+            let text = if solidcraft_ui_text::language() == "zh" {
+                format!("请在窗口中手动点击链接以在浏览器中打开：{url}")
+            } else {
+                format!("{url} opens in the browser only from a click in the window")
+            };
+            self.set_status(text, false);
             return;
         }
         match &self.services.open_url {
             Some(open) => {
                 if let Err(e) = open(url) {
-                    self.set_status(format!("Could not open the browser: {e}"), true);
+                    let text = if solidcraft_ui_text::language() == "zh" {
+                        format!("无法打开浏览器：{e}")
+                    } else {
+                        format!("Could not open the browser: {e}")
+                    };
+                    self.set_status(text, true);
                 }
             }
             None => ctx.open_url(egui::OpenUrl::new_tab(url)),
@@ -150,13 +160,15 @@ pub fn show(app: &mut ModelApp, ctx: &egui::Context) {
         return;
     }
     let (mut link, mut updates) = (false, None);
-    let (closed, action) = crate::frame::window(egui::Id::unique("fc_consent"), "ui.help", "Help Improve FieldCraft", crate::frame::Width::Normal)
+    let (closed, action) = crate::frame::window(egui::Id::unique("fc_consent"), "ui.help", "Help Improve FieldZ", crate::frame::Width::Normal)
         .actions("Share Anonymous Usage", "Don't Share", None)
         .show(ctx, true, |ui| {
             message(ui, QUESTION);
             note(ui, DETAIL);
             note(ui, "You can change this any time in Settings › Privacy.");
-            link = ui.link("What is sent (docs/privacy.md)").backing_on_hover_text(PRIVACY_URL).clicked();
+            if !app.embedded {
+                link = ui.link("What is sent (docs/privacy.md)").backing_on_hover_text(PRIVACY_URL).clicked();
+            }
             if app.updates_available() {
                 updates = update_check(ui, app.prefs.update_check);
             }
@@ -179,10 +191,10 @@ fn update_check(ui: &mut egui::Ui, on: bool) -> Option<bool> {
     let mut checked = on;
     let changed = kit::checkbox(ui, "Check for updates automatically", &mut checked)
         .backing_on_hover_text(
-            "At start-up, at most once a day, FieldCraft asks GitHub Releases for the latest version. Nothing installs until you choose Install.",
+            "At start-up, at most once a day, FieldZ asks GitHub Releases for the latest version. Nothing installs until you choose Install.",
         )
         .changed();
-    note(ui, "The check sends only the request (your IP address and the FieldCraft version reach GitHub); off means no check.");
+    note(ui, "The check sends only the request (your IP address and the FieldZ version reach GitHub); off means no check.");
     changed.then_some(checked)
 }
 

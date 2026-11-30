@@ -490,6 +490,37 @@ pub const REPLIES: &[(&str, &[(&str, Dim)])] = &[
             ("/transition_temperature", Dim::Temperature),
         ],
     ),
+    ("model.load.pressure_field", &[("/force", Dim::Force)]),
+    (
+        "model.step.resultant",
+        &[
+            ("/about", Dim::Length),
+            ("/force", Dim::Force),
+            ("/moment", Dim::Moment),
+            ("/loads/*/force", Dim::Force),
+            ("/loads/*/moment", Dim::Moment),
+        ],
+    ),
+    (
+        "model.mass_properties",
+        &[
+            ("/mass", Dim::Mass),
+            ("/centre", Dim::Length),
+            ("/inertia/about_origin/*", Dim::Of(Quantity::RotaryInertia)),
+            ("/inertia/about_centre/*", Dim::Of(Quantity::RotaryInertia)),
+        ],
+    ),
+    (
+        "model.section.inspect",
+        &[
+            ("/thickness", Dim::Length),
+            ("/plies/*/thickness", Dim::Length),
+            ("/stiffness/A/*", Dim::Stiffness),
+            ("/stiffness/B/*", Dim::Force),
+            ("/stiffness/D/*", Dim::Moment),
+            ("/stiffness/shear", Dim::Stiffness),
+        ],
+    ),
     ("solve.static", STATIC),
     ("solve.nonlinear", NONLINEAR),
     (
@@ -598,6 +629,8 @@ pub const REPLIES: &[(&str, &[(&str, Dim)])] = &[
             ("/sets/*/moment", Dim::Moment),
             ("/total/force", Dim::Force),
             ("/total/moment", Dim::Moment),
+            ("/reference_points/*/force", Dim::Force),
+            ("/reference_points/*/moment", Dim::Moment),
             ("/applied", Dim::Force),
         ],
     ),
@@ -711,7 +744,17 @@ const GEOMETRY_REPLIES: &[(&str, Numbers)] = &[
     ("geometry.datum.point", DATUM),
     ("geometry.datum.point.edit", DATUM),
     ("geometry.defeature.propose", &[("/candidates/*/size", Dim::Length)]),
-    ("mesh.quality", &[("/volume", Dim::Of(Quantity::Volume)), ("/area", Dim::Area)]),
+    (
+        "mesh.quality",
+        &[
+            ("/volume", Dim::Of(Quantity::Volume)),
+            ("/area", Dim::Area),
+            // A profile's length bounds (the last two thresholds) and its node pairs' distances.
+            ("/thresholds/9/limit", Dim::Length),
+            ("/thresholds/10/limit", Dim::Length),
+            ("/gates/shared_nodes/sample/*/distance", Dim::Length),
+        ],
+    ),
     ("mesh.quality.mark", &[("/elements/*/at", Dim::Length)]),
     ("mesh.verify", &[("/volume", Dim::Of(Quantity::Volume)), ("/area", Dim::Area), ("/elements/*/at", Dim::Length)]),
     (
@@ -764,6 +807,8 @@ const STATIC: &[(&str, Dim)] = &[
     ("/reference_points/*/displacement", Dim::Motion),
     ("/reference_points/*/reaction", Dim::Reaction),
     ("/max_temperature/value", Dim::Temperature),
+    ("/energy/strain_energy", Dim::Of(Quantity::Energy)),
+    ("/energy/external_work", Dim::Of(Quantity::Energy)),
 ];
 
 /// A nonlinear static step's summary.

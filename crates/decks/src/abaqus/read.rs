@@ -1,22 +1,29 @@
 //! Flat model-data import, designed from the public Abaqus keyword reference.
 //!
 //! Syntax: Dassault Systemes, *Abaqus 2017 Analysis User's Guide*, "Input syntax rules", and the
-//! *NODE, *ELEMENT, *NSET, *ELSET, *SURFACE, *MATERIAL, *ELASTIC, *DENSITY and section entries
-//! of the *Abaqus 2017 Keywords Reference Guide*. Material scope: *Abaqus 2025 Materials Guide*,
+//! *NODE, *ELEMENT, *NSET, *ELSET, *SURFACE, *MATERIAL, *ELASTIC, *DENSITY, section,
+//! *ORIENTATION, *DISTRIBUTION and *DISTRIBUTION TABLE entries of the *Abaqus 2017 Keywords
+//! Reference Guide* (layered shells: "Using a shell section integrated during the analysis to
+//! define the section behavior", *Abaqus Analysis User's Guide* §29.6.5). Material scope: *Abaqus 2025 Materials Guide*,
 //! "Material data definition".
 //! Only original handwritten or FieldCraft-writer-generated decks are used in tests.
-//! No history, assembly, includes or raw-keyword passthrough is imported. Numbers in a deck
-//! have no intrinsic units: callers choose a consistent preset; the model stores SI.
+//! The model-data reader does not import assembly, includes, raw-keyword passthrough, or history;
+//! [`read_analysis_limited`] adds the writer's supported linear history. Numbers in a deck have no
+//! intrinsic units: callers choose a consistent preset; the model stores SI.
 //! Recognized material behaviors keep the active material even when their data are reported
 //! unread. Other model options and unrecognized keywords end that context.
 
+mod constraints;
+mod history;
 mod lex;
 mod types;
 
 use crate::Result;
 use fieldcraft_model::progress;
 use fieldcraft_model::units::{Preset, Quantity};
-use fieldcraft_model::{BeamProfile, DisplaySystem, Elastic, ElementEdge, ElementFace, Material, Model, Section, SectionKind, Set};
+use fieldcraft_model::{
+    BeamProfile, DisplaySystem, Elastic, ElementEdge, ElementFace, Material, MaterialAxis, Model, Ply, Section, SectionKind, Set,
+};
 use lex::{Block, canonical, error, fields, unquote};
 use std::collections::{BTreeMap, BTreeSet};
 use types::{Family, Type};
@@ -37,13 +44,24 @@ pub struct Unknown {
     pub line: usize,
 }
 
-/// A new model, without history. Unknown output is bounded; `unknown_count` counts all options.
+/// A model-level coordinate transform stays out of the model, but history import must know
+/// which node labels it covers before it maps local concentrated loads or boundary data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TransformRecord {
+    pub line: usize,
+    pub target: Option<String>,
+}
+
+/// A new model. The result of [`read_limited`] has no history; the analysis variant adds the
+/// supported linear steps. Unknown output is bounded; `unknown_count` counts all options.
 #[derive(Debug, Clone)]
 pub struct Read {
     pub model: Model,
     pub unknown: Vec<Unknown>,
+    pub(crate) unknown_all: Vec<Unknown>,
     pub unknown_count: usize,
     pub warnings: Vec<String>,
+    pub(crate) transforms: Vec<TransformRecord>,
 }
 
 /// Storage and work bounds, checked before each node, element or set member is stored. A host
@@ -76,6 +94,16 @@ pub fn read_in(text: &str, preset: Preset) -> Result<Read> {
 /// [`read_in`] within the caller's storage and work bounds.
 pub fn read_limited(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
     parse(text, preset, limits)
+}
+
+/// Read model data and the linear history written by the Abaqus writer: static, frequency and
+/// buckling steps, their boundary conditions and concentrated loads. A history mapping problem
+/// leaves that step and subsequent steps in the unread-keyword report with a warning; it does not
+/// turn an otherwise readable model into an error or partially mutate it.
+pub fn read_analysis_limited(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
+    let mut read = parse(text, preset, limits)?;
+    history::import(text, &mut read, preset, limits)?;
+    Ok(read)
 }
 
 /// Cooperate with the host without a thread-local lookup for every small token.
@@ -167,6 +195,51 @@ struct Surface {
     line: usize,
     rows: Vec<(String, String, usize)>,
 }
+/// One ply of `*SHELL SECTION, COMPOSITE`, in the deck's numbers.
+struct PlyRecord {
+    thickness: f64,
+    points: u32,
+    material: String,
+    angle: f64,
+    line: usize,
+}
+struct CompositeRecord {
+    set: String,
+    plies: Vec<PlyRecord>,
+    offset: f64,
+    orientation: Option<String>,
+    line: usize,
+}
+/// Where an `*ORIENTATION` takes its local 1-direction from.
+enum OrientationSource {
+    Axis([f64; 3]),
+    Distribution(String),
+}
+struct OrientationRecord {
+    source: OrientationSource,
+    /// The additional rotation about the shell normal, in degrees.
+    rotation: f64,
+    line: usize,
+}
+/// An element distribution of directions: its table, the default line and one direction per element.
+#[derive(Default)]
+struct DistributionRecord {
+    table: String,
+    default: Option<[f64; 3]>,
+    elements: BTreeMap<u32, [f64; 3]>,
+    line: usize,
+}
+
+/// A shell OFFSET: a fraction of the thickness, or SPOS / SNEG (the positive / negative surface).
+fn shell_offset(raw: Option<&str>, line: usize) -> Result<f64> {
+    match raw.map(canonical).as_deref() {
+        None => Ok(0.0),
+        Some("SPOS") => Ok(0.5),
+        Some("SNEG") => Ok(-0.5),
+        Some(v) => number(v, line),
+    }
+}
+
 struct SectionRecord {
     set: String,
     material: String,
@@ -292,7 +365,16 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
     let mut element_labels = BTreeSet::new();
     let mut surfaces = Vec::new();
     let mut sections = Vec::new();
-    let (mut unknown, mut unknown_count) = (Vec::new(), 0usize);
+    let mut composites = Vec::new();
+    let mut laminae = BTreeSet::new();
+    let mut orientations: BTreeMap<String, OrientationRecord> = BTreeMap::new();
+    let mut tables: BTreeMap<String, (Vec<String>, usize)> = BTreeMap::new();
+    let mut distributions: BTreeMap<String, DistributionRecord> = BTreeMap::new();
+    let (mut unknown, mut unknown_all, mut unknown_count) = (Vec::new(), Vec::new(), 0usize);
+    let mut transform_targets = Vec::new();
+    // The node coordinate system (`*SYSTEM`), couplings and equations, applied after the sets.
+    let mut system: Option<constraints::Frame> = None;
+    let (mut kinematic, mut equation_list) = (Vec::new(), Vec::new());
     let mut warnings = Vec::new();
     let (mut material, mut history) = (None, None);
     let mut budget = 0usize;
@@ -300,7 +382,7 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
         progress::check()?;
         let k = block.keyword.as_str();
         let line = block.line;
-        if ["INCLUDE", "SYSTEM", "PART", "ASSEMBLY", "INSTANCE", "ENDPART", "ENDASSEMBLY", "ENDINSTANCE"].contains(&k) {
+        if ["INCLUDE", "PART", "ASSEMBLY", "INSTANCE", "ENDPART", "ENDASSEMBLY", "ENDINSTANCE"].contains(&k) {
             return Err(error(line, format!("*{k} is not supported by the flat model-data reader")));
         }
         if k == "STEP" {
@@ -316,13 +398,19 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
         let ignored = history.is_some() || k == "ENDSTEP";
         if ignored {
             unknown_count += 1;
+            let record = Unknown { keyword: k.to_string(), line };
+            unknown_all.push(record.clone());
             if unknown.len() < MAX_UNKNOWN_SHOWN {
-                unknown.push(Unknown { keyword: k.to_string(), line });
+                unknown.push(record);
             }
             if k == "ENDSTEP" {
                 history = None;
             }
             continue;
+        }
+        if k == "TRANSFORM" {
+            let target = block.value("NSET").and_then(|value| unquote(value, line).ok()).map(|name| name.to_ascii_uppercase());
+            transform_targets.push((line, target));
         }
         if k != "MATERIAL" && !material_behavior(k) {
             material = None;
@@ -350,11 +438,16 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
                     if model.nodes().len() >= limits.nodes {
                         return Err(error(row.line, format!("node limit of {} reached", limits.nodes)));
                     }
-                    let mut xyz = [0.; 3];
+                    let mut local = [0.; 3];
                     for (i, value) in f.iter().skip(1).enumerate() {
-                        if let Some(x) = xyz.get_mut(i) {
-                            *x = quantity(&units, Quantity::Length, if value.is_empty() { 0. } else { number(value, row.line)? }, row.line)?;
+                        if let Some(x) = local.get_mut(i) {
+                            *x = if value.is_empty() { 0. } else { number(value, row.line)? };
                         }
+                    }
+                    let given = system.map_or(local, |s| s.global(local));
+                    let mut xyz = [0.; 3];
+                    for (x, v) in xyz.iter_mut().zip(given) {
+                        *x = quantity(&units, Quantity::Length, v, row.line)?;
                     }
                     model.set_node(l, xyz).map_err(|e| error(row.line, e.to_string()))?;
                     if let Some(name) = &set {
@@ -478,8 +571,10 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
                 block.only(&["TYPE", "NAME"])?;
                 if block.value("TYPE").is_some_and(|t| canonical(t) != "ELEMENT") {
                     unknown_count += 1;
+                    let record = Unknown { keyword: k.to_string(), line };
+                    unknown_all.push(record.clone());
                     if unknown.len() < MAX_UNKNOWN_SHOWN {
-                        unknown.push(Unknown { keyword: k.to_string(), line });
+                        unknown.push(record);
                     }
                     if warnings.len() < MAX_UNKNOWN_SHOWN {
                         warnings.push(format!(
@@ -551,8 +646,175 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
                             }
                             Elastic::EngineeringConstants { young, poisson, shear }
                         }
+                        // E1, E2, ν12, G12, G13, G23 of a ply in plane stress. E3 = E2 and ν13 = ν23 = 0
+                        // are placeholders a shell never uses (stable whenever the plane stress is).
+                        "LAMINA" if v.len() == 6 => {
+                            laminae.insert(name.clone());
+                            let p = |i: usize| quantity(&units, Quantity::Pressure, v.get(i).copied().unwrap_or_default(), line);
+                            Elastic::EngineeringConstants {
+                                young: [p(0)?, p(1)?, p(1)?],
+                                poisson: [v.get(2).copied().unwrap_or_default(), 0.0, 0.0],
+                                shear: [p(3)?, p(4)?, p(5)?],
+                            }
+                        }
                         _ => return Err(error(line, format!("unsupported or incomplete constant *ELASTIC TYPE={typ}"))),
                     });
+                }
+            }
+            "SHELLSECTION" if block.params.contains_key("COMPOSITE") => {
+                for (param, value) in &block.params {
+                    let given = value.as_ref().is_some_and(|v| !v.is_empty());
+                    match param.as_str() {
+                        "COMPOSITE" if value.is_none() => {}
+                        "ELSET" | "OFFSET" | "ORIENTATION" if given => {}
+                        "CONTROLS" if given => warnings.push(format!(
+                            "line {line}: *SHELL SECTION CONTROLS is not used: FieldCraft's shells are fully integrated MITC elements"
+                        )),
+                        _ => {
+                            return Err(error(
+                                line,
+                                format!("*SHELL SECTION, COMPOSITE parameter {param} is not supported; no data imported from this block"),
+                            ));
+                        }
+                    }
+                }
+                let set = key(block.required("ELSET")?, line)?;
+                let offset = shell_offset(block.value("OFFSET"), line)?;
+                let orientation = block.value("ORIENTATION").map(|o| key(o, line)).transpose()?;
+                let mut plies = Vec::new();
+                for (index, row) in block.rows.iter().enumerate() {
+                    check_work(index)?;
+                    let f = row_fields(row.text, row.line)?;
+                    if f.len() < 3 || f.len() > 5 {
+                        return Err(error(row.line, "a ply needs thickness, integration points and material, then an optional angle and name"));
+                    }
+                    let points = match f.get(1).map(String::as_str) {
+                        None | Some("") => 3.0,
+                        Some(p) => number(p, row.line)?,
+                    };
+                    if points.fract() != 0.0 || points < 1.0 || points > f64::from(fieldcraft_model::sections::MAX_SHELL_POINTS) {
+                        return Err(error(row.line, "invalid ply integration point count"));
+                    }
+                    let angle = match f.get(3).map(String::as_str) {
+                        None | Some("") => 0.0,
+                        Some(a) => number(a, row.line)
+                            .map_err(|_| error(row.line, format!("ply orientation `{a}` by name is not supported; give its angle in degrees")))?,
+                    };
+                    plies.push(PlyRecord {
+                        thickness: number(f.first().map(String::as_str).unwrap_or_default(), row.line)?,
+                        points: points as u32,
+                        material: key(f.get(2).map(String::as_str).unwrap_or_default(), row.line)?,
+                        angle,
+                        line: row.line,
+                    });
+                }
+                if plies.is_empty() {
+                    return Err(error(line, "*SHELL SECTION, COMPOSITE needs one data line per ply"));
+                }
+                composites.push(CompositeRecord { set, plies, offset, orientation, line });
+            }
+            "ORIENTATION" => {
+                block.only(&["NAME", "SYSTEM", "DEFINITION"])?;
+                if block.value("SYSTEM").is_some_and(|s| !matches!(canonical(s).as_str(), "R" | "RECTANGULAR")) {
+                    return Err(error(line, "only rectangular *ORIENTATION systems are supported"));
+                }
+                if block.value("DEFINITION").is_some_and(|s| canonical(s) != "COORDINATES") {
+                    return Err(error(line, "only *ORIENTATION DEFINITION=COORDINATES is supported"));
+                }
+                let name = key(block.required("NAME")?, line)?;
+                let first = block.rows.first().ok_or_else(|| error(line, "*ORIENTATION needs a data line"))?;
+                let f = row_fields(first.text, first.line)?;
+                let source = match f.as_slice() {
+                    [only] if only.parse::<f64>().is_err() => OrientationSource::Distribution(key(only, first.line)?),
+                    _ => {
+                        if f.len() != 6 && f.len() != 9 {
+                            return Err(error(first.line, "a rectangular *ORIENTATION needs points a and b and an optional origin c"));
+                        }
+                        let v: Vec<f64> = f.iter().map(|x| number(x, first.line)).collect::<Result<_>>()?;
+                        let at = |i: usize| v.get(i).copied().unwrap_or_default();
+                        let c = if v.len() == 9 { [at(6), at(7), at(8)] } else { [0.0; 3] };
+                        OrientationSource::Axis([at(0) - c[0], at(1) - c[1], at(2) - c[2]])
+                    }
+                };
+                let mut rotation = 0.0;
+                if let Some(second) = block.rows.get(1) {
+                    let g = row_fields(second.text, second.line)?;
+                    let axis = g.first().map(|a| a.trim()).unwrap_or("3");
+                    rotation = match g.get(1).map(String::as_str) {
+                        None | Some("") => 0.0,
+                        Some(a) => number(a, second.line)?,
+                    };
+                    if rotation != 0.0 && axis != "3" {
+                        return Err(error(second.line, "only an additional rotation about the shell normal (local axis 3) is supported"));
+                    }
+                }
+                if block.rows.len() > 2 {
+                    return Err(error(line, "*ORIENTATION has at most two data lines"));
+                }
+                if orientations.insert(name, OrientationRecord { source, rotation, line }).is_some() {
+                    return Err(error(line, "duplicate orientation"));
+                }
+            }
+            "DISTRIBUTIONTABLE" => {
+                block.only(&["NAME"])?;
+                let name = key(block.required("NAME")?, line)?;
+                let mut columns = Vec::new();
+                for row in &block.rows {
+                    columns.extend(row_fields(row.text, row.line)?.iter().map(|c| canonical(c)));
+                }
+                if tables.insert(name, (columns, line)).is_some() {
+                    return Err(error(line, "duplicate distribution table"));
+                }
+            }
+            "DISTRIBUTION" => {
+                block.only(&["NAME", "LOCATION", "TABLE"])?;
+                if block.value("LOCATION").map(canonical).as_deref() != Some("ELEMENT") {
+                    return Err(error(line, "only *DISTRIBUTION LOCATION=ELEMENT is supported"));
+                }
+                let name = key(block.required("NAME")?, line)?;
+                let mut d = DistributionRecord { table: key(block.required("TABLE")?, line)?, line, ..DistributionRecord::default() };
+                for (index, row) in block.rows.iter().enumerate() {
+                    check_work(index)?;
+                    let f = row_fields(row.text, row.line)?;
+                    if f.len() < 4 {
+                        return Err(error(row.line, "a distribution line needs an element label (empty for the default) and a direction"));
+                    }
+                    let n = |i: usize| number(f.get(i).map(String::as_str).unwrap_or_default(), row.line);
+                    let a = [n(1)?, n(2)?, n(3)?];
+                    match f.first().map(String::as_str) {
+                        Some("") | None => {
+                            if d.default.replace(a).is_some() {
+                                return Err(error(row.line, "a distribution has one default line"));
+                            }
+                        }
+                        Some(l) => {
+                            if d.elements.insert(label(l, row.line)?, a).is_some() {
+                                return Err(error(row.line, format!("element {l} appears twice in the distribution")));
+                            }
+                        }
+                    }
+                }
+                if distributions.insert(name, d).is_some() {
+                    return Err(error(line, "duplicate distribution"));
+                }
+            }
+            "SYSTEM" => system = constraints::system(block)?,
+            "KINEMATICCOUPLING" => kinematic.push(constraints::kinematic(block)?),
+            "EQUATION" => equation_list.extend(constraints::equations(block)?.into_iter().map(|e| (e, line))),
+            "BEAMGENERALSECTION" => {
+                block.only(&["ELSET", "MATERIAL", "SECTION"])?;
+                if block.value("SECTION").is_some_and(|s| canonical(s) != "GENERAL") {
+                    return Err(error(line, "*BEAM GENERAL SECTION: only SECTION=GENERAL (given properties) is read"));
+                }
+                let set = key(block.required("ELSET")?, line)?;
+                let material = key(block.required("MATERIAL")?, line)?;
+                sections.push(SectionRecord { set, material, keyword: k.to_string(), params: block.params.clone(), values: values(block)?, line });
+            }
+            // FieldCraft's shells are fully integrated MITC elements: hourglass controls of
+            // reduced-integration shells have nothing to act on.
+            "SECTIONCONTROLS" => {
+                if warnings.len() < MAX_UNKNOWN_SHOWN {
+                    warnings.push(format!("line {line}: *SECTION CONTROLS is not used: FieldCraft's shells are fully integrated MITC elements"));
                 }
             }
             "SOLIDSECTION" | "SHELLSECTION" | "BEAMSECTION" => {
@@ -567,8 +829,10 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
             }
             _ => {
                 unknown_count += 1;
+                let record = Unknown { keyword: k.to_string(), line };
+                unknown_all.push(record.clone());
                 if unknown.len() < MAX_UNKNOWN_SHOWN {
-                    unknown.push(Unknown { keyword: k.to_string(), line });
+                    unknown.push(record);
                 }
             }
         }
@@ -687,10 +951,19 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
             return Err(error(surface.line, format!("empty surface `{}`", surface.name)));
         }
     }
+    let transforms = transform_targets.into_iter().map(|(line, target)| TransformRecord { line, target }).collect();
     for (name, set) in sets {
         progress::check()?;
         let spelling = names.get(&name).ok_or_else(|| error(1, "missing set spelling"))?;
         model.add_set(spelling, set).map_err(|e| error(1, e.to_string()))?;
+    }
+    let added = constraints::apply(&mut model, kinematic, equation_list, &expanded_nodes, &names, &units)?;
+    if model.couplings().len() > added.kinematic {
+        warnings.push(format!(
+            "{} *KINEMATIC COUPLING blocks became {} couplings: one per set of degrees of freedom their nodes are tied in",
+            added.kinematic,
+            model.couplings().len()
+        ));
     }
     let mut has_planar = false;
     let mut assigned = BTreeMap::new();
@@ -717,15 +990,92 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
         if matches!(typ.family, Family::Stress | Family::Strain | Family::Axis) {
             has_planar = true;
         }
-        let kind = section_kind(&section, typ, &units)?;
-        let material = mat_names
+        let mut kind = section_kind(&section, typ, &units)?;
+        let mut material = mat_names
             .get(&section.material)
             .filter(|name| model.material(name).is_some())
-            .ok_or_else(|| error(line, format!("section names missing material `{}`", section.material)))?;
+            .ok_or_else(|| error(line, format!("section names missing material `{}`", section.material)))?
+            .clone();
+        let orthotropic = model.material(&material).is_some_and(|m| matches!(m.elastic, Some(Elastic::EngineeringConstants { .. })));
+        if laminae.contains(&section.material) && section.keyword != "SHELLSECTION" {
+            return Err(error(line, format!("material `{material}` is a lamina (*ELASTIC, TYPE=LAMINA): it is for shell sections")));
+        }
+        // An orthotropic homogeneous shell is one ply in Abaqus's default material axes.
+        if let (SectionKind::Shell { thickness, offset, points }, true) = (&kind, orthotropic) {
+            let ply = Ply { material: std::mem::take(&mut material), thickness: *thickness, angle: 0.0, points: *points };
+            kind = SectionKind::Composite { plies: vec![ply], offset: *offset, orientation: MaterialAxis::default() };
+        }
         let set = names.get(&section.set).ok_or_else(|| error(line, "missing section set spelling"))?;
         let name = format!("Section{}", model.sections().len() + 1);
         model
-            .add_section(&name, Section { set: set.clone(), material: material.clone(), kind, formulation: typ.formulation })
+            .add_section(&name, Section { set: set.clone(), material, kind, formulation: typ.formulation })
+            .map_err(|e| error(line, e.to_string()))?;
+    }
+    for c in composites {
+        progress::check()?;
+        let line = c.line;
+        let labels = expanded_elements
+            .get(&c.set)
+            .filter(|l| !l.is_empty())
+            .ok_or_else(|| error(line, format!("section names missing/empty element set `{}`", c.set)))?;
+        let mut formulation = None;
+        for (index, label) in labels.iter().enumerate() {
+            check_work(index)?;
+            if let Some(previous) = assigned.insert(*label, line) {
+                return Err(error(line, format!("element {label} has overlapping section assignments (previous line {previous})")));
+            }
+            let (typ, _) = types.get(label).ok_or_else(|| error(line, format!("section names missing element {label}")))?;
+            if typ.family != Family::Shell {
+                return Err(error(line, format!("*SHELL SECTION, COMPOSITE on `{}` names element {label}, which is not a shell", c.set)));
+            }
+            if formulation.is_some_and(|f| f != typ.formulation) {
+                return Err(error(line, format!("section on `{}` mixes element types/formulations", c.set)));
+            }
+            formulation = Some(typ.formulation);
+        }
+        let mut plies = Vec::with_capacity(c.plies.len());
+        for p in &c.plies {
+            let material = mat_names
+                .get(&p.material)
+                .filter(|name| model.material(name).is_some())
+                .ok_or_else(|| error(p.line, format!("ply names missing material `{}`", p.material)))?;
+            plies.push(Ply {
+                material: material.clone(),
+                thickness: quantity(&units, Quantity::Length, p.thickness, p.line)?,
+                angle: p.angle,
+                points: p.points,
+            });
+        }
+        let mut axis = MaterialAxis::default();
+        if let Some(name) = &c.orientation {
+            let o = orientations.get(name).ok_or_else(|| error(line, format!("section names missing orientation `{name}`")))?;
+            axis.rotation = o.rotation;
+            match &o.source {
+                OrientationSource::Axis(a) => axis.axis = *a,
+                OrientationSource::Distribution(d) => {
+                    let dist = distributions.get(d).ok_or_else(|| error(o.line, format!("orientation `{name}` names missing distribution `{d}`")))?;
+                    let (columns, table_line) = tables
+                        .get(&dist.table)
+                        .ok_or_else(|| error(dist.line, format!("distribution `{d}` names missing table `{}`", dist.table)))?;
+                    if columns.first().map(String::as_str) != Some("COORD3D") {
+                        return Err(error(*table_line, "an orientation distribution's table starts with COORD3D (point a of each element)"));
+                    }
+                    if let Some(default) = dist.default {
+                        axis.axis = default;
+                    }
+                    for l in labels {
+                        if let Some(v) = dist.elements.get(l) {
+                            axis.elements.insert(*l, *v);
+                        }
+                    }
+                }
+            }
+        }
+        let set = names.get(&c.set).ok_or_else(|| error(line, "missing section set spelling"))?;
+        let name = format!("Section{}", model.sections().len() + 1);
+        let kind = SectionKind::Composite { plies, offset: c.offset, orientation: axis };
+        model
+            .add_section(&name, Section { set: set.clone(), material: String::new(), kind, formulation: formulation.unwrap_or_default() })
             .map_err(|e| error(line, e.to_string()))?;
     }
     let mut unassigned = 0usize;
@@ -748,7 +1098,7 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
             "{unassigned} mesh elements have no section: their input family/formulation is not stored on the mesh element. Assign compatible sections before analysis; reduced/hybrid/shell/plane context is not retained without them."
         ));
     }
-    Ok(Read { model, unknown, unknown_count, warnings })
+    Ok(Read { model, unknown, unknown_all, unknown_count, warnings, transforms })
 }
 
 fn section_kind(raw: &SectionRecord, typ: Type, units: &DisplaySystem) -> Result<SectionKind> {
@@ -799,6 +1149,31 @@ fn section_kind(raw: &SectionRecord, typ: Type, units: &DisplaySystem) -> Result
         };
         return Ok(SectionKind::Beam { profile, orientation });
     }
+    if raw.keyword == "BEAMGENERALSECTION" {
+        // SECTION=GENERAL (the default): A, I11, I12, I22, J, then n1. Local 1 is the profile's
+        // width (y), so I11 = ∫ x₂² dA is I_y and I22 is I_z.
+        if typ.family != Family::Beam {
+            return Err(error(line, "*BEAM GENERAL SECTION needs B31 elements"));
+        }
+        if v.len() != 5 && v.len() != 8 {
+            return Err(error(
+                line,
+                "*BEAM GENERAL SECTION data are A, I11, I12, I22, J and an optional n1 direction (warping constants are not read)",
+            ));
+        }
+        let at = |i: usize| v.get(i).copied().unwrap_or_default();
+        if at(2) != 0.0 {
+            return Err(error(line, "a general beam section with a product of inertia I12 is not read"));
+        }
+        let (area, iy, iz, torsion) = (
+            quantity(units, Quantity::Area, at(0), line)?,
+            quantity(units, Quantity::SecondMomentOfArea, at(1), line)?,
+            quantity(units, Quantity::SecondMomentOfArea, at(3), line)?,
+            quantity(units, Quantity::SecondMomentOfArea, at(4), line)?,
+        );
+        let orientation = if v.len() == 5 { [0., 0., -1.] } else { [at(5), at(6), at(7)] };
+        return Ok(SectionKind::Beam { profile: BeamProfile::General { area, iy, iz, torsion }, orientation });
+    }
     if raw.keyword == "SHELLSECTION" {
         if typ.family != Family::Shell || v.is_empty() || v.len() > 2 {
             return Err(error(line, "*SHELL SECTION needs shell elements, thickness and optional point count"));
@@ -807,7 +1182,7 @@ fn section_kind(raw: &SectionRecord, typ: Type, units: &DisplaySystem) -> Result
         if points.fract() != 0.0 || points < 1.0 || points > f64::from(fieldcraft_model::sections::MAX_SHELL_POINTS) {
             return Err(error(line, "invalid shell integration point count"));
         }
-        let offset = raw.params.get("OFFSET").and_then(|x| x.as_deref()).map(|x| number(x, line)).transpose()?.unwrap_or_default();
+        let offset = shell_offset(raw.params.get("OFFSET").and_then(|x| x.as_deref()), line)?;
         return Ok(SectionKind::Shell { thickness: len(v.first().copied().unwrap_or_default())?, offset, points: points as u32 });
     }
     if matches!(typ.family, Family::Beam | Family::Shell) {

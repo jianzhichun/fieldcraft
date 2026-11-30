@@ -256,7 +256,11 @@ fn modes() -> Model {
     let mut m = one_element(ElementKind::Hex20);
     m.add_set("top", Set { faces: vec![ElementFace { element: 7, face: 2 }], ..Set::default() }).unwrap();
     m.add_reference_point("RP", ReferencePoint { xyz: [1.0, 0.75, 2.0], label: 0 }).unwrap();
-    m.add_coupling("lid", Coupling { reference_point: "RP".into(), set: "top".into(), kind: CouplingKind::Kinematic, dofs: Dofs::all() }).unwrap();
+    m.add_coupling(
+        "lid",
+        Coupling { reference_node: None, reference_point: "RP".into(), set: "top".into(), kind: CouplingKind::Kinematic, dofs: Dofs::all() },
+    )
+    .unwrap();
     m.remove_step("Load").unwrap();
     let mut s = Step::new("Modes", Procedure::Frequency { modes: 6, min_hz: None, max_hz: Some(5000.0) });
     s.boundary_conditions.insert("hold".into());
@@ -566,8 +570,11 @@ fn beams_rods_orthotropy_couplings_and_prescribed_motion() {
     .unwrap();
     // A distributing coupling from a reference point to the end face, loaded with a moment.
     m.add_reference_point("Hub", ReferencePoint { xyz: [3.0, 0.5, 0.5], label: 0 }).unwrap();
-    m.add_coupling("spider", Coupling { reference_point: "Hub".into(), set: "end".into(), kind: CouplingKind::Distributing, dofs: Dofs::all() })
-        .unwrap();
+    m.add_coupling(
+        "spider",
+        Coupling { reference_node: None, reference_point: "Hub".into(), set: "end".into(), kind: CouplingKind::Distributing, dofs: Dofs::all() },
+    )
+    .unwrap();
     m.add_load("twist", Load::Moment { target: Target::ReferencePoint("Hub".into()), vector: [1000.0, 0.0, 0.0], distribution: Distribution::Total })
         .unwrap();
     // Prescribed motion of the root in a second step.
@@ -669,7 +676,11 @@ fn what_nastran_cannot_express_is_named() {
     m.add_set("first", Set { elements: vec![1], ..Set::default() }).unwrap();
     m.add_load("partial", Load::Gravity { acceleration: [0.0, 0.0, -9810.0], set: Some("first".into()) }).unwrap();
     m.add_reference_point("RP", ReferencePoint { xyz: [3.0, 0.5, 0.5], label: 0 }).unwrap();
-    m.add_coupling("grip", Coupling { reference_point: "RP".into(), set: "root".into(), kind: CouplingKind::Kinematic, dofs: Dofs::all() }).unwrap();
+    m.add_coupling(
+        "grip",
+        Coupling { reference_node: None, reference_point: "RP".into(), set: "root".into(), kind: CouplingKind::Kinematic, dofs: Dofs::all() },
+    )
+    .unwrap();
     m.replace_step(static_step("Bend", &["clamp"], &["tip", "heavy", "partial"])).unwrap();
     let what = unsupported(&m);
     for needle in ["body force", "gravity on part", "coupling `grip`"] {
@@ -735,7 +746,11 @@ fn conflicting_values_and_ids_at_the_top_of_the_range() {
     let deck = nastran::write(&m).unwrap();
     assert!(deck.contains("CROD    99999999"));
     m.add_reference_point("RP", ReferencePoint { xyz: [3.0, 0.5, 0.5], label: 1000 }).unwrap();
-    m.add_coupling("pad", Coupling { reference_point: "RP".into(), set: "end".into(), kind: CouplingKind::Kinematic, dofs: Dofs::all() }).unwrap();
+    m.add_coupling(
+        "pad",
+        Coupling { reference_node: None, reference_point: "RP".into(), set: "end".into(), kind: CouplingKind::Kinematic, dofs: Dofs::all() },
+    )
+    .unwrap();
     assert!(matches!(nastran::write(&m), Err(Error::Limit(_))));
 }
 

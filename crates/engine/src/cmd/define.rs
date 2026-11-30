@@ -7,8 +7,8 @@
 //! existing definition, `delete` refuses while another definition refers to it.
 
 use fieldcraft_model::{
-    BoundaryCondition, Coupling, FaceCondition, FluidBoundary, FluidDomain, Load, Material, Model, PointMass, ReferencePoint, Section, Set, Spring,
-    Step, ThermalCondition,
+    BoundaryCondition, Coupling, Equation, FaceCondition, FluidBoundary, FluidDomain, Load, Material, Model, PointMass, ReferencePoint, Section, Set,
+    Spring, Step, ThermalCondition,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -230,7 +230,7 @@ definition_commands!(
     Section,
     "section",
     "Section",
-    r#"{"name": "web", "set": "all", "material": "Steel", "kind": {"type": "solid"} | {"type": "shell", "thickness": 2, "offset": 0 (-0.5..=0.5 of the thickness), "points": 5} | {"type": "beam", "profile": {"type": "rectangle", "width", "height"} | {"type": "circle", "radius"} | {"type": "pipe", "radius", "thickness"} | {"type": "i", "height", "width", "web", "flange"} | {"type": "box", "width", "height", "thickness"}, "orientation": [x, y, z]} | {"type": "rod", "area": 10} | {"type": "plane_stress", "thickness": 1} | {"type": "plane_strain", "thickness": 1 (default)} | {"type": "axisymmetric"} (2D: elements in the XY plane; axisymmetric about Y with x the radius, forces totals over the circumference), "formulation": {"integration": "full|reduced", "incompatible_modes": false, "hybrid": false}}"#,
+    r#"{"name": "web", "set": "all", "material": "Steel", "kind": {"type": "solid"} | {"type": "shell", "thickness": 2, "offset": 0 (-0.5..=0.5 of the thickness), "points": 5} | {"type": "composite", "plies": [{"material", "thickness", "angle": 0 (degrees from the material 1-axis), "points": 3}, …] (bottom to top; no section material), "offset": 0, "orientation": {"axis": [1, 0, 0] (projected onto each element; global Z, then X, when along the normal), "rotation": 0 (degrees about the normal)}} | {"type": "beam", "profile": {"type": "rectangle", "width", "height"} | {"type": "circle", "radius"} | {"type": "pipe", "radius", "thickness"} | {"type": "i", "height", "width", "web", "flange"} | {"type": "box", "width", "height", "thickness"}, "orientation": [x, y, z]} | {"type": "rod", "area": 10} | {"type": "plane_stress", "thickness": 1} | {"type": "plane_strain", "thickness": 1 (default)} | {"type": "axisymmetric"} (2D: elements in the XY plane; axisymmetric about Y with x the radius, forces totals over the circumference), "formulation": {"integration": "full|reduced", "incompatible_modes": false, "hybrid": false}}"#,
     super::forms::SECTION,
     super::forms::SECTION_DELETE,
     add_section,
@@ -241,6 +241,24 @@ definition_commands!(
     SECTION_DELETE,
     requires: &[Requirement::Material, Requirement::Set],
     exists: Section
+);
+
+definition_commands!(
+    "equation",
+    Equation,
+    "equation",
+    "Equation",
+    r#"{"name": "hinge", "terms": [{"node": 12 | "reference_point": "RP", "dof": 1 (1–3 translations along X, Y, Z; 4–6 rotations about them), "coefficient": 1.0}, …]} — a linear multi-point constraint Σ cᵢ uᵢ = 0 in the global axes (two or more terms; each term is a length, so a rotation's coefficient is a length: a rigid arm u₁ = u₂ + r θ₂ is u₁ − u₂ − r θ₂ = 0); the first term's degree of freedom is the one eliminated, so it must be held by no boundary condition and eliminated by no other constraint (as an Abaqus *EQUATION)"#,
+    super::forms::EQUATION,
+    super::forms::EQUATION_DELETE,
+    add_equation,
+    replace_equation,
+    remove_equation,
+    EQUATION_CREATE,
+    EQUATION_EDIT,
+    EQUATION_DELETE,
+    requires: &[Requirement::Nodes],
+    exists: Equation
 );
 
 definition_commands!(
@@ -266,7 +284,7 @@ definition_commands!(
     Coupling,
     "coupling",
     "Coupling",
-    r#"{"name": "pad", "reference_point": "RP", "set": "hole", "kind": "kinematic|distributing", "dofs": [1, 2, 3, 4, 5, 6] (default all)}"#,
+    r#"{"name": "pad", "reference_point": "RP" | "reference_node": 12, "set": "hole", "kind": "kinematic|distributing", "dofs": [1, 2, 3, 4, 5, 6] (default all)} — the reference is a reference point or a node of the model (a node of shells or beams, or of no element: an Abaqus REF NODE); a node of no element in the set or as the reference has the degrees of freedom the constraints use"#,
     super::forms::COUPLING,
     super::forms::COUPLING_DELETE,
     add_coupling,
@@ -275,7 +293,7 @@ definition_commands!(
     COUPLING_CREATE,
     COUPLING_EDIT,
     COUPLING_DELETE,
-    requires: &[Requirement::ReferencePoint, Requirement::Set],
+    requires: &[Requirement::Set],
     exists: Coupling
 );
 

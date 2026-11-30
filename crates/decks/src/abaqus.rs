@@ -157,7 +157,7 @@ use fieldcraft_model::units::Preset;
 use crate::{Error, Result, unsupported};
 
 pub mod read;
-pub use read::{Limits, Read, Unknown, read, read_in, read_limited};
+pub use read::{Limits, Read, Unknown, read, read_analysis_limited, read_in, read_limited};
 
 const FORMAT: &str = "Abaqus";
 
@@ -334,6 +334,12 @@ fn check_expressible(model: &Model) -> Result<()> {
     }
     for step in model.steps().iter().filter(|s| matches!(s.procedure, Procedure::ExplicitDynamic(_))) {
         bad.insert(format!("step `{}`: explicit dynamic steps (not written to Abaqus input yet)", step.name));
+    }
+    for name in model.equations().keys() {
+        bad.insert(format!("equation `{name}` (linear equations are not written yet)"));
+    }
+    for (name, _) in model.loads().iter().filter(|(_, l)| matches!(l, Load::PressureField { .. })) {
+        bad.insert(format!("load `{name}`: a pressure field (not written yet)"));
     }
     if has_nonlinear_step(model)
         && let Some(material) = model.hyperelastic_in_use().into_iter().next()
@@ -953,6 +959,12 @@ impl Deck {
             self.comment(&format!("section {name}"));
             let (set, material) = (&s.set, &s.material);
             match s.kind {
+                SectionKind::Composite { .. } => {
+                    return Err(Error::Unsupported {
+                        format: FORMAT,
+                        what: format!("the composite section `{name}` (layered shells are not written yet)"),
+                    });
+                }
                 SectionKind::Solid {} | SectionKind::Axisymmetric {} => {
                     self.line(&format!("*SOLID SECTION, ELSET={set}, MATERIAL={material}"));
                     self.line(",");
@@ -971,6 +983,12 @@ impl Deck {
                     push_number(&mut self.out, thickness)?;
                     let _ = writeln!(self.out, ", {points}");
                 }
+                SectionKind::Beam { profile: BeamProfile::General { area, iy, iz, torsion }, orientation } => {
+                    // A, I11, I12, I22, J: local 1 is the profile's width (y), so I11 = ∫ x₂² dA = I_y.
+                    self.line(&format!("*BEAM GENERAL SECTION, ELSET={set}, MATERIAL={material}"));
+                    self.numbers_line("", &[area, iy, 0.0, iz, torsion])?;
+                    self.numbers_line("", &orientation)?;
+                }
                 SectionKind::Beam { profile, orientation } => {
                     // Abaqus profiles: RECT a, b; CIRC r; PIPE r, t; I l, h, b1, b2, t1, t2, t3
                     // (l: from the section origin to the bottom; centred here); BOX a, b, t1–t4.
@@ -980,6 +998,8 @@ impl Deck {
                         BeamProfile::Pipe { radius, thickness } => ("PIPE", vec![radius, thickness]),
                         BeamProfile::I { height, width, web, flange } => ("I", vec![height / 2.0, height, width, width, flange, flange, web]),
                         BeamProfile::Box { width, height, thickness } => ("BOX", vec![width, height, thickness, thickness, thickness, thickness]),
+                        // Written as a general section above.
+                        BeamProfile::General { .. } => continue,
                     };
                     self.line(&format!("*BEAM SECTION, SECTION={shape}, ELSET={set}, MATERIAL={material}"));
                     self.numbers_line("", &dims)?;
@@ -997,7 +1017,7 @@ impl Deck {
         let surfaces = coupling_surfaces(model, r);
         self.comment("Couplings: every node of the set weighted equally");
         for (name, c) in model.couplings() {
-            let (Some(surface), Some(node)) = (surfaces.get(name), r.reference_point_nodes.get(&c.reference_point)) else { continue };
+            let (Some(surface), Some(node)) = (surfaces.get(name), c.reference_label(&r.reference_point_nodes)) else { continue };
             self.line(&format!("*SURFACE, TYPE=NODE, NAME={surface}"));
             self.line(&format!("{}, 1.0", c.set));
             self.line(&format!("*COUPLING, CONSTRAINT NAME={name}, REF NODE={node}, SURFACE={surface}"));

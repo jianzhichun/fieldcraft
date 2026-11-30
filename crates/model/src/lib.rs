@@ -70,7 +70,7 @@ use serde::{Deserialize, Serialize};
 
 pub use bcs::{BoundaryCondition, Dofs, Symmetry, TEMPERATURE_DOF, Target};
 pub use check::{Diagnostic, Resolved, ResolvedSet, Severity};
-pub use constraints::{Coupling, CouplingKind, ReferencePoint};
+pub use constraints::{Coupling, CouplingKind, Equation, EquationTerm, MAX_EQUATION_TERMS, ReferencePoint};
 pub use contact::{Contact, ContactSurfaces, Friction, InitialPenetration};
 pub use datums::{Datum, Partition};
 pub use discrete::{Direction, Mass, PointMass, ResolvedDirection, ResolvedMass, ResolvedSpring, Spring};
@@ -82,7 +82,7 @@ pub use fluids::{
 pub use geometry::{BodyMesh, Classification, Entity, GeometryRef};
 pub use geometry_names::NameUse;
 pub use initial::InitialField;
-pub use loads::{Distribution, Load, STEFAN_BOLTZMANN, SurfaceRadiation, centrifugal_acceleration};
+pub use loads::{Distribution, FacePressure, Load, MAX_FIELD_FACES, STEFAN_BOLTZMANN, SurfaceRadiation, centrifugal_acceleration};
 pub use materials::{Damage, Directional, Elastic, Erosion, Fluid, Hardening, HardeningPoint, Hyperelastic, Material, PhaseChange, Plastic, Thermal};
 pub use mesh::{
     Element, ElementEdge, ElementFace, ElementKind, MIN_NORMALIZED_JACOBIAN, Node, admissible_jacobian, check_coordinates, normalized_jacobian,
@@ -91,7 +91,9 @@ pub use mesh::{
 pub use mesh_plans::{CutRole, MeshPlan, PlanCut, PlanFeature, PlanMesher, PlanRing, PlanUnmapped, RingKind};
 pub use pvt::{Pvt, PvtDomain, PvtState, TaitDomain};
 pub use relaxations::{Relaxation, RelaxationCell};
-pub use sections::{BeamProfile, BeamProperties, Extent, Formulation, Integration, Section, SectionKind};
+pub use sections::{
+    BeamProfile, BeamProperties, Extent, Formulation, Integration, MAX_PLIES, MaterialAxis, OrientationRule, Ply, Section, SectionKind,
+};
 pub use seeds::{Bias, BiasToward, Divisions, Seed, SeedConstraint};
 pub use sets::Set;
 pub use sizes::{SizeControl, SizeRegion};
@@ -164,6 +166,9 @@ pub struct Model {
     sections: BTreeMap<String, Section>,
     reference_points: BTreeMap<String, ReferencePoint>,
     couplings: BTreeMap<String, Coupling>,
+    /// Linear multi-point constraints, by name.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    equations: BTreeMap<String, Equation>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     contacts: BTreeMap<String, Contact>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -240,6 +245,8 @@ struct ModelData {
     reference_points: BTreeMap<String, ReferencePoint>,
     #[serde(default)]
     couplings: BTreeMap<String, Coupling>,
+    #[serde(default)]
+    equations: BTreeMap<String, Equation>,
     #[serde(default)]
     contacts: BTreeMap<String, Contact>,
     #[serde(default)]
@@ -328,6 +335,9 @@ impl TryFrom<ModelData> for Model {
         }
         for (n, v) in d.couplings {
             m.add_coupling(&n, v)?;
+        }
+        for (n, v) in d.equations {
+            m.add_equation(&n, v)?;
         }
         for (n, v) in d.contacts {
             m.add_contact(&n, v)?;
@@ -514,6 +524,7 @@ impl Model {
             sections: self.sections.clone(),
             reference_points: self.reference_points.clone(),
             couplings: self.couplings.clone(),
+            equations: self.equations.clone(),
             contacts: self.contacts.clone(),
             ties: self.ties.clone(),
             masses: self.masses.clone(),
@@ -585,13 +596,14 @@ impl Model {
     }
 
     /// Counts of each kind of definition, for summaries.
-    pub fn definition_counts(&self) -> [(&'static str, usize); 22] {
+    pub fn definition_counts(&self) -> [(&'static str, usize); 23] {
         [
             ("sets", self.sets.len()),
             ("materials", self.materials.len()),
             ("sections", self.sections.len()),
             ("reference_points", self.reference_points.len()),
             ("couplings", self.couplings.len()),
+            ("equations", self.equations.len()),
             ("contacts", self.contacts.len()),
             ("ties", self.ties.len()),
             ("masses", self.masses.len()),

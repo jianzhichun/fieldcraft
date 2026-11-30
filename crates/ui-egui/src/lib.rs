@@ -67,6 +67,8 @@ pub mod titlebar;
 pub mod toolbar;
 pub mod updates;
 pub mod viewport;
+pub mod words;
+mod xy_text;
 
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -466,6 +468,10 @@ pub struct ModelApp {
     shape_shown: Option<(String, usize)>,
     /// The framing the viewport does when it next draws ([`framing::Reframe`]).
     reframe: Option<framing::Reframe>,
+    /// The framing to do when the results plot being prepared off the window's thread lands: a
+    /// fit asked for meanwhile, or the check after another step or mode was shown (the shape
+    /// and the legend drawn until then are the last plot's).
+    reframe_when_prepared: Option<framing::Reframe>,
     /// The session's camera requests seen ([`Session::camera_requests`]: a saved view shown).
     camera_seen: u64,
     /// The open document ([`Session::opened`]) the view was framed for.
@@ -477,6 +483,8 @@ pub struct ModelApp {
     prebuilt: Option<Prebuilt>,
     /// The frame-independent part of the results plot (scale, contour) and what it was built for.
     prepared: (Option<PlotKey>, results::Prepared),
+    /// Background preparation for a newly selected result step.
+    prepared_job: Option<(PlotKey, inbox::Inbox<Option<results::Prepared>>)>,
     /// The built scene, its key and the box around its datums (they reach beyond the model).
     scene: (Option<u64>, Scene, Aabb3),
     /// The setup's symbols, a layer of their own drawn at the camera's scale, its key and what
@@ -546,6 +554,10 @@ pub struct ModelApp {
     pub custom_titlebar: bool,
     /// The title bar runs under the macOS traffic lights.
     pub integrated_titlebar: bool,
+    /// This run is embedded in another product's window (the render server): the bar leaves out
+    /// the community pills, Report a bug, the Update offer and the version, which belong to the
+    /// desktop app.
+    pub embedded: bool,
     /// The command search's query.
     pub palette_text: String,
     /// Browser sections that are unfolded.
@@ -629,11 +641,13 @@ impl ModelApp {
             results_shown: false,
             shape_shown: None,
             reframe: None,
+            reframe_when_prepared: None,
             camera_seen: 0,
             framed_document: None,
             bodies: (None, Vec::new()),
             prebuilt: None,
             prepared: (None, results::Prepared::default()),
+            prepared_job: None,
             scene: (None, Scene::default(), Aabb3::EMPTY),
             symbols: (None, Scene::default(), Drawn::default()),
             step_glyphs: (None, Glyphs::default()),
@@ -669,6 +683,7 @@ impl ModelApp {
             imported_document: None,
             custom_titlebar: false,
             integrated_titlebar: false,
+            embedded: false,
             palette_text: String::new(),
             tree_open: document::TREE_OPEN.into_iter().map(str::to_string).collect(),
             timeline_open: Default::default(),
@@ -691,6 +706,13 @@ impl ModelApp {
     /// Serve control-channel requests (see [`control`]).
     pub fn with_control(mut self, rx: impl Into<inbox::Inbox<ControlRequest>>) -> Self {
         self.control_rx = Some(rx.into());
+        self
+    }
+
+    /// Draw the window as another product's embedded view: no community pills, Report a bug,
+    /// Update offer or version in the bar ([`ModelApp::embedded`]).
+    pub fn with_embedded(mut self) -> Self {
+        self.embedded = true;
         self
     }
 
@@ -735,13 +757,35 @@ impl ModelApp {
         self.run_form(id, params, false).map_err(|f| f.message)
     }
 
+    /// Select a solved result from the native browser or Results panel without calculating the
+    /// complete contour report. Engine/control callers continue through [`Self::run`].
+    pub(crate) fn show_result_step(&mut self, step: &str) -> Result<Value, String> {
+        self.ensure_idle()?;
+        let id = "results.deformed";
+        let params = json!({"step": step});
+        let label = command_label(id);
+        match self.session.select_result(step) {
+            Ok(()) => {
+                let value = self.session.display_report();
+                self.follow_stage(id);
+                self.set_status(reply::done(id, label, &params, &value), false);
+                Ok(value)
+            }
+            Err(e) => {
+                let message = e.to_string();
+                self.set_status(format!("{label}: {message}"), true);
+                Err(message)
+            }
+        }
+    }
+
     /// [`Self::run`], from a form when `form`: a refused parameter is then named by its field's
     /// label (the engine's message names its key, which agents need).
     #[allow(clippy::disallowed_methods, reason = "the window's quick commands; long ones (`files::is_long`) start as jobs")]
     fn run_form(&mut self, id: &str, params: Value, form: bool) -> Result<Value, Failure> {
         self.ensure_idle().map_err(|message| Failure { message, refused: None })?;
-        let (revision, view) = (self.session.revision(), self.session.view.clone());
         let label = command_label(id);
+        let (revision, view) = (self.session.revision(), self.session.view.clone());
         let r = self.session.execute(id, &params).map_err(|e| match e {
             EngineError::Param(p) => {
                 let message = if form { p.for_form() } else { p.for_agents() };
@@ -1151,7 +1195,8 @@ impl ModelApp {
     fn read_probe(&mut self, reply: &Value, node: u32, step: String, pick: fieldcraft_engine::results::Pick) -> Probe {
         let plot = self.plot();
         let rows = probe_rows(reply, plot.as_deref(), self.session.units(), node, pick.mode);
-        let lines: Vec<String> = std::iter::once(format!("Node {node}")).chain(rows.iter().map(|(what, value)| format!("{what} {value}"))).collect();
+        let lines: Vec<String> =
+            std::iter::once(crate::words::wfmt!("Node {node}")).chain(rows.iter().map(|(what, value)| format!("{what} {value}"))).collect();
         Probe { node, step, mode: pick.mode, frame: pick.frame, rows, lines }
     }
 
@@ -1180,6 +1225,7 @@ impl ModelApp {
             files::off_thread("fieldcraft drop".into(), move || drop(stale));
         }
         self.frame_new_document();
+        self.prepared = (None, results::Prepared::default());
         self.follow_units();
         // A reply about the model is read again; any other one is out of date.
         self.reply = self.reply.take().and_then(|mut r| {
@@ -1305,16 +1351,75 @@ impl ModelApp {
     /// contour amplitudes follow the animation frame. Saved field frames rebuild the cache.
     pub fn plot(&mut self) -> Option<Arc<results::Plot>> {
         let key = self.plot_key();
+        // Recorded frames carry different field values and must be prepared for each frame; the
+        // other animated plots only change their deformation multiplier and can reuse one cache.
+        let recorded_frame = key.as_ref().is_some_and(|k| {
+            k.frame.is_some()
+                && results::shown(&self.session).is_some_and(|(_, result, _)| match result.kind() {
+                    fieldcraft_engine::results::Kind::Explicit(_) | fieldcraft_engine::results::Kind::Fluid(_) => true,
+                    fieldcraft_engine::results::Kind::Static(static_result) => static_result.nonlinear.is_some(),
+                    _ => false,
+                })
+        });
+        let still = key.as_ref().map(|k| {
+            let mut preparation = k.clone();
+            if !recorded_frame {
+                preparation.frame = None;
+                preparation.pick.frame = None;
+            }
+            preparation
+        });
+        if let Some((job_key, inbox)) = self.prepared_job.take() {
+            match inbox.try_recv() {
+                Ok(prepared) if Some(&job_key) == still.as_ref() => {
+                    self.prepared = (Some(job_key), prepared.unwrap_or_default());
+                    self.plot.0 = None;
+                    if let Some(r) = self.reframe_when_prepared.take() {
+                        self.reframe = framing::Reframe::merge(self.reframe, r);
+                        // The legend takes the new values' size a frame or two later.
+                        self.viewport.recheck = framing::RECHECK_FRAMES;
+                    }
+                }
+                Ok(_) => {}
+                Err(std::sync::mpsc::TryRecvError::Empty) => self.prepared_job = Some((job_key, inbox)),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
         if self.plot.0 != key {
             self.display();
-            let still = key.as_ref().map(|k| PlotKey { frame: None, ..k.clone() });
-            if self.prepared.0 != still {
+        }
+        if self.prepared.0 != still
+            && self.prepared_job.is_none()
+            && let Some(k) = still.clone()
+        {
+            {
                 let pick = key.as_ref().map(|k| k.pick).unwrap_or_default();
-                let bodies: Vec<&str> = self.pick.names.iter().map(|n| n.name.as_str()).collect();
-                self.prepared = (still, results::prepare(&self.session, &self.display.1, pick, &bodies).unwrap_or_default());
+                let bodies: Vec<String> = self.pick.names.iter().map(|n| n.name.clone()).collect();
+                let session = self.session.clone();
+                let base = self.display.1.clone();
+                if recorded_frame {
+                    let names: Vec<&str> = bodies.iter().map(String::as_str).collect();
+                    self.prepared = (Some(k), results::prepare(&session, &base, pick, &names).unwrap_or_default());
+                    self.plot.0 = None;
+                } else {
+                    let (tx, rx) = inbox::channel();
+                    files::off_thread("fieldcraft prepare results".into(), move || {
+                        let names: Vec<&str> = bodies.iter().map(String::as_str).collect();
+                        let _ = tx.send(results::prepare(&session, &base, pick, &names));
+                    });
+                    self.prepared_job = Some((k, rx));
+                }
             }
+        }
+        if self.prepared_job.is_none() {
+            // Nothing is coming: the framing was done on what is drawn.
+            self.reframe_when_prepared = None;
+        }
+        if self.plot.0 != key {
             let frame = key.as_ref().and_then(|k| k.frame);
-            let p = key.as_ref().and_then(|_| results::plot(&self.session, &self.display.1, frame, &self.prepared.1));
+            let fallback = results::Prepared::default();
+            let prepared = if self.prepared.0 == still { &self.prepared.1 } else { &fallback };
+            let p = key.as_ref().and_then(|_| results::plot(&self.session, &self.display.1, frame, prepared));
             self.plot = (key, p.map(Arc::new));
         }
         self.plot.1.clone()
@@ -1761,9 +1866,9 @@ impl ModelApp {
         if let Some(f) = self.pick.selection.filter() {
             self.pick.filter = f;
         }
-        let mut text = format!("Selected: {}", self.pick.selection.summary());
+        let mut text = crate::words::wfmt!("Selected: {}", self.pick.selection.display_summary());
         if self.pick.selection.capped() {
-            text.push_str(&format!(" (at most {} items)", selection::MAX_SELECTION));
+            text.push_str(&crate::words::wfmt!(" (at most {} items)", selection::MAX_SELECTION));
         }
         self.set_status(text, false);
     }
@@ -1772,7 +1877,7 @@ impl ModelApp {
         if !self.pick.selection.is_empty() {
             self.pick.selection.clear();
             self.pick.generation = self.pick.generation.wrapping_add(1);
-            self.set_status("Selection cleared", false);
+            self.set_status(crate::words::ts("Selection cleared"), false);
         }
     }
 
@@ -2130,6 +2235,7 @@ impl ModelApp {
         // A view asked for replaces one still waiting to be done.
         self.reframe = None;
         self.scene();
+        self.reframe_when_prepared = self.prepared_job.as_ref().map(|_| framing::Reframe::Fit);
         let b = self.drawn_bounds();
         let (aspect, free) = self.free_part();
         self.cam.fit_in(&b, aspect, free);
@@ -2267,6 +2373,9 @@ impl ModelApp {
         if self.poll_loading() {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
+        if self.prepared_job.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
         if self.poll_picker() {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
@@ -2292,6 +2401,7 @@ impl ModelApp {
         let shape = self.session.results_view.as_ref().map(|v| (v.step.clone(), v.mode));
         if shape.is_some() && shape != self.shape_shown {
             self.viewport.recheck = framing::RECHECK_FRAMES;
+            self.reframe_when_prepared = framing::Reframe::merge(self.reframe_when_prepared, framing::Reframe::IfOffscreen);
         }
         self.shape_shown = shape;
         self.check_selection();
@@ -2419,19 +2529,22 @@ impl ModelApp {
         }
     }
 
-    /// Inject synthetic events: one pointer event per frame (egui reads a press and release in
-    /// the same frame as a click, but a drag needs frames between its moves), keys up to their
-    /// release. First, a press the OS took for a window move or resize is released where it
+    /// Inject synthetic events: pointer moves in order (a live drag's moves arrive together, up to
+    /// 64 a pass like the control drain), one press or release a pass, a wheel alone, keys up to
+    /// their release. First, a press the OS took for a window move or resize is released where it
     /// began (the OS may keep that release from the app, X11; see the kit's window chrome).
     pub fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         titlebar::release_press_taken_by_os(ctx, raw);
         self.driven = !self.synthetic.is_empty();
         let Some(first) = self.synthetic.first() else { return };
         let n = match first {
-            egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. } | egui::Event::MouseWheel { .. } => 1,
+            // Consecutive moves are one live drag's path: deliver what arrived, in order. Stop at
+            // a button so its press and release each get a pass of their own.
+            egui::Event::PointerMoved(_) => self.synthetic.iter().take(64).take_while(|e| matches!(e, egui::Event::PointerMoved(_))).count(),
+            egui::Event::PointerButton { .. } | egui::Event::MouseWheel { .. } => 1,
             _ => self.synthetic.iter().position(|e| matches!(e, egui::Event::Key { pressed: false, .. })).map_or(self.synthetic.len(), |i| i + 1),
         };
-        if let egui::Event::PointerMoved(p) | egui::Event::PointerButton { pos: p, .. } = first {
+        if let egui::Event::PointerButton { pos: p, .. } = first {
             raw.events.push(egui::Event::PointerMoved(*p));
         }
         // egui keeps the modifier keys as input state, changed by their own event.
@@ -2724,9 +2837,9 @@ impl ModelApp {
     }
 }
 
-/// A command's name as people see it (its label).
+/// A command's name as people see it (its label), in the thread's language.
 pub fn command_label(id: &str) -> &str {
-    fieldcraft_engine::find_command(id).map_or(id, |c| c.label)
+    fieldcraft_engine::find_command(id).map_or(id, |c| crate::words::cap(&format!("command.{}", c.id), c.label))
 }
 
 /// What a probe of `node` read (`solve.probe`'s reply), as (what, value) rows with units from
@@ -2748,8 +2861,12 @@ fn probe_rows(reply: &Value, plot: Option<&results::Plot>, units: &DisplaySystem
     // Commands return solved data, independently of display interpolation. Keep that
     // distinction beside the numbers, including when an earlier nonlinear shape is drawn.
     match plot.map(|p| p.result.kind()) {
-        Some(fieldcraft_engine::results::Kind::Static(_)) => rows.push(("Probe values".into(), "Solved final state".into())),
-        Some(fieldcraft_engine::results::Kind::Frequency(_)) => rows.push(("Probe values".into(), "Unscaled mode shape".into())),
+        Some(fieldcraft_engine::results::Kind::Static(_)) => {
+            rows.push((crate::words::owned("Probe values"), crate::words::owned("Solved final state")))
+        }
+        Some(fieldcraft_engine::results::Kind::Frequency(_)) => {
+            rows.push((crate::words::owned("Probe values"), crate::words::owned("Unscaled mode shape")))
+        }
         _ => {}
     }
     let vector_row = |rows: &mut Vec<(String, String)>, name: &str, v: [f64; 3], q: Quantity, scale: f64| {
@@ -2767,14 +2884,14 @@ fn probe_rows(reply: &Value, plot: Option<&results::Plot>, units: &DisplaySystem
     let mises = at.get("von_mises").and_then(Value::as_f64);
     let stress_unit = unit(Quantity::Pressure);
     if let Some(m) = mises {
-        rows.push(("Mises".into(), results::with_unit(results::number(m), stress_unit.as_deref())));
+        rows.push((crate::words::owned("Mises"), results::with_unit(results::number(m), stress_unit.as_deref())));
     }
     if let Some(t) = stress {
         let scale = mises.unwrap_or(0.0);
         rows.push((titled("S xx, yy, zz", stress_unit.as_deref()), results::components(&t[..3], scale)));
         rows.push((titled("S xy, xz, yz", stress_unit.as_deref()), results::components(&t[3..], scale)));
         let p = fieldcraft_engine::results::principal(&t);
-        rows.push((titled("Principal", stress_unit.as_deref()), results::components(&p, scale)));
+        rows.push((titled(crate::words::ts("Principal"), stress_unit.as_deref()), results::components(&p, scale)));
     }
     if let Some(t) = at.get("temperature").and_then(Value::as_f64) {
         rows.push(("T".into(), results::with_unit(results::number(t), unit(Quantity::Temperature).as_deref())));
@@ -2786,13 +2903,17 @@ fn probe_rows(reply: &Value, plot: Option<&results::Plot>, units: &DisplaySystem
         vector_row(&mut rows, "V", v, Quantity::Velocity, 0.0);
     }
     if let Some(shape) = vector("shape") {
-        rows.push((format!("Mode {mode} shape (normalised)"), results::components(&shape, largest)));
+        rows.push((crate::words::wfmt!("Mode {mode} shape (normalised)"), results::components(&shape, largest)));
     }
     let contour = plot.and_then(|p| p.contour.as_ref().map(|c| (c.field, c.at(p.result.nodes(), node), &p.result)));
     if let Some((field, v, result)) =
         contour.filter(|(f, ..)| !matches!(f, Field::VonMises | Field::Temperature) && !f.label().starts_with("Displacement"))
     {
-        let label = if plot.is_some_and(|p| p.amplitude.is_some()) { format!("Displayed {}", field.label()) } else { field.label().to_string() };
+        let label = if plot.is_some_and(|p| p.amplitude.is_some()) {
+            crate::words::wfmt!("Displayed {}", results::field_label(field))
+        } else {
+            results::field_label(field).to_string()
+        };
         rows.push((label, results::with_unit(results::number(v), field.unit(result, units).as_deref())));
     }
     rows
@@ -2805,6 +2926,28 @@ fn probe_rows(reply: &Value, plot: Option<&results::Plot>, units: &DisplaySystem
 pub(crate) fn gpu_turn() -> std::sync::MutexGuard<'static, ()> {
     static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
     TURN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+impl ModelApp {
+    /// Tests that inspect a completed contour wait for its worker; production `plot` remains
+    /// nonblocking and may return an uncoloured first frame.
+    pub(crate) fn settled_plot(&mut self) -> Option<Arc<results::Plot>> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let plot = self.plot();
+            if self.prepared_job.is_none() {
+                return plot;
+            }
+            assert!(std::time::Instant::now() < deadline, "result preparation did not finish");
+            std::thread::yield_now();
+        }
+    }
+
+    pub(crate) fn settled_scene(&mut self) -> (u64, &Scene) {
+        self.settled_plot();
+        self.scene()
+    }
 }
 
 #[cfg(test)]
@@ -3178,12 +3321,12 @@ mod tests {
         let mut app = ModelApp::new(Session::default());
         app.run_script(&fieldcraft_engine::sample::script()).unwrap();
         let error = theme::rgb(theme::Tokens::get(app.ui.dark).error);
-        let red = |app: &mut ModelApp| app.scene().1.tris.iter().filter(|t| t.color == error).count();
+        let red = |app: &mut ModelApp| app.settled_scene().1.tris.iter().filter(|t| t.color == error).count();
         assert_eq!(red(&mut app), 0);
         let some = app.session.model.elements().keys().take(3).copied().collect::<Vec<_>>();
         app.run("mesh.quality.mark", json!({"elements": some, "limits": {"scaled_jacobian": 1.5}})).unwrap();
         let marked = red(&mut app);
-        assert!(marked > 0 && marked < app.scene().1.tris.len(), "{marked}");
+        assert!(marked > 0 && marked < app.settled_scene().1.tris.len(), "{marked}");
         app.run("mesh.quality.mark", json!({})).unwrap();
         assert_eq!(red(&mut app), 0);
     }
@@ -3201,7 +3344,7 @@ mod tests {
         app.run("geometry.open", json!({"path": design.to_string_lossy()})).unwrap();
         let error = theme::rgb(theme::Tokens::get(app.ui.dark).error);
         let red = |app: &mut ModelApp| {
-            let s = app.scene().1;
+            let s = app.settled_scene().1;
             (s.tris.iter().filter(|t| t.color == error).count(), s.on_top.iter().filter(|l| l.color == error && l.a == l.b).count())
         };
         assert_eq!(red(&mut app), (0, 0));
@@ -3438,7 +3581,7 @@ mod tests {
         draw(&mut app, &egui::Context::default(), 1280.0, 800.0);
         let headless =
             view::frame(&app.session, &fieldcraft_render::Orientation::of(fieldcraft_render::StandardView::Iso), 320, 200, &Palette::LIGHT, None);
-        let window = app.scene().1.clone();
+        let window = app.settled_scene().1.clone();
         assert!(!window.tris.is_empty() && !window.lines.is_empty());
         assert_eq!(window.tris, headless.scene.tris);
         assert_eq!(window.lines, headless.scene.lines);
@@ -3504,6 +3647,23 @@ mod tests {
         ModelApp::new(results::tests::solved_cantilever())
     }
 
+    #[test]
+    fn selecting_another_step_supersedes_an_unfinished_preparation() {
+        let mut app = solved_app();
+        app.show_result_step("Load").unwrap();
+        let old_key = app.plot_key().map(|k| PlotKey { frame: None, ..k });
+        let (old_tx, old_rx) = inbox::channel();
+        app.prepared_job = Some((old_key.unwrap(), old_rx));
+        app.show_result_step("Modes").unwrap();
+        let plot = app.plot().unwrap();
+        assert_eq!(plot.view.step, "Modes");
+        assert_eq!(app.prepared_job.as_ref().map(|(k, _)| k.view.step.as_str()), Some("Load"));
+        assert!(old_tx.send(None).is_ok(), "the old worker remains the only in-flight preparation");
+        let plot = app.settled_plot().unwrap();
+        assert_eq!(plot.view.step, "Modes");
+        assert_eq!(plot.contour.as_ref().map(|c| c.field), Some(fieldcraft_engine::results::Field::Displacement));
+    }
+
     fn node_at(app: &ModelApp, xyz: [f64; 3]) -> u32 {
         results::tests::node_at(&app.session, xyz)
     }
@@ -3518,12 +3678,12 @@ mod tests {
         assert!(count(&mut app, t.glyph_load) > 0, "the push's arrows");
         // Wireframes, in a layer of their own.
         assert!(app.symbols().1.tris.is_empty());
-        assert!(!app.scene().1.lines.iter().any(|l| l.color == theme::rgb(t.glyph_constraint)));
+        assert!(!app.settled_scene().1.lines.iter().any(|l| l.color == theme::rgb(t.glyph_constraint)));
         // The symbols reach beyond the model: the clipping radius holds them.
-        let radius = app.scene().1.radius;
+        let radius = app.settled_scene().1.radius;
         app.ui.show_loads = false;
         assert_eq!(count(&mut app, t.glyph_constraint), 0);
-        assert!(app.scene().1.radius <= radius);
+        assert!(app.settled_scene().1.radius <= radius);
         app.ui.show_loads = true;
         // Selecting the clamp in the browser highlights its symbols.
         app.selected = Some((browser::Def::BoundaryCondition, "Clamp".into()));
@@ -3602,12 +3762,12 @@ mod tests {
         assert_eq!((view.step.as_str(), view.mode, view.contour), ("Modes", 1, Some(fieldcraft_engine::results::Field::Displacement)));
         // The plot draws contour bands: more triangles than the model's faces.
         let faces = app.display().tris.len();
-        assert!(app.scene().1.tris.len() > faces);
+        assert!(app.settled_scene().1.tris.len() > faces);
         app.run("results.clear", json!({})).unwrap();
-        assert!(app.plot().is_none());
+        assert!(app.settled_plot().is_none());
         // The model's faces again (without the setup's symbols).
         app.ui.show_loads = false;
-        assert_eq!(app.scene().1.tris.len(), faces);
+        assert_eq!(app.settled_scene().1.tris.len(), faces);
     }
 
     /// One frame of the window at `w` × `h` points.
@@ -3702,7 +3862,7 @@ mod tests {
         app.fit_view();
         assert!(app.cam.distance < home.distance * 1.2);
         let highlight = theme::Tokens::get(app.ui.dark).glyph_colors().highlight;
-        let lit = |app: &mut ModelApp| app.scene().1.on_top.iter().filter(|l| l.color == highlight).count();
+        let lit = |app: &mut ModelApp| app.settled_scene().1.on_top.iter().filter(|l| l.color == highlight).count();
         app.run("view.hide", json!({"items": [{"kind": "datum", "name": "Far"}]})).unwrap();
         assert_eq!(lit(&mut app), 0);
         app.selected = Some((browser::Def::Datum, "Far".into()));
@@ -3753,6 +3913,15 @@ mod tests {
             app.run("results.deformed", json!({"show": true, "scale": 200})).unwrap();
             draw(&mut app, &ctx, w, h);
             app.fit_view();
+            // The plot is prepared off the window's thread: once it lands the fit is done again
+            // with the deformed shape's bounds.
+            for _ in 0..500 {
+                draw(&mut app, &ctx, w, h);
+                if app.prepared_job.is_none() && app.reframe.is_none() && app.viewport.recheck == 0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
             assert!(app.framed(), "{w}×{h} deformed");
             let view = app.viewport.rect.unwrap();
             let b = app.drawn_bounds();
@@ -3906,7 +4075,7 @@ mod tests {
             for overlay in ["selection_bar", "nav_bar"] {
                 assert!(!legend.intersects(region(&app, overlay)), "{w}×{h}: legend covers {overlay}");
             }
-            let plot = app.plot().unwrap();
+            let plot = app.settled_plot().unwrap();
             let bands = plot.contour.as_ref().unwrap().bands;
             assert_eq!(bands.count, 24);
             assert!(bands.over, "the extra over-limit colour is retained");
@@ -3942,7 +4111,7 @@ mod tests {
         let outlined = |app: &mut ModelApp| app.overlay().1.lines.iter().filter(|x| x.color == theme::rgb(t.pick_selected)).count();
         assert!(filled(&mut app) > 0 && outlined(&mut app) > 0);
         app.run("results.contour", json!({"step": "Load", "field": "von_mises"})).unwrap();
-        assert!(app.plot().is_some());
+        assert!(app.settled_plot().is_some());
         assert_eq!(filled(&mut app), 0);
         assert!(outlined(&mut app) > 0);
     }
@@ -3959,8 +4128,8 @@ mod tests {
         app.fit_view();
         let (w, h) = (400, 200);
         let cam = app.cam;
-        let radius = app.scene().1.radius;
-        let canvas = fieldcraft_render::render(app.scene().1, &cam, w, h).unwrap();
+        let radius = app.settled_scene().1.radius;
+        let canvas = fieldcraft_render::render(app.settled_scene().1, &cam, w, h).unwrap();
         let pixel = |p: Vec3| {
             let (x, y, _) = cam.to_screen(p, w as f64, h as f64, radius).unwrap();
             let i = (y as usize * w + x as usize) * 4;
@@ -3979,11 +4148,11 @@ mod tests {
         app.run("results.contour", json!({"step": "Load", "field": "von_mises", "bands": 6})).unwrap();
         app.run("results.animate", json!({})).unwrap();
         app.now = 0.0;
-        let zero = app.plot().unwrap();
+        let zero = app.settled_plot().unwrap();
         let cached = app.prepared.1.contour.clone().unwrap();
         assert!(zero.contour.as_ref().unwrap().values.iter().all(|v| *v == 0.0));
         app.now = results::PERIOD * 0.25;
-        let half = app.plot().unwrap();
+        let half = app.settled_plot().unwrap();
         let node = half.contour.as_ref().unwrap().max.0;
         app.probe_node(node).unwrap();
         let probe = app.probe.as_ref().unwrap();
@@ -3997,7 +4166,7 @@ mod tests {
         );
         assert!((half.contour.as_ref().unwrap().max.1 - expected * 0.5).abs() < expected * 1e-12);
         app.now = results::PERIOD * 0.5;
-        let full = app.plot().unwrap();
+        let full = app.settled_plot().unwrap();
         assert!(Arc::ptr_eq(&cached, app.prepared.1.contour.as_ref().unwrap()), "reuse solved nodal values");
         let (zero_c, half_c, full_c) = (zero.contour.as_ref().unwrap(), half.contour.as_ref().unwrap(), full.contour.as_ref().unwrap());
         assert_eq!(zero_c.bands, full_c.bands);
@@ -4017,13 +4186,13 @@ mod tests {
         assert_ne!(colors(&zero), colors(&full), "the rendered stress bands change too");
         app.run("results.deformed", json!({"show": false})).unwrap();
         app.now = 0.0;
-        let flat_zero = app.plot().unwrap();
+        let flat_zero = app.settled_plot().unwrap();
         app.now = results::PERIOD * 0.5;
-        let flat_full = app.plot().unwrap();
+        let flat_full = app.settled_plot().unwrap();
         assert_eq!(flat_zero.display.tris, flat_full.display.tris);
         assert_ne!(colors(&flat_zero), colors(&flat_full), "contours animate on the undeformed mesh");
         app.run("results.animate", json!({"on": false})).unwrap();
-        let stopped = app.plot().unwrap();
+        let stopped = app.settled_plot().unwrap();
         assert_eq!(stopped.contour.as_ref().unwrap().values, full_c.values);
         assert!(stopped.amplitude.is_none());
     }
@@ -4050,18 +4219,18 @@ mod tests {
                 for deformed in [false, true] {
                     app.session.results_view.as_mut().unwrap().deformed = deformed;
                     app.now = 0.0;
-                    let first = app.plot().unwrap();
+                    let first = app.settled_plot().unwrap();
                     app.now = results::PERIOD * 0.25;
-                    assert!(Arc::ptr_eq(&first, &app.plot().unwrap()), "{step}/{field}: idle playback must reuse the plot");
+                    assert!(Arc::ptr_eq(&first, &app.settled_plot().unwrap()), "{step}/{field}: idle playback must reuse the plot");
                 }
             }
         }
         // Explicit frame selections in a heat view still invalidate the plot cache.
         app.run("results.contour", json!({"step": "Warm", "field": "temperature"})).unwrap();
         app.session.results_view.as_mut().unwrap().frame = Some(0);
-        let initial = app.plot().unwrap();
+        let initial = app.settled_plot().unwrap();
         app.session.results_view.as_mut().unwrap().frame = Some(2);
-        let final_frame = app.plot().unwrap();
+        let final_frame = app.settled_plot().unwrap();
         assert!(!Arc::ptr_eq(&initial, &final_frame));
         assert_ne!(initial.contour.as_ref().unwrap().values, final_frame.contour.as_ref().unwrap().values);
     }
@@ -4089,7 +4258,7 @@ mod tests {
         app.probe_node(node_at(&app, [0.0, 0.0, 0.0])).unwrap();
         assert!(app.probe.as_ref().unwrap().lines.iter().any(|l| l.starts_with("RF ")));
         // The plot under a click: a ray onto the tip's end face picks a node there.
-        let plot = app.plot().unwrap();
+        let plot = app.settled_plot().unwrap();
         let (node, _) = plot.display.pick(results::tests::mm([1000.0, 0.5, 0.5]), Vec3::new(-1.0, 0.0, 0.0)).unwrap();
         assert_eq!(app.session.model.node(node).unwrap().xyz[0], 0.1);
         // An edit leaves the plot shown but stale; probing it is refused.
@@ -4098,7 +4267,7 @@ mod tests {
             json!({"name": "Steel", "elastic": {"type": "isotropic", "young": 70000, "poisson": 0.33}, "density": 2.7e-9}),
         )
         .unwrap();
-        assert!(app.plot().is_some_and(|p| p.stale));
+        assert!(app.settled_plot().is_some_and(|p| p.stale));
         let e = app.probe_node(tip).unwrap_err();
         assert!(e.contains("stale") && app.probe.is_none(), "{e}");
     }
@@ -4110,18 +4279,18 @@ mod tests {
         app.run("solve.explicit", json!({})).unwrap();
         // The last frame at true scale: the bar has moved back off the wall's side (x < 0 is
         // the wall, so nothing passes it) and carries stress contours.
-        let last = app.plot().unwrap();
+        let last = app.settled_plot().unwrap();
         assert_eq!(last.frame().map(|(k, _, n)| (k, n)), Some((10, 11)));
         assert!(last.contour.as_ref().is_some_and(|c| c.field == fieldcraft_engine::results::Field::VonMises));
         assert!(last.display.bounds.min.x > -1e-9, "{:?}", last.display.bounds);
         // Frame 0 is the undeformed bar at rest on its initial velocity.
         app.run("results.frame", json!({"frame": 0})).unwrap();
-        let first = app.plot().unwrap();
+        let first = app.settled_plot().unwrap();
         assert_eq!(first.display.tris, app.display().tris);
         // Animated, the frames run through once per cycle.
         app.run("results.animate", json!({})).unwrap();
         app.now = results::PERIOD * 0.5;
-        let animated = app.plot().unwrap();
+        let animated = app.settled_plot().unwrap();
         assert_eq!(animated.pick.frame, Some(5));
         assert!(animated.amplitude.is_none(), "saved frames are not proportionally scaled");
         let expected = fieldcraft_engine::results::field_values(

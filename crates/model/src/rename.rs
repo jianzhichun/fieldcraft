@@ -149,6 +149,15 @@ impl Model {
                 for c in self.couplings.values_mut() {
                     swap(if set { &mut c.set } else { &mut c.reference_point }, from, to);
                 }
+                if !set {
+                    for e in self.equations.values_mut() {
+                        for t in &mut e.terms {
+                            if let Some(p) = t.reference_point.as_mut() {
+                                swap(p, from, to);
+                            }
+                        }
+                    }
+                }
                 for b in self.boundary_conditions.values_mut() {
                     use crate::BoundaryCondition as B;
                     let (B::Fixed { target } | B::Displacement { target, .. } | B::Symmetry { target, .. } | B::Temperature { target, .. }) = b;
@@ -174,6 +183,8 @@ impl Model {
                                 swap_opt(s, from, to);
                             }
                         }
+                        // Elements by label, no names.
+                        L::PressureField { .. } => {}
                     }
                 }
                 for m in self.masses.values_mut() {
@@ -194,6 +205,11 @@ impl Model {
             Kind::Material => {
                 for s in self.sections.values_mut() {
                     swap(&mut s.material, from, to);
+                    if let crate::SectionKind::Composite { plies, .. } = &mut s.kind {
+                        for ply in plies {
+                            swap(&mut ply.material, from, to);
+                        }
+                    }
                 }
                 for d in self.fluid_domains.values_mut() {
                     swap(&mut d.material, from, to);
@@ -296,7 +312,11 @@ mod tests {
         m.add_section("sec", Section { set: "s".into(), material: "m".into(), kind: crate::SectionKind::Solid {}, formulation: Default::default() })
             .unwrap();
         m.add_reference_point("rp", ReferencePoint { xyz: [0.0; 3], label: 0 }).unwrap();
-        m.add_coupling("c", Coupling { reference_point: "rp".into(), set: "s".into(), kind: CouplingKind::Kinematic, dofs: Dofs::all() }).unwrap();
+        m.add_coupling(
+            "c",
+            Coupling { reference_node: None, reference_point: "rp".into(), set: "s".into(), kind: CouplingKind::Kinematic, dofs: Dofs::all() },
+        )
+        .unwrap();
         m.add_tie("tie", Tie::new("s", "t")).unwrap();
         m.add_boundary_condition("fix", BoundaryCondition::Fixed { target: Target::Set("s".into()) }).unwrap();
         m.add_load("p", Load::Pressure { set: "s".into(), magnitude: 1.0 }).unwrap();

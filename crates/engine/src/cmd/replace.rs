@@ -159,6 +159,7 @@ pub static MESHERS: &[(&str, Targets)] = &[
     ("mesh.cells", listed_or_all),
     ("mesh.plan.apply", super::plan::plan_bodies),
     ("mesh.planar", super::mesh::planar_body),
+    ("mesh.shell.faces", super::shell::shell_body),
     ("mesh.hex.extrude", super::extrude::extrude_body),
     ("mesh.mirror", super::mirror::image_names),
 ];
@@ -361,6 +362,7 @@ mod tests {
             ),
             ("mesh.hex.extrude", vec![tet_other.clone()], extrude, "Box.1", "Box.2"),
             ("mesh.planar", vec![tet_other.clone()], json!({"polygon": square, "size": 2.5, "name": "Box.1"}), "Box.1", "Box.2"),
+            ("mesh.shell.faces", vec![tet_other.clone()], json!({"body": "Box.1", "size": 2.5}), "Box.1", "Box.2"),
             // The image's tets (meshed before) are replaced by the mirrored hexahedra.
             (
                 "mesh.mirror",

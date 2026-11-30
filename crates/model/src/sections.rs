@@ -15,6 +15,128 @@ use crate::{Error, Model, Result, context, finite, insert_new, positive, remove_
 /// Most integration points through a shell's thickness.
 pub const MAX_SHELL_POINTS: u32 = 15;
 
+/// Most plies in a layered shell section.
+pub const MAX_PLIES: usize = 500;
+
+/// One ply of a layered shell section.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ply {
+    pub material: String,
+    pub thickness: f64,
+    /// The ply's 1-axis about the element normal from the section's material 1-axis, in degrees.
+    #[serde(default)]
+    pub angle: f64,
+    /// Integration points through the ply.
+    #[serde(default = "default_ply_points")]
+    pub points: u32,
+}
+
+fn default_ply_points() -> u32 {
+    3
+}
+
+/// How a layered section's material 1-axis is found on an element without its own direction.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrientationRule {
+    /// `axis` projected onto the element's plane.
+    #[default]
+    Vector,
+    /// Along the element's first edge, from its first node to its second (Nastran's default
+    /// material axis for shells).
+    FirstEdge,
+}
+
+impl OrientationRule {
+    fn is_vector(&self) -> bool {
+        *self == OrientationRule::Vector
+    }
+}
+
+/// Where a layered section's material 1-axis lies on each element: a direction projected onto
+/// the element's plane (global Z, then global X, when it is within 0.1° of the normal) — the
+/// element's own entry in `elements`, else the rule's (`axis`, or the element's first edge) —
+/// then turned by `rotation` degrees about the normal.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaterialAxis {
+    #[serde(default, skip_serializing_if = "OrientationRule::is_vector")]
+    pub rule: OrientationRule,
+    #[serde(default = "global_x")]
+    pub axis: [f64; 3],
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rotation: f64,
+    /// Per element label, a direction that replaces `axis` (an element distribution). Written
+    /// as `[[label, [x, y, z]], …]`: JSON objects only have string keys, which a model file read
+    /// through a JSON value would not turn back into labels.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", with = "element_directions")]
+    pub elements: BTreeMap<u32, [f64; 3]>,
+}
+
+mod element_directions {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(map: &BTreeMap<u32, [f64; 3]>, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(map.iter())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<u32, [f64; 3]>, D::Error> {
+        let pairs = Vec::<(u32, [f64; 3])>::deserialize(d)?;
+        let count = pairs.len();
+        let map: BTreeMap<u32, [f64; 3]> = pairs.into_iter().collect();
+        if map.len() != count {
+            return Err(serde::de::Error::custom("an element appears twice in a material orientation"));
+        }
+        Ok(map)
+    }
+}
+
+fn global_x() -> [f64; 3] {
+    [1.0, 0.0, 0.0]
+}
+
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
+}
+
+impl Default for MaterialAxis {
+    fn default() -> MaterialAxis {
+        MaterialAxis { rule: OrientationRule::Vector, axis: global_x(), rotation: 0.0, elements: BTreeMap::new() }
+    }
+}
+
+impl MaterialAxis {
+    /// The direction projected onto element `label` whose first two nodes are at `first` and
+    /// `second`.
+    pub fn direction(&self, label: u32, first: [f64; 3], second: [f64; 3]) -> [f64; 3] {
+        if let Some(own) = self.elements.get(&label) {
+            return *own;
+        }
+        match self.rule {
+            OrientationRule::Vector => self.axis,
+            OrientationRule::FirstEdge => [second[0] - first[0], second[1] - first[1], second[2] - first[2]],
+        }
+    }
+
+    fn validate(&self) -> Result<()> {
+        let direction = |v: &[f64; 3]| -> Result<()> {
+            for c in v {
+                finite("orientation", *c)?;
+            }
+            if v.iter().all(|c| *c == 0.0) {
+                return Err(Error::Invalid("a material orientation direction must not be zero".into()));
+            }
+            Ok(())
+        };
+        direction(&self.axis)?;
+        finite("orientation rotation", self.rotation)?;
+        self.elements.values().try_for_each(direction)
+    }
+}
+
 /// A beam's cross-section shape. Dimensions are in the section's local axes: `width` along the
 /// beam's orientation vector (local 1), `height` across it (local 2).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -45,6 +167,16 @@ pub enum BeamProfile {
         height: f64,
         thickness: f64,
     },
+    /// Given properties instead of a shape (an Abaqus `*BEAM GENERAL SECTION`, a Nastran PBAR):
+    /// area, I_y = ∫ z² dA, I_z = ∫ y² dA (no product of inertia) and the torsion constant. The
+    /// shear areas are the area (shear factor 1, Abaqus's default for a general section without
+    /// transverse shear stiffness).
+    General {
+        area: f64,
+        iy: f64,
+        iz: f64,
+        torsion: f64,
+    },
 }
 
 impl BeamProfile {
@@ -56,6 +188,7 @@ impl BeamProfile {
             BeamProfile::Pipe { .. } => "pipe",
             BeamProfile::I { .. } => "i",
             BeamProfile::Box { .. } => "box",
+            BeamProfile::General { .. } => "general",
         }
     }
 
@@ -93,6 +226,11 @@ impl BeamProfile {
                     return Err(Error::Invalid("a box's walls must be thinner than half its width and height".into()));
                 }
             }
+            BeamProfile::General { area, iy, iz, torsion } => {
+                for (what, v) in [("area", area), ("iy", iy), ("iz", iz), ("torsion", torsion)] {
+                    positive(what, v)?;
+                }
+            }
         }
         Ok(())
     }
@@ -105,6 +243,7 @@ impl BeamProfile {
             BeamProfile::Pipe { radius, thickness } => std::f64::consts::PI * (radius * radius - (radius - thickness).powi(2)),
             BeamProfile::I { height, width, web, flange } => 2.0 * width * flange + (height - 2.0 * flange) * web,
             BeamProfile::Box { width, height, thickness } => width * height - (width - 2.0 * thickness) * (height - 2.0 * thickness),
+            BeamProfile::General { area, .. } => area,
         }
     }
 
@@ -159,6 +298,7 @@ impl BeamProfile {
                     shear_z: 2.0 * hm * t,
                 }
             }
+            BeamProfile::General { area, iy, iz, torsion } => BeamProperties { area, iy, iz, torsion, shear_y: area, shear_z: area },
         }
     }
 }
@@ -203,7 +343,7 @@ fn rectangle_torsion(width: f64, height: f64) -> f64 {
 }
 
 /// What a section describes.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SectionKind {
     /// Continuum solid elements.
@@ -217,6 +357,17 @@ pub enum SectionKind {
         offset: f64,
         #[serde(default = "default_shell_points")]
         points: u32,
+    },
+    /// Layered shell elements: plies from the bottom (the side opposite the element normal) to
+    /// the top, each with its own material, thickness and angle; `offset` as for shells, a
+    /// fraction of the total thickness; `orientation` places the material 1-axis on each element.
+    /// The section's own material is empty: the plies name theirs.
+    Composite {
+        plies: Vec<Ply>,
+        #[serde(default)]
+        offset: f64,
+        #[serde(default)]
+        orientation: MaterialAxis,
     },
     /// Beam elements with a library profile. `orientation` is a vector giving the profile's
     /// local 1 direction (projected normal to each beam's axis); it must not be parallel to a
@@ -278,8 +429,26 @@ impl SectionKind {
     pub fn dimension(&self) -> u8 {
         match self {
             SectionKind::Solid {} => 3,
-            SectionKind::Shell { .. } | SectionKind::PlaneStress { .. } | SectionKind::PlaneStrain { .. } | SectionKind::Axisymmetric {} => 2,
+            SectionKind::Shell { .. }
+            | SectionKind::Composite { .. }
+            | SectionKind::PlaneStress { .. }
+            | SectionKind::PlaneStrain { .. }
+            | SectionKind::Axisymmetric {} => 2,
             SectionKind::Beam { .. } | SectionKind::Rod { .. } => 1,
+        }
+    }
+
+    /// Whether this is a shell section, homogeneous or layered.
+    pub fn is_shell(&self) -> bool {
+        matches!(self, SectionKind::Shell { .. } | SectionKind::Composite { .. })
+    }
+
+    /// A shell section's total thickness.
+    pub fn shell_thickness(&self) -> Option<f64> {
+        match self {
+            SectionKind::Shell { thickness, .. } => Some(*thickness),
+            SectionKind::Composite { plies, .. } => Some(plies.iter().map(|p| p.thickness).sum()),
+            _ => None,
         }
     }
 
@@ -308,6 +477,7 @@ impl SectionKind {
         match self {
             SectionKind::Solid {} => "solid",
             SectionKind::Shell { .. } => "shell",
+            SectionKind::Composite { .. } => "composite",
             SectionKind::Beam { .. } => "beam",
             SectionKind::Rod { .. } => "rod",
             SectionKind::PlaneStress { .. } => "plane_stress",
@@ -329,6 +499,26 @@ impl SectionKind {
                         "a shell has 1 to {MAX_SHELL_POINTS} integration points through its thickness, got {points}"
                     )));
                 }
+            }
+            SectionKind::Composite { plies, offset, orientation } => {
+                if plies.is_empty() || plies.len() > MAX_PLIES {
+                    return Err(Error::Invalid(format!("a composite section has 1 to {MAX_PLIES} plies, got {}", plies.len())));
+                }
+                for (i, ply) in plies.iter().enumerate() {
+                    let at = |e: Error| Error::Invalid(format!("ply {}: {e}", i + 1));
+                    positive("thickness", ply.thickness).map_err(at)?;
+                    finite("angle", ply.angle).map_err(at)?;
+                    if ply.material.is_empty() {
+                        return Err(at(Error::Invalid("it names no material".into())));
+                    }
+                    if !(1..=MAX_SHELL_POINTS).contains(&ply.points) {
+                        return Err(at(Error::Invalid(format!("a ply has 1 to {MAX_SHELL_POINTS} integration points, got {}", ply.points))));
+                    }
+                }
+                if !(finite("offset", *offset)?.abs() <= 0.5) {
+                    return Err(Error::Invalid(format!("a shell offset is a fraction of the thickness in -0.5..=0.5, got {offset}")));
+                }
+                orientation.validate()?;
             }
             SectionKind::Beam { profile, orientation } => {
                 profile.validate()?;
@@ -400,6 +590,8 @@ impl Formulation {
 #[serde(deny_unknown_fields)]
 pub struct Section {
     pub set: String,
+    /// The section's material; empty for a composite, whose plies name theirs.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub material: String,
     pub kind: SectionKind,
     #[serde(default)]
@@ -409,7 +601,23 @@ pub struct Section {
 impl Section {
     pub fn validate(&self) -> Result<()> {
         self.kind.validate()?;
+        match (&self.kind, self.material.is_empty()) {
+            (SectionKind::Composite { .. }, false) => {
+                return Err(Error::Invalid("a composite section names its materials per ply, not as the section's material".into()));
+            }
+            (SectionKind::Composite { .. }, true) => {}
+            (_, true) => return Err(Error::Invalid(format!("a {} section needs a material", self.kind.name()))),
+            (_, false) => {}
+        }
         self.formulation.validate_for(&self.kind)
+    }
+
+    /// The materials the section uses: its own, or each ply's in order (repeats included).
+    pub fn materials(&self) -> Vec<&str> {
+        match &self.kind {
+            SectionKind::Composite { plies, .. } => plies.iter().map(|p| p.material.as_str()).collect(),
+            _ => vec![self.material.as_str()],
+        }
     }
 }
 
@@ -425,7 +633,10 @@ impl Model {
     fn check_section(&self, name: &str, section: &Section) -> Result<()> {
         section.validate().map_err(|e| context("section", name, e))?;
         require(&self.sets, "set", &section.set).map_err(|e| context("section", name, e))?;
-        require(&self.materials, "material", &section.material).map_err(|e| context("section", name, e))
+        for material in section.materials() {
+            require(&self.materials, "material", material).map_err(|e| context("section", name, e))?;
+        }
+        Ok(())
     }
 
     pub fn add_section(&mut self, name: &str, section: Section) -> Result<()> {
@@ -473,6 +684,24 @@ mod tests {
         ] {
             assert!(bad.validate().is_err(), "{bad:?}");
         }
+        let mut field = MaterialAxis { rotation: 15.0, ..MaterialAxis::default() };
+        field.elements.insert(100_000, [0.0, 1.0, 0.0]);
+        let layered = SectionKind::Composite {
+            plies: vec![Ply { material: "Face".into(), thickness: 0.5, angle: 45.0, points: 3 }],
+            offset: 0.1,
+            orientation: field,
+        };
+        // Through a JSON value, as model files are read: element labels survive.
+        let value = serde_json::to_value(&layered).unwrap();
+        assert_eq!(value["orientation"]["elements"], serde_json::json!([[100_000, [0.0, 1.0, 0.0]]]));
+        assert_eq!(serde_json::from_value::<SectionKind>(value).unwrap(), layered);
+        assert!(serde_json::from_value::<SectionKind>(serde_json::json!({"type": "composite", "plies": [{"material": "F", "thickness": 1}], "orientation": {"elements": [[1, [1, 0, 0]], [1, [0, 1, 0]]]}})).is_err());
+        // The first-edge rule follows each element's first two nodes; an element's own entry wins.
+        let edge: MaterialAxis = serde_json::from_value(serde_json::json!({"rule": "first_edge", "elements": [[7, [0, 0, 1]]]})).unwrap();
+        assert_eq!(edge.direction(3, [1.0, 1.0, 0.0], [1.0, 3.0, 0.0]), [0.0, 2.0, 0.0]);
+        assert_eq!(edge.direction(7, [1.0, 1.0, 0.0], [1.0, 3.0, 0.0]), [0.0, 0.0, 1.0]);
+        assert_eq!(MaterialAxis::default().direction(3, [0.0; 3], [0.0, 1.0, 0.0]), [1.0, 0.0, 0.0]);
+        assert!(!serde_json::to_string(&MaterialAxis::default()).unwrap().contains("rule"));
         let parsed: SectionKind = serde_json::from_value(serde_json::json!({"type": "shell", "thickness": 1.5})).unwrap();
         assert_eq!(parsed, SectionKind::Shell { thickness: 1.5, offset: 0.0, points: 5 });
         assert!(

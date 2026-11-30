@@ -253,6 +253,9 @@ impl System {
         if let Some(name) = model.couplings().keys().next() {
             return Err(Error::NotSupported(format!("couplings (coupling `{name}`) in explicit dynamics")));
         }
+        if let Some(name) = model.equations().keys().next() {
+            return Err(Error::NotSupported(format!("linear equations (equation `{name}`) in explicit dynamics")));
+        }
         if let Some(name) = model.ties().keys().next() {
             return Err(Error::NotSupported(format!("ties (tie `{name}`) in explicit dynamics")));
         }
@@ -709,7 +712,11 @@ impl System {
                 Load::Moment { .. } => {
                     return Err(Error::NotSupported(format!("moments (`{name}`): solid nodes have no rotations")));
                 }
-                Load::SurfaceFlux { .. } | Load::Convection { .. } | Load::Radiation { .. } | Load::HeatSource { .. } => {
+                Load::SurfaceFlux { .. }
+                | Load::Convection { .. }
+                | Load::Radiation { .. }
+                | Load::HeatSource { .. }
+                | Load::PressureField { .. } => {
                     return Err(Error::NotSupported(format!("{} loads (`{name}`) in explicit dynamics", load.kind())));
                 }
                 // Thermal strains, set by `temperatures`.

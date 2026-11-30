@@ -36,6 +36,7 @@ pub mod discrete;
 pub mod eigen;
 pub mod heat;
 pub mod ldlt;
+pub mod mass;
 pub mod nonlinear;
 pub mod ordering;
 pub mod sparse;

@@ -82,7 +82,9 @@ impl ModelApp {
             // Caches keyed by the design, revision or step they were built for.
             bodies: _,
             prebuilt: _,
-            prepared: _,
+            prepared,
+            prepared_job: _,
+            reframe_when_prepared: _,
             scene: _,
             symbols: _,
             step_glyphs: _,
@@ -120,6 +122,8 @@ impl ModelApp {
             imported_document: _,
             custom_titlebar: _,
             integrated_titlebar: _,
+            // How this run presents the window, not the document.
+            embedded: _,
             palette_text: _,
             tree_open,
             timeline_open,
@@ -148,6 +152,7 @@ impl ModelApp {
         *node_move = Default::default();
         *node_drag = None;
         viewport.document_replaced();
+        *prepared = Default::default();
         *probe = None;
         *reactions = None;
         *xy = None;

@@ -31,8 +31,13 @@ pub use nodes::merge_preview as node_merge_preview;
 pub use plan::untagged_faces;
 pub use relax::{Preview as RelaxPreview, preview as relax_preview, sphere as relax_sphere};
 pub use solve::{FluidEstimate, fluid_estimate};
+#[cfg(test)]
+mod constraint_tests;
 mod fluid_measure;
+mod hm_quality;
+mod layup;
 mod library;
+mod mass;
 mod mirror;
 mod model;
 pub(crate) mod names;
@@ -42,12 +47,14 @@ pub(crate) mod octree;
 mod orphan;
 mod path;
 pub(crate) mod plan;
+mod pressure_field;
 mod project;
 pub(crate) mod relax;
 mod render;
 pub mod replace;
 mod results;
 pub(crate) mod seeds;
+pub(crate) mod shell;
 pub(crate) mod sizes;
 pub(crate) mod solve;
 pub(crate) mod stitch;
@@ -122,6 +129,7 @@ pub static ALL: &[CommandSpec] = &[
     mesh::DELAUNAY_POINTS,
     mesh::SURFACE_CHECK,
     mesh::PLANAR,
+    shell::SHELL_FACES,
     mesh::TET_GENERATE,
     octree::HEX_OCTREE,
     block::BLOCK,
@@ -170,12 +178,20 @@ pub static ALL: &[CommandSpec] = &[
     define::SECTION_CREATE,
     define::SECTION_EDIT,
     define::SECTION_DELETE,
+    layup::ORIENTATION,
+    layup::INSPECT,
+    mass::MASS_PROPERTIES,
+    mass::RESULTANT,
+    pressure_field::PRESSURE_FIELD,
     define::REFERENCE_POINT_CREATE,
     define::REFERENCE_POINT_EDIT,
     define::REFERENCE_POINT_DELETE,
     define::COUPLING_CREATE,
     define::COUPLING_EDIT,
     define::COUPLING_DELETE,
+    define::EQUATION_CREATE,
+    define::EQUATION_EDIT,
+    define::EQUATION_DELETE,
     contact::PAIR,
     contact::GENERAL,
     contact::EDIT,

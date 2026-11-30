@@ -1,0 +1,21 @@
+{
+  "note": "FieldCraft's accepted results for this case, written by `cargo xtask oracle --bless`. A result outside its band fails CI.",
+  "values": {
+    "area": {
+      "band": 1.8090192378864667e-5,
+      "value": 18090.192378864667
+    },
+    "coincident": {
+      "band": 0.0,
+      "value": 0.0
+    },
+    "cracks": {
+      "band": 0.0,
+      "value": 0.0
+    },
+    "invalid": {
+      "band": 0.0,
+      "value": 0.0
+    }
+  }
+}

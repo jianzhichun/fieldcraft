@@ -51,9 +51,15 @@ fn scoped_cancellation_stops_the_lexer_and_periodic_member_expansion() {
 }
 
 #[test]
-fn global_system_cannot_make_imported_nodes_silently_use_local_coordinates() {
-    let input = "*SYSTEM\n10,20,30\n*NODE\n1,0,0,0\n";
-    let message = read(input).unwrap_err().to_string();
+fn a_system_moves_the_nodes_after_it_until_the_next_one() {
+    // Point a alone translates; a, b and c turn too (local x along global Y, local y along −X);
+    // an empty *SYSTEM returns to the global axes.
+    let input = "*SYSTEM\n10,20,30\n*NODE\n1,0,0,0\n*SYSTEM\n1,2,3,1,3,3\n0,2,3\n*NODE\n2,1,2,5\n*SYSTEM\n*NODE\n3,4,5,6\n";
+    let model = read(input).unwrap().model;
+    assert_eq!(model.node(1).unwrap().xyz, [10., 20., 30.]);
+    assert_eq!(model.node(2).unwrap().xyz, [1. - 2., 2. + 1., 3. + 5.]);
+    assert_eq!(model.node(3).unwrap().xyz, [4., 5., 6.]);
+    let message = read("*SYSTEM\n1,2,3,1,3,3\n*NODE\n1,0,0,0\n").unwrap_err().to_string();
     assert!(message.contains("line 1") && message.contains("SYSTEM"), "{message}");
     assert_eq!(read("*NODE,SYSTEM=R\n1,,,\n").unwrap().model.node(1).unwrap().xyz, [0., 0., 0.]);
 }
@@ -358,4 +364,72 @@ fn caller_limits_refuse_nodes_elements_and_members_at_their_line() {
     assert!(message.contains("line 7") && message.contains("element limit of 0"), "{message}");
     let message = read_limited("*NSET,NSET=A,GENERATE\n1,1000\n", Preset::MKgS, Limits { members: 10, ..Limits::default() }).unwrap_err().to_string();
     assert!(message.contains("line 2") && message.contains("member limit"), "{message}");
+}
+
+const LAYERED: &str = "\
+*NODE
+1,0,0,0
+2,1,0,0
+3,1,1,0
+4,0,1,0
+5,2,0,0
+6,2,1,0
+*ELEMENT, TYPE=S4R, ELSET=PANEL
+1,1,2,3,4
+2,2,5,6,3
+*MATERIAL, NAME=FACE
+*ELASTIC, TYPE=LAMINA
+18000., 17200., 0.088, 3380., 1650., 1650.
+*DENSITY
+1.6e-9
+*MATERIAL, NAME=CORE
+*ELASTIC, TYPE=LAMINA
+0.2, 0.2, 0.5, 0.16, 30., 30.
+*ORIENTATION, NAME=DIST_ORI
+DIST
+3, 15.
+*DISTRIBUTION TABLE, NAME=DIST_TABLE
+COORD3D, COORD3D
+*DISTRIBUTION, LOCATION=ELEMENT, NAME=DIST, TABLE=DIST_TABLE
+, 1., 0., 0., 0., 1., 0.
+2, 0., 1., 0., -1., 0., 0.
+*SHELL SECTION, COMPOSITE, ELSET=PANEL, OFFSET=-0.25,
+ CONTROLS=REDUCED_INTEGRATION_FROMNASTRAN, ORIENTATION=DIST_ORI
+0.5, 3, FACE, 0.
+19., 3, CORE, 0.
+0.5, 3, FACE, 45., top
+";
+
+#[test]
+fn layered_shells_keep_their_plies_laminae_and_element_orientations() {
+    let got = read_in(LAYERED, Preset::MmTonneS).unwrap();
+    let sections: Vec<&Section> = got.model.sections().values().collect();
+    assert_eq!(sections.len(), 1);
+    assert!(sections[0].material.is_empty());
+    let SectionKind::Composite { plies, offset, orientation } = &sections[0].kind else { panic!("{:?}", sections[0].kind) };
+    assert_eq!(
+        plies.iter().map(|p| (p.material.as_str(), p.angle, p.points)).collect::<Vec<_>>(),
+        [("FACE", 0.0, 3), ("CORE", 0.0, 3), ("FACE", 45.0, 3)]
+    );
+    assert!((plies[1].thickness - 0.019).abs() < 1e-15, "SI metres: {}", plies[1].thickness);
+    assert_eq!(*offset, -0.25);
+    assert_eq!(orientation.rotation, 15.0);
+    assert_eq!(orientation.axis, [1.0, 0.0, 0.0]);
+    assert_eq!(orientation.elements.iter().map(|(l, v)| (*l, *v)).collect::<Vec<_>>(), [(2, [0.0, 1.0, 0.0])]);
+    let face = got.model.material("FACE").and_then(|m| m.elastic).unwrap();
+    let Elastic::EngineeringConstants { young, poisson, shear } = face else { panic!("{face:?}") };
+    assert_eq!((young, poisson[0], shear), ([18e9, 17.2e9, 17.2e9], 0.088, [3.38e9, 1.65e9, 1.65e9]));
+    assert!(got.warnings.iter().any(|w| w.contains("CONTROLS")), "{:?}", got.warnings);
+    assert!(got.unknown.iter().all(|u| !["ORIENTATION", "DISTRIBUTION", "DISTRIBUTIONTABLE"].contains(&u.keyword.as_str())), "{:?}", got.unknown);
+
+    // A lamina belongs to shells; a ply orientation must be an angle; an orientation must exist.
+    let solid = "*NODE\n1,0,0,0\n2,1,0,0\n3,0,1,0\n4,0,0,1\n*ELEMENT, TYPE=C3D4, ELSET=B\n1,1,2,3,4\n*MATERIAL, NAME=L\n*ELASTIC, TYPE=LAMINA\n1,1,0,1,1,1\n*SOLID SECTION, ELSET=B, MATERIAL=L\n";
+    assert!(read(solid).unwrap_err().to_string().contains("lamina"));
+    assert!(read(&LAYERED.replace("45., top", "ORI2")).unwrap_err().to_string().contains("by name"));
+    assert!(read(&LAYERED.replace("ORIENTATION=DIST_ORI", "ORIENTATION=NOPE")).unwrap_err().to_string().contains("missing orientation"));
+    // An orthotropic homogeneous shell is one ply in the default material axes.
+    let homogeneous = LAYERED.split("*SHELL SECTION").next().unwrap().to_string() + "*SHELL SECTION, ELSET=PANEL, MATERIAL=FACE\n2.0, 5\n";
+    let got = read(&homogeneous).unwrap();
+    let section = got.model.sections().values().next().unwrap();
+    assert!(matches!(&section.kind, SectionKind::Composite { plies, .. } if plies.len() == 1 && plies[0].points == 5), "{section:?}");
 }

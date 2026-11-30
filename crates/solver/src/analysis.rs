@@ -12,7 +12,7 @@ use serde::Serialize;
 use fieldcraft_parallel as parallel;
 
 use crate::cholesky::{Factor, FactorError, UpperColumns};
-use crate::constraints::{Budget, Reduction, coupling_rows, symmetry_rows};
+use crate::constraints::{Budget, Reduction, coupling_rows, equation_rows, symmetry_rows};
 use crate::eigen::{Operator, Wanted, lanczos};
 use crate::ldlt::{Kind, Symmetric};
 use crate::ordering::fill_reducing_order;
@@ -77,6 +77,18 @@ pub struct PointResult {
     pub reaction: [f64; 6],
 }
 
+/// The energy of a linear static solution and how well it solves its equations.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct StaticEnergy {
+    /// ½ uᵀ K u.
+    pub strain_energy: f64,
+    /// ½ uᵀ f: the work of the applied loads raised in proportion from zero; equal to the strain
+    /// energy when no displacement is prescribed to a nonzero value.
+    pub external_work: f64,
+    /// ‖K q − b‖ / ‖b‖ over the factored system's unknowns (round-off size for a sound solve).
+    pub residual: f64,
+}
+
 /// The result of a static step.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StaticResult {
@@ -115,6 +127,10 @@ pub struct StaticResult {
     pub nonlinear: Option<crate::nonlinear::History>,
     /// Each contact's state at the end of a nonlinear static step, by name.
     pub contacts: Vec<crate::contact::ContactResult>,
+    /// The linear solution's energy and residual (none for nonlinear steps). Reported when the step
+    /// is solved, not stored: stored results keep the encoding older files have.
+    #[serde(skip)]
+    pub energy: Option<StaticEnergy>,
 }
 
 /// One natural mode.
@@ -175,7 +191,7 @@ pub struct FrequencyOptions {
 /// The assembled matrices and the model's mass.
 pub(crate) struct Assembled {
     pub(crate) k: Csr,
-    m: Option<Csr>,
+    pub(crate) m: Option<Csr>,
 }
 
 /// Elements whose matrices are computed together before they are added.
@@ -359,16 +375,20 @@ pub(crate) struct Setup<'a> {
 pub(crate) fn reduction(s: &Setup, values: bool, order: &[usize], budget: Budget, warnings: &mut Vec<String>) -> Result<Reduction> {
     let mut rows = coupling_rows(s.model, s.resolved, s.mesh)?;
     rows.extend(crate::tie::rows(s.model, s.resolved, s.mesh, warnings)?);
-    // Reference point directions exist when a coupling, tie or discrete element uses them.
+    rows.extend(equation_rows(s.model, s.mesh)?);
+    // Reference point directions exist when a coupling, tie, equation or discrete element uses them.
     let used: std::collections::BTreeSet<usize> = rows.iter().flat_map(|r| r.terms.iter().map(|t| t.0)).chain(s.mesh.discrete.dofs()).collect();
     let node_dofs = s.mesh.layout.node_dofs();
+    let optional = s.mesh.constraint_dofs();
+    let optional_set: std::collections::BTreeSet<usize> = optional.iter().copied().collect();
     // Boundary conditions first, as the elimination takes them.
-    let mut symmetry = symmetry_rows(s.model, s.resolved, s.mesh, s.step, |d| d < node_dofs || used.contains(&d))?;
+    let mut symmetry = symmetry_rows(s.model, s.resolved, s.mesh, s.step, |d| (d < node_dofs && !optional_set.contains(&d)) || used.contains(&d))?;
     symmetry.append(&mut rows);
     let rows = symmetry;
     Reduction::new(
         &s.mesh.layout,
         s.mesh.discrete.dofs(),
+        &optional,
         order,
         &rows,
         |active| prescribed(s.model, s.resolved, s.mesh, s.step, values, active, warnings),
@@ -436,13 +456,28 @@ pub(crate) fn static_on(setup: &Setup<'_>, limits: &Limits) -> Result<StaticResu
     }
     let [kff] = red.reduce([&k])?;
     let chol = factor_raw(&kff, limits).map_err(|e| factor_error(e, mesh, &red))?;
-    drop(kff);
     let mut q = red.rhs(&f, &k);
+    let b = q.clone();
     chol.solve(&mut q)?;
+    let residual = {
+        let mut kq = vec![0.0; q.len()];
+        kff.mul(&q, &mut kq);
+        let norm = |v: &mut dyn Iterator<Item = f64>| v.map(|x| x * x).sum::<f64>().sqrt();
+        let scale = norm(&mut b.iter().copied());
+        let miss = norm(&mut kq.iter().zip(&b).map(|(x, y)| x - y));
+        if scale > 0.0 { miss / scale } else { miss }
+    };
+    drop(kff);
     let u = red.expand(&q, true);
     if u.iter().any(|x| !x.is_finite()) {
         return Err(Error::Singular("the solution is not finite; the model is ill-conditioned".into()));
     }
+    let energy = {
+        let mut ku = vec![0.0; u.len()];
+        k.mul(&u, &mut ku);
+        let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
+        StaticEnergy { strain_energy: 0.5 * dot(&u, &ku), external_work: 0.5 * dot(&u, &f), residual }
+    };
     let (displacement, rotation, point_motion) = split(&u, mesh);
     let reactions = red.reactions(&k, &u, &f);
     let (reaction, reaction_moment, point_reaction) = split(&reactions, mesh);
@@ -568,6 +603,7 @@ pub(crate) fn static_on(setup: &Setup<'_>, limits: &Limits) -> Result<StaticResu
         temperature,
         nonlinear: None,
         contacts: Vec::new(),
+        energy: Some(energy),
     })
 }
 

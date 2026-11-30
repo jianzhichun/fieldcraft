@@ -1,0 +1,766 @@
+use crate::shell::optimize::{OptimizeOptions, ShapeGate};
+use std::collections::BTreeMap;
+
+use fieldcraft_model::{Bias, BiasToward, ElementKind, SeedConstraint};
+
+use super::*;
+use crate::seeds::EdgeSeed;
+use crate::size::UniformSize;
+use crate::vec3::{add, cross, dot, norm, scale, sub};
+
+fn outline(name: &str, loops: Vec<Vec<[f64; 3]>>) -> Outline {
+    Outline { name: name.into(), loops, points: Vec::new() }
+}
+
+/// An open-top box `[0, a] × [0, b] × [0, c]`: the floor and four walls, normals outwards.
+fn open_box(a: f64, b: f64, c: f64) -> Vec<Outline> {
+    vec![
+        outline("Floor", vec![vec![[0.0, 0.0, 0.0], [0.0, b, 0.0], [a, b, 0.0], [a, 0.0, 0.0]]]),
+        outline("Front", vec![vec![[0.0, 0.0, 0.0], [a, 0.0, 0.0], [a, 0.0, c], [0.0, 0.0, c]]]),
+        outline("Right", vec![vec![[a, 0.0, 0.0], [a, b, 0.0], [a, b, c], [a, 0.0, c]]]),
+        outline("Back", vec![vec![[a, b, 0.0], [0.0, b, 0.0], [0.0, b, c], [a, b, c]]]),
+        outline("Left", vec![vec![[0.0, b, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, c], [0.0, b, c]]]),
+    ]
+}
+
+fn complex(outlines: &[Outline]) -> PlateComplex {
+    let (c, unjoined) = PlateComplex::from_outlines(outlines, 1e-6).unwrap();
+    assert!(unjoined.is_empty(), "{unjoined:?}");
+    c
+}
+
+/// How many elements use each element edge.
+fn edge_uses(m: &ShellMesh) -> BTreeMap<(u32, u32), usize> {
+    let mut uses = BTreeMap::new();
+    for e in &m.elements {
+        for k in 0..e.len() {
+            let (a, b) = (e[k], e[(k + 1) % e.len()]);
+            *uses.entry((a.min(b), a.max(b))).or_insert(0) += 1;
+        }
+    }
+    uses
+}
+
+fn node(m: &ShellMesh, n: u32) -> [f64; 3] {
+    m.nodes[n as usize]
+}
+
+/// The total area of the mesh's elements.
+fn area(m: &ShellMesh) -> f64 {
+    m.elements
+        .iter()
+        .map(|e| {
+            let p: Vec<[f64; 3]> = e.iter().map(|&n| node(m, n)).collect();
+            let mut a = [0.0; 3];
+            for k in 0..p.len() {
+                a = add(a, cross(p[k], p[(k + 1) % p.len()]));
+            }
+            0.5 * norm(a)
+        })
+        .sum()
+}
+
+/// Every element is valid, on its plate's plane and counterclockwise about its normal; every node
+/// is used.
+fn check_planes(c: &PlateComplex, m: &ShellMesh) {
+    assert_eq!(m.elements.len(), m.plate_of.len());
+    let mut used = vec![false; m.nodes.len()];
+    for (e, &p) in m.elements.iter().zip(&m.plate_of) {
+        let plate = &c.plates[p];
+        let pts: Vec<[f64; 3]> = e.iter().map(|&n| node(m, n)).collect();
+        for (&n, q) in e.iter().zip(&pts) {
+            used[n as usize] = true;
+            assert!(dot(sub(*q, plate.point), plate.normal).abs() < 1e-9, "node {n} off plate {}", plate.name);
+        }
+        let mut area = [0.0; 3];
+        for k in 0..pts.len() {
+            area = add(area, cross(pts[k], pts[(k + 1) % pts.len()]));
+        }
+        assert!(dot(area, plate.normal) > 0.0, "element on {} runs clockwise", plate.name);
+        // Every corner turns left about the normal (convex, valid).
+        for k in 0..pts.len() {
+            let (a, b, d) = (pts[k], pts[(k + 1) % pts.len()], pts[(k + 2) % pts.len()]);
+            assert!(dot(cross(sub(b, a), sub(d, b)), plate.normal) > 0.0, "a corner on {} folds", plate.name);
+        }
+    }
+    assert!(used.iter().all(|u| *u), "an unused node");
+}
+
+#[test]
+fn open_box_of_plates_conforms_at_its_joints() {
+    let c = complex(&open_box(100.0, 60.0, 40.0));
+    assert_eq!(c.plates.len(), 5);
+    // 4 floor edges, 4 vertical corners, 4 rim edges.
+    assert_eq!(c.curves.len(), 12);
+    let m = mesh_plates(&c, &UniformSize(10.0), &ShellOptions::default()).unwrap();
+    check_planes(&c, &m);
+    assert!(m.elements.iter().all(|e| e.len() == 4));
+    assert!(m.plates.iter().all(|p| p.schemes == ["mapped"]), "{:?}", m.plates);
+    // 10 × 6 floor, 10 × 4 and 6 × 4 walls.
+    assert_eq!(m.elements.len(), 60 + 2 * 40 + 2 * 24);
+    let uses = edge_uses(&m);
+    assert!(uses.values().all(|&u| u <= 2));
+    // The free edges are the rim, at the top.
+    let free: Vec<_> = uses.iter().filter(|(_, u)| **u == 1).map(|(k, _)| *k).collect();
+    assert_eq!(free.len(), 2 * (10 + 6));
+    assert!(free.iter().all(|&(a, b)| node(&m, a)[2] == 40.0 && node(&m, b)[2] == 40.0));
+    // No two nodes at one position: the walls took the floor's nodes.
+    let mut keys: Vec<[u64; 3]> = m.nodes.iter().map(|p| p.map(|x| (x + 0.0).to_bits())).collect();
+    keys.sort_unstable();
+    assert!(keys.windows(2).all(|w| w[0] != w[1]));
+    // Element edges on curves are reported with their curve.
+    let on_rim = m.edges.iter().filter(|(_, _, k)| c.curves[*k].plates.len() == 1).count();
+    assert_eq!(on_rim, free.len());
+}
+
+#[test]
+fn three_plates_share_one_curve_at_a_t_joint() {
+    // A floor in two halves and a wall standing on the line between them.
+    let outlines = vec![
+        outline("A", vec![vec![[0.0, 0.0, 0.0], [50.0, 0.0, 0.0], [50.0, 40.0, 0.0], [0.0, 40.0, 0.0]]]),
+        outline("B", vec![vec![[50.0, 0.0, 0.0], [100.0, 0.0, 0.0], [100.0, 40.0, 0.0], [50.0, 40.0, 0.0]]]),
+        outline("Wall", vec![vec![[50.0, 0.0, 0.0], [50.0, 40.0, 0.0], [50.0, 40.0, 30.0], [50.0, 0.0, 30.0]]]),
+    ];
+    let c = complex(&outlines);
+    let joint = c.curves.iter().position(|k| k.plates == vec![0, 1, 2]).expect("the joint is one curve of all three plates");
+    let m = mesh_plates(&c, &UniformSize(5.0), &ShellOptions::default()).unwrap();
+    check_planes(&c, &m);
+    let uses = edge_uses(&m);
+    let along: Vec<_> = uses
+        .iter()
+        .filter(|((a, b), _)| node(&m, *a)[0] == 50.0 && node(&m, *b)[0] == 50.0 && node(&m, *a)[2] == 0.0 && node(&m, *b)[2] == 0.0)
+        .collect();
+    assert_eq!(along.len(), m.divisions[joint]);
+    assert!(along.iter().all(|(_, u)| **u == 3));
+}
+
+#[test]
+fn a_floor_is_split_under_a_wall_standing_on_it() {
+    // A wall on the middle of a floor, its foot shorter than the floor is deep.
+    let outlines = vec![
+        outline("Floor", vec![vec![[0.0, 0.0, 0.0], [100.0, 0.0, 0.0], [100.0, 40.0, 0.0], [0.0, 40.0, 0.0]]]),
+        outline("Wall", vec![vec![[50.0, 10.0, 0.0], [50.0, 30.0, 0.0], [50.0, 30.0, 30.0], [50.0, 10.0, 30.0]]]),
+    ];
+    let c = complex(&outlines);
+    let names: Vec<&str> = c.plates.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["Floor#0", "Floor#1", "Wall"]);
+    let foot = c.curves.iter().find(|k| k.plates.len() == 3).expect("the foot is shared by the wall and both halves");
+    assert!(foot.points.iter().all(|p| p[0] == 50.0 && p[2] == 0.0 && (10.0..=30.0).contains(&p[1])));
+    let m = mesh_plates(&c, &UniformSize(5.0), &ShellOptions::default()).unwrap();
+    check_planes(&c, &m);
+    assert!(edge_uses(&m).values().all(|&u| u <= 3));
+    assert!((area(&m) - (100.0 * 40.0 + 20.0 * 30.0)).abs() < 1e-9);
+}
+
+#[test]
+fn a_foot_whose_line_would_cross_a_hole_is_reported_unjoined() {
+    let outlines = vec![
+        outline(
+            "Floor",
+            vec![
+                vec![[0.0, 0.0, 0.0], [100.0, 0.0, 0.0], [100.0, 40.0, 0.0], [0.0, 40.0, 0.0]],
+                vec![[45.0, 32.0, 0.0], [55.0, 32.0, 0.0], [55.0, 36.0, 0.0], [45.0, 36.0, 0.0]],
+            ],
+        ),
+        outline("Wall", vec![vec![[50.0, 5.0, 0.0], [50.0, 25.0, 0.0], [50.0, 25.0, 30.0], [50.0, 5.0, 30.0]]]),
+    ];
+    let (c, unjoined) = PlateComplex::from_outlines(&outlines, 1e-6).unwrap();
+    assert_eq!(c.plates.len(), 2);
+    assert_eq!(unjoined.len(), 1);
+    assert_eq!(unjoined[0].plate, 0);
+}
+
+/// A plate with an off-centre round hole, in the XY plane.
+fn holed_plate() -> Vec<Vec<[f64; 3]>> {
+    let outer = vec![[0.0, 0.0, 0.0], [120.0, 0.0, 0.0], [120.0, 70.0, 0.0], [0.0, 70.0, 0.0]];
+    let hole: Vec<[f64; 3]> = (0..48)
+        .map(|k| 2.0 * std::f64::consts::PI * k as f64 / 48.0)
+        .map(|t| [40.0 + 12.0 * libm::cos(t), 30.0 + 12.0 * libm::sin(t), 0.0])
+        .collect();
+    vec![outer, hole]
+}
+
+fn rotate(p: [f64; 3], axis: [f64; 3], angle: f64, shift: [f64; 3]) -> [f64; 3] {
+    // Rodrigues' rotation formula.
+    let k = scale(axis, 1.0 / norm(axis));
+    let (c, s) = (libm::cos(angle), libm::sin(angle));
+    let v = add(add(scale(p, c), scale(cross(k, p), s)), scale(k, dot(k, p) * (1.0 - c)));
+    add(v, shift)
+}
+
+#[test]
+fn a_tilted_plate_meshes_as_it_does_flat() {
+    let flat = complex(&[outline("P", holed_plate())]);
+    let tilted_loops: Vec<Vec<[f64; 3]>> =
+        holed_plate().iter().map(|l| l.iter().map(|&p| rotate(p, [1.0, 2.0, 3.0], 0.7, [5.0, -3.0, 11.0])).collect()).collect();
+    let tilted = complex(&[outline("P", tilted_loops)]);
+    // Without decomposition: the same divisions and scheme; the free mesher breaks Delaunay ties
+    // by the rotated coordinates, so the counts agree within a few percent.
+    let opts = ShellOptions { decompose: false, ..ShellOptions::default() };
+    let a = mesh_plates(&flat, &UniformSize(6.0), &opts).unwrap();
+    let b = mesh_plates(&tilted, &UniformSize(6.0), &opts).unwrap();
+    check_planes(&flat, &a);
+    check_planes(&tilted, &b);
+    assert_eq!(a.divisions, b.divisions);
+    assert_eq!(a.plates[0].schemes, b.plates[0].schemes);
+    let (na, nb) = (a.elements.len() as f64, b.elements.len() as f64);
+    assert!((na - nb).abs() <= 0.05 * na, "{na} flat, {nb} tilted");
+    assert!((a.plates[0].min_scaled_jacobian - b.plates[0].min_scaled_jacobian).abs() < 0.1);
+    // With decomposition the cuts follow the geometry, so the layouts differ; both are valid,
+    // cover the same area and pass the shape criteria after improvement.
+    let gate = ShapeGate::default();
+    let opts = ShellOptions {
+        improve: Some(crate::shell::Improvement { criteria: crate::shell::Criteria::Shape(gate), options: OptimizeOptions::default() }),
+        ..ShellOptions::default()
+    };
+    for (c, m) in [(&flat, mesh_plates(&flat, &UniformSize(6.0), &opts).unwrap()), (&tilted, mesh_plates(&tilted, &UniformSize(6.0), &opts).unwrap())]
+    {
+        check_planes(c, &m);
+        assert!(m.plates[0].failing_after < m.plates[0].failing_before, "{:?}", m.plates);
+        assert_eq!(m.plates[0].triangles, 0);
+        eprintln!("round hole: {:?}", m.plates[0]);
+    }
+    // The hole keeps its nodes on the circle.
+    let hole = flat.curves.iter().position(|k| k.closed()).unwrap();
+    assert!(b.divisions[hole] >= 12);
+}
+
+#[test]
+fn an_exact_seed_sets_its_edge_and_the_opposite_side() {
+    let outlines = vec![outline("P", vec![vec![[0.0, 0.0, 0.0], [100.0, 0.0, 0.0], [100.0, 0.0, 50.0], [0.0, 0.0, 50.0]]])];
+    let c = complex(&outlines);
+    let seed = EdgeSeed {
+        name: "bottom".into(),
+        points: vec![[0.0, 0.0, 0.0], [100.0, 0.0, 0.0]],
+        tolerance: 1e-6,
+        count: 7,
+        bias: Some(Bias { ratio: 3.0, toward: BiasToward::Start }),
+        constraint: SeedConstraint::Exact,
+    };
+    let opts = ShellOptions { seeds: vec![seed], seed_tolerance: 1e-6, ..ShellOptions::default() };
+    let m = mesh_plates(&c, &UniformSize(10.0), &opts).unwrap();
+    check_planes(&c, &m);
+    let bottom = c.curves.iter().position(|k| k.points.iter().all(|p| p[2] == 0.0)).unwrap();
+    let top = c.curves.iter().position(|k| k.points.iter().all(|p| p[2] == 50.0)).unwrap();
+    assert_eq!(m.divisions[bottom], 7);
+    assert_eq!(m.divisions[top], 7);
+    assert_eq!(m.elements.len(), 7 * 5);
+    // Biased: the bottom's segments grow along it.
+    let mut xs: Vec<f64> = m.nodes.iter().filter(|p| p[2] == 0.0).map(|p| p[0]).collect();
+    xs.sort_by(f64::total_cmp);
+    let steps: Vec<f64> = xs.windows(2).map(|w| w[1] - w[0]).collect();
+    assert!((steps[0] - steps[6]).abs() > 1.0, "{steps:?}");
+}
+
+#[test]
+fn a_local_size_refines_where_it_holds() {
+    let c = complex(&open_box(100.0, 60.0, 40.0));
+    let coarse = mesh_plates(&c, &UniformSize(10.0), &ShellOptions::default()).unwrap();
+    let field = |p: [f64; 3]| if p[0] < 30.0 { 2.5 } else { 10.0 };
+    let fine = mesh_plates(&c, &field, &ShellOptions::default()).unwrap();
+    check_planes(&c, &fine);
+    assert!(fine.elements.len() > coarse.elements.len());
+    // The left wall (x = 0) is in the fine zone: 60 / 2.5 by 40 / 2.5.
+    let left = c.plates.iter().position(|p| p.name == "Left").unwrap();
+    assert_eq!(fine.plates[left].elements, 24 * 16);
+}
+
+#[test]
+fn triangles_conform_too() {
+    let c = complex(&open_box(100.0, 60.0, 40.0));
+    let m = mesh_plates(&c, &UniformSize(10.0), &ShellOptions { kind: ElementKind::Tri3, ..ShellOptions::default() }).unwrap();
+    check_planes(&c, &m);
+    assert!(m.elements.iter().all(|e| e.len() == 3));
+    assert!(edge_uses(&m).values().all(|&u| u <= 2));
+    assert!(m.plates.iter().all(|p| p.schemes == ["delaunay"]));
+}
+
+#[test]
+fn faces_of_a_closed_body_mesh_into_a_closed_shell() {
+    let surface = crate::hex::tests::prism(&[[0.0, 0.0], [80.0, 0.0], [80.0, 50.0], [30.0, 50.0], [0.0, 30.0]], 0.0, 20.0);
+    let names: Vec<String> = (0..7).map(|k| format!("F{k}")).collect();
+    let (c, skipped) = PlateComplex::from_surface(&surface, &[], None, &names).unwrap();
+    assert!(skipped.is_empty());
+    assert_eq!(c.plates.len(), 7);
+    let m = mesh_plates(&c, &UniformSize(6.0), &ShellOptions::default()).unwrap();
+    check_planes(&c, &m);
+    // Closed: every element edge is used twice.
+    assert!(edge_uses(&m).values().all(|&u| u == 2));
+    // Two faces only.
+    let (c2, _) = PlateComplex::from_surface(&surface, &[], Some(&[0, 2]), &names).unwrap();
+    assert_eq!(c2.plates.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["F0", "F2"]);
+    assert!(PlateComplex::from_surface(&surface, &[], Some(&[9]), &names).is_err());
+}
+
+#[test]
+fn hostile_outlines_are_refused() {
+    let square = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]];
+    let bad = [
+        vec![],
+        vec![outline("Short", vec![vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]])],
+        vec![outline("Bent", vec![vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.5], [0.0, 1.0, 0.0]]])],
+        vec![outline("NaN", vec![vec![[0.0, 0.0, 0.0], [f64::NAN, 0.0, 0.0], [1.0, 1.0, 0.0]]])],
+        vec![outline("Flat", vec![vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]]])],
+        vec![outline("Far", vec![vec![[0.0, 0.0, 0.0], [1e300, 0.0, 0.0], [0.0, 1.0, 0.0]]])],
+        vec![outline("None", vec![])],
+    ];
+    for o in &bad {
+        assert!(PlateComplex::from_outlines(o, 1e-6).is_err(), "{o:?}");
+    }
+    let ok = vec![outline("Sq", vec![square])];
+    assert!(PlateComplex::from_outlines(&ok, 0.0).is_err());
+    assert!(PlateComplex::from_outlines(&ok, f64::NAN).is_err());
+    let c = complex(&ok);
+    for kind in [ElementKind::Quad8, ElementKind::Hex8] {
+        assert!(mesh_plates(&c, &UniformSize(0.1), &ShellOptions { kind, ..ShellOptions::default() }).is_err());
+    }
+    let capped = ShellOptions { max_elements: 10, ..ShellOptions::default() };
+    assert!(mesh_plates(&c, &UniformSize(0.1), &capped).unwrap_err().is_limit());
+}
+
+#[test]
+fn a_round_hole_in_a_joined_plate_is_ringed() {
+    let mut outlines = open_box(100.0, 60.0, 40.0);
+    outlines[0].loops.push(holed_plate()[1].iter().map(|p| [p[0] + 10.0, p[1], 0.0]).collect());
+    let c = complex(&outlines);
+    let opts = ShellOptions {
+        improve: Some(crate::shell::Improvement { criteria: crate::shell::Criteria::Hm49, options: OptimizeOptions::default() }),
+        ..ShellOptions::default()
+    };
+    let m = mesh_plates(&c, &UniformSize(6.0), &opts).unwrap();
+    check_planes(&c, &m);
+    let floor = &m.plates[0];
+    assert_eq!(floor.layout, "rings", "{floor:?}");
+    let hole = c.curves.iter().position(|k| k.closed()).unwrap();
+    assert_eq!(m.divisions[hole] % 4, 0, "a ringed hole has 4k nodes: {}", m.divisions[hole]);
+    // Still conforming: the walls take the floor's nodes; the free edges are the rim and the hole.
+    let uses = edge_uses(&m);
+    assert!(uses.values().all(|&u| u <= 2));
+    let free = uses.values().filter(|&&u| u == 1).count();
+    let rim: usize = c.curves.iter().enumerate().filter(|(_, k)| k.plates.len() == 1 && !k.closed()).map(|(i, _)| m.divisions[i]).sum();
+    assert_eq!(free, rim + m.divisions[hole]);
+    // The hole stays open: its n nodes split the 48-gon evenly, so the mesh's hole is the regular
+    // n-gon inscribed in it.
+    let n = m.divisions[hole];
+    assert_eq!(48 % n, 0, "{n}");
+    let ngon = 0.5 * n as f64 * 12.0 * 12.0 * libm::sin(2.0 * std::f64::consts::PI / n as f64);
+    let exact = 100.0 * 60.0 + 2.0 * 100.0 * 40.0 + 2.0 * 60.0 * 40.0 - ngon;
+    assert!((area(&m) - exact).abs() < 1e-9 * exact, "{} vs {exact}", area(&m));
+}
+
+#[test]
+fn hard_points_get_their_own_node_at_the_middle_of_a_lattice() {
+    let mut outlines = open_box(100.0, 60.0, 40.0);
+    outlines[1].points = vec![[30.0, 0.0, 20.0], [70.0, 0.0, 22.5]];
+    let c = complex(&outlines);
+    let opts = ShellOptions {
+        improve: Some(crate::shell::Improvement { criteria: crate::shell::Criteria::Hm49, options: OptimizeOptions::default() }),
+        ..ShellOptions::default()
+    };
+    let m = mesh_plates(&c, &UniformSize(5.0), &opts).unwrap();
+    check_planes(&c, &m);
+    assert_eq!(m.plates[1].layout, "points");
+    assert_eq!(m.point_nodes.len(), 2);
+    for (k, &(n, index)) in m.point_nodes.iter().enumerate() {
+        assert_eq!(index, k);
+        let p = node(&m, n);
+        let want = outlines[1].points[k];
+        assert!((0..3).all(|i| (p[i] - want[i]).abs() < 1e-9), "{p:?} vs {want:?}");
+        // Four quadrilaterals round it, and its eight neighbours on a square two elements wide.
+        let round: Vec<&Vec<u32>> = m.elements.iter().filter(|e| e.contains(&n)).collect();
+        assert_eq!(round.len(), 4);
+        let mut lattice: Vec<u32> = round.iter().flat_map(|e| e.iter().copied()).filter(|&x| x != n).collect();
+        lattice.sort_unstable();
+        lattice.dedup();
+        assert_eq!(lattice.len(), 8);
+        assert!(lattice.iter().all(|&x| {
+            let q = node(&m, x);
+            (q[0] - p[0]).abs().max((q[2] - p[2]).abs()) <= 5.0 + 1e-9
+        }));
+    }
+    assert!(edge_uses(&m).values().all(|&u| u <= 2));
+    assert!((area(&m) - (100.0 * 60.0 + 2.0 * 100.0 * 40.0 + 2.0 * 60.0 * 40.0)).abs() < 1e-6);
+    // Too near an edge for its patch.
+    let mut near = open_box(100.0, 60.0, 40.0);
+    near[1].points = vec![[30.0, 0.0, 2.0]];
+    assert!(mesh_plates(&complex(&near), &UniformSize(5.0), &ShellOptions::default()).is_err());
+    // Off the plate's plane.
+    let mut off = open_box(100.0, 60.0, 40.0);
+    off[1].points = vec![[30.0, 3.0, 20.0]];
+    assert!(PlateComplex::from_outlines(&off, 1e-6).is_err());
+}
+
+#[test]
+fn shell_meshes_are_deterministic() {
+    let mut outlines = open_box(100.0, 60.0, 40.0);
+    outlines[0].loops.push(holed_plate()[1].iter().map(|p| [p[0] + 10.0, p[1], 0.0]).collect());
+    let c = complex(&outlines);
+    let a = mesh_plates(&c, &UniformSize(7.0), &ShellOptions::default()).unwrap();
+    let b = mesh_plates(&complex(&outlines), &UniformSize(7.0), &ShellOptions::default()).unwrap();
+    assert_eq!(a, b);
+    check_planes(&c, &a);
+}
+
+mod improvement {
+    use super::*;
+    use crate::shell::optimize::{Gate, OptimizeOptions, PlaneMesh, ShapeGate, optimize};
+
+    fn lift(q: [f64; 2]) -> [f64; 3] {
+        [q[0], q[1], 0.0]
+    }
+
+    fn failing(m: &PlaneMesh, gate: &ShapeGate) -> usize {
+        let q = m.quads.iter().filter(|q| gate.quad(&q.map(|n| lift(m.nodes[n as usize]))).violation > 0.0).count();
+        let t = m.tris.iter().filter(|t| gate.tri(&t.map(|n| lift(m.nodes[n as usize]))).violation > 0.0).count();
+        q + t
+    }
+
+    /// A 3 × 3 grid of unit squares, boundary nodes first; `shift` moves interior node `k`.
+    fn grid(shift: [f64; 2]) -> PlaneMesh {
+        let mut boundary = Vec::new();
+        for i in 0..3 {
+            boundary.push([i as f64, 0.0]);
+        }
+        for j in 0..3 {
+            boundary.push([3.0, j as f64]);
+        }
+        for i in (1..=3).rev() {
+            boundary.push([i as f64, 3.0]);
+        }
+        for j in (1..=3).rev() {
+            boundary.push([0.0, j as f64]);
+        }
+        let mut nodes = boundary.clone();
+        let interior = [[1.0, 1.0], [2.0, 1.0], [2.0, 2.0], [1.0, 2.0]];
+        nodes.extend(interior);
+        nodes[12] = [1.0 + shift[0], 1.0 + shift[1]];
+        let id = |p: [f64; 2]| {
+            let k = if p == [1.0, 1.0] { 12 } else { nodes.iter().position(|q| *q == p).unwrap() };
+            k as u32
+        };
+        let mut quads = Vec::new();
+        for j in 0..3 {
+            for i in 0..3 {
+                let c = |a: usize, b: usize| id([a as f64, b as f64]);
+                quads.push([c(i, j), c(i + 1, j), c(i + 1, j + 1), c(i, j + 1)]);
+            }
+        }
+        PlaneMesh { nodes, quads, tris: Vec::new(), fixed: 12 }
+    }
+
+    #[test]
+    fn smoothing_recentres_a_displaced_node() {
+        let gate = ShapeGate::default();
+        let mut m = grid([0.45, 0.4]);
+        assert!(failing(&m, &gate) > 0);
+        let fixed: Vec<_> = m.nodes[..12].to_vec();
+        let r = optimize(&mut m, &gate, &lift, &OptimizeOptions::default()).unwrap();
+        assert!(r.failing_before > 0 && r.failing_after == 0, "{r:?}");
+        assert_eq!(failing(&m, &gate), 0);
+        assert_eq!(&m.nodes[..12], fixed.as_slice(), "boundary nodes never move");
+        assert_eq!(m.quads.len(), 9);
+    }
+
+    #[test]
+    fn a_bad_pair_is_resplit_through_its_hexagon() {
+        // A convex hexagon 0..5 cut along 2–5: both quads have a 38° corner; the cut 1–4 gives
+        // two near-rectangles. Every node is fixed, so only reconnection helps.
+        let nodes = vec![[0.0, 0.0], [1.5, -0.3], [3.0, 0.0], [3.0, 1.5], [1.5, 1.8], [0.0, 1.5]];
+        let mut m = PlaneMesh { nodes, quads: vec![[2, 3, 4, 5], [5, 0, 1, 2]], tris: Vec::new(), fixed: 6 };
+        let gate = ShapeGate::default();
+        assert_eq!(failing(&m, &gate), 2);
+        let r = optimize(&mut m, &gate, &lift, &OptimizeOptions::default()).unwrap();
+        assert_eq!(r.resplits, 1, "{r:?}");
+        assert_eq!(r.failing_after, 0);
+        assert_eq!(m.quads.len(), 2);
+    }
+
+    #[test]
+    fn a_hopeless_quad_becomes_two_triangles_within_the_budget() {
+        // A rhombus of 40° and 140° corners, its nodes fixed: only its short diagonal makes two
+        // passing triangles (40°, 70°, 70°).
+        let t = 40f64.to_radians();
+        let nodes = vec![[0.0, 0.0], [1.0, 0.0], [1.0 + libm::cos(t), libm::sin(t)], [libm::cos(t), libm::sin(t)]];
+        let base = PlaneMesh { nodes, quads: vec![[0, 1, 2, 3]], tris: Vec::new(), fixed: 4 };
+        let gate = ShapeGate::default();
+        let mut none = base.clone();
+        let r = optimize(&mut none, &gate, &lift, &OptimizeOptions::default()).unwrap();
+        assert_eq!((r.failing_after, r.triangles), (1, 0));
+        let mut some = base.clone();
+        let r = optimize(&mut some, &gate, &lift, &OptimizeOptions { max_triangles: 2, ..OptimizeOptions::default() }).unwrap();
+        assert_eq!(r.triangles, 2, "{r:?}");
+        assert!(some.quads.is_empty() && some.tris.len() == 2);
+        assert!(some.tris.iter().all(|t| t.contains(&1) && t.contains(&3)), "the short diagonal: {:?}", some.tris);
+        assert_eq!(failing(&some, &gate), 0);
+    }
+
+    #[test]
+    fn improvement_lowers_the_failures_of_a_holed_wall_and_keeps_it_conforming() {
+        // A wall 60 × 40 with a 20 × 10 window, size 10: the free mesh round the window fails.
+        let outlines = vec![outline(
+            "Wall",
+            vec![
+                vec![[0.0, 0.0, 0.0], [60.0, 0.0, 0.0], [60.0, 0.0, 40.0], [0.0, 0.0, 40.0]],
+                vec![[20.0, 0.0, 15.0], [40.0, 0.0, 15.0], [40.0, 0.0, 25.0], [20.0, 0.0, 25.0]],
+            ],
+        )];
+        let c = complex(&outlines);
+        let plain = mesh_plates(&c, &UniformSize(10.0), &ShellOptions { decompose: false, ..ShellOptions::default() }).unwrap();
+        let gate = ShapeGate::default();
+        let opts = ShellOptions {
+            improve: Some(crate::shell::Improvement { criteria: crate::shell::Criteria::Shape(gate), options: OptimizeOptions::default() }),
+            ..ShellOptions::default()
+        };
+        let better = mesh_plates(&c, &UniformSize(10.0), &opts).unwrap();
+        check_planes(&c, &better);
+        assert!((area(&better) - (60.0 * 40.0 - 20.0 * 10.0)).abs() < 1e-9, "the window stays open: {}", area(&better));
+        let r = &better.plates[0];
+        // The decomposition cuts the wall into mapped blocks round the window: no failing element
+        // at all.
+        assert!(r.schemes.iter().all(|s| *s == "mapped"), "{r:?}");
+        assert_eq!(r.failing_after, 0, "{r:?}");
+        assert_eq!(r.triangles, 0);
+        // The free mesh of the whole wall fails round the window, before and after improvement.
+        let free = mesh_plates(&c, &UniformSize(10.0), &ShellOptions { decompose: false, ..opts.clone() }).unwrap();
+        assert!(free.plates[0].failing_before > 0 && r.failing_before == 0, "{:?} vs {r:?}", free.plates[0]);
+        assert!(free.plates[0].failing_after < free.plates[0].failing_before);
+        // A plate meshed on its own may divide its boundary finer for its blocks, never coarser.
+        assert!(better.divisions.iter().zip(&plain.divisions).all(|(b, p)| b >= p), "{:?} vs {:?}", better.divisions, plain.divisions);
+        assert!(edge_uses(&better).values().all(|&u| u <= 2));
+    }
+}
+
+mod hm49 {
+    use super::*;
+    use crate::shell::{Criteria, Improvement};
+
+    fn circle(c: [f64; 2], r: f64, n: usize) -> Vec<[f64; 3]> {
+        (0..n).map(|k| 2.0 * std::f64::consts::PI * k as f64 / n as f64).map(|t| [c[0] + r * libm::cos(t), c[1] + r * libm::sin(t), 0.0]).collect()
+    }
+
+    /// Plates meshed on their own under the hm-4.9 criteria: none gets worse, every element stays
+    /// valid; the counts are printed for the record.
+    #[test]
+    fn standalone_plates_improve_under_hm49() {
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| vec![[x0, y0, 0.0], [x1, y0, 0.0], [x1, y1, 0.0], [x0, y1, 0.0]];
+        let cases: Vec<(&str, Vec<Vec<[f64; 3]>>)> = vec![
+            ("window", vec![rect(0.0, 0.0, 60.0, 40.0), rect(20.0, 15.0, 40.0, 25.0)]),
+            ("round hole", vec![rect(0.0, 0.0, 120.0, 70.0), circle([40.0, 30.0], 12.5, 64)]),
+        ];
+        let opts =
+            ShellOptions { improve: Some(Improvement { criteria: Criteria::Hm49, options: OptimizeOptions::default() }), ..ShellOptions::default() };
+        for (name, loops) in cases {
+            let c = complex(&[outline(name, loops)]);
+            let m = mesh_plates(&c, &UniformSize(10.0), &opts).unwrap();
+            check_planes(&c, &m);
+            let r = &m.plates[0];
+            eprintln!("hm-4.9 {name}: {} elements, {} {:?}, failing {} -> {}", r.elements, r.layout, r.schemes, r.failing_before, r.failing_after);
+            let profile = crate::quality::QualityProfile::hm_4_9();
+            let mut why: BTreeMap<&str, usize> = BTreeMap::new();
+            for e in m.elements.iter().filter(|e| e.len() == 4) {
+                let p: [[f64; 3]; 4] = std::array::from_fn(|k| m.nodes[e[k] as usize]);
+                let q = crate::quality::hm_quad(&p);
+                for f in profile.failures_quad(&q) {
+                    *why.entry(f).or_default() += 1;
+                }
+            }
+            eprintln!("  failures by criterion: {why:?}");
+            assert!(r.failing_after <= r.failing_before, "{name}: {r:?}");
+            assert_eq!(r.triangles, 0);
+            if name == "window" {
+                assert_eq!((r.layout, r.failing_after), ("grid", 0), "the window's edges extended leave rectangles: {r:?}");
+                assert!((area(&m) - (60.0 * 40.0 - 20.0 * 10.0)).abs() < 1e-9, "the window stays open: {}", area(&m));
+            } else {
+                // The hole's 64-gon less the chords its nodes cut off it: within 1%.
+                let exact = 120.0 * 70.0 - std::f64::consts::PI * 12.5 * 12.5;
+                assert!((area(&m) - exact).abs() < 0.01 * exact, "the hole stays open: {} vs {exact}", area(&m));
+            }
+        }
+    }
+
+    /// A larger plate with two round holes and a window (slow: every layout is meshed and improved).
+    #[test]
+    #[ignore = "heavy: cargo xtask test --heavy (CI heavy job)"]
+    fn a_plate_with_holes_and_a_window_improves_under_hm49() {
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| vec![[x0, y0, 0.0], [x1, y0, 0.0], [x1, y1, 0.0], [x0, y1, 0.0]];
+        let loops =
+            vec![rect(0.0, 0.0, 300.0, 200.0), circle([60.0, 60.0], 13.0, 64), circle([220.0, 140.0], 24.5, 96), rect(120.0, 40.0, 180.0, 70.0)];
+        let c = complex(&[outline("Panel", loops)]);
+        let opts =
+            ShellOptions { improve: Some(Improvement { criteria: Criteria::Hm49, options: OptimizeOptions::default() }), ..ShellOptions::default() };
+        let m = mesh_plates(&c, &UniformSize(10.0), &opts).unwrap();
+        check_planes(&c, &m);
+        let r = &m.plates[0];
+        eprintln!("hm-4.9 panel: {} elements, {} {:?}, failing {} -> {}", r.elements, r.layout, r.schemes, r.failing_before, r.failing_after);
+        assert!(r.failing_after < r.failing_before, "{r:?}");
+        let exact = 300.0 * 200.0 - std::f64::consts::PI * (13.0 * 13.0 + 24.5 * 24.5) - 60.0 * 30.0;
+        assert!((area(&m) - exact).abs() < 0.01 * exact, "the holes stay open: {} vs {exact}", area(&m));
+    }
+}
+
+mod midsurfaces {
+    use super::*;
+    use crate::shell::midsurface::{NotAPlate, join_midplates, midplate};
+
+    fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<[f64; 2]> {
+        vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+    }
+
+    #[test]
+    fn a_thick_plate_has_its_midplane_and_thickness() {
+        let s = crate::hex::tests::prism(&rect(0.0, 0.0, 100.0, 60.0), 0.0, 5.0);
+        let m = midplate(&s, &[], "Floor").unwrap().unwrap();
+        assert!((m.thickness - 5.0).abs() < 1e-9);
+        assert_eq!(m.outline.loops.len(), 1);
+        assert!(m.outline.loops[0].iter().all(|p| (p[2] - 2.5).abs() < 1e-9));
+        let c = complex(std::slice::from_ref(&m.outline));
+        let mesh = mesh_plates(&c, &UniformSize(10.0), &ShellOptions::default()).unwrap();
+        assert!((area(&mesh) - 6000.0).abs() < 1e-6);
+        // A cube is not a plate.
+        let cube = crate::hex::tests::prism(&rect(0.0, 0.0, 10.0, 10.0), 0.0, 10.0);
+        assert_eq!(midplate(&cube, &[], "Cube").unwrap(), Err(NotAPlate::NoPair));
+    }
+
+    #[test]
+    fn cleaning_drops_tiny_chamfers_and_small_holes() {
+        use crate::shell::midsurface::{MidPlate, clean_midplate};
+        // A 100 × 60 outline with a 0.2 chamfer at one corner and points along its edges, a Ø6
+        // hole and a Ø30 hole.
+        let mut outer: Vec<[f64; 3]> = (0..=10).map(|k| [10.0 * k as f64, 0.0, 0.0]).collect();
+        outer.extend([[100.0, 59.8, 0.0], [99.8, 60.0, 0.0], [0.0, 60.0, 0.0]]);
+        let ring = |c: [f64; 2], r: f64| -> Vec<[f64; 3]> {
+            (0..32).map(|k| 2.0 * std::f64::consts::PI * k as f64 / 32.0).map(|t| [c[0] + r * libm::cos(t), c[1] + r * libm::sin(t), 0.0]).collect()
+        };
+        let mut m = MidPlate { outline: outline("P", vec![outer, ring([20.0, 30.0], 3.0), ring([60.0, 30.0], 15.0)]), thickness: 2.0, faces: [0, 1] };
+        clean_midplate(&mut m, 10.0, 20.0);
+        assert_eq!(m.outline.loops.len(), 2, "the Ø6 hole is filled, the Ø30 one kept");
+        assert_eq!(m.outline.loops[0].len(), 4, "{:?}", m.outline.loops[0]);
+        assert!(complex(&[m.outline.clone()]).plates.len() == 1);
+    }
+
+    #[test]
+    fn a_corner_of_three_plates_meets_at_their_midplanes() {
+        // A floor 100 × 60 × 5, a left wall on it and a back wall on it against the left wall.
+        let floor = crate::hex::tests::prism(&rect(0.0, 0.0, 100.0, 60.0), 0.0, 5.0);
+        let left = crate::hex::tests::prism(&rect(0.0, 0.0, 5.0, 60.0), 5.0, 45.0);
+        let back = crate::hex::tests::prism(&rect(5.0, 55.0, 100.0, 60.0), 5.0, 45.0);
+        let mut plates: Vec<_> =
+            [(&floor, "Floor"), (&left, "Left"), (&back, "Back")].iter().map(|(s, n)| midplate(s, &[], n).unwrap().unwrap()).collect();
+        join_midplates(&mut plates, 0.75);
+        let corner = [2.5, 57.5, 2.5];
+        for m in &plates {
+            assert!(
+                m.outline.loops[0].iter().any(|p| (0..3).all(|i| (p[i] - corner[i]).abs() < 1e-9)),
+                "{} reaches the corner: {:?}",
+                m.outline.name,
+                m.outline.loops[0]
+            );
+        }
+        let outlines: Vec<Outline> = plates.iter().map(|m| m.outline.clone()).collect();
+        let c = complex(&outlines);
+        let m = mesh_plates(&c, &UniformSize(5.0), &ShellOptions::default()).unwrap();
+        check_planes(&c, &m);
+        // The three midplates: the floor 97.5 × 57.5, the walls 42.5 high, 57.5 and 97.5 long.
+        let want = 97.5 * 57.5 + 42.5 * 57.5 + 42.5 * 97.5;
+        assert!((area(&m) - want).abs() < 1e-6, "{} vs {want}", area(&m));
+        // Joined: the three edges along the corners are each shared by two plates.
+        assert_eq!(c.curves.iter().filter(|k| k.plates.len() == 2).count(), 3, "{:?}", c.curves.iter().map(|k| k.plates.clone()).collect::<Vec<_>>());
+        let d = edge_uses(&m);
+        assert!(d.values().all(|&u| u <= 2));
+    }
+
+    #[test]
+    fn a_wall_on_a_floor_reaches_its_middle_and_joins_it() {
+        // A floor 100 × 60 × 5 and a wall 5 thick standing on its top across it.
+        let floor = crate::hex::tests::prism(&rect(0.0, 0.0, 100.0, 60.0), 0.0, 5.0);
+        let wall = crate::hex::tests::prism(&rect(47.5, 0.0, 52.5, 60.0), 5.0, 45.0);
+        let mut plates = vec![midplate(&floor, &[], "Floor").unwrap().unwrap(), midplate(&wall, &[], "Wall").unwrap().unwrap()];
+        assert!((plates[1].thickness - 5.0).abs() < 1e-9);
+        join_midplates(&mut plates, 0.75);
+        // The wall's foot came down to the floor's middle.
+        let low = plates[1].outline.loops[0].iter().map(|p| p[2]).fold(f64::INFINITY, f64::min);
+        assert!((low - 2.5).abs() < 1e-9, "{low}");
+        let outlines: Vec<Outline> = plates.iter().map(|m| m.outline.clone()).collect();
+        let c = complex(&outlines);
+        assert!(c.curves.iter().any(|k| k.plates.len() == 3), "the floor's halves and the wall share the foot");
+        let mesh = mesh_plates(&c, &UniformSize(5.0), &ShellOptions::default()).unwrap();
+        check_planes(&c, &mesh);
+        assert!((area(&mesh) - (100.0 * 60.0 + 60.0 * 42.5)).abs() < 1e-6, "{}", area(&mesh));
+    }
+}
+
+#[test]
+fn a_joined_wall_with_a_door_is_cut_into_blocks_and_stays_joined() {
+    // The open box with a door in the front wall, cut along the door's edges.
+    let mut outlines = open_box(100.0, 60.0, 40.0);
+    outlines[1].loops.push(vec![[30.0, 0.0, 10.0], [70.0, 0.0, 10.0], [70.0, 0.0, 30.0], [30.0, 0.0, 30.0]]);
+    let split = crate::shell::grid_split::split_on_extensions(&outlines, 5.0);
+    let front: Vec<&Outline> = split.iter().filter(|o| o.name.starts_with("Front")).collect();
+    assert_eq!(front.len(), 8, "{:?}", front.iter().map(|o| &o.name).collect::<Vec<_>>());
+    let c = complex(&split);
+    let opts = ShellOptions {
+        improve: Some(crate::shell::Improvement { criteria: crate::shell::Criteria::Hm49, options: OptimizeOptions::default() }),
+        ..ShellOptions::default()
+    };
+    let m = mesh_plates(&c, &UniformSize(5.0), &opts).unwrap();
+    check_planes(&c, &m);
+    assert!(edge_uses(&m).values().all(|&u| u <= 2));
+    let want = 100.0 * 60.0 + 2.0 * 100.0 * 40.0 + 2.0 * 60.0 * 40.0 - 40.0 * 20.0;
+    assert!((area(&m) - want).abs() < 1e-6, "{} vs {want}", area(&m));
+    let failing: usize = m.plates.iter().map(|p| p.failing_after).sum();
+    assert_eq!(failing, 0, "{:?}", m.plates);
+}
+
+#[test]
+fn a_folded_channel_has_a_midplate_per_flange_joined_across_its_bends() {
+    use crate::shell::midsurface::{join_midplates, sheet_midplates};
+    // A U-channel of 2 mm sheet: a web 100 × 60 on z ∈ [0, 2] and two flanges 30 high, as one
+    // closed polyhedron (sharp bends).
+    let s = crate::hex::tests::prism(
+        &[[0.0, 0.0], [60.0, 0.0], [60.0, 32.0], [58.0, 32.0], [58.0, 2.0], [2.0, 2.0], [2.0, 32.0], [0.0, 32.0]],
+        0.0,
+        100.0,
+    );
+    let mut flanges = sheet_midplates(&s, &[], "Channel").unwrap();
+    assert_eq!(flanges.len(), 3, "{:?}", flanges.iter().map(|m| (&m.outline.name, m.thickness)).collect::<Vec<_>>());
+    assert!(flanges.iter().all(|m| (m.thickness - 2.0).abs() < 1e-9));
+    join_midplates(&mut flanges, 0.75);
+    let outlines: Vec<Outline> = flanges.iter().map(|m| m.outline.clone()).collect();
+    let c = complex(&outlines);
+    let m = mesh_plates(&c, &UniformSize(5.0), &ShellOptions::default()).unwrap();
+    check_planes(&c, &m);
+    // The web 58 wide between the flanges' midplanes, the flanges 31 high above the web's: × 100.
+    let want = (58.0 + 2.0 * 31.0) * 100.0;
+    assert!((area(&m) - want).abs() < 1e-6, "{} vs {want}", area(&m));
+    assert_eq!(c.curves.iter().filter(|k| k.plates.len() == 2).count(), 2, "joined at both bends");
+}
+
+#[test]
+fn a_section_of_two_regions_makes_two_plates() {
+    use crate::shell::midsurface::{MidPlate, split_islands};
+    let sq = |x0: f64, s: f64| vec![[x0, 0.0, 0.0], [x0 + s, 0.0, 0.0], [x0 + s, s, 0.0], [x0, s, 0.0]];
+    let hole = vec![[3.0, 3.0, 0.0], [3.0, 5.0, 0.0], [5.0, 5.0, 0.0], [5.0, 3.0, 0.0]];
+    let m = MidPlate { outline: outline("Tab", vec![sq(0.0, 10.0), sq(20.0, 6.0), hole]), thickness: 1.0, faces: [0, 1] };
+    let parts = split_islands(m);
+    assert_eq!(parts.len(), 2);
+    assert_eq!((parts[0].outline.loops.len(), parts[1].outline.loops.len()), (2, 1), "the hole stays with the larger tab");
+    assert_eq!(parts[0].outline.name, "Tab#0");
+    let c = complex(&parts.iter().map(|p| p.outline.clone()).collect::<Vec<_>>());
+    let mesh = mesh_plates(&c, &UniformSize(1.0), &ShellOptions::default()).unwrap();
+    assert!((area(&mesh) - (100.0 + 36.0 - 4.0)).abs() < 1e-9);
+}
+
+#[test]
+fn a_narrow_plate_gets_at_least_two_elements_across() {
+    let strip = vec![outline("Strip", vec![vec![[0.0, 0.0, 0.0], [120.0, 0.0, 0.0], [120.0, 6.0, 0.0], [0.0, 6.0, 0.0]]])];
+    let c = complex(&strip);
+    let plain = mesh_plates(&c, &UniformSize(10.0), &ShellOptions::default()).unwrap();
+    let capped = mesh_plates(&c, &UniformSize(10.0), &ShellOptions { min_across: 3, ..ShellOptions::default() }).unwrap();
+    // Across the 6 mm: what the size gives unless asked; asked, at least three rows, while the long
+    // sides keep the size's spacing.
+    let rows = |m: &ShellMesh| m.nodes.iter().filter(|p| p[0] == 0.0).count() - 1;
+    let along = |m: &ShellMesh| m.nodes.iter().filter(|p| p[1] == 0.0).count() - 1;
+    assert!(rows(&capped) >= 3 && rows(&capped) > rows(&plain), "{} vs {}", rows(&capped), rows(&plain));
+    assert_eq!(along(&capped), along(&plain));
+    check_planes(&c, &capped);
+}

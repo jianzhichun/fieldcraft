@@ -275,7 +275,9 @@ fn run_static(s: &mut Session, p: &Value) -> Result<Value> {
     let limits = limits(p)?;
     let step = opt::<String>(p, "step")?;
     let model = &s.model;
-    let r = with_threads(threads(s, p)?, || solve_static(model, step.as_deref(), &limits))?;
+    let mut r = with_threads(threads(s, p)?, || solve_static(model, step.as_deref(), &limits))?;
+    // Reported now, not stored: a reopened result is the stored one.
+    let energy = r.energy.take();
 
     let summary = json!({
         "step": r.step,
@@ -293,6 +295,7 @@ fn run_static(s: &mut Session, p: &Value) -> Result<Value> {
             "reaction": p.reaction,
         })).collect::<Vec<_>>(),
         "max_temperature": r.temperature.as_ref().map(|t| largest(r.nodes.iter().copied().zip(t.iter().copied()))),
+        "energy": energy,
         "warnings": r.warnings,
     });
     s.store_result(StepResult::Implicit(ImplicitResult::Static(r)));

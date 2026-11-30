@@ -57,7 +57,7 @@ fn assert_unchanged(s: &Session, before: &Session) {
 }
 
 #[test]
-fn read_replaces_only_after_success_and_reconstrained_bar_solves_the_same() {
+fn read_replaces_only_after_success_and_writer_history_solves_the_same() {
     let dir = folder();
     let path = dir.join("original.inp");
     let mut s = bar();
@@ -67,19 +67,73 @@ fn read_replaces_only_after_success_and_reconstrained_bar_solves_the_same() {
     let result = s.execute("deck.read", &json!({"format":"abaqus","path":path,"units":"mm-t-s-N-MPa"})).unwrap();
     assert_eq!(result["nodes"], 12);
     assert_eq!(result["elements"]["hex8"], 2);
+    assert_eq!(result["steps"], 1);
+    assert_eq!(result["boundary_conditions"], 1);
+    assert_eq!(result["loads"], 1);
     assert_eq!(result["units"], "mm-t-s-N-MPa");
-    assert_eq!(result["history_imported"], false);
-    assert!(result["unknown"].as_array().unwrap().iter().any(|v| v["keyword"] == "STEP" && v["line"].as_u64().unwrap() > 0));
-    assert!(s.model.steps().is_empty() && s.model.loads().is_empty() && s.model.boundary_conditions().is_empty());
+    assert_eq!(result["history_imported"], true);
+    assert!(!s.model.steps().is_empty() && !s.model.loads().is_empty() && !s.model.boundary_conditions().is_empty());
     assert_eq!(s.undo_depth(), (0, 0));
     assert!(s.journal.is_empty() && s.path.is_none() && s.result("Bend").is_none() && s.is_dirty());
     assert!(s.design.is_none() && s.surfaces.is_empty());
-    constrain(&mut s);
     let resumed = s.execute("solve.static", &json!({"step":"Bend"})).unwrap();
     let before = original["max_displacement"]["value"].as_f64().unwrap();
     let after = resumed["max_displacement"]["value"].as_f64().unwrap();
     assert!((before - after).abs() <= before.abs() * 1e-12, "{before} vs {after}");
     assert_eq!(original["max_displacement"]["node"], resumed["max_displacement"]["node"]);
+}
+
+#[test]
+fn writer_roundtrips_fixed_and_symmetry_conditions_with_shared_nodes() {
+    let dir = folder();
+    let path = dir.join("shared-boundary.inp");
+    let mut s = bar();
+    s.execute("model.boundary_condition.create", &json!({"name":"sym","type":"symmetry","target":{"set":"all"},"plane":"x"})).unwrap();
+    s.execute("model.step.activate", &json!({"step":"Bend","boundary_conditions":["sym"]})).unwrap();
+    let original = s.execute("solve.static", &json!({"step":"Bend"})).unwrap();
+    s.execute("deck.write", &json!({"format":"abaqus","path":path,"units":"mm-t-s-N-MPa"})).unwrap();
+    s.execute("deck.read", &json!({"format":"abaqus","path":path,"units":"mm-t-s-N-MPa"})).unwrap();
+    assert_eq!(s.model.steps().len(), 1);
+    assert_eq!(s.model.steps()[0].boundary_conditions.len(), 2);
+    assert!(
+        s.model
+            .boundary_conditions()
+            .values()
+            .any(|bc| matches!(bc, fieldcraft_model::BoundaryCondition::Fixed { target: fieldcraft_model::Target::Set(set) } if set == "root"))
+    );
+    assert!(s.model.boundary_conditions().values().any(|bc| matches!(bc, fieldcraft_model::BoundaryCondition::Symmetry { target: fieldcraft_model::Target::Set(set), plane: fieldcraft_model::Symmetry::X } if set == "all")));
+    let resumed = s.execute("solve.static", &json!({"step":"Bend"})).unwrap();
+    let before = original["max_displacement"]["value"].as_f64().unwrap();
+    let after = resumed["max_displacement"]["value"].as_f64().unwrap();
+    assert!((before - after).abs() <= before.abs() * 1e-12, "{before} vs {after}");
+    assert_eq!(original["max_displacement"]["node"], resumed["max_displacement"]["node"]);
+}
+
+#[test]
+fn command_built_four_node_total_force_roundtrips_through_multiple_steps() {
+    let dir = folder();
+    let path = dir.join("multi-step.inp");
+    let mut s = bar();
+    s.execute("model.step.create", &json!({"name":"Hold","procedure":{"type":"static"},"boundary_conditions":["clamp"],"loads":["push"]})).unwrap();
+    s.execute("model.step.create", &json!({"name":"Modes","procedure":{"type":"frequency","modes":2},"boundary_conditions":["clamp"]})).unwrap();
+    s.execute("deck.write", &json!({"format":"abaqus","path":path,"units":"mm-t-s-N-MPa"})).unwrap();
+    s.execute("deck.read", &json!({"format":"abaqus","path":path,"units":"mm-t-s-N-MPa"})).unwrap();
+    assert_eq!(s.model.steps().iter().map(|step| step.name.as_str()).collect::<Vec<_>>(), ["Bend", "Hold", "Modes"]);
+    assert_eq!(s.model.boundary_conditions().len(), 1);
+    assert_eq!(s.model.loads().len(), 1);
+    let Some(fieldcraft_model::Load::Force {
+        target: fieldcraft_model::Target::Set(set),
+        vector,
+        distribution: fieldcraft_model::Distribution::PerNode,
+    }) = s.model.loads().values().next()
+    else {
+        panic!("{:?}", s.model.loads());
+    };
+    assert_eq!(set, "end");
+    assert_eq!(*vector, [0.0, 0.0, -25.0]);
+    assert_eq!(s.model.set(set).map(|set| set.nodes.len()), Some(4));
+    assert_eq!(s.model.steps()[0].loads, s.model.steps()[1].loads);
+    assert!(s.execute("solve.static", &json!({"step":"Hold"})).is_ok());
 }
 
 #[test]
@@ -189,4 +243,186 @@ fn the_session_import_caps_bound_the_read() {
     s.limits = crate::Limits { max_import_nodes: 12, max_import_elements: 2, ..crate::Limits::default() };
     assert!(s.execute("deck.read", &json!({"format":"abaqus","path":path,"units":"mm-t-s-N-MPa"})).is_ok());
     assert_eq!(s.limits.max_import_nodes, 12, "the new document keeps the session's caps");
+}
+
+/// A cantilever of B31 beams given in a turned and shifted `*SYSTEM` (local x along global Y),
+/// root held by a model-level `*BOUNDARY`, loaded at the end of a rigid arm (node 500, of no
+/// element) through `constraints`, or by the arm's resultant at the tip when it is empty.
+fn arm_deck(constraints: &str, loads: &str) -> String {
+    let mut d = String::from("*HEADING\nrigid arm\n*SYSTEM\n10., 20., 30., 10., 21., 30.\n9., 20., 30.\n*NODE\n");
+    for i in 0..=10 {
+        d.push_str(&format!("{}, {}., 0., 0.\n", i + 1, 100 * i));
+    }
+    d.push_str("500, 1200., 50., 0.\n*SYSTEM\n*ELEMENT, TYPE=B31, ELSET=BEAM\n");
+    for i in 1..=10 {
+        d.push_str(&format!("{i}, {i}, {}\n", i + 1));
+    }
+    d.push_str("*MATERIAL, NAME=STEEL\n*ELASTIC\n210000., 0.3\n*BEAM SECTION, ELSET=BEAM, MATERIAL=STEEL, SECTION=RECT\n20., 40.\n0., 0., 1.\n");
+    d.push_str("*NSET, NSET=ROOT\n1\n*BOUNDARY\nROOT, ENCASTRE\n");
+    d.push_str(constraints);
+    d.push_str("*STEP, NAME=LOAD\n*STATIC\n*CLOAD\n");
+    d.push_str(loads);
+    d.push_str("*END STEP\n");
+    d
+}
+
+#[test]
+fn kinematic_couplings_and_equations_carry_an_arm_like_its_resultant() {
+    // r = (−50, 200, 0) mm from the tip in global axes, F = (0, 0, −100) N at the arm's end, so
+    // the resultant at the tip is F and M = r × F = (−20000, −5000, 0) N·mm.
+    let coupling = "*KINEMATIC COUPLING, REF NODE=11\n500, 1, 6\n";
+    // u_F = u_T + θ_T × r, one equation per direction, zero coefficients as inputs write them.
+    let equations = "*EQUATION\n4\n500, 1, 1., 11, 1, -1., 11, 6, 200., 11, 5, -0.\n3\n500, 2, 1., 11, 2, -1., 11, 6, 50.\n4\n500, 3, 1., 11, 3, -1., 11, 4, -200., 11, 5, -50.\n";
+    let at_end = "500, 3, -100.\n";
+    let resultant = "11, 3, -100.\n11, 4, -20000.\n11, 5, -5000.\n";
+    let dir = folder();
+    let mut tips = Vec::new();
+    for (name, constraints, loads) in [("direct", "", resultant), ("coupling", coupling, at_end), ("equations", equations, at_end)] {
+        let path = dir.join(format!("{name}.inp"));
+        std::fs::write(&path, arm_deck(constraints, loads)).unwrap();
+        let mut s = Session::default();
+        let read = s.execute("deck.read", &json!({"format": "abaqus", "path": path, "units": "mm-t-s-N-MPa"})).unwrap();
+        assert_eq!(read["couplings"], usize::from(name == "coupling"), "{read}");
+        assert_eq!(read["equations"], if name == "equations" { 3 } else { 0 }, "{read}");
+        assert_eq!(read["history_imported"], true, "{read}");
+        // The system moved and turned the nodes: local (1000, 0, 0) is global (10, 1020, 30) mm.
+        let tip = s.model.node(11).unwrap().xyz;
+        for (got, want) in tip.iter().zip([0.010, 1.020, 0.030]) {
+            assert!((got - want).abs() < 1e-12, "{tip:?}");
+        }
+        let r = s.execute("solve.static", &json!({"step": "LOAD"})).unwrap();
+        assert!(r["energy"]["residual"].as_f64().unwrap() < 1e-9, "{name}: {r}");
+        let p = s.execute("solve.probe", &json!({"step": "LOAD", "nodes": [11]})).unwrap();
+        let n = &p["nodes"][0];
+        let motion: Vec<f64> = (0..6).map(|k| n[if k < 3 { "displacement" } else { "rotation" }][k % 3].as_f64().unwrap()).collect();
+        tips.push((name, motion));
+    }
+    let (_, want) = &tips[0];
+    let scale = want.iter().take(3).fold(0.0f64, |m, x| m.max(x.abs()));
+    let rot = want.iter().skip(3).fold(0.0f64, |m, x| m.max(x.abs()));
+    assert!(scale > 0.1, "{want:?}");
+    for (name, got) in &tips[1..] {
+        for k in 0..6 {
+            let tol = 1e-9 * if k < 3 { scale } else { rot };
+            assert!((got[k] - want[k]).abs() <= tol, "{name} {k}: {got:?} against {want:?}");
+        }
+    }
+}
+
+#[test]
+fn constraint_and_system_records_that_are_not_read_are_refused_with_their_line() {
+    let dir = folder();
+    for (constraints, why) in [
+        ("*KINEMATIC COUPLING, REF NODE=11, ORIENTATION=LOCAL\n500, 1, 6\n", "ORIENTATION"),
+        ("*KINEMATIC COUPLING, REF NODE=11\n500, 4, 2\n", "before the first"),
+        ("*KINEMATIC COUPLING, REF NODE=11\n11, 1, 6\n", "reference node"),
+        ("*EQUATION\n2\n500, 1, 1.\n", "fewer"),
+        ("*EQUATION\n2\n500, 1, 1., 11, 1, -1., 11, 2, 1.\n", "more terms"),
+        ("*EQUATION\n2\nROOTS, 1, 1., 11, 1, -1.\n*NSET, NSET=ROOTS\n1, 2\n", "has 2 nodes"),
+        ("*EQUATION\n2\n500, 7, 1., 11, 1, -1.\n", "not 1 to 6"),
+    ] {
+        let path = dir.join("bad.inp");
+        std::fs::write(&path, arm_deck(constraints, "500, 3, -100.\n")).unwrap();
+        let e = Session::default().execute("deck.read", &json!({"format": "abaqus", "path": path, "units": "mm-t-s-N-MPa"})).unwrap_err().to_string();
+        assert!(e.contains(why) && e.contains("line"), "{constraints}: {e}");
+    }
+    let path = dir.join("system.inp");
+    std::fs::write(&path, arm_deck("", "11, 3, -100.\n").replace("10., 21., 30.\n9., 20., 30.\n", "10., 21., 30.\n")).unwrap();
+    let e = Session::default().execute("deck.read", &json!({"format": "abaqus", "path": path, "units": "mm-t-s-N-MPa"})).unwrap_err().to_string();
+    assert!(e.contains("*SYSTEM"), "{e}");
+}
+
+/// A 20 × 10 mm steel plate of two S4R (t = 2) in z = 0, with a massless B31 link given by
+/// *BEAM GENERAL SECTION from its corner; two perturbation steps: element pressures, then gravity.
+const PERTURBED: &str = "*NODE
+1, 0., 0., 0.
+2, 10., 0., 0.
+3, 20., 0., 0.
+4, 0., 10., 0.
+5, 10., 10., 0.
+6, 20., 10., 0.
+7, 20., 0., -15.
+*ELEMENT, TYPE=S4R, ELSET=PLATE
+1, 1, 2, 5, 4
+2, 2, 3, 6, 5
+*ELEMENT, TYPE=B31, ELSET=LINK
+3, 3, 7
+*MATERIAL, NAME=STEEL
+*ELASTIC
+210000., 0.3
+*DENSITY
+7.85e-09
+*MATERIAL, NAME=MASSLESS
+*ELASTIC
+210000., 0.3
+*DENSITY
+0.0
+*SHELL SECTION, ELSET=PLATE, MATERIAL=STEEL
+2., 5
+*SECTION CONTROLS, NAME=SC, HOURGLASS=ENHANCED
+*BEAM GENERAL SECTION, ELSET=LINK, MATERIAL=MASSLESS
+13.63, 14.79, 0., 14.79, 29.57
+1., 0., 0.
+*NSET, NSET=BASE
+1, 4, 7
+*BOUNDARY
+BASE, 1, 6
+*STEP, NAME=PRESS.1, PERTURBATION
+*STATIC
+*DLOAD
+1, P, 0.5
+2, P, 0.25
+*NODE OUTPUT
+U
+*END STEP
+*STEP, NAME=WEIGHT, PERTURBATION
+*STATIC
+*DLOAD
+PLATE, GRAV, 9810., 0., 0., -1.
+*END STEP
+";
+
+#[test]
+fn perturbation_steps_read_element_pressures_gravity_and_general_beam_sections() {
+    let dir = folder();
+    let path = dir.join("perturbed.inp");
+    std::fs::write(&path, PERTURBED).unwrap();
+    let mut s = Session::default();
+    let read = s.execute("deck.read", &json!({"format": "abaqus", "path": path, "units": "mm-t-s-N-MPa"})).unwrap();
+    assert_eq!(read["steps"], 2, "{read}");
+    assert!(read["warnings"].to_string().contains("SECTION CONTROLS"), "{read}");
+    // Each perturbation step has its own loads only; both keep the model-level boundary.
+    let step = |n: &str| s.model.step(n).unwrap().clone();
+    // The step's `.` is not a FieldCraft name character.
+    assert!(read["warnings"].to_string().contains("`PRESS.1` is read as `PRESS_1`"), "{read}");
+    let (press, weight) = (step("PRESS_1"), step("WEIGHT"));
+    assert_eq!((press.loads.len(), weight.loads.len()), (1, 1));
+    assert!(press.loads.is_disjoint(&weight.loads));
+    assert_eq!(press.boundary_conditions, weight.boundary_conditions);
+    let field = s.model.load(press.loads.iter().next().unwrap()).unwrap().clone();
+    let fieldcraft_model::Load::PressureField { faces } = &field else { panic!("{field:?}") };
+    assert_eq!(faces.len(), 2);
+    // 0.5 MPa on 100 mm² and 0.25 on 100 mm², an element *DLOAD P acting along the shell normal
+    // (+z): +75 N.
+    let r = s.execute("model.step.resultant", &json!({"step": "PRESS_1"})).unwrap();
+    assert!((r["force"][2].as_f64().unwrap() - 75.0).abs() < 1e-9, "{r}");
+    // Gravity 9810 mm/s² down on the plate's 7.85e-9 × 2 × 200 t: m g, the massless link nothing.
+    let m = 7.85e-9 * 2.0 * 200.0;
+    let r = s.execute("model.step.resultant", &json!({"step": "WEIGHT"})).unwrap();
+    assert!((r["force"][2].as_f64().unwrap() + m * 9810.0).abs() < 1e-9 * m * 9810.0, "{r}");
+    let mass = s.execute("model.mass_properties", &json!({})).unwrap();
+    assert!((mass["mass"][0].as_f64().unwrap() - m).abs() < 1e-12 * m, "{mass}");
+    // The general section is read as given.
+    let link = s.model.sections().values().find(|sec| matches!(sec.kind, fieldcraft_model::SectionKind::Beam { .. })).unwrap();
+    let fieldcraft_model::SectionKind::Beam { profile: fieldcraft_model::BeamProfile::General { area, iy, iz, torsion }, .. } = link.kind else {
+        panic!()
+    };
+    for (got, want) in [(area, 13.63e-6), (iy, 14.79e-12), (iz, 14.79e-12), (torsion, 29.57e-12)] {
+        assert!((got - want).abs() < 1e-9 * want, "{got} {want}");
+    }
+    // Both steps solve.
+    for n in ["PRESS_1", "WEIGHT"] {
+        let r = s.execute("solve.static", &json!({"step": n})).unwrap();
+        assert!(r["energy"]["residual"].as_f64().unwrap() < 1e-9, "{n}: {r}");
+    }
 }
