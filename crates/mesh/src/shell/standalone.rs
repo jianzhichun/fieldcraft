@@ -129,10 +129,15 @@ fn solve(
     opts: &ShellOptions,
     field: &dyn SizeField,
 ) -> Result<(Vec<usize>, Vec<Option<(usize, bool)>>)> {
+    // Short sides (no longer than one and a half plate widths) get at least `min_across`.
+    let width = if opts.min_across > 0 { super::mesher::outer_width(complex, plate) } else { 0.0 };
     let mut goals = Vec::with_capacity(b.arr.curves.len());
     for c in 0..b.arr.curves.len() {
         let pts: Vec<P> = curve_polyline(b, c).iter().map(|&q| plate.point_at(q)).collect();
-        goals.push(crate::hex::curve_goal(field, &pts, opts.chordal_tolerance)?);
+        let (goal, min) = crate::hex::curve_goal(field, &pts, opts.chordal_tolerance)?;
+        let len: f64 = pts.windows(2).map(|w| crate::vec3::dist(w[0], w[1])).sum();
+        let m = if opts.min_across > 0 && len <= super::mesher::SHORT_SIDE * width { opts.min_across } else { 0 };
+        goals.push((goal.max(m as f64), min.max(m)));
     }
     let mine: Vec<Option<(usize, bool)>> = (0..b.arr.curves.len()).map(|c| seed_of(b, c, complex, plate, uses, own)).collect();
     let mut first_error = None;

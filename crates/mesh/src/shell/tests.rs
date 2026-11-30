@@ -755,11 +755,12 @@ fn a_narrow_plate_gets_at_least_two_elements_across() {
     let strip = vec![outline("Strip", vec![vec![[0.0, 0.0, 0.0], [120.0, 0.0, 0.0], [120.0, 6.0, 0.0], [0.0, 6.0, 0.0]]])];
     let c = complex(&strip);
     let plain = mesh_plates(&c, &UniformSize(10.0), &ShellOptions::default()).unwrap();
-    let capped = mesh_plates(&c, &UniformSize(10.0), &ShellOptions { min_across: 2, ..ShellOptions::default() }).unwrap();
-    // Across the 6 mm: one row (rounded up to two for an even loop) unless capped; capped, the size
-    // is the width (≈ 5.7) over two, so about four rows and twice as many along.
+    let capped = mesh_plates(&c, &UniformSize(10.0), &ShellOptions { min_across: 3, ..ShellOptions::default() }).unwrap();
+    // Across the 6 mm: what the size gives unless asked; asked, at least three rows, while the long
+    // sides keep the size's spacing.
     let rows = |m: &ShellMesh| m.nodes.iter().filter(|p| p[0] == 0.0).count() - 1;
-    assert!(rows(&capped) >= 2 && rows(&capped) > rows(&plain), "{} vs {}", rows(&capped), rows(&plain));
-    assert!(capped.elements.len() > plain.elements.len());
+    let along = |m: &ShellMesh| m.nodes.iter().filter(|p| p[1] == 0.0).count() - 1;
+    assert!(rows(&capped) >= 3 && rows(&capped) > rows(&plain), "{} vs {}", rows(&capped), rows(&plain));
+    assert_eq!(along(&capped), along(&plain));
     check_planes(&c, &capped);
 }
