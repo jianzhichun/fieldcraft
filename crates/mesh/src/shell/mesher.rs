@@ -408,6 +408,17 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
                 let mut d = whole_plate(plate, &schemes[p], &chains, &chain_points, field, &opts.quad, quads, opts.decompose).map_err(fail)?;
                 if let Some(g) = &gate {
                     improve(&mut d, plate, g, opts).map_err(fail)?;
+                    // A structured plate is also meshed free on the same boundary nodes (its
+                    // constraints keep every loop even), improved, and kept when it fails less.
+                    if quads
+                        && d.failing_after > 0
+                        && !matches!(schemes[p], Scheme::Free)
+                        && let Ok(mut free) = whole_plate(plate, &Scheme::Free, &chains, &chain_points, field, &opts.quad, quads, opts.decompose)
+                        && improve(&mut free, plate, g, opts).is_ok()
+                        && (free.failing_after, free.elements.len()) < (d.failing_after, d.elements.len())
+                    {
+                        d = free;
+                    }
                 }
                 d
             })
