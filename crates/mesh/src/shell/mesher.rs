@@ -278,13 +278,23 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
                 ia.seed(v, seed);
             }
         }
-        for ((plate, &scheme), &alone) in complex.plates.iter().zip(&schemes).zip(&standalone) {
+        for (p, ((plate, &scheme), &alone)) in complex.plates.iter().zip(&schemes).zip(&standalone).enumerate() {
             if alone {
                 continue;
             }
             let vars: Vec<Vec<usize>> = plate.loops.iter().map(|l| l.iter().map(|u| u.0).collect()).collect();
             if quads {
                 region::constrain(&mut ia, &vars, scheme);
+                // A free round hole of its own gets a multiple of four nodes (its ring's O-grid).
+                if opts.decompose && matches!(scheme, Scheme::Free | Scheme::Annulus) {
+                    for lp in plate.loops.iter().skip(1) {
+                        if let [(c, _)] = lp.as_slice()
+                            && complex.curves.get(*c).is_some_and(|x| x.closed() && x.plates == [p])
+                        {
+                            ia.multiple.push((vec![*c], 4));
+                        }
+                    }
+                }
             } else {
                 for l in vars {
                     ia.at_least.push((l, 3));
@@ -380,7 +390,7 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
             }
             d
         } else {
-            let mut d = whole_plate(plate, &schemes[p], &chains, &chain_points, field, &opts.quad, quads).map_err(fail)?;
+            let mut d = whole_plate(plate, &schemes[p], &chains, &chain_points, field, &opts.quad, quads, opts.decompose).map_err(fail)?;
             if let Some(g) = &gate {
                 improve(&mut d, plate, g, opts).map_err(fail)?;
             }
@@ -456,7 +466,8 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
 }
 
 /// A whole plate meshed with its scheme (quadrilaterals) or Delaunay triangles on the complex's
-/// divided curves.
+/// divided curves; with `rings`, its round free holes ringed first ([`ringed_plate`]).
+#[allow(clippy::too_many_arguments)]
 fn whole_plate(
     plate: &super::Plate,
     scheme: &Scheme,
@@ -465,6 +476,7 @@ fn whole_plate(
     field: &dyn SizeField,
     quad: &QuadOptions,
     quads: bool,
+    rings: bool,
 ) -> Result<PlateData> {
     let mut owner: Vec<u32> = Vec::new();
     let mut loops2: Vec<Vec<Q>> = Vec::with_capacity(plate.loops.len());
@@ -488,6 +500,12 @@ fn whole_plate(
         starts.push(st);
     }
     let plane = PlaneField { field, frame: plate.frame, h: 0.0 };
+    if quads
+        && rings
+        && let Some(d) = ringed_plate(scheme, &loops2, &starts, &owner, &plane, quad)?
+    {
+        return Ok(d);
+    }
     let (local, corners, used, sj): (Vec<Q>, Vec<Vec<u32>>, Vec<&'static str>, f64) = if quads {
         let (m, used) = region::mesh(&loops2, &starts, *scheme, &plane, quad)?;
         if m.boundary_nodes != owner.len() {
@@ -518,6 +536,114 @@ fn whole_plate(
         failing_after: 0,
         triangles: 0,
     })
+}
+
+/// A plate whose round holes are ringed ([`super::decompose::ring_cuts`]): each ringed hole gets a
+/// circle about it, one element out, with as many nodes as the hole, each on the radial line through
+/// its hole node, and the ring between is one layer of quadrilaterals; the rest of the plate is
+/// meshed on the circles as its holes. `None` when no hole is ringed or the rest does not mesh.
+fn ringed_plate(
+    scheme: &Scheme,
+    loops2: &[Vec<Q>],
+    starts: &[Vec<usize>],
+    owner: &[u32],
+    plane: &PlaneField,
+    quad: &QuadOptions,
+) -> Result<Option<PlateData>> {
+    // Rings only round a hole that is a single closed curve.
+    let polylines: Vec<Vec<Vec<Q>>> = loops2.iter().map(|l| vec![l.iter().copied().chain(l.first().copied()).collect()]).collect();
+    let (_, ringed) = super::decompose::ring_cuts(&polylines, plane);
+    if !ringed.iter().any(|&r| r) {
+        return Ok(None);
+    }
+    let mut mesh_loops: Vec<Vec<Q>> = Vec::with_capacity(loops2.len());
+    let mut mesh_owner: Vec<u32> = Vec::with_capacity(owner.len());
+    let mut hole_nodes: Vec<(Q, u32)> = Vec::new();
+    // Annulus quads as (ring position in the mesh boundary, hole position in `hole_nodes`).
+    let mut ring_quads: Vec<[(bool, usize); 4]> = Vec::new();
+    let mut offset = 0usize;
+    let mut boundary_len = 0usize;
+    for (l, lp) in loops2.iter().enumerate() {
+        let own = owner.get(offset..offset + lp.len()).ok_or_else(|| Error::Failed("loop owners".into()))?;
+        offset += lp.len();
+        let one_curve = starts.get(l).is_some_and(|st| st.len() == 1);
+        if !one_curve || !ringed.get(l).copied().unwrap_or(false) || lp.len() < 4 {
+            mesh_loops.push(lp.clone());
+            mesh_owner.extend(own);
+            boundary_len += lp.len();
+            continue;
+        }
+        let n = lp.len() as f64;
+        let c = [lp.iter().map(|p| p[0]).sum::<f64>() / n, lp.iter().map(|p| p[1]).sum::<f64>() / n];
+        let r = lp.iter().map(|&p| libm::hypot(p[0] - c[0], p[1] - c[1])).sum::<f64>() / n;
+        let h = plane.size([lp[0][0], lp[0][1], 0.0]);
+        if !(h > 0.0 && r > 0.0) {
+            return Ok(None);
+        }
+        let k = (r + h) / r;
+        let ring: Vec<Q> = lp.iter().map(|&p| [c[0] + k * (p[0] - c[0]), c[1] + k * (p[1] - c[1])]).collect();
+        let first_hole = hole_nodes.len();
+        for (&p, &o) in lp.iter().zip(own) {
+            hole_nodes.push((p, o));
+        }
+        let m = lp.len();
+        for i in 0..m {
+            let j = (i + 1) % m;
+            ring_quads.push([(false, first_hole + i), (false, first_hole + j), (true, boundary_len + j), (true, boundary_len + i)]);
+        }
+        mesh_loops.push(ring);
+        mesh_owner.extend(std::iter::repeat_n(u32::MAX, lp.len()));
+        boundary_len += lp.len();
+    }
+    // The rest, its scheme from its own loops (straight-line polylines are enough to classify).
+    let rest_polylines: Vec<Vec<Vec<Q>>> = mesh_loops.iter().map(|l| vec![l.iter().copied().chain(l.first().copied()).collect()]).collect();
+    let rest_scheme = match scheme {
+        Scheme::Free | Scheme::Annulus => region::classify(&rest_polylines),
+        _ => return Ok(None),
+    };
+    let rest_scheme = if matches!(rest_scheme, Scheme::Annulus) && mesh_loops.len() == 2 { rest_scheme } else { Scheme::Free };
+    let rest_starts: Vec<Vec<usize>> = mesh_loops.iter().zip(starts).map(|(_, st)| st.clone()).collect();
+    let Ok((m, used)) = region::mesh(&mesh_loops, &rest_starts, rest_scheme, plane, quad) else { return Ok(None) };
+    if m.boundary_nodes != boundary_len {
+        return Ok(None);
+    }
+    // Nodes: the rest's boundary, the ringed holes' nodes, then the rest's interior.
+    let nb = m.boundary_nodes;
+    let nh = hole_nodes.len();
+    let mut nodes: Vec<Q> = m.nodes.iter().take(nb).copied().collect();
+    nodes.extend(hole_nodes.iter().map(|h| h.0));
+    nodes.extend(m.nodes.iter().skip(nb).copied());
+    let mut own: Vec<u32> = mesh_owner;
+    own.extend(hole_nodes.iter().map(|h| h.1));
+    own.resize(nodes.len(), u32::MAX);
+    let shift = |i: u32| if (i as usize) < nb { i } else { i + nh as u32 };
+    let mut elements: Vec<Vec<u32>> = m.quads.iter().map(|q| q.iter().map(|&i| shift(i)).collect()).collect();
+    let pos = |(ring, i): (bool, usize)| if ring { i as u32 } else { (nb + i) as u32 };
+    for q in &ring_quads {
+        let mut e: Vec<u32> = q.iter().map(|&x| pos(x)).collect();
+        // Counterclockwise in the plane.
+        let pts: Vec<Q> = e.iter().map(|&i| nodes.get(i as usize).copied().unwrap_or_default()).collect();
+        let area: f64 = (0..4).map(|a| pts[a][0] * pts[(a + 1) % 4][1] - pts[(a + 1) % 4][0] * pts[a][1]).sum();
+        if area < 0.0 {
+            e.reverse();
+        }
+        elements.push(e);
+    }
+    Ok(Some(PlateData {
+        nodes,
+        owner: own,
+        // The rest's boundary (with the circles) and the holes stay put.
+        fixed: nb + nh,
+        elements,
+        schemes: vec![scheme_name(used), "annulus"],
+        min_scaled_jacobian: m.stats.min_scaled_jacobian,
+        curve_edges: Vec::new(),
+        divisions: Vec::new(),
+        layout: "rings",
+        failing_before: 0,
+        failing_after: 0,
+        triangles: 0,
+    }))
 }
 
 /// Drop the nodes no element uses (a standalone plate's curves are divided in its own layout, so

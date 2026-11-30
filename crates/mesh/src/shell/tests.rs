@@ -295,6 +295,36 @@ fn hostile_outlines_are_refused() {
 }
 
 #[test]
+fn a_round_hole_in_a_joined_plate_is_ringed() {
+    let mut outlines = open_box(100.0, 60.0, 40.0);
+    outlines[0].loops.push(holed_plate()[1].iter().map(|p| [p[0] + 10.0, p[1], 0.0]).collect());
+    let c = complex(&outlines);
+    let opts = ShellOptions {
+        improve: Some(crate::shell::Improvement { criteria: crate::shell::Criteria::Hm49, options: OptimizeOptions::default() }),
+        ..ShellOptions::default()
+    };
+    let m = mesh_plates(&c, &UniformSize(6.0), &opts).unwrap();
+    check_planes(&c, &m);
+    let floor = &m.plates[0];
+    assert_eq!(floor.layout, "rings", "{floor:?}");
+    let hole = c.curves.iter().position(|k| k.closed()).unwrap();
+    assert_eq!(m.divisions[hole] % 4, 0, "a ringed hole has 4k nodes: {}", m.divisions[hole]);
+    // Still conforming: the walls take the floor's nodes; the free edges are the rim and the hole.
+    let uses = edge_uses(&m);
+    assert!(uses.values().all(|&u| u <= 2));
+    let free = uses.values().filter(|&&u| u == 1).count();
+    let rim: usize = c.curves.iter().enumerate().filter(|(_, k)| k.plates.len() == 1 && !k.closed()).map(|(i, _)| m.divisions[i]).sum();
+    assert_eq!(free, rim + m.divisions[hole]);
+    // The hole stays open: its n nodes split the 48-gon evenly, so the mesh's hole is the regular
+    // n-gon inscribed in it.
+    let n = m.divisions[hole];
+    assert_eq!(48 % n, 0, "{n}");
+    let ngon = 0.5 * n as f64 * 12.0 * 12.0 * libm::sin(2.0 * std::f64::consts::PI / n as f64);
+    let exact = 100.0 * 60.0 + 2.0 * 100.0 * 40.0 + 2.0 * 60.0 * 40.0 - ngon;
+    assert!((area(&m) - exact).abs() < 1e-9 * exact, "{} vs {exact}", area(&m));
+}
+
+#[test]
 fn shell_meshes_are_deterministic() {
     let mut outlines = open_box(100.0, 60.0, 40.0);
     outlines[0].loops.push(holed_plate()[1].iter().map(|p| [p[0] + 10.0, p[1], 0.0]).collect());
