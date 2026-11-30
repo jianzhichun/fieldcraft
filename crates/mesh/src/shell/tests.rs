@@ -135,15 +135,39 @@ fn three_plates_share_one_curve_at_a_t_joint() {
 }
 
 #[test]
-fn a_wall_on_the_middle_of_a_floor_is_reported_unjoined() {
+fn a_floor_is_split_under_a_wall_standing_on_it() {
+    // A wall on the middle of a floor, its foot shorter than the floor is deep.
     let outlines = vec![
         outline("Floor", vec![vec![[0.0, 0.0, 0.0], [100.0, 0.0, 0.0], [100.0, 40.0, 0.0], [0.0, 40.0, 0.0]]]),
-        outline("Wall", vec![vec![[50.0, 0.0, 0.0], [50.0, 40.0, 0.0], [50.0, 40.0, 30.0], [50.0, 0.0, 30.0]]]),
+        outline("Wall", vec![vec![[50.0, 10.0, 0.0], [50.0, 30.0, 0.0], [50.0, 30.0, 30.0], [50.0, 10.0, 30.0]]]),
+    ];
+    let c = complex(&outlines);
+    let names: Vec<&str> = c.plates.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["Floor#0", "Floor#1", "Wall"]);
+    let foot = c.curves.iter().find(|k| k.plates.len() == 3).expect("the foot is shared by the wall and both halves");
+    assert!(foot.points.iter().all(|p| p[0] == 50.0 && p[2] == 0.0 && (10.0..=30.0).contains(&p[1])));
+    let m = mesh_plates(&c, &UniformSize(5.0), &ShellOptions::default()).unwrap();
+    check_planes(&c, &m);
+    assert!(edge_uses(&m).values().all(|&u| u <= 3));
+    assert!((area(&m) - (100.0 * 40.0 + 20.0 * 30.0)).abs() < 1e-9);
+}
+
+#[test]
+fn a_foot_whose_line_would_cross_a_hole_is_reported_unjoined() {
+    let outlines = vec![
+        outline(
+            "Floor",
+            vec![
+                vec![[0.0, 0.0, 0.0], [100.0, 0.0, 0.0], [100.0, 40.0, 0.0], [0.0, 40.0, 0.0]],
+                vec![[45.0, 32.0, 0.0], [55.0, 32.0, 0.0], [55.0, 36.0, 0.0], [45.0, 36.0, 0.0]],
+            ],
+        ),
+        outline("Wall", vec![vec![[50.0, 5.0, 0.0], [50.0, 25.0, 0.0], [50.0, 25.0, 30.0], [50.0, 5.0, 30.0]]]),
     ];
     let (c, unjoined) = PlateComplex::from_outlines(&outlines, 1e-6).unwrap();
+    assert_eq!(c.plates.len(), 2);
     assert_eq!(unjoined.len(), 1);
     assert_eq!(unjoined[0].plate, 0);
-    assert_eq!(c.curves[unjoined[0].curve].plates, vec![1]);
 }
 
 /// A plate with an off-centre round hole, in the XY plane.

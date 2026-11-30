@@ -32,11 +32,13 @@
 //! its plane with exact predicates by the planar meshers; a plate that cannot be meshed is an error
 //! that names it.
 //!
-//! Not yet: plates that meet inside one another (a wall standing on the middle of a floor) are
-//! reported, not joined — split the floor along the wall; curved faces are skipped.
+//! A plate another one stands on (a wall on the middle of a floor) is split along the foot's line
+//! so the two join like any T joint ([`feet`]); where that cannot be done (the line would cross a
+//! hole) the edge is reported unjoined. Curved faces are skipped.
 
 mod decompose;
 mod faces;
+mod feet;
 mod mesher;
 pub mod optimize;
 mod plates;

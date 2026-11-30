@@ -53,6 +53,12 @@ impl PlateComplex {
         if total > MAX_OUTLINE_POINTS {
             return Err(Error::Limit(format!("{total} outline points; the limit is {MAX_OUTLINE_POINTS}")));
         }
+        if let Some(o) = outlines.iter().find(|o| o.loops.iter().flatten().any(|p| p.iter().any(|x| !x.is_finite() || x.abs() > MAX_COORD))) {
+            return Err(Error::Invalid(format!("plate `{}` has a point that is not finite or beyond the model limit", o.name)));
+        }
+        // Plates another plate stands on are split along its foot ([`super::feet`]).
+        let split = super::feet::split_on_feet(outlines, tolerance);
+        let outlines = split.as_slice();
         // Planes.
         let mut planes = Vec::with_capacity(outlines.len());
         for o in outlines {
