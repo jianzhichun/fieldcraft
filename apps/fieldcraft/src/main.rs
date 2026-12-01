@@ -22,7 +22,7 @@ use fieldcraft_engine::autosave::{self, Autosaver};
 use fieldcraft_engine::{Session, crash, logfile};
 use fieldcraft_ui_egui::{FilePicker, ModelApp, Services};
 
-const USAGE: &str = "usage: fieldcraft [--sample [NAME]] [--control PORT] [--lang zh|en] [FILE…]  (NAME: a sample, docs/examples.md; FILE: .fieldcraft, .solidcraft or .3mf)";
+const USAGE: &str = "usage: fieldcraft [--sample [NAME]] [--control PORT] [--lang zh|en] [FILE…]  (NAME: a sample, docs/examples.md; FILE: .fieldcraft, a SolidCraft design, a CAD file (STEP, IGES, FreeCAD, Rhino), a triangle mesh (3MF, STL, OBJ, PLY, glTF) or .msh)";
 const DEPTH_BITS: u8 = 24;
 /// The window draws its own caption buttons where the OS ones would sit apart from the app bar.
 const CUSTOM_TITLEBAR: bool = !cfg!(target_os = "macos");
@@ -86,6 +86,9 @@ struct App {
     autosaved_at: f64,
     /// Frames drawn so far, up to 2 (the second means the first was presented: the app is up).
     frames: u8,
+    /// Cached winit global-coordinate capability (`outer_position().is_ok()`), avoiding a
+    /// synchronous X11 `TranslateCoordinates` round trip on every `logic` pass.
+    global_coords_ok: Option<bool>,
     /// Sends the anonymous usage events, when this run may (docs/privacy.md).
     usage: Option<usage::Sender>,
 }
@@ -101,7 +104,7 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if self.frames < 2 {
             if self.frames == 0 {
                 fit_first_window(ctx);
@@ -113,6 +116,37 @@ impl eframe::App for App {
                 crash::phase(crash::RUNNING);
             }
         }
+        if let Some(window) = frame.winit_window() {
+            let outer_ok = if ctx.input(|i| i.viewport().outer_rect.is_some()) {
+                self.global_coords_ok = Some(true);
+                true
+            } else {
+                *self.global_coords_ok.get_or_insert_with(|| window.outer_position().is_ok())
+            };
+            let global_coords = outer_ok && !ctx.embed_viewports();
+            self.app.refresh_panel_monitors(
+                || {
+                    let primary = window.primary_monitor();
+                    window
+                        .available_monitors()
+                        .map(|monitor| {
+                            let position = monitor.position();
+                            let size = monitor.size();
+                            fieldcraft_ui_egui::NativeMonitor {
+                                name: monitor.name(),
+                                bounds: egui::Rect::from_min_size(
+                                    egui::pos2(position.x as f32, position.y as f32),
+                                    egui::vec2(size.width as f32, size.height as f32),
+                                ),
+                                scale: monitor.scale_factor() as f32,
+                                primary: primary.as_ref() == Some(&monitor),
+                            }
+                        })
+                        .collect()
+                },
+                global_coords,
+            );
+        }
         self.app.logic(ctx);
         if self.app.now - self.autosaved_at >= AUTOSAVE_SECONDS {
             self.autosaved_at = self.app.now;
@@ -123,6 +157,7 @@ impl eframe::App for App {
         }
     }
     fn on_exit(&mut self) {
+        self.app.mark_exiting();
         if let Some(a) = self.autosaver.take()
             && let Err(e) = a.close(&self.app.session)
         {
@@ -160,7 +195,7 @@ fn services(cc: &eframe::CreationContext<'_>) -> Services {
                     FilePicker::Open { filters } => (filters, None),
                     FilePicker::Save { filters, name } => (filters, Some(name)),
                 };
-                let dialog = filters.iter().fold(dialog, |d, f| d.add_filter(f.name, f.extensions));
+                let dialog = filters.iter().fold(dialog, |d, f| d.add_filter(f.name, f.extensions.as_slice()));
                 let file = match name {
                     Some(name) => dialog.set_file_name(name).save_file().await,
                     None => dialog.pick_file().await,
@@ -173,6 +208,8 @@ fn services(cc: &eframe::CreationContext<'_>) -> Services {
         prefs: fieldcraft_io::recovery::default_dir()
             .and_then(|d| d.parent().map(|p| fieldcraft_ui_egui::files::PrefsStore::file(p.join("prefs.json")))),
         open_url: Some(Box::new(open_url)),
+        // A name in Japanese, Korean or Chinese is drawn with the installed fonts (#991).
+        system_fonts: true,
         ..Default::default()
     }
 }
@@ -221,22 +258,14 @@ fn start_reporting() -> Vec<crash::Summary> {
     crashed
 }
 
-/// egui-wgpu is about to start a step of getting the graphics device and the window's surface
-/// up: the crash journal keeps it, and the adapter once it is picked (#299).
-fn startup_step(step: &'static str, detail: &str) {
-    if step == eframe::egui_wgpu::STEP_ADAPTER_CHOSEN {
-        crash::set_environment(&format!("Renderer: {detail}"));
-    }
-    crash::phase(step);
-}
-
 /// Command-line options.
 #[derive(Debug, Default, PartialEq)]
 struct Args {
     /// The sample to open (`--sample [NAME]`).
     sample: Option<String>,
     control: Option<u16>,
-    /// The interface language (`--lang zh|en`); `FIELDCRAFT_LANG` or Chinese when absent.
+    /// The interface language (`--lang zh|en`), kept as the Settings › Language preference;
+    /// `FIELDCRAFT_LANG` when absent, else the saved preference.
     language: Option<String>,
     /// Files to open (models, designs, tagged meshes).
     files: Vec<String>,
@@ -311,16 +340,12 @@ fn main() -> eframe::Result {
     // module on Windows, and on every system the startup step the app was in.
     #[cfg(windows)]
     native_crash::install();
-    eframe::egui_wgpu::set_startup_hook(startup_step);
-    // The interface language, chosen once: `--lang`, else `FIELDCRAFT_LANG`, else Chinese. The
-    // catalogues are installed first so the scope resolves to them; the scope outlives the event
-    // loop, and every UI text read on this thread follows it.
-    let language = match args.language.as_deref() {
-        Some(language) => language,
-        None => fieldcraft_ui_egui::theme::language_preference(),
-    };
-    fieldcraft_ui_egui::theme::install_look();
-    let _language = solidcraft_ui_text::scope(language);
+    // The interface language a run asks for: `--lang`, else `FIELDCRAFT_LANG`. It becomes the
+    // Settings › Language preference once the window is up; without either, the saved one holds.
+    let language = args.language.clone().or_else(|| std::env::var("FIELDCRAFT_LANG").ok().filter(|l| l == "zh" || l == "en"));
+    // Getting the graphics device and the window's surface up is the window phase: SolidCraft
+    // 0.53's egui-wgpu no longer reports its steps (its own app has its own runner), so the
+    // renderer is named once the device is up (#299).
     crash::phase("window");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -343,6 +368,9 @@ fn main() -> eframe::Result {
         centered: true,
         depth_buffer: DEPTH_BITS,
         multisampling: MSAA,
+        // FieldCraft finds a missing character in the installed fonts itself (`system_fonts`), so
+        // eframe's stand-in, which only logs, stays out.
+        system_font_fallback: false,
         ..Default::default()
     };
     eframe::run_native(
@@ -356,6 +384,9 @@ fn main() -> eframe::Result {
             // Ordinary solver failures are recorded beside the crash reports (docs/crash-reports.md).
             session.solver_diagnostics = crash::enabled().then(crash::default_dir).flatten();
             let mut app = ModelApp::new(session).with_services(services(cc));
+            if let Some(language) = &language {
+                app.set_language(language.clone());
+            }
             // Anonymous usage: asked once, recorded only when the user agreed (docs/privacy.md).
             let usage = match usage::host(args.control.is_some()) {
                 Some(host) => {
@@ -371,10 +402,13 @@ fn main() -> eframe::Result {
             app.integrated_titlebar = cfg!(target_os = "macos");
             if let Some(rs) = &cc.wgpu_render_state {
                 let info = rs.adapter.get_info();
-                log::info!("graphics {:?} {} ({}), MSAA {}x (requested {MSAA}x)", info.backend, info.name, info.driver, rs.msaa_samples);
-                crash::set_environment(&format!("Renderer: {:?} {} ({}), MSAA {}x", info.backend, info.name, info.driver, rs.msaa_samples));
+                // egui-wgpu draws the window at the sample count asked for (`multisampling`):
+                // the viewport's pipelines draw into its pass, so they use it too.
+                let samples = u32::from(MSAA);
+                log::info!("graphics {:?} {} ({}), MSAA {samples}x", info.backend, info.name, info.driver);
+                crash::set_environment(&format!("Renderer: {:?} {} ({}), MSAA {samples}x", info.backend, info.name, info.driver));
                 crash::phase("viewport pipelines (shader compile)");
-                app.set_wgpu(rs, DEPTH_BITS, rs.msaa_samples, &cc.egui_ctx);
+                app.set_wgpu(rs, DEPTH_BITS, samples, &cc.egui_ctx);
                 // The graphics driver is loaded now; it may have put its own exception filter
                 // in front of ours.
                 #[cfg(windows)]
@@ -408,7 +442,7 @@ fn main() -> eframe::Result {
             });
             app.announce_crashes(&crashed);
             crash::phase("first frame");
-            Ok(Box::new(App { app, autosaver, autosaved_at: 0.0, frames: 0, usage }))
+            Ok(Box::new(App { app, autosaver, autosaved_at: 0.0, frames: 0, global_coords_ok: None, usage }))
         }),
     )
 }
@@ -479,5 +513,44 @@ mod tests {
             _ => env!("CARGO_PKG_VERSION"),
         };
         assert_eq!(version_line(), format!("fieldcraft {packaged}"));
+    }
+
+    #[test]
+    fn panel_monitors_canonicalize_deterministically() {
+        let raw = vec![
+            fieldcraft_ui_egui::NativeMonitor {
+                name: Some("BadNaN".into()),
+                bounds: egui::Rect::from_min_size(egui::pos2(f32::NAN, 0.0), egui::vec2(1920.0, 1080.0)),
+                scale: 1.0,
+                primary: false,
+            },
+            fieldcraft_ui_egui::NativeMonitor {
+                name: Some("BadScale".into()),
+                bounds: egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1920.0, 1080.0)),
+                scale: 0.0,
+                primary: false,
+            },
+            fieldcraft_ui_egui::NativeMonitor {
+                name: Some("Right".into()),
+                bounds: egui::Rect::from_min_size(egui::pos2(1920.0, 0.0), egui::vec2(2560.0, 1440.0)),
+                scale: 1.0,
+                primary: false,
+            },
+            fieldcraft_ui_egui::NativeMonitor {
+                name: Some("Left".into()),
+                bounds: egui::Rect::from_min_size(egui::pos2(-1920.0, 0.0), egui::vec2(1920.0, 1080.0)),
+                scale: 1.0,
+                primary: false,
+            },
+            fieldcraft_ui_egui::NativeMonitor {
+                name: Some("Primary".into()),
+                bounds: egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1920.0, 1080.0)),
+                scale: 1.0,
+                primary: true,
+            },
+        ];
+        let sorted = fieldcraft_ui_egui::canonicalize_monitors(raw);
+        let names: Vec<_> = sorted.iter().map(|m| m.name.as_deref().unwrap_or("")).collect();
+        assert_eq!(names, vec!["Primary", "Left", "Right"]);
     }
 }

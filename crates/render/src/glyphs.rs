@@ -675,6 +675,8 @@ impl Builder<'_> {
                 }
             }
             Load::HeatSource { set, .. } => self.thermal(owner, &Target::Set(set.clone()), Shape::Thermal),
+            // Inside the wall of line elements: no glyph yet.
+            Load::PipePressure { .. } => {}
         }
     }
 
@@ -1021,7 +1023,7 @@ pub fn datums(
                 }
                 let [a, b, c2, e] = ring;
                 for p in [[a, b, c2], [a, c2, e]] {
-                    d.scene.fills.push(SceneFill { tri: SceneTri { p, normal: n, color }, alpha: DATUM_FILL_ALPHA });
+                    d.scene.fills.push(SceneFill { tri: SceneTri::flat(p, n, color), alpha: DATUM_FILL_ALPHA });
                 }
                 d.scene.labels.push(SceneLabel { p: corner(1.0, 1.0), text: name.clone(), color });
             }

@@ -30,8 +30,6 @@ const DARK_ACCENT: Color32 = Color32::from_rgb(0x0e, 0x83, 0x7a);
 const DARK_ACCENT_INK: Color32 = Color32::from_rgb(0x5c, 0xd6, 0xcb);
 /// How far a hovered accent fill moves toward black: darker keeps white on it legible.
 const ACCENT_HOVER: f32 = 0.12;
-/// How far a dark sheet paper moves from the accent toward black: its ink (white) reads on it.
-const PAPER_DEPTH: f32 = 0.6;
 /// How far the selected document tab moves from the title bar toward white: the dark theme's
 /// step, (53 − 28) / (255 − 28). The bar is dark in both themes, and the light theme's own tab
 /// colour is almost the bar's.
@@ -137,13 +135,6 @@ pub const fn kit(dark: bool) -> kit_theme::Tokens {
     k.render_fill = a.fill;
     k.render_ink = a.ink;
     k.render_soft = a.soft;
-    // The sheet papers and the parts library's highlights: FieldCraft draws no sheets and has no
-    // parts library, but the kit's tokens carry their colours, so they take its accent family too.
-    k.paper_blueprint = a.fill;
-    k.paper_blueprint_ink = a.on;
-    k.paper_prussian_blue = mix(a.fill, Color32::BLACK, PAPER_DEPTH);
-    k.paper_prussian_blue_ink = a.on;
-    k.library_highlights = [a.fill; 5];
     if !dark {
         k.app_bar_tab_active = mix(k.app_bar, Color32::WHITE, TAB_ON_BAR);
     }
@@ -523,17 +514,42 @@ static ZH_SOURCE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
 
 static ENGLISH: std::sync::LazyLock<solidcraft_ui_text::Catalog> =
     std::sync::LazyLock::new(|| solidcraft_ui_text::Catalog::new("en", "English", ENGLISH_SOURCE.as_str()));
+static FRENCH: std::sync::LazyLock<solidcraft_ui_text::Catalog> =
+    std::sync::LazyLock::new(|| solidcraft_ui_text::Catalog::new("fr", "Français", include_str!("../locales/fr.json")));
+static HEBREW: std::sync::LazyLock<solidcraft_ui_text::Catalog> =
+    std::sync::LazyLock::new(|| solidcraft_ui_text::Catalog::new("he", "עברית", include_str!("../locales/he.json")));
+#[cfg(not(target_arch = "wasm32"))]
+static KOREAN: std::sync::LazyLock<solidcraft_ui_text::Catalog> =
+    std::sync::LazyLock::new(|| solidcraft_ui_text::Catalog::new("ko", "한국어", include_str!("../locales/ko.json")));
 static ZH: std::sync::LazyLock<solidcraft_ui_text::Catalog> =
     std::sync::LazyLock::new(|| solidcraft_ui_text::Catalog::new("zh", "中文", ZH_SOURCE.as_str()));
-/// The installed catalogues: English first (the fallback), then Chinese.
-static MESSAGES: std::sync::LazyLock<[&'static solidcraft_ui_text::Catalog; 2]> = std::sync::LazyLock::new(|| [&*ENGLISH, &*ZH]);
+/// The catalogues installed, as `i18n::LANGUAGES` lists them: English first (the fallback), Korean
+/// on the desktop only, and Chinese (FieldZ's interface language) last.
+#[cfg(not(target_arch = "wasm32"))]
+static MESSAGES: std::sync::LazyLock<[&'static solidcraft_ui_text::Catalog; 5]> =
+    std::sync::LazyLock::new(|| [&*ENGLISH, &*FRENCH, &*HEBREW, &*KOREAN, &*ZH]);
+#[cfg(target_arch = "wasm32")]
+static MESSAGES: std::sync::LazyLock<[&'static solidcraft_ui_text::Catalog; 4]> = std::sync::LazyLock::new(|| [&*ENGLISH, &*FRENCH, &*HEBREW, &*ZH]);
 
 /// The language a process starts in when its flags do not choose one (`--lang` in the desktop app
-/// and the render server): `FIELDCRAFT_LANG`, else Chinese. Only `en` and `zh` are built in.
+/// and the render server): `FIELDCRAFT_LANG`, else Chinese. Only `en` and `zh` are chosen this way.
 pub fn language_preference() -> &'static str {
     match std::env::var("FIELDCRAFT_LANG").ok().as_deref() {
         Some("en") => "en",
         _ => "zh",
+    }
+}
+
+/// Noto Sans Hebrew Regular (SIL OFL 1.1, `fonts/NotoSansHebrew-OFL.txt`), embedded on every
+/// platform so Hebrew text draws the same on desktop and web.
+const NOTO_SANS_HEBREW: &[u8] = include_bytes!("../fonts/NotoSansHebrew-Regular.ttf");
+
+/// Add the embedded Hebrew face to `fonts` as the kit's Hebrew fallback, last in every sans family
+/// and in the monospace family.
+fn install_hebrew_fallback(fonts: &mut egui::FontDefinitions) {
+    fonts.font_data.insert(type_face::HEBREW_FALLBACK.to_owned(), std::sync::Arc::new(egui::FontData::from_static(NOTO_SANS_HEBREW)));
+    for family in type_face::sans_families().into_iter().chain(std::iter::once(egui::FontFamily::Monospace)) {
+        fonts.families.entry(family).or_default().push(type_face::HEBREW_FALLBACK.to_owned());
     }
 }
 
@@ -552,31 +568,34 @@ pub fn install_look() {
 /// character they lack falls through to it instead of drawing an empty box.
 static NOTO_CJK_SC: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/fonts/NotoSansCJKsc-Subset.otf"));
 
-/// The kit's faces with the Chinese fallback appended, installed into `ctx` (the look crate's own extension point).
-fn install_fonts(ctx: &egui::Context) {
-    let mut fonts = solidcraft_look::fonts::definitions();
+/// Add the bundled Chinese face to `fonts`, last in every family (after the Hebrew fallback), the
+/// look crate's own extension point.
+fn install_chinese_fallback(fonts: &mut egui::FontDefinitions) {
     fonts.font_data.insert("noto-sans-cjk-sc".to_owned(), std::sync::Arc::new(egui::FontData::from_static(NOTO_CJK_SC)));
     let mut families: Vec<egui::FontFamily> = vec![egui::FontFamily::Proportional, egui::FontFamily::Monospace];
-    families.extend(solidcraft_ui_kit::type_face::sans_families());
+    families.extend(type_face::sans_families());
     for family in families {
         let list = fonts.families.entry(family).or_default();
         if !list.iter().any(|n| n == "noto-sans-cjk-sc") {
             list.push("noto-sans-cjk-sc".to_owned());
         }
     }
-    solidcraft_look::fonts::apply(ctx, fonts);
 }
 
 /// Style the context for the dark or light theme: SolidCraft's look installed in the kit, with
 /// FieldCraft's tokens (its teal accent on SolidCraft's chrome) and teal icon accents; the kit's
-/// visuals from them, and SolidCraft's interface faces (IBM Plex). egui draws selected labels'
-/// text and links in the accent's ink, which reads on the selection fill and on panels.
+/// visuals from them, and SolidCraft's interface faces (IBM Plex) plus Hebrew and Chinese fallbacks. egui
+/// draws selected labels' text and links in the accent's ink, which reads on the selection fill and
+/// on panels.
 pub fn apply(ctx: &egui::Context, dark: bool) {
     install_look();
     kit_theme::set_dark(dark);
     kit_theme::set_custom(Some(kit_theme::Custom { dark, tokens: kit(dark) }));
     kit_icons::set_theme_palette(Some((dark, icon_palette(dark))));
-    install_fonts(ctx);
+    let mut fonts = solidcraft_look::fonts::definitions();
+    install_hebrew_fallback(&mut fonts);
+    install_chinese_fallback(&mut fonts);
+    solidcraft_look::fonts::apply(ctx, fonts);
     kit_theme::apply(ctx);
     let (k, ink) = (kit(dark), Tokens::get(dark).accent_ink);
     ctx.global_style_mut(|s| {
@@ -668,7 +687,11 @@ mod tests {
             ])
             .output()
             .expect("cargo metadata runs");
-        assert!(out.status.success(), "cargo metadata: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "cargo metadata --offline needs every locked package downloaded: run `cargo fetch --locked` first ({})",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let metadata: serde_json::Value = serde_json::from_slice(&out.stdout).expect("cargo metadata is JSON");
         // The kit's widgets and the theme's settings (colour vision) both read FieldCraft's catalogue.
         let mut dirs: Vec<std::path::PathBuf> = ["solidcraft-ui-kit", "solidcraft-theme"]
@@ -757,6 +780,20 @@ mod tests {
         run(&ctx);
         assert_eq!(label_font(&ctx, 12.0), type_face::semibold(12.0));
         run(&ctx);
+    }
+
+    /// Applying the theme registers the embedded Hebrew face: Hebrew draws with a glyph, never a box.
+    #[test]
+    fn embedded_hebrew_font_has_hebrew_glyphs() {
+        let ctx = egui::Context::default();
+        apply(&ctx, false);
+        // Fonts take effect from the next frame.
+        for _ in 0..2 {
+            ctx.run_ui(egui::RawInput::default(), |_ui| {}).textures_delta.clear();
+        }
+        for c in 'א'..='ת' {
+            assert!(ctx.fonts_mut(|f| f.has_glyph(&egui::FontId::proportional(14.0), c)), "no glyph for {c}");
+        }
     }
 
     /// The kit draws with FieldCraft's colours once they are applied: its tokens are [`kit`]'s,

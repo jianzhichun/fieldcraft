@@ -15,6 +15,7 @@
 
 use std::collections::BTreeMap;
 
+use super::Cylinder;
 use super::plates::Outline;
 use crate::hex::Surface;
 use crate::hex::brep::Brep;
@@ -90,7 +91,11 @@ pub fn midplate(surface: &BoundarySurface, surfaces: &[Option<Surface>], name: &
         }
     }
     let tag = |f: &crate::hex::brep::Face| f.id;
-    Ok(Ok(MidPlate { outline: Outline { name: name.to_string(), loops, points: Vec::new() }, thickness: d, faces: [tag(fi), tag(fj)] }))
+    Ok(Ok(MidPlate {
+        outline: Outline { name: name.to_string(), loops, points: Vec::new(), cylinder: None },
+        thickness: d,
+        faces: [tag(fi), tag(fj)],
+    }))
 }
 
 /// Twice the signed area of a loop about `n` (positive counterclockwise seen from `n`'s side).
@@ -155,9 +160,12 @@ pub(crate) fn section(points: &[P], triangles: &[[u32; 3]], p: P, n: P) -> Resul
     Ok(loops)
 }
 
-/// Extend midplates to meet, in passes until nothing moves: every outline point of a plate within `reach` times its neighbour's
-/// thickness of a neighbour's plane, and near the neighbour's outline, moves along its own plane onto
-/// the neighbour's plane. Plates parallel to each other do not reach.
+/// Extend midplates to meet, in passes until nothing moves: every outline point of a plate within
+/// `reach` times its neighbour's thickness of a neighbour's plane, and near the neighbour's outline,
+/// moves along its own plane onto the nearest such plane. A point already on another plate's plane
+/// moves only along that plane's line with its own, so a bend's corner reaching a third plate stays
+/// on the bend (and a point is never pulled off one plane onto another, pass after pass); a point on
+/// two planes stays. Plates parallel to each other do not reach.
 pub fn join_midplates(plates: &mut [MidPlate], reach: f64) {
     // A corner point may have to reach two planes (a floor's and a back wall's): a pass each.
     for _ in 0..JOIN_PASSES {
@@ -167,14 +175,158 @@ pub fn join_midplates(plates: &mut [MidPlate], reach: f64) {
             break;
         }
     }
+    if plates.iter().any(|m| m.outline.cylinder.is_some()) {
+        snap_onto_bend_ends(plates);
+    }
 }
+
+/// A bend's frame round its axis: the axis's point and direction, the radius, the directions of
+/// angle 0 and a quarter turn, the angles its outline spans and the axial span.
+struct BendSpan {
+    origin: P,
+    axis: P,
+    radius: f64,
+    e1: P,
+    e2: P,
+    turn: (f64, f64),
+    along: (f64, f64),
+}
+
+fn bend_span(c: Cylinder, o: &Outline) -> Option<BendSpan> {
+    let l = norm(c.axis);
+    let outer = o.loops.first()?;
+    if !(l > 0.0) || outer.len() < 3 {
+        return None;
+    }
+    let axis = scale(c.axis, 1.0 / l);
+    let radial = |p: P| {
+        let d = sub(p, c.origin);
+        let r = sub(d, scale(axis, dot(d, axis)));
+        let n = norm(r);
+        (n > 0.0).then(|| scale(r, 1.0 / n))
+    };
+    let mean = outer.iter().filter_map(|&p| radial(p)).fold([0.0; 3], add);
+    let m = norm(mean);
+    if !(m > 0.0) {
+        return None;
+    }
+    let e1 = scale(mean, 1.0 / m);
+    let e2 = cross(axis, e1);
+    let (mut t0, mut t1, mut a0, mut a1) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+    for &p in outer {
+        let d = sub(p, c.origin);
+        let t = libm::atan2(dot(d, e2), dot(d, e1));
+        let a = dot(d, axis);
+        t0 = t0.min(t);
+        t1 = t1.max(t);
+        a0 = a0.min(a);
+        a1 = a1.max(a);
+    }
+    Some(BendSpan { origin: c.origin, axis, radius: c.radius, e1, e2, turn: (t0, t1), along: (a0, a1) })
+}
+
+/// Angles this close to a bend's turn count as within it (its tangent lines).
+const TURN_SLACK: f64 = 1e-6; // unit-factors: radians
+
+/// A panel's points gone round onto a bend's end (an arc of the panel's outline on the bend's
+/// cylinder, in the plane of one of its ends) are replaced by the bend's own points there, so the
+/// two share the arc's vertices and join.
+fn snap_onto_bend_ends(plates: &mut [MidPlate]) {
+    let bends: Vec<(usize, BendSpan, f64)> =
+        plates.iter().enumerate().filter_map(|(i, m)| Some((i, bend_span(m.outline.cylinder?, &m.outline)?, m.thickness))).collect();
+    for (b, sp, t) in &bends {
+        let tol = SNAP_TOLERANCE * t;
+        let Some(bend) = plates.get(*b).map(|m| m.outline.loops.first().cloned().unwrap_or_default()) else { continue };
+        let angle = |p: P| {
+            let d = sub(p, sp.origin);
+            libm::atan2(dot(d, sp.e2), dot(d, sp.e1))
+        };
+        let on_cyl = |p: P| {
+            let d = sub(p, sp.origin);
+            (norm(sub(d, scale(sp.axis, dot(d, sp.axis)))) - sp.radius).abs() <= tol
+        };
+        for (a, plate) in plates.iter_mut().enumerate() {
+            if a == *b || plate.outline.cylinder.is_some() {
+                continue;
+            }
+            let Some((pa, na)) = plane(&plate.outline) else { continue };
+            if dot(na, sp.axis).abs() < ACROSS_AXIS {
+                continue;
+            }
+            // The bend's points in this plate's plane: one of its ends.
+            let end: Vec<P> = bend.iter().copied().filter(|&p| dot(sub(p, pa), na).abs() <= tol).collect();
+            if end.len() < 2 {
+                continue;
+            }
+            for lp in plate.outline.loops.iter_mut() {
+                let n = lp.len();
+                let on: Vec<bool> = lp.iter().map(|&p| on_cyl(p) && dot(sub(p, pa), na).abs() <= tol).collect();
+                if on.iter().all(|&x| x) || !on.iter().any(|&x| x) {
+                    continue;
+                }
+                // Each run of points on the cylinder (cyclically), from a point off it.
+                let Some(start) = (0..n).find(|&i| !on[i]) else { continue };
+                let mut out: Vec<P> = Vec::with_capacity(n);
+                let mut k = 0;
+                while k < n {
+                    let i = (start + k) % n;
+                    if !on[i] {
+                        out.push(lp[i]);
+                        k += 1;
+                        continue;
+                    }
+                    let mut run = Vec::new();
+                    while k < n && on[(start + k) % n] {
+                        run.push(lp[(start + k) % n]);
+                        k += 1;
+                    }
+                    let (Some(&first), Some(&last)) = (run.first(), run.last()) else { continue };
+                    let (ta, tb) = (angle(first), angle(last));
+                    let (lo, hi) = (ta.min(tb), ta.max(tb));
+                    let mut mine: Vec<P> = end
+                        .iter()
+                        .copied()
+                        .filter(|&p| {
+                            let t = angle(p);
+                            t >= lo - TURN_SLACK && t <= hi + TURN_SLACK
+                        })
+                        .collect();
+                    mine.sort_by(|x, y| angle(*x).total_cmp(&angle(*y)));
+                    if ta > tb {
+                        mine.reverse();
+                    }
+                    if run.len() >= 2 && mine.len() >= 2 {
+                        // The run's own ends stay (they are the panel's corners), the bend's points
+                        // between them replace the rest.
+                        out.push(first);
+                        out.extend(mine.into_iter().filter(|&p| crate::vec3::dist(p, first) > tol && crate::vec3::dist(p, last) > tol));
+                        out.push(last);
+                    } else {
+                        out.extend(run);
+                    }
+                }
+                *lp = out;
+            }
+        }
+    }
+}
+
+/// Points within this fraction of a bend's thickness of its cylinder (and of the plane of one of its
+/// ends) count as gone round onto it there.
+const SNAP_TOLERANCE: f64 = 1e-3; // unit-factors: relative to the thickness
 
 /// The most joining passes: a point meets at most three planes at a corner.
 const JOIN_PASSES: usize = 3;
 
 fn join_pass(plates: &mut [MidPlate], reach: f64) {
-    let planes: Vec<Option<(P, P)>> = plates.iter().map(|m| plane(&m.outline)).collect();
+    // A cylinder plate (a bend) is no plane to reach, and its parts' other pieces meet it, not
+    // each other.
+    let planes: Vec<Option<(P, P)>> = plates.iter().map(|m| if m.outline.cylinder.is_some() { None } else { plane(&m.outline) }).collect();
     let originals: Vec<MidPlate> = plates.to_vec();
+    let bent: std::collections::BTreeSet<String> =
+        originals.iter().filter(|m| m.outline.cylinder.is_some()).map(|m| base(&m.outline.name).to_string()).collect();
+    // Each bend's frame round its axis and its reach: the angles and the axial span of its outline.
+    let spans: Vec<Option<BendSpan>> = originals.iter().map(|m| m.outline.cylinder.and_then(|c| bend_span(c, &m.outline))).collect();
     // Whether plate `a` lies on one side of plate `b`'s plane (beyond the reach on neither side
     // but one): a plate that runs through another's plane (a floor under a wall) does not reach it.
     let one_side = |a: usize, b: usize| -> bool {
@@ -195,38 +347,210 @@ fn join_pass(plates: &mut [MidPlate], reach: f64) {
         lo > -r * tb || hi < r * tb
     };
     for (a, plate) in plates.iter_mut().enumerate() {
-        let Some(Some((_, na))) = planes.get(a).copied() else { continue };
+        // A plate moves its points along its own plane; a cylinder plate along its axis only, onto
+        // planes across it (the side panels its ends reach).
+        let axial = plate.outline.cylinder.map(|c| scale(c.axis, 1.0 / norm(c.axis).max(f64::MIN_POSITIVE)));
+        let na = match (axial, planes.get(a).copied().flatten()) {
+            (Some(_), _) => [0.0; 3],
+            (None, Some((_, n))) => n,
+            (None, None) => continue,
+        };
+        let own = base(&originals[a].outline.name).to_string();
         for lp in plate.outline.loops.iter_mut() {
-            for v in lp.iter_mut() {
-                let mut best: Option<(f64, P)> = None;
+            // Each point's move (the plane it reaches and where it lands), and every move it has.
+            let mut moves: Vec<Option<(usize, P)>> = Vec::with_capacity(lp.len());
+            let mut options: Vec<Vec<(usize, P)>> = Vec::with_capacity(lp.len());
+            // Whether it is a bend's point (on a cylinder plate, or on a bend's tangent line).
+            let mut bound: Vec<bool> = Vec::with_capacity(lp.len());
+            for v in lp.iter() {
+                // The planes the point already lies on (it keeps to them), and the candidates.
+                let mut held: Vec<P> = Vec::new();
+                let mut candidates: Vec<(f64, usize)> = Vec::new();
+                // A point on a bend's cylinder (a flat's edge along its tangent line) keeps to it:
+                // it moves along the bend's axis only.
+                let on_bend: Option<P> = originals.iter().enumerate().find_map(|(b, other)| {
+                    let c = other.outline.cylinder?;
+                    if b == a {
+                        return None;
+                    }
+                    let ax = scale(c.axis, 1.0 / norm(c.axis).max(f64::MIN_POSITIVE));
+                    let d = sub(*v, c.origin);
+                    let off = (norm(sub(d, scale(ax, dot(d, ax)))) - c.radius).abs();
+                    (off <= ON_PLANE * other.thickness && near_outline(&other.outline, *v, other.thickness)).then_some(ax)
+                });
+                // A point of a panel across a bend's axis, within the bend's turn (between its tangent
+                // lines) and its reach: it goes round onto the bend (radially, in its own plane), not
+                // onto the bend's flats beyond their tangent lines.
+                let round: Option<(usize, f64, P)> = if axial.is_some() {
+                    None
+                } else {
+                    spans.iter().enumerate().find_map(|(b, sp)| {
+                        let sp = sp.as_ref()?;
+                        let other = originals.get(b)?;
+                        if b == a || dot(na, sp.axis).abs() < ACROSS_AXIS {
+                            return None;
+                        }
+                        let d = sub(*v, sp.origin);
+                        let along_axis = dot(d, sp.axis);
+                        let radial = sub(d, scale(sp.axis, along_axis));
+                        let rn = norm(radial);
+                        let pad = other.thickness + plate_thickness_of(&originals, a);
+                        let t = libm::atan2(dot(radial, sp.e2), dot(radial, sp.e1));
+                        let s = rn - sp.radius;
+                        let r = if base(&other.outline.name) == own { BEND_REACH.max(reach) } else { reach };
+                        (rn > 0.0
+                            && t >= sp.turn.0 - TURN_SLACK
+                            && t <= sp.turn.1 + TURN_SLACK
+                            && along_axis >= sp.along.0 - pad
+                            && along_axis <= sp.along.1 + pad
+                            && s.abs() <= r * other.thickness)
+                            .then(|| (b, s.abs(), add(add(sp.origin, scale(sp.axis, along_axis)), scale(radial, sp.radius / rn))))
+                    })
+                };
+                let shadowed = round.and_then(|(b, _, _)| originals.get(b)).map(|m| base(&m.outline.name).to_string());
                 for (b, other) in originals.iter().enumerate() {
                     if b == a || !one_side(a, b) {
                         continue;
                     }
+                    if shadowed.as_deref().is_some_and(|x| base(&other.outline.name) == x) {
+                        continue;
+                    }
                     let Some(Some((pb, nb))) = planes.get(b).copied() else { continue };
-                    let w = sub(nb, scale(na, dot(nb, na)));
-                    let wl = norm(w);
-                    if wl < 0.1 {
-                        continue; // nearly parallel
+                    match axial {
+                        Some(ax) if dot(nb, ax).abs() < ACROSS_AXIS => continue,
+                        None if norm(sub(nb, scale(na, dot(nb, na)))) < 0.1 => continue, // nearly parallel
+                        _ => {}
                     }
-                    let w = scale(w, 1.0 / wl);
+                    if base(&other.outline.name) == own && bent.contains(&own) {
+                        continue;
+                    }
                     let s = dot(sub(*v, pb), nb);
-                    let same_part = base(&other.outline.name) == base(&originals[a].outline.name);
-                    let r = if same_part { BEND_REACH.max(reach) } else { reach };
-                    if s.abs() > r * other.thickness || s.abs() == 0.0 {
+                    let pad = other.thickness + plate_thickness_of(&originals, a);
+                    if s.abs() <= ON_PLANE * other.thickness {
+                        // On the plane of a plate it meets (near its outline), not of one far off.
+                        if !near_outline(&other.outline, *v, pad) {
+                            continue;
+                        }
+                        if held.iter().all(|h| norm(cross(*h, nb)) > 0.1) {
+                            held.push(nb);
+                        }
                         continue;
                     }
-                    let moved = sub(*v, scale(w, s / dot(nb, w)));
-                    // Near the neighbour: within its thickness of its outline's bounding box.
-                    if !near_outline(&other.outline, moved, other.thickness + plate_thickness_of(&originals, a)) {
-                        continue;
-                    }
-                    if best.is_none_or(|bst| s.abs() < bst.0) {
-                        best = Some((s.abs(), moved));
+                    let r = if base(&other.outline.name) == own { BEND_REACH.max(reach) } else { reach };
+                    if s.abs() <= r * other.thickness {
+                        candidates.push((s.abs(), b));
                     }
                 }
-                if let Some((_, q)) = best {
-                    *v = q;
+                // Along the plate's own plane, or along its line with the one plane it already
+                // lies on; on two, the point stays.
+                let along = |nb: P| -> Option<P> {
+                    if let Some(ax) = axial.or(on_bend) {
+                        return (held.iter().all(|h| dot(*h, ax).abs() < 0.1) && dot(nb, ax).abs() > 0.1).then_some(ax);
+                    }
+                    match held.as_slice() {
+                        [] => {
+                            let w = sub(nb, scale(na, dot(nb, na)));
+                            Some(scale(w, 1.0 / norm(w)))
+                        }
+                        [h] => {
+                            let d = cross(na, *h);
+                            let l = norm(d);
+                            (l > 0.1 && (dot(nb, d) / l).abs() > 0.1).then(|| scale(d, 1.0 / l))
+                        }
+                        _ => None,
+                    }
+                };
+                // The nearest plane first.
+                candidates.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
+                // Every plane it can reach (near the neighbour: within the two thicknesses of its
+                // outline's bounding box), nearest first.
+                let mut reach: Vec<(usize, P)> = Vec::new();
+                for &(_, b) in &candidates {
+                    let (Some(Some((pb, nb))), Some(other)) = (planes.get(b).copied(), originals.get(b)) else { continue };
+                    let Some(w) = along(nb) else { continue };
+                    let s = dot(sub(*v, pb), nb);
+                    let moved = sub(*v, scale(w, s / dot(nb, w)));
+                    if near_outline(&other.outline, moved, other.thickness + plate_thickness_of(&originals, a)) {
+                        reach.push((b, moved));
+                    }
+                }
+                if let Some((b, dist_b, q)) = round {
+                    // Into the reach list by distance (the planes' distances in candidate order).
+                    let at = candidates.iter().filter(|c| reach.iter().any(|x| x.0 == c.1)).take_while(|c| c.0 <= dist_b).count();
+                    reach.insert(at.min(reach.len()), (b, q));
+                }
+                moves.push(reach.first().copied());
+                options.push(reach);
+                bound.push(axial.is_some() || on_bend.is_some());
+            }
+            // An edge parallel to the plane one of its ends reaches moves whole or not at all: a
+            // side panel's back edge, only one end of which is near the back panel, would otherwise
+            // slant across the panel (and the back panel's foot would cut a needle off it).
+            // A bend's point whose nearest plane the rest of its run cannot reach (the points either
+            // side as far from that plane: an edge, or an arc of edges, parallel to it) takes instead
+            // the plane the rest of its run all chose: a bend's corner a hair from a small plate only
+            // it is near goes with the bend's end to the panel. Other points are left as they were.
+            let n = lp.len();
+            let first: Vec<Option<usize>> = options.iter().map(|o| o.first().map(|x| x.0)).collect();
+            let run = |i: usize, b: usize| -> Vec<usize> {
+                let (Some(Some((pb, nb))), Some(other)) = (planes.get(b).copied(), originals.get(b)) else { return Vec::new() };
+                let si = dot(sub(lp[i], pb), nb);
+                let level = |j: usize| (dot(sub(lp[j], pb), nb) - si).abs() <= SAME_OFFSET * other.thickness;
+                let mut out = Vec::new();
+                for step in [n - 1, 1] {
+                    let mut j = (i + step) % n;
+                    while j != i && out.len() < n && level(j) {
+                        out.push(j);
+                        j = (j + step) % n;
+                    }
+                }
+                out
+            };
+            let mut switched: Vec<(usize, (usize, P))> = Vec::new();
+            for i in 0..n {
+                if !bound.get(i).copied().unwrap_or(false) {
+                    continue;
+                }
+                let (Some(Some(b0)), Some(opts)) = (first.get(i).copied(), options.get(i)) else { continue };
+                let r0 = run(i, b0);
+                if r0.is_empty() || r0.iter().all(|&j| options.get(j).is_some_and(|o| o.iter().any(|x| x.0 == b0))) {
+                    continue;
+                }
+                let alt = opts.iter().skip(1).find(|&&(b, _)| {
+                    let r = run(i, b);
+                    !r.is_empty() && r.iter().all(|&j| first.get(j).copied().flatten() == Some(b))
+                });
+                if let Some(&m) = alt {
+                    switched.push((i, m));
+                }
+            }
+            for (i, m) in switched {
+                if let Some(slot) = moves.get_mut(i) {
+                    *slot = Some(m);
+                }
+            }
+            loop {
+                let mut changed = false;
+                for i in 0..n {
+                    let Some((b, _)) = moves.get(i).copied().flatten() else { continue };
+                    let (Some(Some((pb, nb))), Some(other)) = (planes.get(b).copied(), originals.get(b)) else { continue };
+                    let si = dot(sub(lp[i], pb), nb);
+                    let stays = [(i + n - 1) % n, (i + 1) % n].into_iter().any(|j| {
+                        let sj = dot(sub(lp[j], pb), nb);
+                        (si - sj).abs() <= SAME_OFFSET * other.thickness && moves.get(j).copied().flatten().map(|m| m.0) != Some(b)
+                    });
+                    if stays && let Some(m) = moves.get_mut(i) {
+                        *m = None;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            for (v, m) in lp.iter_mut().zip(&moves) {
+                if let Some((_, q)) = m {
+                    *v = *q;
                 }
             }
             // Points moved onto one another are one.
@@ -235,9 +559,46 @@ fn join_pass(plates: &mut [MidPlate], reach: f64) {
             while lp.len() > 1 && lp.first().zip(lp.last()).is_some_and(|(f, l)| crate::vec3::dist(*f, *l) <= SAME_POINT * size.max(1.0)) {
                 lp.pop();
             }
+            remove_spikes(lp, SAME_POINT * size.max(1.0));
         }
     }
 }
+
+/// Drop the tips of zero-width spikes from a closed loop: a point where the loop turns straight back
+/// along itself (points moved onto one line fold an edge over), and then any point left on top of
+/// its neighbour. `tol` is the distance under which points are one.
+pub(crate) fn remove_spikes(lp: &mut Vec<P>, tol: f64) {
+    // Each step either moves on or removes a point and steps back once: at most three per point.
+    let mut k = 0;
+    let mut steps = 3 * lp.len() + 3;
+    while lp.len() >= 3 && k < lp.len() && steps > 0 {
+        steps -= 1;
+        let n = lp.len();
+        let (a, b, c) = (lp[(k + n - 1) % n], lp[k], lp[(k + 1) % n]);
+        let (u, v) = (sub(b, a), sub(c, b));
+        let (lu, lv) = (norm(u), norm(v));
+        let folded = lu <= tol || lv <= tol || (dot(u, v) < 0.0 && norm(cross(u, v)) <= SPIKE_SINE * lu * lv);
+        if folded {
+            lp.remove(k);
+            k = k.saturating_sub(1);
+        } else {
+            k += 1;
+        }
+    }
+}
+
+/// A turn back whose sine is below this is a fold (a spike of no width).
+const SPIKE_SINE: f64 = 1e-6; // unit-factors: a sine
+
+/// A cylinder plate's ends reach only planes whose normal is within this cosine of its axis.
+const ACROSS_AXIS: f64 = 0.9;
+
+/// Two points whose distances from a plane differ by less than this fraction of its plate's
+/// thickness are as far from it (the edge between them runs parallel to it).
+const SAME_OFFSET: f64 = 0.01;
+
+/// A point within this fraction of a plate's thickness of its plane lies on it.
+const ON_PLANE: f64 = 1e-6; // unit-factors: relative to the thickness
 
 /// A flange's part name (before its `#k`).
 fn base(name: &str) -> &str {
@@ -289,6 +650,7 @@ pub fn clean_midplate(m: &mut MidPlate, h: f64, fill: f64) {
         }
     }
     if fill > 0.0
+        && m.outline.cylinder.is_none()
         && let Some((_, n)) = plane(&m.outline)
     {
         let outer = m.outline.loops.first().cloned();
@@ -445,7 +807,7 @@ pub fn midplate_lenient(
             lp.reverse();
         }
     }
-    Ok(Ok(MidPlate { outline: Outline { name: name.to_string(), loops, points: Vec::new() }, thickness: d, faces: [ti, tj] }))
+    Ok(Ok(MidPlate { outline: Outline { name: name.to_string(), loops, points: Vec::new(), cylinder: None }, thickness: d, faces: [ti, tj] }))
 }
 
 /// The midplates of a folded sheet (a channel, an angle, a box of bent flanges): its sheet
@@ -454,16 +816,66 @@ pub fn midplate_lenient(
 /// midplate, its outline the larger face's boundary projected onto the plane halfway. Flanges are
 /// named `name#0`, `name#1`, … and joined across their bends by [`join_midplates`] with a reach of
 /// [`BEND_REACH`] sheet thicknesses. A part with one pair is a flat plate, as [`midplate`] gives it.
-pub fn sheet_midplates(surface: &BoundarySurface, surfaces: &[Option<Surface>], name: &str) -> Result<Vec<MidPlate>> {
+///
+/// A bend rolled round a radius (two coaxial cylinder faces a sheet thickness apart, the outer
+/// facing away from the axis and the inner toward it) and reaching at least `min_bend` round gives
+/// a cylinder midplate halfway between them, its outline the larger face's boundary moved round
+/// onto that radius; its flanges then meet it at its tangent lines, not each other. Pieces face one
+/// side of the sheet throughout.
+pub fn sheet_midplates(surface: &BoundarySurface, surfaces: &[Option<Surface>], name: &str, min_bend: f64) -> Result<Vec<MidPlate>> {
     let brep = Brep::new(surface, surfaces)?;
     let planar: Vec<(usize, P, P, f64)> =
         brep.faces.iter().enumerate().filter_map(|(i, f)| f.plane.map(|(p, n)| (i, p, n, f.area))).filter(|x| x.3 > 0.0).collect();
-    // Candidate pairs: opposite, close for their size, each face's centroid over the other.
     let centroid = |f: usize| -> P {
         let Some(face) = brep.faces.get(f) else { return [0.0; 3] };
         let pts: Vec<P> = face.vertices.iter().map(|&v| brep.point(v)).collect();
         scale(pts.iter().fold([0.0; 3], |s, &p| add(s, p)), 1.0 / pts.len().max(1) as f64)
     };
+    // Bends: coaxial cylinder faces a wall apart (a thick plate rolled round an edge), each face's
+    // centroid, moved round onto the other's radius, over the other face.
+    let tol = FIT_TOLERANCE * brep.diagonal;
+    let round: Vec<(usize, Cylinder, f64)> = brep
+        .faces
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.plane.is_none() && f.area > 0.0)
+        .filter_map(|(i, f)| Some((i, face_cylinder(&brep, i, tol)?, f.area)))
+        .collect();
+    let mut bends: Vec<(usize, usize, f64, f64, Cylinder)> = Vec::new();
+    for (a, &(i, ci, ai)) in round.iter().enumerate() {
+        for &(j, cj, aj) in round.iter().skip(a + 1) {
+            if dot(ci.axis, cj.axis).abs() < PARALLEL_AXES || norm(cross(sub(cj.origin, ci.origin), ci.axis)) > tol {
+                continue;
+            }
+            let d = (ci.radius - cj.radius).abs();
+            if !(d > tol) || d >= ci.radius.max(cj.radius) {
+                continue;
+            }
+            // A wall: the outer skin faces away from the axis, the inner one toward it (not a
+            // counterbore's or a boss's two steps).
+            let (outer, inner) = if ci.radius > cj.radius { (i, j) } else { (j, i) };
+            if !(facing(&brep, outer, ci) > 0.0 && facing(&brep, inner, ci) < 0.0) {
+                continue;
+            }
+            let (big, small, cb) = if ai >= aj { (i, j, ci) } else { (j, i, cj) };
+            let rs = if big == i { cj.radius } else { ci.radius };
+            if !over_cylinder_face(&brep, big, round_onto(cb, centroid(small), cb.radius)) {
+                continue;
+            }
+            let mid = Cylinder { origin: ci.origin, axis: ci.axis, radius: 0.5 * (cb.radius + rs) };
+            // A bend shorter round than `min_bend` stays a sharp one: its flanges meet each other.
+            let reach = face_outline(&brep, big).first().map_or(0.0, |lp| {
+                let pts: Vec<P> = lp.iter().map(|&p| round_onto(mid, p, mid.radius)).collect();
+                super::unrolled_width(&mid, &pts)
+            });
+            if reach < min_bend {
+                continue;
+            }
+            bends.push((big, small, d, ai.min(aj), mid));
+        }
+    }
+    // Candidate flat pairs: opposite, close for their size (or a bend's wall apart), each face's
+    // centroid over the other.
     let mut pairs: Vec<(usize, usize, f64, f64)> = Vec::new();
     for (a, &(i, pi, ni, ai)) in planar.iter().enumerate() {
         for &(j, pj, nj, aj) in planar.iter().skip(a + 1) {
@@ -472,7 +884,11 @@ pub fn sheet_midplates(surface: &BoundarySurface, surfaces: &[Option<Surface>], 
             }
             let d = dot(sub(pi, pj), ni).abs();
             let area = ai.min(aj);
-            if !(d > 0.0) || d > THIN * area.sqrt() {
+            // Thick for its size, a pair is still a plate's when it runs on from a bend of its gap
+            // (its skins share edges with the bend's).
+            let bent =
+                bends.iter().any(|b| (b.2 - d).abs() <= SAME_GAP * b.2 && [i, j].iter().any(|&f| touches(&brep, f, b.0) || touches(&brep, f, b.1)));
+            if !(d > 0.0) || (d > THIN * area.sqrt() && !bent) {
                 continue;
             }
             // Overlapping: the smaller face's centroid, moved onto the larger's plane, lies within
@@ -484,17 +900,23 @@ pub fn sheet_midplates(surface: &BoundarySurface, surfaces: &[Option<Surface>], 
             pairs.push((big, small, d, area));
         }
     }
-    if pairs.is_empty() {
+    // A bend is a rolled plate's only where flat skins of its gap run on from it.
+    bends.retain(|b| {
+        pairs.iter().any(|p| (p.2 - b.2).abs() <= SAME_GAP * b.2 && [p.0, p.1].iter().any(|&f| touches(&brep, f, b.0) || touches(&brep, f, b.1)))
+    });
+    if pairs.is_empty() && bends.is_empty() {
         return Ok(Vec::new());
     }
     // The sheet thickness: the gap with the most pair area within a fifth of it.
-    let t = pairs
+    let votes: Vec<(f64, f64)> = pairs.iter().map(|p| (p.2, p.3)).chain(bends.iter().map(|b| (b.2, b.3))).collect();
+    let t = votes
         .iter()
-        .map(|&(_, _, d, _)| (d, pairs.iter().filter(|p| (p.2 - d).abs() <= SAME_GAP * d).map(|p| p.3).sum::<f64>()))
+        .map(|&(d, _)| (d, votes.iter().filter(|v| (v.0 - d).abs() <= SAME_GAP * d).map(|v| v.1).sum::<f64>()))
         .max_by(|a, b| a.1.total_cmp(&b.1))
         .map_or(0.0, |x| x.0);
     let mut used = vec![false; brep.faces.len()];
-    let mut out = Vec::new();
+    // Each piece: its midplate and its two faces, the one its outline came from first.
+    let mut out: Vec<(MidPlate, usize, usize)> = Vec::new();
     let mut chosen: Vec<&(usize, usize, f64, f64)> = pairs.iter().filter(|p| (p.2 - t).abs() <= SAME_GAP * t).collect();
     chosen.sort_by(|a, b| b.3.total_cmp(&a.3));
     for &&(big, small, d, _) in &chosen {
@@ -526,20 +948,300 @@ pub fn sheet_midplates(surface: &BoundarySurface, surfaces: &[Option<Surface>], 
                 lp.reverse();
             }
         }
-        if let Some(u) = used.get_mut(big) {
-            *u = true;
+        for f in [big, small] {
+            if let Some(u) = used.get_mut(f) {
+                *u = true;
+            }
         }
-        if let Some(u) = used.get_mut(small) {
-            *u = true;
-        }
-        out.push(MidPlate { outline: Outline { name: String::new(), loops, points: Vec::new() }, thickness: d, faces: [fb.id, fs.id] });
+        out.push((
+            MidPlate { outline: Outline { name: String::new(), loops, points: Vec::new(), cylinder: None }, thickness: d, faces: [fb.id, fs.id] },
+            big,
+            small,
+        ));
     }
+    // Each bend a wall thick: the larger face's boundary moved round onto the radius halfway.
+    let mut chosen_bends: Vec<&(usize, usize, f64, f64, Cylinder)> = bends.iter().filter(|b| (b.2 - t).abs() <= SAME_GAP * t).collect();
+    chosen_bends.sort_by(|a, b| b.3.total_cmp(&a.3));
+    for &&(big, small, d, _, mid) in &chosen_bends {
+        if used.get(big).copied().unwrap_or(true) || used.get(small).copied().unwrap_or(true) {
+            continue;
+        }
+        let (Some(fb), Some(fs)) = (brep.faces.get(big), brep.faces.get(small)) else { continue };
+        let mut loops: Vec<Vec<P>> = Vec::with_capacity(fb.loops.len());
+        for lp in &fb.loops {
+            let mut pts: Vec<P> = Vec::new();
+            for &(e, fwd) in lp {
+                let mut chain = brep.edge_points(e, fwd);
+                chain.pop();
+                pts.extend(chain.into_iter().map(|p| round_onto(mid, p, mid.radius)));
+            }
+            if pts.len() >= 3 {
+                loops.push(pts);
+            }
+        }
+        if loops.is_empty() {
+            continue;
+        }
+        for f in [big, small] {
+            if let Some(u) = used.get_mut(f) {
+                *u = true;
+            }
+        }
+        out.push((
+            MidPlate {
+                outline: Outline { name: String::new(), loops, points: Vec::new(), cylinder: Some(mid) },
+                thickness: d,
+                faces: [fb.id, fs.id],
+            },
+            big,
+            small,
+        ));
+    }
+    // One side of the sheet throughout: a piece's normal is the outward normal of its face on the
+    // side of the first piece's outline face, found across the faces' shared edges, so normals run
+    // on round the bends (else a flange would face against its bend).
+    let side = sheet_sides(&brep, &out);
     let many = out.len() > 1;
-    for (k, m) in out.iter_mut().enumerate() {
+    let mut plates = Vec::with_capacity(out.len());
+    for (k, ((mut m, big, _), front)) in out.into_iter().zip(side).enumerate() {
         m.outline.name = if many { format!("{name}#{k}") } else { name.to_string() };
+        match m.outline.cylinder {
+            None => {
+                if front != big {
+                    for lp in m.outline.loops.iter_mut() {
+                        lp.reverse();
+                    }
+                }
+            }
+            Some(c) => {
+                // Outward from the axis when the front face is the outer one.
+                let outer = brep.faces.get(front).and_then(|_| face_cylinder(&brep, front, tol)).is_some_and(|f| f.radius > c.radius);
+                let ccw = m.outline.loops.first().is_some_and(|lp| super::unrolled_area(&c, lp) > 0.0);
+                if ccw != outer {
+                    for lp in m.outline.loops.iter_mut() {
+                        lp.reverse();
+                    }
+                }
+            }
+        }
+        plates.push(m);
     }
-    Ok(out)
+    Ok(plates)
 }
+
+/// A face's boundary loops as points.
+fn face_outline(brep: &Brep, f: usize) -> Vec<Vec<P>> {
+    let Some(face) = brep.faces.get(f) else { return Vec::new() };
+    face.loops
+        .iter()
+        .map(|lp| {
+            let mut pts = Vec::new();
+            for &(e, fwd) in lp {
+                let mut chain = brep.edge_points(e, fwd);
+                chain.pop();
+                pts.extend(chain);
+            }
+            pts
+        })
+        .collect()
+}
+
+/// Whether faces `a` and `b` share an edge.
+fn touches(brep: &Brep, a: usize, b: usize) -> bool {
+    brep.edges.iter().any(|e| (e.faces[0] == a && e.faces[1] == b) || (e.faces[0] == b && e.faces[1] == a))
+}
+
+/// For each piece (`(midplate, outline face, other face)`), the face on the sheet's front side:
+/// the first piece's outline face, then across shared edges the face next to a front face (or the
+/// other one next to a back face); a piece reached by neither keeps its outline face.
+fn sheet_sides(brep: &Brep, pieces: &[(MidPlate, usize, usize)]) -> Vec<usize> {
+    let faces: Vec<(usize, usize)> = pieces.iter().map(|p| (p.1, p.2)).collect();
+    let touches = |a: usize, b: usize| touches(brep, a, b);
+    let mut front: Vec<Option<usize>> = vec![None; faces.len()];
+    if let (Some(f), Some(&(a, _))) = (front.first_mut(), faces.first()) {
+        *f = Some(a);
+    }
+    for _ in 0..faces.len() {
+        let mut changed = false;
+        for q in 0..faces.len() {
+            if front.get(q).copied().flatten().is_some() {
+                continue;
+            }
+            let Some(&(qa, qb)) = faces.get(q) else { continue };
+            let found = faces.iter().zip(&front).find_map(|(&(pa, pb), f)| {
+                let f = (*f)?;
+                let back = if pa == f { pb } else { pa };
+                if touches(qa, f) || touches(qb, back) {
+                    Some(qa)
+                } else if touches(qb, f) || touches(qa, back) {
+                    Some(qb)
+                } else {
+                    None
+                }
+            });
+            if let Some(x) = found
+                && let Some(slot) = front.get_mut(q)
+            {
+                *slot = Some(x);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    front.iter().zip(&faces).map(|(f, p)| f.unwrap_or(p.0)).collect()
+}
+
+/// A face's cylinder: its own analytic surface when the geometry gave one, else fitted to its
+/// triangles: the axis across the normals of two of them, every normal square to it, and the
+/// circle through its vertices seen along the axis (an algebraic least-squares circle: Kåsa, *A
+/// circle fitting procedure and its error analysis*, IEEE Trans. Instrum. Meas. IM-25(1):8–14,
+/// 1976), every vertex within `tol` of it.
+fn face_cylinder(brep: &Brep, f: usize, tol: f64) -> Option<Cylinder> {
+    let face = brep.faces.get(f)?;
+    if let Some(Surface::Cylinder { origin, axis, radius }) = face.surface {
+        return Some(Cylinder { origin, axis, radius });
+    }
+    let tris = brep.surface.triangles();
+    let normals: Vec<(P, f64)> = face
+        .triangles
+        .iter()
+        .filter_map(|&t| {
+            let [a, b, c] = *tris.get(t as usize)?;
+            let (pa, pb, pc) = (brep.point(a), brep.point(b), brep.point(c));
+            let n = cross(sub(pb, pa), sub(pc, pa));
+            let l = norm(n);
+            (l > 0.0).then(|| (scale(n, 1.0 / l), l))
+        })
+        .collect();
+    let &(n0, _) = normals.iter().max_by(|a, b| a.1.total_cmp(&b.1))?;
+    let (nk, sine) = normals.iter().map(|&(n, _)| (n, norm(cross(n0, n)))).max_by(|a, b| a.1.total_cmp(&b.1))?;
+    if sine < MIN_TURN {
+        return None;
+    }
+    let axis = scale(cross(n0, nk), 1.0 / sine);
+    if normals.iter().any(|(n, _)| dot(*n, axis).abs() > SQUARE) {
+        return None;
+    }
+    let k = if axis[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+    let e1 = {
+        let v = cross(axis, k);
+        scale(v, 1.0 / norm(v))
+    };
+    let e2 = cross(axis, e1);
+    let pts: Vec<[f64; 2]> = face.vertices.iter().map(|&v| brep.point(v)).map(|p| [dot(p, e1), dot(p, e2)]).collect();
+    if pts.len() < 3 {
+        return None;
+    }
+    // Shifted to the points' mean for conditioning, then x² + y² = 2a x + 2b y + c.
+    let n = pts.len() as f64;
+    let m = pts.iter().fold([0.0; 2], |s, q| [s[0] + q[0] / n, s[1] + q[1] / n]);
+    let (mut sxx, mut sxy, mut syy, mut sx, mut sy, mut sxz, mut syz, mut sz) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    for q in &pts {
+        let (x, y) = (q[0] - m[0], q[1] - m[1]);
+        let z = x * x + y * y;
+        sxx += x * x;
+        sxy += x * y;
+        syy += y * y;
+        sx += x;
+        sy += y;
+        sxz += x * z;
+        syz += y * z;
+        sz += z;
+    }
+    let mat = [[2.0 * sxx, 2.0 * sxy, sx], [2.0 * sxy, 2.0 * syy, sy], [2.0 * sx, 2.0 * sy, n]];
+    let [ca, cb, cc] = solve3(mat, [sxz, syz, sz])?;
+    let r2 = cc + ca * ca + cb * cb;
+    if !(r2 > 0.0) {
+        return None;
+    }
+    let radius = r2.sqrt();
+    let centre = [ca + m[0], cb + m[1]];
+    if pts.iter().any(|q| (libm::hypot(q[0] - centre[0], q[1] - centre[1]) - radius).abs() > tol) {
+        return None;
+    }
+    Some(Cylinder { origin: add(scale(e1, centre[0]), scale(e2, centre[1])), axis, radius })
+}
+
+/// Which way face `f` faces about cylinder `c`'s axis: its triangles' normals dotted with the
+/// direction away from the axis, area-weighted (positive: away from it, a convex skin).
+fn facing(brep: &Brep, f: usize, c: Cylinder) -> f64 {
+    let Some(face) = brep.faces.get(f) else { return 0.0 };
+    let tris = brep.surface.triangles();
+    face.triangles
+        .iter()
+        .filter_map(|&t| {
+            let [a, b, k] = *tris.get(t as usize)?;
+            let (pa, pb, pk) = (brep.point(a), brep.point(b), brep.point(k));
+            let n = cross(sub(pb, pa), sub(pk, pa));
+            let mid = scale(add(add(pa, pb), pk), 1.0 / 3.0);
+            let d = sub(mid, c.origin);
+            Some(dot(n, sub(d, scale(c.axis, dot(d, c.axis)))))
+        })
+        .sum()
+}
+
+/// The solution of a 3 × 3 linear system by Cramer's rule, if it has one.
+fn solve3(a: [[f64; 3]; 3], b: [f64; 3]) -> Option<[f64; 3]> {
+    let det = |m: [[f64; 3]; 3]| {
+        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+    };
+    let d = det(a);
+    let scale_ = a.iter().flatten().fold(0.0f64, |s, x| s.max(x.abs()));
+    if !(d.abs() > SINGULAR * scale_.powi(3)) {
+        return None;
+    }
+    let mut x = [0.0; 3];
+    for (i, xi) in x.iter_mut().enumerate() {
+        let mut m = a;
+        for (r, row) in m.iter_mut().enumerate() {
+            row[i] = b[r];
+        }
+        *xi = det(m) / d;
+    }
+    Some(x)
+}
+
+/// `p` moved radially onto the cylinder about `c`'s axis of radius `r`.
+fn round_onto(c: Cylinder, p: P, r: f64) -> P {
+    let d = sub(p, c.origin);
+    let a = scale(c.axis, dot(d, c.axis));
+    let radial = sub(d, a);
+    let l = norm(radial);
+    if !(l > 0.0) {
+        return p;
+    }
+    add(add(c.origin, a), scale(radial, r / l))
+}
+
+/// Whether `q` lies within the box of face `f`'s vertices (padded).
+fn over_cylinder_face(brep: &Brep, f: usize, q: P) -> bool {
+    let Some(face) = brep.faces.get(f) else { return false };
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for &v in &face.vertices {
+        let x = brep.point(v);
+        for i in 0..3 {
+            lo[i] = lo[i].min(x[i]);
+            hi[i] = hi[i].max(x[i]);
+        }
+    }
+    let pad = BOX_PAD * crate::vec3::dist(lo, hi);
+    (0..3).all(|i| q[i] >= lo[i] - pad && q[i] <= hi[i] + pad)
+}
+
+/// Vertices within this fraction of the part's diagonal of a fitted cylinder lie on it.
+const FIT_TOLERANCE: f64 = 1e-6; // unit-factors: relative to the diagonal
+/// Two cylinders' axes this close to parallel (cosine) can be coaxial.
+const PARALLEL_AXES: f64 = 0.999_999;
+/// A face whose triangles' normals turn less than this sine is no cylinder (too flat to tell).
+const MIN_TURN: f64 = 0.05;
+/// A cylinder's triangles' normals are square to its axis within this cosine.
+const SQUARE: f64 = 1e-3; // unit-factors: a cosine
+/// A 3 × 3 system whose determinant is below this fraction of its largest entry cubed is singular.
+const SINGULAR: f64 = 1e-14;
 
 /// A point within this fraction of a face's box diagonal of the box is over the face.
 const BOX_PAD: f64 = 1e-6; // unit-factors: relative to the face's box
@@ -634,7 +1336,7 @@ pub fn split_islands(m: MidPlate) -> Vec<MidPlate> {
                 }
             }
             MidPlate {
-                outline: Outline { name: format!("{}#{k}", m.outline.name), loops: ls, points: Vec::new() },
+                outline: Outline { name: format!("{}#{k}", m.outline.name), loops: ls, points: Vec::new(), cylinder: m.outline.cylinder },
                 thickness: m.thickness,
                 faces: m.faces,
             }

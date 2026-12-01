@@ -20,7 +20,9 @@
 //! angles). CAD boundaries have small angles, so termination is guaranteed here by bounds
 //! instead: a boundary face smaller than a fraction of the local size is not split, a
 //! tetrahedron whose point could not be inserted is not retried, and the number of insertions
-//! and tetrahedra are capped (the stop is reported).
+//! and tetrahedra are capped (the stop is reported). Smoothing between rounds leaves the mesh
+//! not quite Delaunay; a tetrahedron whose circumcentre would land closer to a vertex than
+//! refinement spaces them is flipped to Delaunay ([`ops::flip_to_delaunay`]) instead of split.
 
 use crate::predicates::{Point3, snap_to_domain};
 use crate::size::SizeField;
@@ -74,7 +76,8 @@ pub struct RefineOptions {
     /// A tetrahedron is refined for its shape (radius–edge ratio) only when its circumradius is
     /// at least this times the local size; smaller ones are left to smoothing and improvement,
     /// so badly shaped input near the boundary does not cascade into refinement far below the
-    /// target size.
+    /// target size. No circumcentre goes in closer than this times the local size to a vertex
+    /// (the spacing Delaunay refinement keeps; see [`refine`]).
     pub min_shape_radius: f64,
     /// Most vertices inserted.
     pub max_insertions: usize,
@@ -92,6 +95,8 @@ pub struct RefineStats {
     pub interior: usize,
     pub boundary: usize,
     pub skipped: usize,
+    /// Bad tetrahedra flipped to Delaunay instead of refined ([`ops::flip_to_delaunay`]).
+    pub flips: usize,
     /// Why it stopped before every tetrahedron was good, if it did.
     pub stopped: Option<String>,
 }
@@ -122,6 +127,17 @@ fn encroached(cx: &TetComplex, tets: &[u32], p: P) -> Result<Option<(u32, usize)
         }
     }
     Ok(best.map(|(_, t, k)| (t, k)))
+}
+
+/// The distance from `p` to the nearest vertex of `tets`.
+fn nearest(cx: &TetComplex, tets: &[u32], p: P) -> Result<f64> {
+    let mut d = f64::INFINITY;
+    for &t in tets {
+        for v in cx.tet(t)? {
+            d = d.min(measure::dist(cx.xyz(v)?, p));
+        }
+    }
+    Ok(d)
 }
 
 /// The tetrahedra whose circumsphere holds `p`, grown from `t` across interior faces.
@@ -247,14 +263,14 @@ fn encroached_curve_edge(cx: &mut TetComplex, near: &[u32], p: P) -> Result<Opti
     Ok(None)
 }
 
-/// Whether a tetrahedron is bad, and its circumcentre. Its size is the field's at its centroid;
-/// a tetrahedron with a face on the boundary is also no larger than the size controls ask at its
-/// corners ([`Context::controls`]). Its boundary face is sized by it alone, and the centroid lies
+/// Whether a tetrahedron is bad, and its circumcentre and the size it is judged by. Its size is
+/// the field's at its centroid; a tetrahedron with a face on the boundary is also no larger than
+/// the size controls ask at its corners ([`Context::controls`]). Its boundary face is sized by it alone, and the centroid lies
 /// a quarter of the tetrahedron's height inside, where a field graded from a control on that face
 /// is larger by the growth rate times that depth: read there alone, a controlled face's elements
 /// came out a third larger than the control asks. Only the controls are read at the corners, so
 /// the curvature, thin-wall and seed sizing keep their meaning.
-fn badness(x: &[P; 4], on_boundary: bool, ctx: &Context, o: &RefineOptions) -> Option<P> {
+fn badness(x: &[P; 4], on_boundary: bool, ctx: &Context, o: &RefineOptions) -> Option<(P, f64)> {
     let c = measure::circumcenter(x)?;
     let r = measure::dist(c, x[0]);
     let (lmin, lmax) = measure::edge_range(x);
@@ -267,7 +283,7 @@ fn badness(x: &[P; 4], on_boundary: bool, ctx: &Context, o: &RefineOptions) -> O
             }
         }
     }
-    ((r > o.radius_edge * lmin && r > o.min_shape_radius * h) || r > o.size_factor * h).then_some(c)
+    ((r > o.radius_edge * lmin && r > o.min_shape_radius * h) || r > o.size_factor * h).then_some((c, h))
 }
 
 /// Refine until no tetrahedron is bad (see the module docs).
@@ -299,7 +315,7 @@ pub fn refine(cx: &mut TetComplex, ctx: &Context, o: &RefineOptions) -> Result<R
         }
         let x = cx.coords(vs)?;
         let on_boundary = cx.adj(t)?.contains(&NONE);
-        let Some(c) = badness(&x, on_boundary, ctx, o) else { continue };
+        let Some((c, h)) = badness(&x, on_boundary, ctx, o) else { continue };
         if inserted >= o.max_insertions {
             stats.stopped = Some(format!("refinement stopped at {} inserted vertices", o.max_insertions));
             break;
@@ -315,7 +331,10 @@ pub fn refine(cx: &mut TetComplex, ctx: &Context, o: &RefineOptions) -> Result<R
                 let (inside, face) = match cx.walk(t, &p, MAX_WALK)? {
                     None => (None, None),
                     Some(Walk::Outside(tb, k)) => (None, Some((tb, k))),
-                    Some(Walk::Inside(ti)) => (Some(ti), encroached(cx, &conflicts(cx, ti, &p)?, c)?),
+                    Some(Walk::Inside(ti)) => {
+                        let cavity = conflicts(cx, ti, &p)?;
+                        (Some((ti, nearest(cx, &cavity, c)?)), encroached(cx, &cavity, c)?)
+                    }
                 };
                 match (inside, face) {
                     (_, Some((tb, k))) => {
@@ -323,7 +342,25 @@ pub fn refine(cx: &mut TetComplex, ctx: &Context, o: &RefineOptions) -> Result<R
                         stats.boundary += usize::from(v.is_some());
                         v
                     }
-                    (Some(ti), None) => {
+                    // Refinement splits no tetrahedron of a circumradius below min_shape_radius
+                    // times the size, and in a Delaunay mesh a circumcentre is a whole
+                    // circumradius from every vertex, so its vertices are never closer than
+                    // that. The ODT moves between rounds keep the connectivity while they move
+                    // vertices, so a vertex can come to lie deep in a neighbour's circumsphere,
+                    // beside its centre: inserted (MIN_GAP alone would allow it), the short edge
+                    // sets off shape refinement round it and vertices pile up where the field
+                    // asks for no more than elsewhere. Such a tetrahedron is flipped to Delaunay
+                    // instead and the ones the flip makes are judged afresh; one no flip mends
+                    // is left to the improvement stage.
+                    (Some((_, near)), None) if near < o.min_shape_radius * h => match ops::flip_to_delaunay(cx, t)? {
+                        Some(new) => {
+                            stats.flips += 1;
+                            queue.extend(new);
+                            continue;
+                        }
+                        None => None,
+                    },
+                    (Some((ti, _)), None) => {
                         let v = ops::insert_delaunay_apart(cx, p, VertexKind::Interior, Site::Interior(ti), MIN_GAP * ctx.h(c, 1.0))?;
                         stats.interior += usize::from(v.is_some());
                         v

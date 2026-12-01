@@ -5,13 +5,22 @@
 //! Little-endian:
 //!
 //! ```text
-//! "MCRSLT05"                     magic, 8 bytes (the results encoding's version is 05)
+//! "MCRSLT06"                     magic, 8 bytes (the results encoding's version is 06)
 //! u32 steps
 //! steps × { u64 length, step name (UTF-8),
 //!           32 bytes: SHA-256 of the definition it was solved from ([`definition_hash`]),
-//!           u8 kind (0 static, 1 frequency, 2 heat transfer, 3 explicit dynamic, 4 fluid),
+//!           u8 kind (0 static, 1 frequency or buckling, 2 heat transfer, 3 explicit dynamic,
+//!                    4 fluid, 5 cavity),
 //!           u64 length, the result in the [`crate::codec`] encoding }   names ascending
 //! ```
+//!
+//! **Kind 1** holds the modes of a frequency step or of a buckling step, in the layout this
+//! encoding always gave a frequency result (`Modal`): its last field is `None` for a frequency
+//! step and what the eigenproblem found (negative load factors, shift) for a buckling step. In
+//! memory they are two types, [`fieldcraft_solver::FrequencyResult`] and
+//! [`fieldcraft_solver::BucklingResult`]; reading splits kind 1 by that last field, so files
+//! written before the buckling result had a type of its own open as buckling results, and files
+//! written now open in versions that predate it. The version in the magic is therefore unchanged.
 //!
 //! The result is what the solver reported, every number in SI: a static step's displacements,
 //! rotations, reactions, stresses (nodal, element and integration point, shells and beams),
@@ -19,11 +28,12 @@
 //! reactions, nodal stresses and contact states); a frequency or
 //! buckling step's modes; a heat transfer step's temperature frames, fluxes and heat flows; an
 //! explicit step's field frames, histories, energies, contacts and erosion; a fluid step's grid
-//! (origin, spacing, cells), cell fields per frame (velocity, pressure, temperature), wall
+//! (origin, spacing, cells), cell fields per frame (velocity, pressure, temperature, and a
+//! density where the result carries one), wall
 //! forces, heat and zone histories, statistics and steady-state monitors.
 //!
 //! The payload follows the field and variant order of the solvers' result types, so the
-//! encoding's version changes with any change to them ([`MAGIC`]). A file whose results are of
+//! encoding's version changes with any change to the bytes they encode to ([`MAGIC`]). A file whose results are of
 //! another version opens without them ([`Decoded::OtherVersion`]): results are what solving
 //! gives again, unlike the definition.
 //!
@@ -35,12 +45,13 @@
 use fieldcraft_explicit::ExplicitResult;
 use fieldcraft_lbm::FluidResult;
 use fieldcraft_model::Model;
+use fieldcraft_solver::{Buckling, BucklingResult, FrequencyResult, Mode, Stats, StepResult};
 use sha2::{Digest, Sha256};
 
 use crate::{Error, Geometry, MAX_FILE_BYTES, Result, codec, invalid};
 
-/// The magic bytes the part starts with (the `05` is the results encoding's version).
-pub const MAGIC: &[u8; 8] = b"MCRSLT05";
+/// The magic bytes the part starts with (the `06` is the results encoding's version).
+pub const MAGIC: &[u8; 8] = b"MCRSLT06";
 
 /// The part's name.
 pub const PART: &str = "results.bin";
@@ -98,20 +109,90 @@ impl<'a> SolvedRef<'a> {
     fn kind(&self) -> u8 {
         match self {
             SolvedRef::Implicit(fieldcraft_solver::StepResult::Static(_)) => 0,
-            SolvedRef::Implicit(fieldcraft_solver::StepResult::Frequency(_)) => 1,
+            SolvedRef::Implicit(fieldcraft_solver::StepResult::Frequency(_) | fieldcraft_solver::StepResult::Buckling(_)) => 1,
             SolvedRef::Implicit(fieldcraft_solver::StepResult::Heat(_)) => 2,
             SolvedRef::Explicit(_) => 3,
             SolvedRef::Fluid(_) => 4,
+            SolvedRef::Implicit(fieldcraft_solver::StepResult::Cavity(_)) => 5,
         }
     }
 
     fn encode_into(&self, out: &mut Vec<u8>) -> std::result::Result<(), codec::CodecError> {
         match self {
             SolvedRef::Implicit(fieldcraft_solver::StepResult::Static(r)) => codec::encode_into(r, out),
-            SolvedRef::Implicit(fieldcraft_solver::StepResult::Frequency(r)) => codec::encode_into(r, out),
+            SolvedRef::Implicit(fieldcraft_solver::StepResult::Frequency(r)) => codec::encode_into(&ModalRef::frequency(r), out),
+            SolvedRef::Implicit(fieldcraft_solver::StepResult::Buckling(r)) => codec::encode_into(&ModalRef::buckling(r), out),
             SolvedRef::Implicit(fieldcraft_solver::StepResult::Heat(r)) => codec::encode_into(r, out),
             SolvedRef::Explicit(r) => codec::encode_into(r, out),
             SolvedRef::Fluid(r) => codec::encode_into(r, out),
+            SolvedRef::Implicit(fieldcraft_solver::StepResult::Cavity(r)) => codec::encode_into(r, out),
+        }
+    }
+}
+
+/// Kind 1 as the file holds it: a frequency step's result with its `buckling` field, which is
+/// `None` for a frequency step and set for a buckling step (whose `total_mass` is zero). The
+/// fields are those of the frequency result as this encoding first wrote it, in the same order.
+#[derive(serde::Deserialize)]
+struct Modal {
+    step: String,
+    nodes: Vec<u32>,
+    reference_points: Vec<(String, u32)>,
+    modes: Vec<Mode>,
+    total_mass: f64,
+    stats: Stats,
+    warnings: Vec<String>,
+    buckling: Option<Buckling>,
+}
+
+impl Modal {
+    /// The frequency result, or the buckling result when the file says it is one.
+    fn into_result(self) -> StepResult {
+        let Modal { step, nodes, reference_points, modes, total_mass, stats, warnings, buckling } = self;
+        match buckling {
+            None => StepResult::Frequency(FrequencyResult { step, nodes, reference_points, modes, total_mass, stats, warnings }),
+            Some(found) => StepResult::Buckling(BucklingResult { step, nodes, reference_points, modes, stats, warnings, found }),
+        }
+    }
+}
+
+/// [`Modal`] to write, borrowed.
+#[derive(serde::Serialize)]
+struct ModalRef<'a> {
+    step: &'a str,
+    nodes: &'a [u32],
+    reference_points: &'a [(String, u32)],
+    modes: &'a [Mode],
+    total_mass: f64,
+    stats: &'a Stats,
+    warnings: &'a [String],
+    buckling: Option<&'a Buckling>,
+}
+
+impl<'a> ModalRef<'a> {
+    fn frequency(r: &'a FrequencyResult) -> Self {
+        Self {
+            step: &r.step,
+            nodes: &r.nodes,
+            reference_points: &r.reference_points,
+            modes: &r.modes,
+            total_mass: r.total_mass,
+            stats: &r.stats,
+            warnings: &r.warnings,
+            buckling: None,
+        }
+    }
+
+    fn buckling(r: &'a BucklingResult) -> Self {
+        Self {
+            step: &r.step,
+            nodes: &r.nodes,
+            reference_points: &r.reference_points,
+            modes: &r.modes,
+            total_mass: 0.0,
+            stats: &r.stats,
+            warnings: &r.warnings,
+            buckling: Some(&r.found),
         }
     }
 }
@@ -186,6 +267,7 @@ pub fn encode(results: &[(&str, StoredRef<'_>)]) -> Result<Vec<u8>> {
         out.extend_from_slice(&(name.len() as u64).to_le_bytes());
         out.extend_from_slice(name.as_bytes());
         out.extend_from_slice(&stored.definition);
+        check_ref(stored.result).map_err(|why| Error::Invalid(format!("{PART}: the result of step `{name}`: {why}")))?;
         out.push(stored.result.kind());
         // The payload is encoded in place, its length written before it once known.
         let at = out.len();
@@ -262,10 +344,11 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded> {
         let damaged = |e: codec::CodecError| Error::Invalid(format!("{PART}: the result of step `{name}` is damaged: {e}"));
         let result = match kind {
             0 => Solved::Implicit(fieldcraft_solver::StepResult::Static(codec::decode(payload).map_err(damaged)?)),
-            1 => Solved::Implicit(fieldcraft_solver::StepResult::Frequency(codec::decode(payload).map_err(damaged)?)),
+            1 => Solved::Implicit(codec::decode::<Modal>(payload).map_err(damaged)?.into_result()),
             2 => Solved::Implicit(fieldcraft_solver::StepResult::Heat(codec::decode(payload).map_err(damaged)?)),
             3 => Solved::Explicit(codec::decode(payload).map_err(damaged)?),
             4 => Solved::Fluid(Box::new(codec::decode(payload).map_err(damaged)?)),
+            5 => Solved::Implicit(fieldcraft_solver::StepResult::Cavity(codec::decode(payload).map_err(damaged)?)),
             k => return invalid(format!("{PART}: step `{name}` has a result of unknown kind {k}")),
         };
         if result.step() != name {
@@ -300,9 +383,13 @@ fn lengths(n: usize, lens: &[(&str, usize, bool)]) -> std::result::Result<(), St
 /// A stored result checked for what reading it relies on: ascending labels, arrays of the
 /// lengths of what they follow, and a fluid grid that is a grid.
 pub fn check(r: &Solved) -> std::result::Result<(), String> {
+    check_ref(r.as_ref())
+}
+
+fn check_ref(r: SolvedRef<'_>) -> std::result::Result<(), String> {
     use fieldcraft_solver::StepResult as S;
     match r {
-        Solved::Implicit(S::Static(s)) => {
+        SolvedRef::Implicit(S::Static(s)) => {
             if !ascending(&s.nodes) {
                 return Err("its nodes do not ascend".into());
             }
@@ -347,16 +434,18 @@ pub fn check(r: &Solved) -> std::result::Result<(), String> {
             }
             Ok(())
         }
-        Solved::Implicit(S::Frequency(f)) => {
-            if !ascending(&f.nodes) {
+        SolvedRef::Implicit(S::Frequency(f)) => check_modes(&f.nodes, &f.modes),
+        SolvedRef::Implicit(S::Buckling(b)) => check_modes(&b.nodes, &b.modes),
+        SolvedRef::Implicit(S::Cavity(c)) => {
+            if !ascending(&c.nodes) {
                 return Err("its nodes do not ascend".into());
             }
-            for m in &f.modes {
-                lengths(f.nodes.len(), &[("a mode's shape", m.shape.len(), false), ("a mode's rotation", m.rotation.len(), true)])?;
+            for m in &c.modes {
+                lengths(c.nodes.len(), &[("a mode's field", m.field.len(), false)])?;
             }
             Ok(())
         }
-        Solved::Implicit(S::Heat(h)) => {
+        SolvedRef::Implicit(S::Heat(h)) => {
             if !ascending(&h.nodes) {
                 return Err("its nodes do not ascend".into());
             }
@@ -368,7 +457,7 @@ pub fn check(r: &Solved) -> std::result::Result<(), String> {
             }
             lengths(h.nodes.len(), &[("the heat flux", h.flux.len(), true), ("the reaction", h.reaction.len(), true)])
         }
-        Solved::Explicit(e) => {
+        SolvedRef::Explicit(e) => {
             if !ascending(&e.nodes) || !ascending(&e.elements) {
                 return Err("its node or element labels do not ascend".into());
             }
@@ -388,8 +477,19 @@ pub fn check(r: &Solved) -> std::result::Result<(), String> {
             }
             Ok(())
         }
-        Solved::Fluid(f) => check_fluid(f),
+        SolvedRef::Fluid(f) => check_fluid(f),
     }
+}
+
+/// The nodes of a frequency or buckling result ascend and every mode has a shape per node.
+fn check_modes(nodes: &[u32], modes: &[Mode]) -> std::result::Result<(), String> {
+    if !ascending(nodes) {
+        return Err("its nodes do not ascend".into());
+    }
+    for m in modes {
+        lengths(nodes.len(), &[("a mode's shape", m.shape.len(), false), ("a mode's rotation", m.rotation.len(), true)])?;
+    }
+    Ok(())
 }
 
 fn check_fluid(f: &FluidResult) -> std::result::Result<(), String> {
@@ -413,8 +513,12 @@ fn check_fluid(f: &FluidResult) -> std::result::Result<(), String> {
                 ("a frame's pressure", frame.pressure.len(), false),
                 ("a frame's temperature", frame.temperature.len(), true),
                 ("a frame's fill level", frame.fill.len(), true),
+                ("a frame's density", frame.density.len(), true),
             ],
         )?;
+        if frame.density.iter().zip(&f.solid).any(|(rho, solid)| !solid && !(rho.is_finite() && *rho > 0.0)) {
+            return Err("a frame's density is not positive in a fluid cell".into());
+        }
     }
     let samples = f.history_times.len();
     let histories = f.forces.iter().map(|h| ("a force history", h.force.len())).chain(f.heat.iter().map(|h| ("a heat history", h.power.len())));

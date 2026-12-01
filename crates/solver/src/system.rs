@@ -4,7 +4,9 @@
 //! load vector of a step.
 //!
 //! Degrees of freedom ([`DofLayout`]): the kinds each mesh node's elements declare (three
-//! translations for solids, Ux and Uy for 2D elements), nodes by label, then six per coupled reference point (points by
+//! translations for solids, six for shells and beams, Ux and Uy for 2D elements (and Uz, the hoop
+//! displacement, with twist), Ux, Uy and Rz for the beams of a 2D model), nodes by label, then six
+//! per coupled reference point (points by
 //! name): translations along X, Y, Z and rotations about them.
 
 use fieldcraft_fem::beam::{Beam, BeamSection};
@@ -12,10 +14,12 @@ use fieldcraft_fem::constitutive::MaterialModel;
 use fieldcraft_fem::dense::Matrix;
 use fieldcraft_fem::element::{Formulation, Solid, ThermalStrain};
 use fieldcraft_fem::finite::{Kinematics, Temperature};
+use fieldcraft_fem::pipe::PipePressure;
 use fieldcraft_fem::plane::{Plane, Theory};
 use fieldcraft_fem::plasticity::J2;
 use fieldcraft_fem::shell::{Lamina, Shell, ShellSection};
 use fieldcraft_fem::truss::{Truss, young_modulus};
+use fieldcraft_fem::twist::Twisted;
 use fieldcraft_fem::{DofKind, DofLayout, DofSet, Elasticity, ElementDofs, PointStress, elasticity, face, plane};
 use fieldcraft_model::nodal::edge_pressure;
 use std::collections::{BTreeMap, BTreeSet};
@@ -39,6 +43,8 @@ pub struct Elem {
     pub density: Option<f64>,
     /// The 2D theory of an element of a 2D section; `None` for solids.
     pub theory: Option<Theory>,
+    /// An axisymmetric element with twist: its nodes carry the hoop displacement too.
+    pub twist: bool,
     /// The expansion coefficients along X, Y, Z and the reference temperature, when the
     /// material expands.
     pub expansion: Option<([f64; 3], f64)>,
@@ -49,11 +55,12 @@ pub struct Elem {
     pub plastic: Option<Arc<J2>>,
 }
 
-/// An element's kernel: a solid or a 2D element.
+/// An element's kernel: a solid, a 2D element, or an axisymmetric element with twist.
 #[derive(Debug, Clone, Copy)]
 pub enum Kernel<'a> {
     Solid(Solid<'a>),
     Plane(Plane<'a>),
+    Twist(Twisted<'a>),
 }
 
 impl Kernel<'_> {
@@ -62,6 +69,7 @@ impl Kernel<'_> {
         match self {
             Kernel::Solid(s) => s.dofs(),
             Kernel::Plane(p) => p.dofs(),
+            Kernel::Twist(t) => t.dofs(),
         }
     }
 
@@ -69,6 +77,7 @@ impl Kernel<'_> {
         match self {
             Kernel::Solid(s) => s.stiffness(d),
             Kernel::Plane(p) => p.stiffness(d),
+            Kernel::Twist(t) => t.stiffness(d),
         }
     }
 
@@ -76,6 +85,7 @@ impl Kernel<'_> {
         match self {
             Kernel::Solid(s) => s.mass(density),
             Kernel::Plane(p) => p.mass(density),
+            Kernel::Twist(t) => t.plane().mass(density),
         }
     }
 
@@ -83,14 +93,17 @@ impl Kernel<'_> {
         match self {
             Kernel::Solid(s) => s.lumped_mass(density),
             Kernel::Plane(p) => p.lumped_mass(density),
+            Kernel::Twist(t) => t.plane().lumped_mass(density),
         }
     }
 
-    /// Consistent nodal forces of a uniform force per volume, as 3-vectors (Z zero for 2D).
+    /// Consistent nodal forces of a uniform force per volume, as 3-vectors (Z zero for 2D, and
+    /// for twist: the model refuses a body force along the hoop).
     pub fn body_force(&self, b: [f64; 3]) -> fieldcraft_fem::Result<Vec<[f64; 3]>> {
         match self {
             Kernel::Solid(s) => s.body_force(b),
             Kernel::Plane(p) => Ok(p.body_force_field(|_| b)?.into_iter().map(|v| [v[0], v[1], 0.0]).collect()),
+            Kernel::Twist(t) => Ok(t.plane().body_force_field(|_| b)?.into_iter().map(|v| [v[0], v[1], 0.0]).collect()),
         }
     }
 
@@ -99,6 +112,7 @@ impl Kernel<'_> {
         match self {
             Kernel::Solid(s) => s.body_force_field(b),
             Kernel::Plane(p) => Ok(p.body_force_field(b)?.into_iter().map(|v| [v[0], v[1], 0.0]).collect()),
+            Kernel::Twist(t) => Ok(t.plane().body_force_field(b)?.into_iter().map(|v| [v[0], v[1], 0.0]).collect()),
         }
     }
 
@@ -108,6 +122,7 @@ impl Kernel<'_> {
         match self {
             Kernel::Solid(s) => s.stresses_with(d, u, thermal),
             Kernel::Plane(p) => p.stresses_with(d, &u.iter().map(|v| [v[0], v[1]]).collect::<Vec<_>>(), thermal),
+            Kernel::Twist(t) => t.stresses_with(d, u, thermal),
         }
     }
 
@@ -122,8 +137,8 @@ impl Kernel<'_> {
     ) -> fieldcraft_fem::Result<Vec<PointStress>> {
         match (self, initial) {
             (Kernel::Solid(s), _) => s.stresses_from(d, u, thermal, initial),
-            (Kernel::Plane(_), None) => self.stresses_with(d, u, thermal),
-            (Kernel::Plane(_), Some(_)) => Err(fieldcraft_fem::Error::NotSupported("an initial stress in 2D elements".into())),
+            (Kernel::Plane(_) | Kernel::Twist(_), None) => self.stresses_with(d, u, thermal),
+            (Kernel::Plane(_) | Kernel::Twist(_), Some(_)) => Err(fieldcraft_fem::Error::NotSupported("an initial stress in 2D elements".into())),
         }
     }
 
@@ -131,15 +146,17 @@ impl Kernel<'_> {
     pub fn initial_stress_load(&self, d: &Elasticity, initial: &[[f64; 6]]) -> fieldcraft_fem::Result<Vec<[f64; 3]>> {
         match self {
             Kernel::Solid(s) => s.initial_stress_load(d, initial),
-            Kernel::Plane(_) => Err(fieldcraft_fem::Error::NotSupported("an initial stress in 2D elements".into())),
+            Kernel::Plane(_) | Kernel::Twist(_) => Err(fieldcraft_fem::Error::NotSupported("an initial stress in 2D elements".into())),
         }
     }
 
-    /// The equivalent nodal forces of a thermal strain, as 3-vectors (Z zero for 2D).
+    /// The equivalent nodal forces of a thermal strain, as 3-vectors (Z zero for 2D, and the
+    /// hoop component is zero for twist: an expansion has no shear).
     pub fn thermal_load(&self, d: &Elasticity, thermal: &ThermalStrain) -> fieldcraft_fem::Result<Vec<[f64; 3]>> {
         match self {
             Kernel::Solid(s) => s.thermal_load(d, thermal),
             Kernel::Plane(p) => Ok(p.thermal_load(d, thermal)?.into_iter().map(|v| [v[0], v[1], 0.0]).collect()),
+            Kernel::Twist(t) => Ok(t.plane().thermal_load(d, thermal)?.into_iter().map(|v| [v[0], v[1], 0.0]).collect()),
         }
     }
 
@@ -160,6 +177,7 @@ impl Kernel<'_> {
         match self {
             Kernel::Solid(s) => s.nonlinear(m, u.as_chunks::<3>().0, kin, thermal, committed, updated, tangent),
             Kernel::Plane(p) => p.nonlinear(m, u.as_chunks::<2>().0, kin, thermal, committed, updated, tangent),
+            Kernel::Twist(_) => Err(twist_unsupported()),
         }
     }
 
@@ -169,6 +187,7 @@ impl Kernel<'_> {
         match self {
             Kernel::Solid(s) => s.nonlinear_history_len(m),
             Kernel::Plane(p) => p.nonlinear_history_len(m),
+            Kernel::Twist(t) => t.plane().nonlinear_history_len(m),
         }
     }
 
@@ -190,6 +209,7 @@ impl Kernel<'_> {
         match self {
             Kernel::Solid(s) => s.nonlinear_stresses(m, u.as_chunks::<3>().0, kin, thermal, committed),
             Kernel::Plane(p) => p.nonlinear_stresses(m, u.as_chunks::<2>().0, kin, thermal, committed),
+            Kernel::Twist(_) => Err(twist_unsupported()),
         }
     }
 
@@ -198,6 +218,7 @@ impl Kernel<'_> {
         match self {
             Kernel::Solid(s) => s.geometric_stiffness(stress),
             Kernel::Plane(p) => p.geometric_stiffness(stress),
+            Kernel::Twist(_) => Err(twist_unsupported()),
         }
     }
 
@@ -205,6 +226,7 @@ impl Kernel<'_> {
         match self {
             Kernel::Solid(s) => s.rule(),
             Kernel::Plane(p) => p.rule(),
+            Kernel::Twist(t) => t.plane().rule(),
         }
     }
 
@@ -212,14 +234,21 @@ impl Kernel<'_> {
         match self {
             Kernel::Solid(s) => s.ty,
             Kernel::Plane(p) => p.ty,
+            Kernel::Twist(t) => t.plane().ty,
         }
     }
+}
+
+/// The refusal of twist in the steps that have no formulation for it yet.
+fn twist_unsupported() -> fieldcraft_fem::Error {
+    fieldcraft_fem::Error::NotSupported("axisymmetric elements with twist in nonlinear and buckling steps".into())
 }
 
 impl Elem {
     pub fn kernel(&self) -> Result<Kernel<'_>> {
         let k = match self.theory {
             None => Solid::new(self.kind, &self.xyz, self.formulation).map(Kernel::Solid),
+            Some(t) if self.twist => Plane::new(self.kind, &self.xyz, self.formulation, t).and_then(Twisted::new).map(Kernel::Twist),
             Some(t) => Plane::new(self.kind, &self.xyz, self.formulation, t).map(Kernel::Plane),
         };
         k.map_err(|e| Error::element(self.label, e))
@@ -290,6 +319,7 @@ struct SolidEntry {
     d: Elasticity,
     density: Option<f64>,
     theory: Option<Theory>,
+    twist: bool,
     dofs: ElementDofs,
     expansion: Option<([f64; 3], f64)>,
     hyperelastic: Option<Hyperelastic>,
@@ -335,9 +365,6 @@ pub enum StructuralKernel {
 }
 
 impl Structural {
-    /// The unknowns every node of a shell or beam carries.
-    pub const KINDS: DofSet = DofSet::STRUCTURAL;
-
     pub fn kernel(&self) -> Result<StructuralKernel> {
         let k = match &self.section {
             Section::Shell(s) => Shell::new(self.kind, &self.xyz, (**s).clone()).map(|s| StructuralKernel::Shell(Box::new(s))),
@@ -384,21 +411,60 @@ impl StructuralKernel {
     }
 }
 
-/// The translations of a model's nodes: X and Y in a 2D model, else X, Y and Z. Trusses and
-/// translational discrete elements declare these.
-pub fn translation_kinds(planar: bool) -> DofSet {
-    if planar { DofSet::PLANE } else { DofSet::TRANSLATIONS }
+/// The translations of a model's nodes: X and Y in a 2D model, else X, Y and Z (in an
+/// axisymmetric model with twist Z is the hoop one). Trusses and translational discrete elements
+/// declare these.
+pub fn translation_kinds(planar: bool, twist: bool) -> DofSet {
+    if planar && !twist { DofSet::PLANE } else { DofSet::TRANSLATIONS }
+}
+
+/// The rotations a discrete element can act on: all three, or the one about Z in a 2D model.
+pub fn rotation_kinds(planar: bool) -> DofSet {
+    if planar { DofSet::of(&[DofKind::Rz]) } else { DofSet::ROTATIONS }
+}
+
+/// The unknowns a shell or beam node carries: three translations and three rotations, or Ux, Uy
+/// and Rz in a 2D model (a beam in the XY plane whose profile has Z as a principal axis: its
+/// in-plane block is the plane frame element, and nothing couples it to Uz, Rx and Ry).
+pub fn structural_kinds(planar: bool) -> DofSet {
+    if planar { DofSet::PLANE_FRAME } else { DofSet::STRUCTURAL }
 }
 
 /// Keep the rows and columns of a matrix over three translations per node (node by node) that
 /// `kinds` has: the in-plane block of a truss in a 2D model, or the matrix itself.
 pub fn translation_block(data: &[f64], nodes: usize, kinds: DofSet) -> Vec<f64> {
-    if kinds == DofSet::TRANSLATIONS {
+    kind_block(data, nodes, DofSet::TRANSLATIONS, kinds)
+}
+
+/// Whether each kind of `of`, in order, is in `keep`.
+fn kept(of: DofSet, keep: DofSet) -> Vec<bool> {
+    of.iter().map(|k| keep.contains(k)).collect()
+}
+
+/// Keep the rows and columns of an element matrix over the kinds `of` per node (node by node)
+/// that `keep` has: the in-plane block of a truss or beam in a 2D model, or the matrix itself.
+pub fn kind_block(data: &[f64], nodes: usize, of: DofSet, keep: DofSet) -> Vec<f64> {
+    if keep == of {
         return data.to_vec();
     }
-    let keep: Vec<usize> = (0..3 * nodes).filter(|i| DofKind::translation(i % 3).is_some_and(|k| kinds.contains(k))).collect();
-    let width = 3 * nodes;
-    keep.iter().flat_map(|i| keep.iter().map(move |j| data.get(i * width + j).copied().unwrap_or(0.0))).collect()
+    let mask = kept(of, keep);
+    let width = mask.len() * nodes;
+    let rows: Vec<usize> = mask.iter().cycle().take(width).enumerate().filter(|(_, k)| **k).map(|(i, _)| i).collect();
+    rows.iter().flat_map(|i| rows.iter().map(move |j| data.get(i * width + j).copied().unwrap_or(0.0))).collect()
+}
+
+/// The entries of an element vector over the kinds `of` per node that `keep` has.
+pub fn kind_entries(data: &[f64], of: DofSet, keep: DofSet) -> Vec<f64> {
+    let mask = kept(of, keep);
+    data.iter().zip(mask.iter().cycle()).filter(|(_, k)| **k).map(|(v, _)| *v).collect()
+}
+
+/// An element vector over the kinds `keep` per node spread over the kinds `of` per node, zero at
+/// the kinds `keep` lacks (the out-of-plane motion of a beam in a 2D model).
+pub fn kind_spread(data: &[f64], nodes: usize, of: DofSet, keep: DofSet) -> Vec<f64> {
+    let mask = kept(of, keep);
+    let mut values = data.iter();
+    mask.iter().cycle().take(mask.len() * nodes).map(|k| if *k { values.next().copied().unwrap_or(0.0) } else { 0.0 }).collect()
 }
 
 /// A reference point some coupling ties to the mesh.
@@ -422,6 +488,8 @@ pub struct Mesh {
     pub layout: DofLayout,
     /// The 2D theory when this is a 2D model (a model is 2D as a whole).
     pub theory: Option<Theory>,
+    /// Whether the axisymmetric elements carry twist (the hoop displacement on `Uz`).
+    pub twist: bool,
     pub trusses: Vec<Bar>,
     /// Shells and beams, by label.
     pub structural: Vec<Structural>,
@@ -449,9 +517,20 @@ impl Mesh {
         self.structural.binary_search_by_key(&label, |e| e.label).ok()
     }
 
-    /// The kinds trusses and translational discrete elements carry at their nodes.
+    /// The kinds trusses and translational discrete elements carry at their nodes
+    /// ([`translation_kinds`]).
     pub fn translation_kinds(&self) -> DofSet {
-        translation_kinds(self.theory.is_some())
+        translation_kinds(self.theory.is_some(), self.twist)
+    }
+
+    /// The rotations discrete elements act on (see [`rotation_kinds`]).
+    pub fn rotation_kinds(&self) -> DofSet {
+        rotation_kinds(self.theory.is_some())
+    }
+
+    /// The kinds shell and beam nodes carry ([`structural_kinds`]).
+    pub fn structural_kinds(&self) -> DofSet {
+        structural_kinds(self.theory.is_some())
     }
 
     pub fn element(&self, label: u32) -> Option<&Elem> {
@@ -506,8 +585,11 @@ impl Mesh {
             && let Some(what) = model
                 .sections()
                 .values()
-                .any(|s| matches!(s.kind, SectionKind::Rod { .. }))
-                .then_some("trusses")
+                .find_map(|s| match s.kind {
+                    SectionKind::Rod { .. } => Some("trusses"),
+                    SectionKind::Beam { .. } => Some("beams"),
+                    _ => None,
+                })
                 .or_else(|| (!model.masses().is_empty() || !model.springs().is_empty()).then_some("point masses, springs and dashpots"))
         {
             return Err(Error::NotSupported(format!("{what} in axisymmetric models")));
@@ -518,17 +600,19 @@ impl Mesh {
                 SectionKind::Rod { area } => Some(area),
                 _ => None,
             };
-            let shell_or_beam = matches!(section.kind, SectionKind::Shell { .. } | SectionKind::Composite { .. } | SectionKind::Beam { .. });
-            if shell_or_beam && planar.is_some() {
+            let shell = matches!(section.kind, SectionKind::Shell { .. } | SectionKind::Composite { .. });
+            // A beam joins a 2D model like a truss, with the rotation about Z at its nodes.
+            let beam = matches!(section.kind, SectionKind::Beam { .. });
+            if shell && planar.is_some() {
                 return Err(Error::NotSupported(format!("{} sections in 2D models (section `{name}`)", section.kind.name())));
             }
-            if !matches!(section.kind, SectionKind::Solid {}) && theory.is_none() && rod.is_none() && !shell_or_beam {
+            if !matches!(section.kind, SectionKind::Solid {}) && theory.is_none() && rod.is_none() && !shell && !beam {
                 return Err(Error::NotSupported(format!(
                     "{} sections (section `{name}`); the solver has solid, 2D (plane stress, plane strain, axisymmetric) and truss elements so far",
                     section.kind.name()
                 )));
             }
-            if theory.is_some() != planar.is_some() && rod.is_none() {
+            if theory.is_some() != planar.is_some() && rod.is_none() && !beam {
                 return Err(Error::NotSupported("2D and solid sections in one model".into()));
             }
             if let SectionKind::Composite { plies, offset, orientation } = &section.kind {
@@ -590,7 +674,15 @@ impl Mesh {
                     Some(Section::Shell(Box::new(ShellSection::new(*thickness, *offset, elastic).map_err(bad)?)))
                 }
                 SectionKind::Beam { profile, orientation } => {
-                    Some(Section::Beam { section: BeamSection::new(profile, elastic).map_err(bad)?, orientation: *orientation })
+                    if planar.is_some() && (orientation[0] != 0.0 || orientation[1] != 0.0) {
+                        return Err(Error::Invalid(format!(
+                            "section `{name}`: in a 2D model a beam's orientation vector is along Z (the profile's width out of the plane, its height in it)"
+                        )));
+                    }
+                    Some(Section::Beam {
+                        section: BeamSection::new(profile, elastic, section.formulation.beam_theory).map_err(bad)?,
+                        orientation: *orientation,
+                    })
                 }
                 _ => None,
             };
@@ -623,7 +715,8 @@ impl Mesh {
                 let el = model.element(label).ok_or_else(|| Error::Invalid(format!("element {label} is missing")))?;
                 let (formulation, dofs) = match theory {
                     None => Formulation::from_section(el.kind, &section.formulation).map(|f| (f, f.dofs())),
-                    Some(_) => plane::formulation(el.kind, &section.formulation).map(|f| (f, ElementDofs::new(DofSet::PLANE))),
+                    Some(_) => plane::formulation(el.kind, &section.formulation)
+                        .map(|f| (f, ElementDofs::new(if section.kind.twist() { DofSet::TRANSLATIONS } else { DofSet::PLANE }))),
                 }
                 .map_err(|e| Error::element(label, e))?;
                 let expansion = material.thermal.and_then(|t| t.expansion.map(|a| (a.axes(), t.reference_temperature)));
@@ -635,6 +728,7 @@ impl Mesh {
                     d,
                     density: material.density,
                     theory,
+                    twist: section.kind.twist(),
                     dofs,
                     expansion,
                     hyperelastic: material.hyperelastic,
@@ -648,10 +742,10 @@ impl Mesh {
         elements.sort_by_key(|e| e.label);
         trusses.sort_by_key(|e| e.0);
         structural.sort_by_key(|e| e.0);
-        let translations = translation_kinds(planar.is_some());
+        let translations = translation_kinds(planar.is_some(), resolved.twist);
         // What discrete elements need: at mesh nodes (some only they use), and at reference
         // points, which then get their six degrees of freedom like coupled ones.
-        let needs: Vec<(u32, DofSet)> = crate::discrete::needs(resolved, translations).collect();
+        let needs: Vec<(u32, DofSet)> = crate::discrete::needs(resolved, planar.is_some()).collect();
         let mut labels: Vec<u32> = elements.iter().flat_map(|e| e.nodes.iter().copied()).collect();
         labels.extend(trusses.iter().flat_map(|e| e.2.iter().copied()));
         labels.extend(structural.iter().flat_map(|e| e.2.iter().copied()));
@@ -686,7 +780,7 @@ impl Mesh {
             layout.element(&e.2, fieldcraft_fem::ElementDofs::new(translations));
         }
         for e in &structural {
-            layout.element(&e.2, ElementDofs::new(Structural::KINDS));
+            layout.element(&e.2, ElementDofs::new(structural_kinds(planar.is_some())));
         }
         for (label, kinds) in needs.iter().filter(|n| model.node(n.0).is_some()) {
             layout.node(*label, *kinds);
@@ -713,6 +807,7 @@ impl Mesh {
             points,
             layout,
             theory: planar,
+            twist: resolved.twist,
             trusses: Vec::with_capacity(trusses.len()),
             structural: Vec::with_capacity(structural.len()),
             warnings,
@@ -732,6 +827,7 @@ impl Mesh {
                 d: e.d,
                 density: e.density,
                 theory: e.theory,
+                twist: e.twist,
                 expansion: e.expansion,
                 hyperelastic: e.hyperelastic,
                 plastic: e.plastic,
@@ -829,7 +925,7 @@ pub fn prescribed(
         }
         for slot in resolved.target_nodes(bc.target()).iter().filter_map(|l| mesh.layout.slot(*l)) {
             for kind in mesh.layout.kinds(slot).iter() {
-                let Some(v) = bc.value(kind.number()) else { continue };
+                let Some(v) = kind.number().and_then(|dof| bc.value(dof)) else { continue };
                 let index = mesh.dof(slot, kind)?;
                 if !active.get(index).copied().unwrap_or(false) {
                     continue;
@@ -848,22 +944,29 @@ pub fn prescribed(
             }
         }
     }
-    // Axisymmetric: a node on the axis cannot move radially.
+    // Axisymmetric: a node on the axis cannot move radially, nor around the axis with twist
+    // (u_θ is continuous through r = 0).
     if mesh.theory == Some(Theory::Axisymmetric) {
+        let held: &[(DofKind, &str)] = if mesh.twist { &[(DofKind::Ux, "radial"), (DofKind::Uz, "hoop")] } else { &[(DofKind::Ux, "radial")] };
         for (n, p) in mesh.xyz.iter().enumerate() {
-            let index = mesh.dof(n, DofKind::Ux)?;
-            if p[0] != 0.0 || !active.get(index).copied().unwrap_or(false) {
+            if p[0] != 0.0 {
                 continue;
             }
-            let slot = out.get_mut(index).ok_or_else(|| Error::Internal("dof index".into()))?;
-            match *slot {
-                Some(v) if v != 0.0 && values => {
-                    return Err(Error::Invalid(format!(
-                        "{} is on the axis, where the radial displacement is zero, not {v}",
-                        mesh.describe_dof(index)
-                    )));
+            for (kind, what) in held {
+                let index = mesh.dof(n, *kind)?;
+                if !active.get(index).copied().unwrap_or(false) {
+                    continue;
                 }
-                _ => *slot = Some(0.0),
+                let slot = out.get_mut(index).ok_or_else(|| Error::Internal("dof index".into()))?;
+                match *slot {
+                    Some(v) if v != 0.0 && values => {
+                        return Err(Error::Invalid(format!(
+                            "{} is on the axis, where the {what} displacement is zero, not {v}",
+                            mesh.describe_dof(index)
+                        )));
+                    }
+                    _ => *slot = Some(0.0),
+                }
             }
         }
     }
@@ -895,21 +998,24 @@ fn face_pressure(f: &mut [f64], model: &Model, mesh: &Mesh, name: &str, fc: fiel
     Ok(())
 }
 
-/// The translations (or rotations) of layout slot `slot`, if it has them: X, Y, Z, or X and Y
-/// for a node of a 2D model.
-fn vector_dofs(mesh: &Mesh, slot: usize, rotation: bool) -> Option<Vec<usize>> {
+/// The degrees of freedom of the X, Y and Z components of a force (or, with `rotation`, of a
+/// moment) at layout slot `slot`, if it has translations (rotations). A node of a 2D model has
+/// no Z translation, and of its rotations only the one about Z (at a beam's nodes).
+fn component_dofs(mesh: &Mesh, slot: usize, rotation: bool) -> Option<[Option<usize>; 3]> {
     let kind = |c| if rotation { DofKind::rotation(c) } else { DofKind::translation(c) };
-    let dofs: Vec<Option<usize>> = [0, 1, 2].map(|c| kind(c).and_then(|k| mesh.layout.dof(slot, k))).into();
-    match dofs.as_slice() {
-        [Some(a), Some(b), Some(c)] => Some(vec![*a, *b, *c]),
-        [Some(a), Some(b), None] if !rotation && mesh.theory.is_some() => Some(vec![*a, *b]),
+    let dofs = [0, 1, 2].map(|c| kind(c).and_then(|k| mesh.layout.dof(slot, k)));
+    match dofs {
+        [Some(_), Some(_), Some(_)] => Some(dofs),
+        [Some(_), Some(_), None] if !rotation && mesh.theory.is_some() => Some(dofs),
+        [None, None, Some(_)] if rotation && mesh.theory.is_some() => Some(dofs),
         _ => None,
     }
 }
 
-/// The translations of mesh node `node`.
+/// The translations of mesh node `node`: X, Y, Z, or X and Y for a node of a 2D model.
 pub(crate) fn translations(mesh: &Mesh, node: usize) -> Result<Vec<usize>> {
-    vector_dofs(mesh, node, false).ok_or_else(|| Error::Internal(format!("mesh node {node} has no translations")))
+    let dofs = component_dofs(mesh, node, false).ok_or_else(|| Error::Internal(format!("mesh node {node} has no translations")))?;
+    Ok(dofs.into_iter().flatten().collect())
 }
 
 /// The load vector of a static step: nodal forces and tractions as the model distributes them,
@@ -931,23 +1037,56 @@ pub fn loads(model: &Model, resolved: &Resolved, mesh: &Mesh, step: &Step, activ
                 // Moments act on the rotations, which reference points and the nodes of shells
                 // and beams have.
                 let rotation = matches!(load, Load::Moment { .. });
+                // With twist a moment is a torque about the axis, resolved to ring torques Mᵢ about Y:
+                // the hoop force of each is −Mᵢ / rᵢ: the hoop direction is the model's Z, and a right-handed
+                // rotation about +Y carries +X toward −Z (M_y = z F_x − x F_z).
+                if rotation && mesh.twist {
+                    for (label, v) in resolved.nodal_loads.get(name).map(Vec::as_slice).unwrap_or_default() {
+                        if v[1] == 0.0 {
+                            continue;
+                        }
+                        let slot =
+                            mesh.layout.slot(*label).ok_or_else(|| Error::Invalid(format!("load `{name}`: node {label} belongs to no element")))?;
+                        let radius = mesh.xyz.get(slot).map_or(0.0, |p| p[0]);
+                        if radius <= 0.0 {
+                            return Err(Error::Invalid(format!("load `{name}`: node {label} is on the axis, where a torque has no lever arm")));
+                        }
+                        let dof = mesh.dof(slot, DofKind::Uz)?;
+                        if let Some(x) = f.get_mut(dof) {
+                            *x -= v[1] / radius;
+                        }
+                    }
+                    continue;
+                }
                 for (label, v) in resolved.nodal_loads.get(name).map(Vec::as_slice).unwrap_or_default() {
                     let slot =
                         mesh.layout.slot(*label).ok_or_else(|| Error::Invalid(format!("load `{name}`: node {label} belongs to no solid element")))?;
-                    let dofs = vector_dofs(mesh, slot, rotation).ok_or_else(|| {
+                    let dofs = component_dofs(mesh, slot, rotation).ok_or_else(|| {
                         Error::Invalid(format!(
                             "moment `{name}`: node {label} has no rotations (only shell and beam nodes do); apply it to a coupled reference point"
                         ))
                     })?;
-                    for (&dof, x) in dofs.iter().zip(v) {
-                        if *x != 0.0 && !active.get(dof).copied().unwrap_or(false) {
-                            return Err(Error::Invalid(format!(
-                                "load `{name}`: {} is not coupled to the mesh (its coupling leaves that direction free)",
-                                mesh.describe_dof(dof)
-                            )));
+                    for (dof, x) in dofs.into_iter().zip(v) {
+                        match dof {
+                            Some(dof) => {
+                                if *x != 0.0 && !active.get(dof).copied().unwrap_or(false) {
+                                    return Err(Error::Invalid(format!(
+                                        "load `{name}`: {} is not coupled to the mesh (its coupling leaves that direction free)",
+                                        mesh.describe_dof(dof)
+                                    )));
+                                }
+                                if let Some(entry) = f.get_mut(dof) {
+                                    *entry += x;
+                                }
+                            }
+                            None if *x != 0.0 => {
+                                return Err(Error::Invalid(format!(
+                                    "load `{name}`: node {label} of a 2D model takes forces in the XY plane and moments about Z"
+                                )));
+                            }
+                            None => {}
                         }
                     }
-                    add(&mut f, &dofs, *v);
                 }
             }
             Load::Pressure { set, magnitude } if mesh.theory.is_some() => {
@@ -1030,6 +1169,19 @@ pub fn loads(model: &Model, resolved: &Resolved, mesh: &Mesh, step: &Step, activ
                     body(&mut f, mesh, e, *vector)?;
                 }
             }
+            Load::PipePressure { set, internal, external } => {
+                if mesh.theory.is_some() {
+                    return Err(Error::NotSupported(format!("pipe pressure in a 2D model (load `{name}`): planar beams carry no pipe wall")));
+                }
+                let pressure = PipePressure { internal: *internal, external: *external };
+                for label in resolved.sets.get(set).map(|r| r.elements.as_slice()).unwrap_or_default() {
+                    let not_a_pipe = || Error::Invalid(format!("load `{name}`: element {label} is not a pipe"));
+                    let e = mesh.structural_index(*label).and_then(|i| mesh.structural.get(i)).ok_or_else(not_a_pipe)?;
+                    let StructuralKernel::Beam(beam) = e.kernel()? else { return Err(not_a_pipe()) };
+                    let forces = beam.pressure_load(pressure).map_err(|err| Error::element(e.label, err))?;
+                    add_structural(&mut f, mesh, e, &forces)?;
+                }
+            }
             Load::Centrifugal { angular_velocity, point, axis, set } => {
                 let chosen: Option<&[u32]> = set.as_ref().map(|s| resolved.sets.get(s).map(|r| r.elements.as_slice()).unwrap_or_default());
                 if let Some(t) = mesh.trusses.iter().find(|t| chosen.is_none_or(|c| c.binary_search(&t.label).is_ok())) {
@@ -1072,8 +1224,14 @@ fn bar_body(f: &mut [f64], mesh: &Mesh, t: &Bar, b: [f64; 3]) -> Result<()> {
 /// Consistent forces and moments of a uniform force per volume on a shell or beam.
 fn structural_body(f: &mut [f64], mesh: &Mesh, e: &Structural, b: [f64; 3]) -> Result<()> {
     let forces = e.kernel()?.body_force(b).map_err(|err| Error::element(e.label, err))?;
-    let dofs =
-        mesh.layout.element_dofs(&e.nodes, Structural::KINDS).ok_or_else(|| Error::Internal(format!("element {} degrees of freedom", e.label)))?;
+    add_structural(f, mesh, e, &forces)
+}
+
+/// Add a shell or beam element's nodal forces and moments (six per node, or the planar kinds in a 2D model).
+fn add_structural(f: &mut [f64], mesh: &Mesh, e: &Structural, forces: &[f64]) -> Result<()> {
+    let kinds = mesh.structural_kinds();
+    let forces = kind_entries(forces, DofSet::STRUCTURAL, kinds);
+    let dofs = mesh.layout.element_dofs(&e.nodes, kinds).ok_or_else(|| Error::Internal(format!("element {} degrees of freedom", e.label)))?;
     for (d, v) in dofs.iter().zip(&forces) {
         if let Some(x) = f.get_mut(*d) {
             *x += v;
@@ -1241,6 +1399,25 @@ pub fn structural_body_forces(model: &Model, resolved: &Resolved, mesh: &Mesh, s
                 }
             }
             _ => {}
+        }
+    }
+    Ok(out)
+}
+
+/// The pressures a step's pipe pressures put inside and around each shell and beam element
+/// ([`Mesh::structural`] order; `None` where none acts): a pipe's wall force and stresses are
+/// recovered with them.
+pub fn pipe_pressures(model: &Model, resolved: &Resolved, mesh: &Mesh, step: &Step) -> Result<Vec<Option<PipePressure>>> {
+    let mut out = vec![None; mesh.structural.len()];
+    for name in &step.loads {
+        let load = model.load(name).ok_or_else(|| Error::Invalid(format!("load `{name}` is missing")))?;
+        let Load::PipePressure { set, internal, external } = load else { continue };
+        for label in resolved.sets.get(set).map(|r| r.elements.as_slice()).unwrap_or_default() {
+            if let Some(p) = mesh.structural_index(*label).and_then(|i| out.get_mut(i)) {
+                let sum = p.get_or_insert(PipePressure::default());
+                sum.internal += internal;
+                sum.external += external;
+            }
         }
     }
     Ok(out)

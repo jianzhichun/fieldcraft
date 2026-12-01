@@ -72,7 +72,7 @@ fn a_convective_outlet_and_relaxed_fan_resume_with_every_bit_and_history() {
     for collision in COLLISIONS {
         let mut d = domain([0.0; 3], [12.0, 2.0, 2.0], 1.0);
         d.faces.x_min = FaceCondition::Velocity { velocity: [0.02, 0.0, 0.0], profile: fieldcraft_model::Profile::Uniform };
-        d.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Convective };
+        d.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Convective, sigma: None };
         for f in [&mut d.faces.y_min, &mut d.faces.y_max, &mut d.faces.z_min, &mut d.faces.z_max] {
             *f = FaceCondition::Periodic {};
         }
@@ -259,6 +259,8 @@ fn an_advance_failure_keeps_the_uninterrupted_reporting_boundary() {
         turbulence: None,
         steady: Some(Steady { window: Some(160.0 * dt), tolerance: 1e-6, min_time: None, divergence: None, monitors: vec![], averaging: None }),
         walls: Default::default(),
+        inlet_ramp: None,
+        trace_bulk_one: false,
     };
     let m = model(1.0, 0.01, d, p);
     let normal = solve_fluid(&m, None, &[], &Limits::default()).unwrap();
@@ -286,6 +288,8 @@ fn rounded_steady_windows_can_retain_more_than_the_history_sampling_target() {
         turbulence: None,
         steady: Some(Steady { window: Some(17.0), tolerance: 1e-6, min_time: Some(169999.0), divergence: None, monitors: vec![], averaging: None }),
         walls: Default::default(),
+        inlet_ramp: None,
+        trace_bulk_one: false,
     };
     let m = model(1.0, 0.1, domain([0.0; 3], [1.0; 3], 1.0), p);
     let normal = solve_fluid(&m, None, &[], &Limits::default()).unwrap();
@@ -316,14 +320,14 @@ fn wall_channel(collision: Collision, sigma: Option<HrrSigma>, turbulence: Turbu
 }
 
 /// #711's wall treatments and #696's collisions keep their per-step state across a restart: the
-/// wall model (Musker) with Van Driest's damping under MRT, the
+/// wall model (Musker) with Van Driest's damping under the two-relaxation-time collision, the
 /// on-node bounce under the hybrid collision with a dynamic σ, and Vreman's model with the wall
 /// model under the regularised collision. A resumed finished run reports the same wall y⁺.
 #[test]
 fn wall_models_and_every_collision_resume_bit_for_bit() {
     let smagorinsky = |van_driest, wall_model| Turbulence::Smagorinsky { constant: 0.1, prandtl: 0.9, van_driest, wall_model };
     let cases = [
-        (Collision::Mrt, None, smagorinsky(Some(26.0), Some(WallModel::Musker)), false),
+        (Collision::Trt, None, smagorinsky(Some(26.0), Some(WallModel::Musker)), false),
         (Collision::Hrr, Some(HrrSigma::Dynamic), smagorinsky(Some(26.0), Some(WallModel::SpaldingBounce)), true),
         (Collision::Regularized, None, Turbulence::Vreman { constant: 0.18, prandtl: 0.9, wall_model: Some(WallModel::Musker) }, false),
     ];
@@ -333,6 +337,19 @@ fn wall_models_and_every_collision_resume_bit_for_bit() {
         assert!(normal.stats.eddy_viscosity_ratio.unwrap() > 0.0, "{collision:?}: the subgrid model is active");
         let damped = matches!(turbulence, Turbulence::Smagorinsky { van_driest: Some(_), .. });
         assert_eq!(normal.warnings.iter().any(|w| w.contains("y⁺")), damped, "{collision:?}: the wall y⁺ report {:?}", normal.warnings);
+        parity(&m, &[]);
+    }
+}
+
+/// The Spalart–Allmaras model's ν̃ survives a restart bit for bit, in a wall-resolved channel
+/// under the two-relaxation-time and the hybrid collisions.
+#[test]
+fn spalart_allmaras_resumes_bit_for_bit() {
+    for collision in [Collision::Trt, Collision::Hrr] {
+        let turbulence = Turbulence::SpalartAllmaras { prandtl: 0.9, wall_model: None, inflow_ratio: 3.0 };
+        let m = resolved_channel(collision, turbulence);
+        let normal = solve_fluid(&m, None, &[], &Limits::default()).unwrap();
+        assert!(normal.stats.eddy_viscosity_ratio.unwrap() > 0.0, "{collision:?}: the model is active");
         parity(&m, &[]);
     }
 }
@@ -408,4 +425,57 @@ fn a_collapsing_column_resumes_with_its_surface() {
     let fs = normal.stats.free_surface.unwrap();
     assert!(fs.filled > 0 && fs.emptied > 0, "cells convert within the run: {fs:?}");
     parity(&m, &[]);
+}
+
+#[test]
+fn an_inlet_ramp_resumes_mid_ramp_bit_for_bit() {
+    // A 30-step ramp of a tube at rest: the saves at steps 11 and 22 land inside it, and the run resumes from step 22.
+    let mut d = domain([0.0; 3], [16.0, 1.0, 1.0], 1.0);
+    d.faces.x_min = FaceCondition::Velocity { velocity: [0.01, 0.0, 0.0], profile: fieldcraft_model::Profile::Uniform };
+    d.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Uniform, sigma: None };
+    for f in [&mut d.faces.y_min, &mut d.faces.y_max, &mut d.faces.z_min, &mut d.faces.z_max] {
+        *f = FaceCondition::Periodic {};
+    }
+    let mut p = collide(40.0, 1.0, None, Collision::Trt);
+    if let Procedure::Fluid { inlet_ramp, .. } = &mut p {
+        *inlet_ramp = Some(30.0);
+    }
+    parity_at(&model(1.0, 0.1 / 3.0, d, p), &[], 11);
+}
+
+/// A forced periodic duct with the hybrid collision, with the trace relaxation `on` or off (a lattice-unit model: Δx = Δt = 1, τ = 0.6).
+fn trace_duct(on: bool) -> Model {
+    let mut d = domain([0.0; 3], [8.0, 4.0, 4.0], 1.0);
+    d.faces.x_min = FaceCondition::Periodic {};
+    d.faces.x_max = FaceCondition::Periodic {};
+    d.acceleration = [2e-3, 0.0, 0.0];
+    let mut p = collide(40.0, 1.0, None, Collision::Hrr);
+    if let Procedure::Fluid { sigma, trace_bulk_one, .. } = &mut p {
+        *sigma = Some(HrrSigma::Value(0.99));
+        *trace_bulk_one = on;
+    }
+    model(1.0, 0.1 / 3.0, d, p)
+}
+
+/// The trace relaxation is part of the step, so a restored run goes on with it: the interrupted and resumed run equals the uninterrupted one
+/// bit for bit, and differs from the plain collision's.
+#[test]
+fn the_trace_relaxation_resumes_bit_for_bit_and_differs_from_the_plain_collision() {
+    parity(&trace_duct(true), &[]);
+    let on = solve_fluid(&trace_duct(true), None, &[], &Limits::default()).unwrap();
+    let off = solve_fluid(&trace_duct(false), None, &[], &Limits::default()).unwrap();
+    assert_ne!(on, off, "the relaxation changed nothing in the duct");
+}
+
+/// A checkpoint of a run with the relaxation on is not resumed by a model with it off (the setup's fingerprint holds the flag).
+#[test]
+fn a_checkpoint_with_the_trace_relaxation_is_refused_by_a_model_without_it() {
+    let mut store = MemoryStore { stop_after: 2, interval: 11, ..Default::default() };
+    assert!(
+        solve_fluid_checkpointed(&trace_duct(true), None, &[], &Limits::default(), &mut store).unwrap_err().to_string().contains("test interruption")
+    );
+    store.resume = true;
+    store.stop_after = 0;
+    let refused = solve_fluid_checkpointed(&trace_duct(false), None, &[], &Limits::default(), &mut store);
+    assert!(refused.is_err(), "a run without the relaxation resumed from one with it");
 }

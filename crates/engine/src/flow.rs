@@ -4,14 +4,15 @@
 //! ([`crate::view`]) and the desktop viewport draw the same [`FlowPlot`]; the part stays drawn
 //! (a fluid step does not deform it).
 //!
-//! A fluid step is first shown with velocity magnitude on a slice through the middle of the
-//! domain, normal to the horizontal axis across the flow (the slice holds the flow and the
-//! vertical: Z is up), on the obstacles, and with streamlines seeded on the inlet face upstream
-//! of the obstacles.
+//! A fluid step is first shown with velocity magnitude on a slice normal to the horizontal axis
+//! across the flow (the slice holds the flow and the vertical: Z is up), on the symmetry plane
+//! of the domain along that axis when the model's domain has one (else through its middle), on
+//! the obstacles, and with streamlines seeded on the inlet face upstream of the obstacles.
 
 use std::sync::{Arc, Mutex, Weak};
 
 use fieldcraft_lbm::{FluidResult, Frame};
+use fieldcraft_model::{BoxFace, FaceCondition, Model};
 use fieldcraft_render::contour::{Bands, banded, bands_color};
 use fieldcraft_render::flow::{self, CellGrid, Slice, Streamline};
 use fieldcraft_render::{Aabb3, Rgb, Scene, SceneLine, Vec3};
@@ -104,20 +105,22 @@ pub struct FlowView {
 }
 
 impl FlowView {
-    /// A fluid result's first look: a slice through the middle across the flow, the surfaces
-    /// coloured, streamlines from the inlet.
-    pub fn for_result(r: &FluidResult) -> FlowView {
+    /// A fluid result's first look: a slice across the flow on its symmetry plane (`symmetry`, from
+    /// [`symmetry_faces`]; else through the middle), the surfaces coloured, streamlines from the inlet.
+    pub fn for_result(r: &FluidResult, symmetry: [bool; 6]) -> FlowView {
         let along = r.frames.last().map_or(Axis::X, |f| direction(r, f).0);
         // The slice holds the flow and the vertical (Z is up); for a flow along y, it is normal to x.
         let axis = if along == Axis::Y { Axis::X } else { Axis::Y };
-        FlowView { slice: Some(SliceView { axis, position: None }), surface: true, streamlines: Some(StreamlineView::default()) }
+        let position = symmetry_position(r, axis, symmetry);
+        FlowView { slice: Some(SliceView { axis, position }), surface: true, streamlines: Some(StreamlineView::default()) }
     }
 
-    /// What `view` shows of fluid result `r`: its own settings, or the result's first look.
+    /// What `view` shows of fluid result `r`: its own settings, or the result's first look. A view
+    /// without its own `flow` has no model at hand here, so its first look has no symmetry planes.
     pub fn of<'a>(view: &'a ResultsView, r: &FluidResult) -> std::borrow::Cow<'a, FlowView> {
         match &view.flow {
             Some(f) => std::borrow::Cow::Borrowed(f),
-            None => std::borrow::Cow::Owned(FlowView::for_result(r)),
+            None => std::borrow::Cow::Owned(FlowView::for_result(r, [false; 6])),
         }
     }
 }
@@ -210,6 +213,34 @@ pub fn cell_centre(r: &FluidResult, k: usize) -> [f64; 3] {
     let g = grid(r);
     let c = g.centre(g.coords(k));
     [c.x, c.y, c.z]
+}
+
+/// Which box faces of the fluid result's domain are symmetry planes, in `BoxFace::ALL` order, read
+/// from the model as it is now (the result does not record them). A step or domain the model no
+/// longer has gives none: the slice then goes through the middle.
+pub fn symmetry_faces(model: &Model, r: &FluidResult) -> [bool; 6] {
+    let domain = model.step(&r.step).and_then(|s| s.procedure.fluid_domain()).and_then(|name| model.fluid_domain(name));
+    match domain {
+        Some(d) => BoxFace::ALL.map(|f| matches!(d.faces.get(f), FaceCondition::Symmetry {})),
+        None => [false; 6],
+    }
+}
+
+/// The automatic position along `axis`: the first cell layer on the axis's symmetry face (the low one
+/// when both are), the plane itself being the domain's face, where a slice would show only its outer
+/// layer; `None` (the middle) when the axis has no symmetry face.
+pub fn symmetry_position(r: &FluidResult, axis: Axis, symmetry: [bool; 6]) -> Option<f64> {
+    let g = grid(r);
+    let a = axis.index();
+    let half = 0.5 * r.grid.spacing;
+    let on_face = |max: bool| BoxFace::ALL.iter().zip(symmetry).any(|(f, s)| s && f.axis() == a && f.is_max() == max);
+    if on_face(false) {
+        Some(g.start(a) + half)
+    } else if on_face(true) {
+        Some(g.end(a) - half)
+    } else {
+        None
+    }
 }
 
 /// Where a slice lies: its position, or the middle of the domain, held inside it.
@@ -594,9 +625,8 @@ pub(crate) mod tests {
         let solid: Vec<bool> = (0..n).map(|c| matches!(grid.coords(c), [5 | 6, 1 | 2, 1 | 2])).collect();
         let velocity: Vec<[f32; 3]> = (0..n).map(|c| if solid[c] { [0.0; 3] } else { [grid.coords(c)[0] as f32 + 1.0, 0.0, 0.0] }).collect();
         let pressure: Vec<f32> = (0..n).map(|c| if solid[c] { 0.0 } else { 10.0 - grid.coords(c)[0] as f32 }).collect();
-        let at_rest =
-            Frame { time: 0.0, step: 0, velocity: vec![[0.0; 3]; n], pressure: vec![0.0; n], temperature: Vec::new(), fill: Vec::new(), mass: 1.0 };
-        let last = Frame { time: 1.0, step: 10, velocity, pressure, temperature: Vec::new(), fill: Vec::new(), mass: 1.0 };
+        let at_rest = Frame { time: 0.0, step: 0, velocity: vec![[0.0; 3]; n], pressure: vec![0.0; n], mass: 1.0, ..Frame::default() };
+        let last = Frame { time: 1.0, step: 10, velocity, pressure, mass: 1.0, ..Frame::default() };
         let stats = FluidStats {
             validity: None,
             cells: n,
@@ -657,6 +687,104 @@ pub(crate) mod tests {
         s.run_script(&script).unwrap();
         s.execute("solve.fluid", &json!({})).unwrap();
         s
+    }
+
+    /// The plate's tank with its y_min face a symmetry plane, through commands: the first slice (along
+    /// y, the flow being along x) lies on that face's first cell layer, and "auto" puts it back there.
+    #[test]
+    fn the_plate_slice_lies_on_the_symmetry_plane_through_commands() {
+        use fieldcraft_geometry::sample::Plate;
+        let (_dir, path) = crate::tests::sample_design_file(&Plate::default());
+        let mut s = crate::Session::default();
+        s.execute("geometry.open", &json!({"path": path})).unwrap();
+        let script = json!([
+            {"command": "model.material.create", "params": {"name": "Water", "density": 1e-9, "fluid": {"type": "newtonian", "viscosity": 1e-7}}},
+            {"command": "model.fluid_domain.create", "params": {"name": "Tank", "material": "Water", "min": [-20, -20, -20], "max": [60, 50, 30], "spacing": 5, "obstacles": ["Body1"],
+                "faces": {"x_min": {"type": "velocity", "velocity": [10, 0, 0]}, "x_max": {"type": "pressure", "pressure": 0}, "y_min": {"type": "symmetry"}}}},
+            {"command": "model.step.create", "params": {"name": "Flow", "procedure": {"type": "fluid", "domain": "Tank", "steps": 60, "frames": 2}}},
+        ]);
+        s.run_script(&script).unwrap();
+        s.execute("solve.fluid", &json!({})).unwrap();
+        // The first cell layer's centre: −20 mm + half a 5 mm cell (the reply is in display mm).
+        for p in [json!({"axis": "y"}), json!({"axis": "y", "position": "auto"})] {
+            let r = s.execute("results.slice", &p).unwrap();
+            let at = r["slice"]["position"].as_f64().unwrap();
+            assert!((at + 17.5).abs() < 1e-9, "{r}");
+        }
+    }
+
+    /// A water tank with a velocity inlet on x_min and a pressure outlet on x_max, and a fluid step in it.
+    fn tank_session() -> crate::Session {
+        let mut s = crate::Session::default();
+        let script = json!([
+            {"command": "model.material.create", "params": {"name": "Water", "density": 1e-9, "fluid": {"type": "newtonian", "viscosity": 1e-9}}},
+            {"command": "model.fluid_domain.create", "params": {"name": "Tank", "material": "Water", "min": [0, 0, 0], "max": [10, 4, 4], "spacing": 1,
+                "faces": {"x_min": {"type": "velocity", "velocity": [0.01, 0, 0]}, "x_max": {"type": "pressure", "pressure": 0}}}},
+            {"command": "model.step.create", "params": {"name": "Flow", "procedure": {"type": "fluid", "domain": "Tank", "steps": 10, "frames": 2}}},
+        ]);
+        s.run_script(&script).unwrap();
+        s
+    }
+
+    #[test]
+    fn absorbing_layer_command_sets_and_removes() {
+        let mut s = tank_session();
+        let set = json!({"domain": "Tank", "face": "x_max", "width": 2, "reflection": 0.01, "reference_velocity": [0.01, 0, 0]});
+        assert_eq!(s.execute("model.fluid_domain.absorbing_layer", &set).unwrap(), json!({"domain": "Tank", "face": "x_max"}));
+        let layers = &s.model.fluid_domain("Tank").unwrap().layers;
+        assert_eq!(layers.len(), 1);
+        // the command's lengths and velocities are in the display system (mm, mm/s); the model stores SI
+        assert_eq!(layers[0].face, BoxFace::XMax);
+        assert!((layers[0].width - 0.002).abs() < 1e-12 && layers[0].reflection == 0.01, "{:?}", layers[0]);
+        let v = layers[0].reference_velocity.unwrap_or([f64::NAN; 3]);
+        assert!((v[0] - 1e-5).abs() < 1e-15 && v[1] == 0.0 && v[2] == 0.0, "{v:?}");
+        // a wall face takes no layer, and a bad reflection is refused
+        assert!(
+            s.execute("model.fluid_domain.absorbing_layer", &json!({"domain": "Tank", "face": "y_min", "width": 1, "reflection": 0.01})).is_err()
+        );
+        assert!(
+            s.execute(
+                "model.fluid_domain.absorbing_layer",
+                &json!({"domain": "Tank", "face": "x_max", "width": 2, "reflection": 1, "reference_velocity": [0.01, 0, 0]})
+            )
+            .is_err()
+        );
+        assert_eq!(s.model.fluid_domain("Tank").unwrap().layers.len(), 1);
+        s.execute("model.fluid_domain.absorbing_layer", &json!({"domain": "Tank", "face": "x_max", "remove": true})).unwrap();
+        assert!(s.model.fluid_domain("Tank").unwrap().layers.is_empty());
+    }
+
+    #[test]
+    fn a_fluid_solve_with_an_absorbing_layer_is_refused_not_supported_yet() {
+        let mut s = tank_session();
+        s.execute(
+            "model.fluid_domain.absorbing_layer",
+            &json!({"domain": "Tank", "face": "x_max", "width": 2, "reflection": 0.01, "reference_velocity": [0.01, 0, 0]}),
+        )
+        .unwrap();
+        let e = s.execute("solve.fluid", &json!({})).unwrap_err().to_string();
+        assert!(e.contains("not supported yet") && e.contains("absorbing layers"), "{e}");
+    }
+
+    #[test]
+    fn a_domain_edit_through_its_form_keeps_the_absorbing_layers() {
+        let mut s = tank_session();
+        s.execute(
+            "model.fluid_domain.absorbing_layer",
+            &json!({"domain": "Tank", "face": "x_max", "width": 2, "reflection": 0.01, "reference_velocity": [0.01, 0, 0]}),
+        )
+        .unwrap();
+        let before = s.model.fluid_domain("Tank").unwrap().layers.clone();
+        assert_eq!(before.len(), 1);
+        // The domain form submits the whole domain, its layers included, as its layers row shows them.
+        s.execute(
+            "model.fluid_domain.edit",
+            &json!({"name": "Tank", "material": "Water", "min": [0, 0, 0], "max": [10, 4, 4], "spacing": 1,
+                "faces": {"x_min": {"type": "velocity", "velocity": [0.01, 0, 0]}, "x_max": {"type": "pressure", "pressure": 0}},
+                "layers": [{"face": "x_max", "width": 2, "reflection": 0.01, "reference_velocity": [0.01, 0, 0]}]}),
+        )
+        .unwrap();
+        assert_eq!(s.model.fluid_domain("Tank").unwrap().layers, before);
     }
 
     /// Water in a box freezes on a face held at −10 °C, through commands: the phase change is
@@ -817,6 +945,48 @@ pub(crate) mod tests {
         assert!(e.contains("thermal contact `Body1–Lid`") && e.contains("positive"), "{e}");
     }
 
+    /// The plate (z 0..10 mm) conducting and generating 200 W in the tank, solved whole and as its
+    /// lower half with a symmetry plane at z = 5 mm through the plate, both given the plate's
+    /// whole power through commands: the half reports half the power generated with
+    /// `power_share` ½, and its `whole_model` gives the power entered back and the whole tank's
+    /// heat to the water. An obstacle the plane cuts off its middle is warned about.
+    #[test]
+    fn a_half_tank_gives_back_the_power_entered() {
+        let mut s = plate_in_a_tank();
+        let script = json!([
+            {"command": "model.material.edit", "params": {"name": "Water", "density": 1e-9, "fluid": {"type": "newtonian", "viscosity": 1e-7}, "thermal": {"conductivity": 400, "specific_heat": 4e9}}},
+            {"command": "model.material.create", "params": {"name": "Alu", "density": 2.7e-9, "thermal": {"conductivity": 237, "specific_heat": 9e8}}},
+        ]);
+        s.run_script(&script).unwrap();
+        let domain = |top: f64, faces: Value| {
+            json!({"name": "Tank", "material": "Water", "min": [-20, -20, -20], "max": [60, 50, top], "spacing": 5, "obstacles": ["Body1"], "faces": faces,
+                "thermal": {"initial_temperature": 20, "solids": [{"body": "Body1", "material": "Alu", "power": 2e5}]}})
+        };
+        let ends = json!({"x_min": {"type": "velocity", "velocity": [10, 0, 0]}, "x_max": {"type": "pressure", "pressure": 0}});
+        s.execute("model.fluid_domain.edit", &domain(30.0, ends.clone())).unwrap();
+        let whole = s.execute("solve.fluid", &json!({})).unwrap();
+        let mut half_faces = ends.clone();
+        half_faces["z_max"] = json!({"type": "symmetry"});
+        s.execute("model.fluid_domain.edit", &domain(5.0, half_faces)).unwrap();
+        let half = s.execute("solve.fluid", &json!({})).unwrap();
+        let (w, h, wm) = (&whole["solids"][0], &half["solids"][0], &half["whole_model"]["solids"][0]);
+        let num = |v: &Value| v.as_f64().unwrap();
+        assert!(w["power_share"].is_null() && (num(&w["power"]) - 2e5).abs() < 1e-6 * 2e5, "{w}");
+        assert_eq!(h["power_share"], 0.5, "{h}");
+        assert!((num(&h["power"]) - 1e5).abs() < 1e-6 * 1e5, "half of the plate's power is in the half: {h}");
+        assert!((num(&wm["power"]) - 2e5).abs() < 1e-6 * 2e5, "the whole model's is the power entered: {wm}");
+        let (given, back) = (num(&w["heat_to_fluid"]["final"]), num(&wm["heat_to_fluid"]["final"]));
+        assert!(given > 0.0 && (back - given).abs() < 1e-9 * given, "{given} {back}");
+        assert!(!half["warnings"].to_string().contains("symmetry plane"), "{}", half["warnings"]);
+
+        // The plane at y = 10 mm cuts the plate (y 0..30 mm) off its middle.
+        let mut off = ends;
+        off["y_max"] = json!({"type": "symmetry"});
+        s.execute("model.fluid_domain.edit", &json!({"name": "Tank", "material": "Water", "min": [-20, -20, -20], "max": [60, 10, 30], "spacing": 5, "obstacles": ["Body1"], "faces": off})).unwrap();
+        let r = s.execute("solve.fluid", &json!({})).unwrap();
+        assert!(r["warnings"].to_string().contains("symmetry plane y_max: it cuts obstacle `Body1` off its middle"), "{}", r["warnings"]);
+    }
+
     /// A thin wall through commands: its position and conductance are typed in the display system
     /// (mm-t-s) or with their unit and stored in SI, the solve reports each side's temperature and
     /// heat flux in the display units (the side-to-side difference is the flux over the
@@ -933,7 +1103,7 @@ pub(crate) mod tests {
     fn a_fluid_result_is_first_shown_across_the_flow() {
         let r = channel();
         assert_eq!(direction(&r, &r.frames[1]), (Axis::X, true));
-        let v = FlowView::for_result(&r);
+        let v = FlowView::for_result(&r, [false; 6]);
         assert_eq!(v.slice, Some(SliceView { axis: Axis::Y, position: None }));
         assert!(v.surface && v.streamlines.is_some());
         assert_eq!(slice_position(&r, v.slice.as_ref().unwrap()), 2.0);
@@ -945,9 +1115,51 @@ pub(crate) mod tests {
             *v = [0.0, -v[0], 0.0];
         }
         assert_eq!(direction(&r, &r.frames[1]), (Axis::Y, false));
-        assert_eq!(FlowView::for_result(&r).slice.unwrap().axis, Axis::X);
+        assert_eq!(FlowView::for_result(&r, [false; 6]).slice.unwrap().axis, Axis::X);
         let s = seeds(&r, &r.frames[1], &StreamlineView { count: 4, ..StreamlineView::default() });
         assert!(s.iter().all(|p| p.y == 3.5), "{s:?}");
+    }
+
+    /// The six flags with the given faces symmetric, in `BoxFace::ALL` order.
+    fn symmetric(on: &[BoxFace]) -> [bool; 6] {
+        BoxFace::ALL.map(|f| on.contains(&f))
+    }
+
+    /// A model with a fluid domain `Tank` whose faces are `faces` and a step `Flow` solving in it.
+    fn model_with_faces(faces: Value) -> fieldcraft_model::Model {
+        let domain = json!({"material": "Water", "min": [0, 0, 0], "max": [10, 4, 4], "spacing": 1, "faces": faces});
+        let step = json!({"name": "Flow", "procedure": {"type": "fluid", "domain": "Tank", "steps": 10, "frames": 2}, "output": []});
+        let water = json!({"density": 1e-9, "fluid": {"type": "newtonian", "viscosity": 1e-7}});
+        serde_json::from_value(json!({"materials": {"Water": water}, "fluid_domains": {"Tank": domain}, "steps": [step]})).unwrap()
+    }
+
+    #[test]
+    fn the_first_slice_lies_on_a_symmetry_plane() {
+        let r = channel();
+        let first = |sym: [bool; 6]| slice_position(&r, FlowView::for_result(&r, sym).slice.as_ref().unwrap());
+        // y_min is the first cell layer's centre, y_max the last one's.
+        assert_eq!(first(symmetric(&[BoxFace::YMin])), grid(&r).start(1) + 0.5 * r.grid.spacing);
+        assert_eq!(first(symmetric(&[BoxFace::YMax])), grid(&r).end(1) - 0.5 * r.grid.spacing);
+        // Both: the low one. A symmetry face across the flow (x) does not move the slice.
+        assert_eq!(first(symmetric(&[BoxFace::YMin, BoxFace::YMax])), grid(&r).start(1) + 0.5 * r.grid.spacing);
+        assert_eq!(first(symmetric(&[BoxFace::XMin])), 2.0);
+    }
+
+    #[test]
+    fn the_symmetry_faces_come_from_the_model_step_and_domain() {
+        let r = channel();
+        let symmetry = json!({"y_min": {"type": "symmetry"}});
+        assert_eq!(symmetry_faces(&model_with_faces(symmetry), &r), symmetric(&[BoxFace::YMin]));
+        // A step or domain the model no longer has gives no symmetry: the slice goes through the middle.
+        assert_eq!(symmetry_faces(&fieldcraft_model::Model::default(), &r), [false; 6]);
+        let other_step = model_with_faces(json!({"y_min": {"type": "symmetry"}}));
+        assert_eq!(symmetry_faces(&other_step, &channel_named("Other")), [false; 6]);
+        assert_eq!(slice_position(&r, FlowView::for_result(&r, [false; 6]).slice.as_ref().unwrap()), 2.0);
+    }
+
+    /// A fluid result of the channel named `step`.
+    fn channel_named(step: &str) -> FluidResult {
+        FluidResult { step: step.to_string(), ..channel() }
     }
 
     #[test]
@@ -960,7 +1172,7 @@ pub(crate) mod tests {
         assert_eq!(values.iter().filter(|v| v.is_nan()).count(), 8);
         assert_eq!(cell_range(&values).map(|(a, b)| (a.1, b.1)), Some((20.0, 38.0)));
         let result = Arc::new(crate::StepResult::Fluid(Box::new(r)));
-        let mut view = ResultsView::for_result(&result);
+        let mut view = ResultsView::for_result(&result, &Model::default());
         view.contour = Some(Field::Temperature);
         let p = plot(&view, &result, &TraceCache::default()).unwrap();
         let mut scene = Scene::default();
@@ -996,7 +1208,7 @@ pub(crate) mod tests {
     #[test]
     fn a_trace_is_shared_until_its_result_frame_or_settings_change() {
         let result = Arc::new(crate::StepResult::Fluid(Box::new(channel())));
-        let view = ResultsView::for_result(&result);
+        let view = ResultsView::for_result(&result, &Model::default());
         let traced = TraceCache::default();
         let s = StreamlineView::default();
         let (seeds, a) = traced.trace(&result, 1, &s).unwrap();
@@ -1026,7 +1238,7 @@ pub(crate) mod tests {
     fn the_plot_draws_the_slice_surface_and_streamlines() {
         let r = channel();
         let result = Arc::new(crate::StepResult::Fluid(Box::new(r.clone())));
-        let mut view = ResultsView::for_result(&result);
+        let mut view = ResultsView::for_result(&result, &Model::default());
         assert_eq!(view.contour, Some(Field::Velocity));
         let traced = TraceCache::default();
         let p = plot(&view, &result, &traced).unwrap();
@@ -1040,6 +1252,7 @@ pub(crate) mod tests {
             p: [Vec3::new(x, 1.0, 1.0), Vec3::new(x, 3.0, 1.0), Vec3::new(x, 1.0, 3.0)],
             normal: Vec3::X,
             color: Rgb(1, 2, 3),
+            normals: None,
         };
         let mut scene = Scene { tris: vec![tri(5.0), tri(500.0)], ..Scene::default() };
         let stops = [Rgb(0, 0, 255), Rgb(255, 0, 0)];

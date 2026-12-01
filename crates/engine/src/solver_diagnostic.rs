@@ -17,7 +17,15 @@ use crate::{EngineError, Result, Session, crash};
 pub(crate) fn is_solve(id: &str) -> bool {
     matches!(
         id,
-        "solve.run" | "solve.static" | "solve.nonlinear" | "solve.heat" | "solve.frequency" | "solve.buckle" | "solve.explicit" | "solve.fluid"
+        "solve.run"
+            | "solve.static"
+            | "solve.nonlinear"
+            | "solve.heat"
+            | "solve.frequency"
+            | "solve.cavity"
+            | "solve.buckle"
+            | "solve.explicit"
+            | "solve.fluid"
     )
 }
 
@@ -40,7 +48,7 @@ fn solver_failure(e: &EngineError) -> bool {
         EngineError::Context { source, .. } => solver_failure(source),
         EngineError::Solver(S::NotConverged(_) | S::Singular(_) | S::Internal(_) | S::Element { .. })
         | EngineError::Explicit(E::Unstable(_))
-        | EngineError::Fluid(F::Unstable(_) | F::Backend(_)) => true,
+        | EngineError::Fluid(F::Unstable(_) | F::Backend(_) | F::NoDevice) => true,
         _ => false,
     }
 }
@@ -99,7 +107,7 @@ pub(crate) fn finish(
     });
     let Some(path) = crash::solver_error(&dir, id, params, &context, &message) else { return result };
     log::info!("solver diagnostic of {id}: {}", path.display());
-    let shown = crash::without_home(&path.to_string_lossy());
+    let shown = crash::shown_path(&path);
     s.solver_diagnostic = Some(path);
     result.map(|mut v| {
         v["diagnostic_report"] = json!(shown);
@@ -114,6 +122,7 @@ mod tests {
     #[test]
     fn backend_failures_are_classified_by_type_not_message() {
         assert!(solver_failure(&EngineError::Fluid(fieldcraft_lbm::Error::Backend("adapter unavailable".into()))));
+        assert!(solver_failure(&EngineError::Fluid(fieldcraft_lbm::Error::NoDevice)));
         assert!(!solver_failure(&EngineError::Fluid(fieldcraft_lbm::Error::Invalid("GPU: invalid input".into()))));
         assert!(!solver_failure(&EngineError::Fluid(fieldcraft_lbm::Error::Invalid("no GPU backend is available input".into()))));
     }

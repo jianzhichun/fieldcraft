@@ -10,7 +10,10 @@
 //! nested structures are merged into **fundamental supernodes** (J. W. H. Liu, E. G. Ng, B. W.
 //! Peyton, *On finding supernodes for sparse matrix computations*, SIAM J. Matrix Anal. Appl.
 //! 14(1):242–252, 1993): a supernode's columns share one row structure and are stored as one
-//! dense lower trapezoid, so the factor holds exactly the entries of L.
+//! dense lower trapezoid, so the factor holds exactly the entries of L. A matrix made of blocks
+//! of three indistinguishable unknowns (a solid model's nodes) has its tree and counts from the
+//! compressed matrix of the blocks (`uniform_blocks`; C. Ashcraft, *Compressed graphs and the
+//! minimum degree algorithm*, SIAM J. Sci. Comput. 16(6):1404–1411, 1995), the same ones.
 //!
 //! **Numeric** (left-looking supernodal Cholesky: E. Ng, B. W. Peyton, *Block sparse Cholesky
 //! algorithms on advanced uniprocessor computers*, SIAM J. Sci. Comput. 14(5):1034–1056, 1993;
@@ -25,9 +28,11 @@
 //! operations fixed by the matrix and the constants [`TILE`] and [`PANEL`]: sums over a
 //! supernode's columns run in column order from zero, and updates are subtracted in supernode
 //! order. Disjoint subtrees of the supernodal tree are factored concurrently (a supernode reads
-//! only its descendants), and the dense work of a large supernode is split into row tiles;
-//! neither changes any entry's sequence of operations, so the factor is the same bit for bit on
-//! any number of threads and on every platform (multiplications and additions are never fused).
+//! only its descendants), the dense work of a large supernode is split into row tiles, and the
+//! products of the updates a supernode receives are computed several at a time and subtracted
+//! in supernode order; none of this changes any entry's sequence of operations, so the factor
+//! is the same bit for bit on any number of threads and on every platform (multiplications and
+//! additions are never fused).
 //!
 //! A pivot at or below `PIVOT_TOLERANCE` times the matrix's own diagonal entry means the matrix
 //! is singular to working precision (an unconstrained rigid-body motion, a disconnected part, a
@@ -36,6 +41,7 @@
 
 use fieldcraft_parallel as parallel;
 
+use crate::scalar::{PackedError, Scalar};
 use crate::{Error, Result};
 
 /// Relative pivot size below which the matrix counts as singular.
@@ -48,13 +54,44 @@ pub const TILE: usize = 64;
 pub const PANEL: usize = 64;
 
 /// Rows of a micro-tile of [`products`] (a multiple dividing [`TILE`]).
-const MR: usize = 8;
+const MR: usize = crate::scalar::PACKED_ROWS;
 
-/// Columns of a micro-tile of [`products`]: MR × NR sums stay in registers.
+/// Columns of a micro-tile of [`products`], an even number: they are summed two at a time, so
+/// 2 MR sums stay in the sixteen registers every processor has.
 const NR: usize = 4;
+
+/// Bytes that the products of a supernode's updates take while a batch holds them
+/// ([`Context::assemble`]): each product's whole tiles ([`product_entries`]), its coefficients
+/// and its row positions ([`product_held`]), which a parallel batch holds all at once. Only the
+/// supernodes above the subtree tasks hold a batch, and they are factored one after another
+/// ([`Symbolic::factor`]). Beyond this, the batches take only the thread's packed rows
+/// ([`Scalar::with_packed`]); whatever the number of threads and whatever the scalar.
+const BATCH_BYTES: usize = 32 << 20;
 
 /// Dense work (multiply–adds) from which a kernel's tiles run in parallel.
 const PARALLEL_WORK: usize = 1 << 21;
+
+/// Columns of the matrix that one task copies ([`UpperColumns::from_symmetric`]) or whose rows
+/// it sorts ([`Pattern::new`]).
+const SORTED: usize = 1024;
+
+/// Entries of an update from which its subtraction runs in parallel, column by column
+/// ([`subtract`]).
+const PARALLEL_ENTRIES: usize = 1 << 16;
+
+// Runs of the parallel branches on this thread, counted for the tests (the branch is decided on
+// the thread that calls it, and the tests read the count there).
+#[cfg(test)]
+thread_local! {
+    static PARALLEL_BATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PARALLEL_SUBTRACTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts one run of a parallel branch (see [`PARALLEL_BATCHES`]).
+#[cfg(test)]
+fn count_run(counter: &'static std::thread::LocalKey<std::cell::Cell<usize>>) {
+    counter.with(|c| c.set(c.get() + 1));
+}
 
 /// Subtrees are handed to threads in pieces of about this fraction of the total work.
 const SUBTREE_SHARE: usize = 256;
@@ -62,35 +99,53 @@ const SUBTREE_SHARE: usize = 256;
 /// The upper triangle of a symmetric matrix by columns: column k holds A(i, k) for i ≤ k, rows
 /// sorted.
 #[derive(Debug, Clone)]
-pub struct UpperColumns {
+pub struct UpperColumns<T = f64> {
     pub n: usize,
     pub ptr: Vec<usize>,
     pub idx: Vec<usize>,
-    pub val: Vec<f64>,
+    pub val: Vec<T>,
 }
 
-impl UpperColumns {
+impl<T: Scalar> UpperColumns<T> {
     /// From a symmetric matrix stored by full rows (row k's entries with column ≤ k are column k
     /// of the upper triangle).
-    pub fn from_symmetric(a: &crate::sparse::Csr) -> UpperColumns {
+    pub fn from_symmetric(a: &crate::sparse::Csr<T>) -> UpperColumns<T> {
+        // Every row's share is counted, then the rows are copied by the thousand, in parallel:
+        // each task writes its own part of the columns.
+        let counts = parallel::map_grained(a.n, SORTED, |k| a.row(k).0.iter().filter(|c| **c <= k).count());
         let mut ptr = Vec::with_capacity(a.n + 1);
-        ptr.push(0);
-        let mut idx = Vec::new();
-        let mut val = Vec::new();
-        for k in 0..a.n {
-            let (cols, vals) = a.row(k);
-            for (c, v) in cols.iter().zip(vals) {
-                if *c <= k {
-                    idx.push(*c);
-                    val.push(*v);
+        ptr.push(0usize);
+        for count in &counts {
+            ptr.push(ptr.last().copied().unwrap_or(0) + count);
+        }
+        let total = ptr.last().copied().unwrap_or(0);
+        let (mut idx, mut val) = (vec![0usize; total], vec![T::ZERO; total]);
+        let mut pieces: Vec<(std::ops::Range<usize>, &mut [usize], &mut [T])> = Vec::new();
+        let (mut rest_idx, mut rest_val) = (idx.as_mut_slice(), val.as_mut_slice());
+        for rows in parallel::blocks(a.n, SORTED) {
+            let entries = ptr.get(rows.end).copied().unwrap_or(0).saturating_sub(ptr.get(rows.start).copied().unwrap_or(0));
+            let entries = entries.min(rest_idx.len()).min(rest_val.len());
+            let (own_idx, tail_idx) = std::mem::take(&mut rest_idx).split_at_mut(entries);
+            let (own_val, tail_val) = std::mem::take(&mut rest_val).split_at_mut(entries);
+            pieces.push((rows, own_idx, own_val));
+            (rest_idx, rest_val) = (tail_idx, tail_val);
+        }
+        parallel::for_each_mut(&mut pieces, |_, (rows, own_idx, own_val)| {
+            let mut slots = own_idx.iter_mut().zip(own_val.iter_mut());
+            for k in rows.clone() {
+                let (cols, vals) = a.row(k);
+                for ((c, v), (i, x)) in cols.iter().zip(vals).filter(|(c, _)| **c <= k).zip(&mut slots) {
+                    (*i, *x) = (*c, *v);
                 }
             }
-            ptr.push(idx.len());
-        }
+        });
+        drop(pieces);
         UpperColumns { n: a.n, ptr, idx, val }
     }
+}
 
-    fn column(&self, k: usize) -> (&[usize], &[f64]) {
+impl<T> UpperColumns<T> {
+    fn column(&self, k: usize) -> (&[usize], &[T]) {
         let (a, b) = (self.ptr.get(k).copied().unwrap_or(0), self.ptr.get(k + 1).copied().unwrap_or(0));
         (self.idx.get(a..b).unwrap_or_default(), self.val.get(a..b).unwrap_or_default())
     }
@@ -99,7 +154,7 @@ impl UpperColumns {
 const NONE: usize = usize::MAX;
 
 /// The elimination tree: parent of each column, `NONE` at roots.
-fn etree(a: &UpperColumns) -> Vec<usize> {
+fn etree<T>(a: &UpperColumns<T>) -> Vec<usize> {
     let mut parent = vec![NONE; a.n];
     let mut ancestor = vec![NONE; a.n];
     for k in 0..a.n {
@@ -127,7 +182,7 @@ fn etree(a: &UpperColumns) -> Vec<usize> {
 /// The pattern of row k of L (excluding the diagonal): the reach of column k's entries in the
 /// elimination tree. Fills `stack[top..]` and returns `top`; `mark` holds `k` for visited
 /// columns.
-fn ereach(a: &UpperColumns, k: usize, parent: &[usize], stack: &mut [usize], mark: &mut [usize], path: &mut Vec<usize>) -> usize {
+fn ereach<T>(a: &UpperColumns<T>, k: usize, parent: &[usize], stack: &mut [usize], mark: &mut [usize], path: &mut Vec<usize>) -> usize {
     let n = a.n;
     let mut top = n;
     if let Some(m) = mark.get_mut(k) {
@@ -158,12 +213,81 @@ fn ereach(a: &UpperColumns, k: usize, parent: &[usize], stack: &mut [usize], mar
 }
 
 /// The entries of the Cholesky factor of `a`'s pattern, in its own order, without values.
-pub(crate) fn factor_entries(a: &UpperColumns) -> usize {
+pub(crate) fn factor_entries<T>(a: &UpperColumns<T>) -> usize {
     symbolic(a).1.iter().sum()
 }
 
-/// The elimination tree and the entry count of each column of L, without computing values.
-fn symbolic(a: &UpperColumns) -> (Vec<usize>, Vec<usize>) {
+/// Unknowns of a block that share one structure, when the matrix is made of such blocks
+/// ([`uniform_blocks`]): the three displacement components of a node or a shape function.
+const BLOCK: usize = 3;
+
+/// The matrix of the blocks of [`BLOCK`] consecutive unknowns, when every block's unknowns
+/// have one structure: each couples with the whole of every block it couples with, its own
+/// included (a solid model: three displacements a node, each with every displacement of the
+/// nodes around). Its pattern has a ninth of the entries; `None` for any other matrix. Such
+/// unknowns are indistinguishable, and the blocks' matrix is the compressed graph of Ashcraft
+/// (1995, see the module's head).
+fn uniform_blocks<T>(a: &UpperColumns<T>) -> Option<UpperColumns<T>> {
+    if a.n == 0 || !a.n.is_multiple_of(BLOCK) {
+        return None;
+    }
+    let mut ptr = Vec::with_capacity(a.n / BLOCK + 1);
+    ptr.push(0);
+    let mut idx = Vec::with_capacity(a.idx.len() / (BLOCK * BLOCK) + a.n / BLOCK);
+    for q in 0..a.n / BLOCK {
+        // The first unknown's column: whole blocks above, then itself.
+        let (&own, above) = a.column(BLOCK * q).0.split_last()?;
+        if own != BLOCK * q || !above.len().is_multiple_of(BLOCK) {
+            return None;
+        }
+        for block in above.chunks(BLOCK) {
+            let first = *block.first()?;
+            if !first.is_multiple_of(BLOCK) || !block.iter().enumerate().all(|(i, row)| *row == first + i) {
+                return None;
+            }
+            idx.push(first / BLOCK);
+        }
+        idx.push(q);
+        // The others': the same above, then the block's unknowns up to themselves.
+        for c in 1..BLOCK {
+            let rows = a.column(BLOCK * q + c).0;
+            let (same, within) = rows.split_at_checked(above.len())?;
+            if same != above || within.len() != c + 1 || !within.iter().enumerate().all(|(i, row)| *row == BLOCK * q + i) {
+                return None;
+            }
+        }
+        ptr.push(idx.len());
+    }
+    Some(UpperColumns { n: a.n / BLOCK, ptr, idx, val: Vec::new() })
+}
+
+/// The elimination tree and the entry count of each column of L, without computing values. A
+/// matrix of uniform blocks ([`uniform_blocks`]) has them from the blocks' matrix, a ninth of
+/// the work: within a block every unknown's parent is the next one, the last one's is the first
+/// unknown of the block's parent, and unknown c of a block whose column of blocks has `count`
+/// of them has BLOCK · count − c entries (the rows of the blocks below, and its own block's
+/// from itself on).
+fn symbolic<T>(a: &UpperColumns<T>) -> (Vec<usize>, Vec<usize>) {
+    let Some(blocks) = uniform_blocks(a) else { return symbolic_by_columns(a) };
+    let (block_parent, block_counts) = symbolic_by_columns(&blocks);
+    let (mut parent, mut counts) = (Vec::with_capacity(a.n), Vec::with_capacity(a.n));
+    for (q, (above, count)) in block_parent.iter().zip(&block_counts).enumerate() {
+        for c in 0..BLOCK {
+            parent.push(if c + 1 < BLOCK {
+                BLOCK * q + c + 1
+            } else if *above == NONE {
+                NONE
+            } else {
+                BLOCK * above
+            });
+            counts.push(BLOCK * count - c);
+        }
+    }
+    (parent, counts)
+}
+
+/// [`symbolic`] column by column, for any matrix.
+fn symbolic_by_columns<T>(a: &UpperColumns<T>) -> (Vec<usize>, Vec<usize>) {
     let parent = etree(a);
     let mut counts = vec![1usize; a.n];
     let mut stack = vec![0; a.n];
@@ -302,19 +426,19 @@ pub(crate) fn offset(m: usize, c: usize) -> usize {
 
 /// A dense lower trapezoid of m rows: one supernode's values, column by column, column c
 /// holding rows c..m of the supernode's row structure.
-pub(crate) struct Panel<'a> {
+pub(crate) struct Panel<'a, T> {
     pub(crate) m: usize,
-    pub(crate) data: &'a [f64],
+    pub(crate) data: &'a [T],
 }
 
-impl Panel<'_> {
+impl<T: Scalar> Panel<'_, T> {
     /// L(r, c) for r ≥ c.
-    pub(crate) fn at(&self, r: usize, c: usize) -> f64 {
-        self.data.get(offset(self.m, c) + r - c).copied().unwrap_or(0.0)
+    pub(crate) fn at(&self, r: usize, c: usize) -> T {
+        self.data.get(offset(self.m, c) + r - c).copied().unwrap_or(T::ZERO)
     }
 
     /// Rows r..r+len of column c (r ≥ c).
-    pub(crate) fn column(&self, c: usize, r: usize, len: usize) -> &[f64] {
+    pub(crate) fn column(&self, c: usize, r: usize, len: usize) -> &[T] {
         let start = offset(self.m, c) + r - c;
         self.data.get(start..start + len).unwrap_or_default()
     }
@@ -333,12 +457,12 @@ pub(crate) enum Pivot {
 
 /// `row` (entries for the columns k0.. of a trapezoid) ← `row` D, with D the block diagonal the
 /// trapezoid holds for those columns and `pivots` its pivots from column k0.
-pub(crate) fn times_d(row: &mut [f64], l: &Panel, k0: usize, pivots: &[Pivot]) {
+pub(crate) fn times_d<T: Scalar>(row: &mut [T], l: &Panel<T>, k0: usize, pivots: &[Pivot]) {
     let mut k = 0;
     while k < row.len() {
         let d = |r: usize, c: usize| l.at(k0 + r, k0 + c);
         if pivots.get(k) == Some(&Pivot::First) {
-            let (a, b) = (row.get(k).copied().unwrap_or(0.0), row.get(k + 1).copied().unwrap_or(0.0));
+            let (a, b) = (row.get(k).copied().unwrap_or(T::ZERO), row.get(k + 1).copied().unwrap_or(T::ZERO));
             let (d11, d21, d22) = (d(k, k), d(k + 1, k), d(k + 1, k + 1));
             if let Some(x) = row.get_mut(k) {
                 *x = a * d11 + b * d21;
@@ -356,15 +480,65 @@ pub(crate) fn times_d(row: &mut [f64], l: &Panel, k0: usize, pivots: &[Pivot]) {
     }
 }
 
+/// `len` times `zero`, or [`FactorError::OutOfMemory`] (with the entries asked for) where a
+/// `vec!` would abort the program: the workspace of the dense kernels is taken through this.
+fn zeros<T: Clone>(len: usize, zero: T) -> std::result::Result<Vec<T>, FactorError> {
+    let mut values = Vec::new();
+    values.try_reserve_exact(len).map_err(|_| FactorError::OutOfMemory { entries: len })?;
+    values.resize(len, zero);
+    Ok(values)
+}
+
+/// Entries of the tiles [`products`] returns for `mu` rows and `wu` columns: a tile holds
+/// [`TILE`] rows of each of its columns whatever its height, so one row of one column takes
+/// [`TILE`] entries.
+fn product_entries(mu: usize, wu: usize) -> usize {
+    (0..mu.div_ceil(TILE)).fold(0, |sum: usize, t| {
+        let end = mu.min((t + 1).saturating_mul(TILE));
+        sum.saturating_add(wu.min(end).saturating_mul(TILE))
+    })
+}
+
+/// Entries a product holds while a batch keeps it: its tiles ([`product_entries`]), the
+/// coefficients [`products`] builds them from (Y transposed, wu·kw, and its k-major blocks,
+/// ⌈wu/NR⌉·kw·NR, all in memory at once for the products of a parallel batch) and the positions
+/// of its rows in J's structure (one entry each).
+fn product_held(mu: usize, wu: usize, kw: usize) -> usize {
+    let coefficients = wu.saturating_mul(kw).saturating_add(wu.div_ceil(NR).saturating_mul(kw).saturating_mul(NR));
+    product_entries(mu, wu).saturating_add(coefficients).saturating_add(mu)
+}
+
+/// The end of the batch of updates that starts at `from`, of `len` updates: as many as hold
+/// `limit` entries together (`entries(i)` of update i), and always one.
+fn batch_end(from: usize, len: usize, limit: usize, entries: impl Fn(usize) -> usize) -> usize {
+    let (mut to, mut held) = (from, 0usize);
+    while to < len {
+        let more = entries(to);
+        if to > from && held.saturating_add(more) > limit {
+            break;
+        }
+        held = held.saturating_add(more);
+        to += 1;
+    }
+    to
+}
+
 /// S(i, c) = Σ_k L(p + i, k) Y(p + c, k) over the columns k in `cols` of a trapezoid, for rows i
 /// in 0..mu and columns c in 0..wu (meaningful for i ≥ c), each sum in column order. Y is L
 /// (Cholesky), or L D with D the block diagonal the trapezoid holds when `pivots` (of the
 /// columns `cols`) are given. Returned by row tiles: tile t holds rows t·TILE.. as
 /// `tile[c * TILE + i]`.
-pub(crate) fn products(l: &Panel, cols: std::ops::Range<usize>, p: usize, mu: usize, wu: usize, pivots: Option<&[Pivot]>) -> Vec<Vec<f64>> {
+pub(crate) fn products<T: Scalar>(
+    l: &Panel<T>,
+    cols: std::ops::Range<usize>,
+    p: usize,
+    mu: usize,
+    wu: usize,
+    pivots: Option<&[Pivot]>,
+) -> std::result::Result<Vec<Vec<T>>, FactorError> {
     let (k0, kw) = (cols.start, cols.len());
     // Rows p..p+wu of the columns, transposed so that column c's coefficients are contiguous.
-    let mut yt = vec![0.0; wu * kw];
+    let mut yt = zeros(wu.saturating_mul(kw), T::ZERO)?;
     for k in 0..kw {
         for (c, y) in l.column(k0 + k, p, wu).iter().enumerate() {
             if let Some(slot) = yt.get_mut(c * kw + k) {
@@ -378,7 +552,7 @@ pub(crate) fn products(l: &Panel, cols: std::ops::Range<usize>, p: usize, mu: us
         }
     }
     // Y by blocks of NR columns, k-major (zero past wu): what a micro-tile reads at each k.
-    let mut yp = vec![[0.0f64; NR]; wu.div_ceil(NR) * kw];
+    let mut yp = zeros(wu.div_ceil(NR).saturating_mul(kw), [T::ZERO; NR])?;
     for (c, row) in yt.chunks(kw.max(1)).enumerate().take(wu) {
         for (k, y) in row.iter().enumerate() {
             if let Some(slot) = yp.get_mut((c / NR) * kw + k).and_then(|b| b.get_mut(c % NR)) {
@@ -387,69 +561,134 @@ pub(crate) fn products(l: &Panel, cols: std::ops::Range<usize>, p: usize, mu: us
         }
     }
     let tiles = mu.div_ceil(TILE);
-    let tile = |t: usize| -> Vec<f64> {
+    let tile = |t: usize| -> std::result::Result<Vec<T>, FactorError> {
         let i0 = t * TILE;
         let h = TILE.min(mu - i0);
-        // The tile's rows of every column by blocks of MR rows, k-major, padded to TILE rows.
-        let mut xp = vec![[0.0f64; MR]; TILE / MR * kw];
-        for k in 0..kw {
-            for (i, x) in l.column(k0 + k, p + i0, h).iter().enumerate() {
-                if let Some(slot) = xp.get_mut((i / MR) * kw + k).and_then(|b| b.get_mut(i % MR)) {
-                    *slot = *x;
+        let cols = wu.min(i0 + h);
+        let mut out = zeros(cols.saturating_mul(TILE), T::ZERO)?;
+        // The tile's rows of every column by blocks of MR rows, k-major, padded to TILE rows:
+        // in the buffer the thread keeps ([`Scalar::with_packed`]), so a tile takes no memory
+        // of its own for them, which is as much again as it reads.
+        let packed = (TILE / MR).saturating_mul(kw);
+        T::with_packed(packed, |xp| -> std::result::Result<(), FactorError> {
+            if h < TILE {
+                xp.fill([T::ZERO; MR]);
+            }
+            for k in 0..kw {
+                // A column the panel does not hold (a range past its end) is an error: the rows
+                // the thread keeps hold values of an earlier tile, which must not be multiplied.
+                let column = l.column(k0 + k, p + i0, h);
+                if column.len() != h {
+                    return Err(internal("a tile's column outside its panel"));
+                }
+                for (r, rows) in column.chunks(MR).enumerate() {
+                    if let Some(slot) = xp.get_mut(r * kw + k).and_then(|block| block.get_mut(..rows.len())) {
+                        slot.copy_from_slice(rows);
+                    }
                 }
             }
-        }
-        let cols = wu.min(i0 + h);
-        let mut out = vec![0.0; cols * TILE];
-        // Micro-tiles of MR rows and NR columns: each S(i, c) is summed in a register over k in
-        // order from 0, the same operations as one column at a time, with each X and Y value
-        // loaded once per micro-tile.
-        for (b, ys) in yp.chunks(kw.max(1)).enumerate().take(cols.div_ceil(NR)) {
-            for (r, xs) in xp.chunks(kw.max(1)).enumerate() {
-                let mut acc = [[0.0f64; MR]; NR];
-                for (x, y) in xs.iter().zip(ys) {
-                    for (a, yj) in acc.iter_mut().zip(y) {
-                        for (ai, xi) in a.iter_mut().zip(x) {
-                            *ai += xi * yj;
+            // Micro-tiles of MR rows and NR columns, two columns a pass (their 2 MR sums stay
+            // in registers): each S(i, c) is summed over k in order from 0, the same operations
+            // as one column at a time.
+            for (b, ys) in yp.chunks(kw.max(1)).enumerate().take(cols.div_ceil(NR)) {
+                for (r, xs) in xp.chunks(kw.max(1)).enumerate() {
+                    for pair in 0..NR / 2 {
+                        let (mut first, mut second) = ([T::ZERO; MR], [T::ZERO; MR]);
+                        for (x, y) in xs.iter().zip(ys) {
+                            let (x, y0, y1) = (*x, y[2 * pair], y[2 * pair + 1]);
+                            for i in 0..MR {
+                                first[i] += x[i] * y0;
+                            }
+                            for i in 0..MR {
+                                second[i] += x[i] * y1;
+                            }
+                        }
+                        for (j, a) in [first, second].iter().enumerate() {
+                            let c = b * NR + 2 * pair + j;
+                            if c < cols
+                                && let Some(dst) = out.get_mut(c * TILE + r * MR..c * TILE + (r + 1) * MR)
+                            {
+                                dst.copy_from_slice(a);
+                            }
                         }
                     }
                 }
-                for (j, a) in acc.iter().enumerate() {
-                    let c = b * NR + j;
-                    if c < cols
-                        && let Some(dst) = out.get_mut(c * TILE + r * MR..c * TILE + (r + 1) * MR)
-                    {
-                        dst.copy_from_slice(a);
-                    }
-                }
             }
-        }
-        out
+            Ok(())
+        })
+        .map_err(|e| match e {
+            PackedError::OutOfMemory => FactorError::OutOfMemory { entries: packed.saturating_mul(MR) },
+            PackedError::InUse => internal("the packed rows of a tile are in use"),
+        })??;
+        Ok(out)
     };
-    if mu.saturating_mul(wu).saturating_mul(kw) >= PARALLEL_WORK { parallel::map(tiles, tile) } else { (0..tiles).map(tile).collect() }
+    if mu.saturating_mul(wu).saturating_mul(kw) >= PARALLEL_WORK {
+        parallel::map(tiles, tile).into_iter().collect()
+    } else {
+        (0..tiles).map(tile).collect()
+    }
 }
 
-/// own(rel(i), rel(c)) −= S(i, c) for i ≥ c, with S in the tiles of [`products`].
-pub(crate) fn subtract(own: &mut [f64], m: usize, tiles: &[Vec<f64>], mu: usize, wu: usize, rel: impl Fn(usize) -> usize) {
-    for (t, tile) in tiles.iter().enumerate() {
-        let i0 = t * TILE;
-        let h = TILE.min(mu - i0);
-        for c in 0..wu.min(i0 + h) {
-            let cc = rel(c);
+/// own(rel(i), rel(c)) −= S(i, c) for i ≥ c, with S in the tiles of [`products`]; `rel` rises
+/// with its argument. Every entry takes one subtraction, so a large update is subtracted column
+/// by column in parallel: the columns of `own` are apart in memory. An error when a column of
+/// the update is not in `own` after the one before it (a broken structure).
+pub(crate) fn subtract<T: Scalar>(
+    own: &mut [T],
+    m: usize,
+    tiles: &[Vec<T>],
+    mu: usize,
+    wu: usize,
+    rel: impl Fn(usize) -> usize + Sync,
+) -> std::result::Result<(), FactorError> {
+    // Column c of the update into its column of `own`, which starts at the row rel(c).
+    let column = |c: usize, target: &mut [T]| {
+        let cc = rel(c);
+        for (t, tile) in tiles.iter().enumerate().skip(c / TILE) {
+            let i0 = t * TILE;
+            let h = TILE.min(mu.saturating_sub(i0));
             for i in i0.max(c)..i0 + h {
-                let rr = rel(i);
-                if let (Some(x), Some(s)) = (own.get_mut(offset(m, cc) + rr - cc), tile.get(c * TILE + i - i0)) {
-                    *x -= s;
+                if let (Some(x), Some(s)) = (target.get_mut(rel(i).wrapping_sub(cc)), tile.get(c * TILE + i - i0)) {
+                    *x -= *s;
                 }
             }
         }
+    };
+    // The columns the update reaches, each a slice of `own`: they rise with c. A small update
+    // is subtracted as they are found.
+    let together = mu.saturating_mul(wu) >= PARALLEL_ENTRIES;
+    let mut columns: Vec<&mut [T]> = Vec::new();
+    if together {
+        columns.try_reserve_exact(wu.min(mu)).map_err(|_| FactorError::OutOfMemory { entries: wu.min(mu) })?;
     }
+    let (mut rest, mut at) = (own, 0usize);
+    for c in 0..wu.min(mu) {
+        let cc = rel(c);
+        let start = offset(m, cc);
+        let outside = || internal("a column of an update outside its supernode");
+        let ahead = start.checked_sub(at).filter(|_| cc < m).ok_or_else(outside)?;
+        let (_, tail) = std::mem::take(&mut rest).split_at_mut_checked(ahead).ok_or_else(outside)?;
+        let (target, tail) = tail.split_at_mut_checked(m - cc).ok_or_else(outside)?;
+        if together {
+            columns.push(target);
+        } else {
+            column(c, target);
+        }
+        rest = tail;
+        at = start + m - cc;
+    }
+    if together {
+        #[cfg(test)]
+        count_run(&PARALLEL_SUBTRACTIONS);
+    }
+    parallel::for_each_mut(&mut columns, |c, target| column(c, target));
+    Ok(())
 }
 
 /// Rows c1..m of the panel c0..c1 solved against its factored diagonal block, by tiles of
 /// [`TILE`] rows (`tile[c * TILE + i]`): L(r, c) −= L(r, k) L(c, k) for the panel's k < c in
 /// order, then ÷ L(c, c).
-fn solve_below(l: &Panel, c0: usize, c1: usize) -> Vec<Vec<f64>> {
+fn solve_below(l: &Panel<f64>, c0: usize, c1: usize) -> Vec<Vec<f64>> {
     let (m, pw) = (l.m, c1 - c0);
     let tiles = (m - c1).div_ceil(TILE);
     let tile = |t: usize| -> Vec<f64> {
@@ -480,18 +719,23 @@ fn solve_below(l: &Panel, c0: usize, c1: usize) -> Vec<Vec<f64>> {
     if (m - c1).saturating_mul(pw).saturating_mul(pw) >= PARALLEL_WORK { parallel::map(tiles, tile) } else { (0..tiles).map(tile).collect() }
 }
 
-/// The matrix in postorder by lower columns: column j holds A(i, j) for i ≥ j, rows sorted.
-pub(crate) struct Lower {
+/// The lower triangle of the matrix in postorder, as the pattern: column j holds A(i, j) for
+/// i ≥ j, rows sorted. It belongs to the symbolic analysis, so one analysis serves every matrix
+/// with this pattern (the values come from [`Symbolic::numeric`]).
+pub(crate) struct Pattern {
     ptr: Vec<usize>,
     idx: Vec<usize>,
-    val: Vec<f64>,
-    diag: Vec<f64>,
-    /// The largest magnitude in each row (= column) of the whole symmetric matrix.
-    pub(crate) scale: Vec<f64>,
+    /// For each entry of the upper columns: its position in `idx`, and its (row, column) in
+    /// postorder.
+    slot: Vec<usize>,
+    coords: Vec<(usize, usize)>,
+    /// The upper columns' pattern, which a matrix given to [`Symbolic::numeric`] must have.
+    upper_ptr: Vec<usize>,
+    upper_idx: Vec<usize>,
 }
 
-impl Lower {
-    fn new(a: &UpperColumns, inverse: &[usize]) -> Lower {
+impl Pattern {
+    fn new<T>(a: &UpperColumns<T>, inverse: &[usize]) -> Pattern {
         let n = a.n;
         let new = |i: usize| inverse.get(i).copied().unwrap_or(0);
         let mut ptr = vec![0usize; n + 1];
@@ -508,60 +752,91 @@ impl Lower {
                 *c += before;
             }
         }
-        let mut pairs = vec![(0usize, 0.0f64); ptr.last().copied().unwrap_or(0)];
+        // (row, upper entry) by column, then sorted by row.
+        let mut entries = vec![(0usize, 0usize); ptr.last().copied().unwrap_or(0)];
         let mut next = ptr.clone();
-        let mut diag = vec![0.0; n];
-        let mut scale = vec![0.0f64; n];
+        let mut coords = vec![(0usize, 0usize); a.idx.len()];
         for k in 0..n {
-            let (rows, vals) = a.column(k);
-            for (&i, &v) in rows.iter().zip(vals) {
+            let first = a.ptr.get(k).copied().unwrap_or(0);
+            for (t, &i) in a.column(k).0.iter().enumerate() {
                 let (r, c) = (new(i).max(new(k)), new(i).min(new(k)));
-                if r == c
-                    && let Some(d) = diag.get_mut(c)
-                {
-                    *d = v;
-                }
-                for x in [r, c] {
-                    if let Some(s) = scale.get_mut(x) {
-                        *s = s.max(v.abs());
-                    }
+                if let Some(x) = coords.get_mut(first + t) {
+                    *x = (r, c);
                 }
                 if let Some(slot) = next.get_mut(c) {
-                    if let Some(p) = pairs.get_mut(*slot) {
-                        *p = (r, v);
+                    if let Some(p) = entries.get_mut(*slot) {
+                        *p = (r, first + t);
                     }
                     *slot += 1;
                 }
             }
         }
-        for j in 0..n {
-            let (s, e) = (ptr.get(j).copied().unwrap_or(0), ptr.get(j + 1).copied().unwrap_or(0));
-            if let Some(col) = pairs.get_mut(s..e) {
-                col.sort_by_key(|p| p.0);
+        // Every column's rows in order: columns by the thousand, in parallel.
+        let mut pieces: Vec<(std::ops::Range<usize>, &mut [(usize, usize)])> = Vec::new();
+        let mut rest = entries.as_mut_slice();
+        for columns in parallel::blocks(n, SORTED) {
+            let (s, e) = (ptr.get(columns.start).copied().unwrap_or(0), ptr.get(columns.end).copied().unwrap_or(0));
+            let entries = e.saturating_sub(s).min(rest.len());
+            let (piece, tail) = std::mem::take(&mut rest).split_at_mut(entries);
+            pieces.push((columns, piece));
+            rest = tail;
+        }
+        parallel::for_each_mut(&mut pieces, |_, (columns, piece)| {
+            let mut rest = std::mem::take(piece);
+            for j in columns.clone() {
+                let (s, e) = (ptr.get(j).copied().unwrap_or(0), ptr.get(j + 1).copied().unwrap_or(0));
+                let len = e.saturating_sub(s).min(rest.len());
+                let (column, tail) = std::mem::take(&mut rest).split_at_mut(len);
+                column.sort_by_key(|p| p.0);
+                rest = tail;
+            }
+        });
+        drop(pieces);
+        let mut slot = vec![0usize; a.idx.len()];
+        for (pos, &(_, e)) in entries.iter().enumerate() {
+            if let Some(x) = slot.get_mut(e) {
+                *x = pos;
             }
         }
-        let (idx, val) = pairs.into_iter().unzip();
-        Lower { ptr, idx, val, diag, scale }
+        let idx = entries.into_iter().map(|p| p.0).collect();
+        Pattern { ptr, idx, slot, coords, upper_ptr: a.ptr.clone(), upper_idx: a.idx.clone() }
     }
 
-    fn column(&self, j: usize) -> (&[usize], &[f64]) {
-        let (a, b) = (self.ptr.get(j).copied().unwrap_or(0), self.ptr.get(j + 1).copied().unwrap_or(0));
-        (self.idx.get(a..b).unwrap_or_default(), self.val.get(a..b).unwrap_or_default())
+    /// Positions of column j in `idx`.
+    fn range(&self, j: usize) -> std::ops::Range<usize> {
+        self.ptr.get(j).copied().unwrap_or(0)..self.ptr.get(j + 1).copied().unwrap_or(0)
     }
+
+    /// The rows of column j, sorted.
+    fn rows(&self, j: usize) -> &[usize] {
+        self.idx.get(self.range(j)).unwrap_or_default()
+    }
+}
+
+/// The values of the matrix in postorder, on a [`Pattern`]: entries, diagonal and the largest
+/// magnitude of each row (= column) of the whole symmetric matrix.
+pub(crate) struct Lower<T> {
+    val: Vec<T>,
+    diag: Vec<T>,
+    pub(crate) scale: Vec<f64>,
 }
 
 /// What a supernode's factorization reads: the matrix, the structure and the updates each
 /// supernode receives.
-pub(crate) struct Context<'a> {
-    pub(crate) a: &'a Lower,
+pub(crate) struct Context<'a, T> {
+    pub(crate) a: &'a Lower<T>,
+    pattern: &'a Pattern,
     pub(crate) s: &'a Structure,
     updates: &'a [Vec<Update>],
+    /// Entries of update products computed and held at once (always one update's; 0 for one
+    /// update at a time): the result does not depend on it.
+    batch: usize,
 }
 
 /// What the numeric factorization of one kind keeps per supernode.
-pub(crate) trait Supernode: Send + Sync {
+pub(crate) trait Supernode<T>: Send + Sync {
     /// The supernode's values: its lower trapezoid by columns.
-    fn values(&self) -> &[f64];
+    fn values(&self) -> &[T];
     /// The pivots of D (symmetric indefinite factors), `None` for Cholesky.
     fn pivots(&self) -> Option<&[Pivot]>;
     /// Local pivot position to symbolic column within this supernode; identity for Cholesky.
@@ -571,9 +846,9 @@ pub(crate) trait Supernode: Send + Sync {
     }
 }
 
-impl Supernode for Vec<f64> {
+impl<T: Scalar> Supernode<T> for Vec<T> {
     #[inline]
-    fn values(&self) -> &[f64] {
+    fn values(&self) -> &[T] {
         self
     }
     #[inline]
@@ -582,14 +857,53 @@ impl Supernode for Vec<f64> {
     }
 }
 
-/// Shared triangular solve, with Cholesky's diagonal or LDLᵀ's unit L and block diagonal D.
-pub(crate) fn solve_supernodes<T: Supernode>(n: usize, perm: &[usize], s: &Structure, blocks: &[T], b: &mut [f64]) -> Result<()> {
+/// Shared triangular solve, with Cholesky's diagonal or LDLᵀ's unit L and block diagonal D: the
+/// group of one of [`solve_group`].
+pub(crate) fn solve_supernodes<T: Scalar, S: Supernode<T>>(n: usize, perm: &[usize], s: &Structure, blocks: &[S], b: &mut [T]) -> Result<()> {
     if b.len() != n {
         return Err(Error::Internal("right-hand side length".into()));
     }
-    let mut x: Vec<f64> = perm.iter().map(|&j| b.get(j).copied().unwrap_or(0.0)).collect();
-    let get = |v: &[f64], i: usize| v.get(i).copied().unwrap_or(0.0);
-    let mut scratch = Vec::new();
+    solve_group::<T, S, 1>(perm, s, blocks, &mut [b])
+}
+
+/// The most right-hand sides [`solve_supernodes_many`] solves together.
+const GROUP: usize = 6;
+
+/// [`solve_supernodes`] for several right-hand sides at once, the factor read once for a group
+/// of up to [`GROUP`] (a triangular solve is bound by reading the factor): every group is solved
+/// by [`solve_group`], whose operations on each right-hand side do not depend on the group size,
+/// so each is the same bit for bit as solved alone.
+pub(crate) fn solve_supernodes_many<T: Scalar, S: Supernode<T>>(
+    n: usize,
+    perm: &[usize],
+    s: &Structure,
+    blocks: &[S],
+    bs: &mut [&mut [T]],
+) -> Result<()> {
+    if bs.iter().any(|b| b.len() != n) {
+        return Err(Error::Internal("right-hand side length".into()));
+    }
+    for group in bs.chunks_mut(GROUP) {
+        match group.len() {
+            1 => solve_group::<T, S, 1>(perm, s, blocks, group)?,
+            2 => solve_group::<T, S, 2>(perm, s, blocks, group)?,
+            3 => solve_group::<T, S, 3>(perm, s, blocks, group)?,
+            4 => solve_group::<T, S, 4>(perm, s, blocks, group)?,
+            5 => solve_group::<T, S, 5>(perm, s, blocks, group)?,
+            _ => solve_group::<T, S, GROUP>(perm, s, blocks, group)?,
+        }
+    }
+    Ok(())
+}
+
+/// The supernodal triangular solve for `K` right-hand sides (`bs`, each of the factor's size),
+/// interleaved as `x[i][j]` for unknown i of right-hand side j so the factor is read once for
+/// them (`K` a const so the inner loops stay in registers). Each right-hand side goes through
+/// the same operations in the same order whatever `K`, so it is the same bit for bit in any
+/// group; [`solve_supernodes`] is the group of one.
+fn solve_group<T: Scalar, S: Supernode<T>, const K: usize>(perm: &[usize], s: &Structure, blocks: &[S], bs: &mut [&mut [T]]) -> Result<()> {
+    let mut x: Vec<[T; K]> = perm.iter().map(|&p| std::array::from_fn(|j| bs.get(j).and_then(|b| b.get(p)).copied().unwrap_or(T::ZERO))).collect();
+    let mut scratch: Vec<[T; K]> = Vec::new();
     // L z = P b, then D⁻¹, by supernodes; the supernode's own unknowns are left in pivot
     // order for the backward pass.
     for (k, blk) in blocks.iter().enumerate() {
@@ -601,26 +915,33 @@ pub(crate) fn solve_supernodes<T: Supernode>(n: usize, perm: &[usize], s: &Struc
         let order = blk.order();
         scratch.clear();
         let y = if let Some(order) = order {
-            scratch.extend(order.iter().map(|&c| get(own, c)));
+            scratch.extend(order.iter().map(|&c| own.get(c).copied().unwrap_or([T::ZERO; K])));
             scratch.as_mut_slice()
         } else {
             &mut *own
         };
         for q in 0..w {
             let end = q + if pivots.and_then(|p| p.get(q)) == Some(&Pivot::First) { 2 } else { 1 };
-            let mut yq = get(y, q);
+            let mut yq = y.get(q).copied().unwrap_or([T::ZERO; K]);
             if pivots.is_none() {
-                yq /= t.data.get(offset(m, q)).copied().unwrap_or(1.0);
+                let d = t.data.get(offset(m, q)).copied().unwrap_or(T::ONE);
+                for v in &mut yq {
+                    *v /= d;
+                }
                 if let Some(v) = y.get_mut(q) {
                     *v = yq;
                 }
             }
             for (v, l) in y.get_mut(end..w).unwrap_or_default().iter_mut().zip(t.column(q, end, w - end)) {
-                *v -= l * yq;
+                for j in 0..K {
+                    v[j] -= *l * yq[j];
+                }
             }
             for (&r, l) in rows.get(w..).unwrap_or_default().iter().zip(t.column(q, w, m - w)) {
                 if let Some(v) = tail.get_mut(r.wrapping_sub(f + w)) {
-                    *v -= l * yq;
+                    for j in 0..K {
+                        v[j] -= *l * yq[j];
+                    }
                 }
             }
         }
@@ -630,17 +951,20 @@ pub(crate) fn solve_supernodes<T: Supernode>(n: usize, perm: &[usize], s: &Struc
                 if pivots.and_then(|p| p.get(c)) == Some(&Pivot::First) {
                     let (d11, d21, d22) = (t.at(c, c), t.at(c + 1, c), t.at(c + 1, c + 1));
                     let det = d11 * d22 - d21 * d21;
-                    let (p, q) = (get(y, c), get(y, c + 1));
+                    let (p, q) = (y.get(c).copied().unwrap_or([T::ZERO; K]), y.get(c + 1).copied().unwrap_or([T::ZERO; K]));
                     if let Some(v) = y.get_mut(c) {
-                        *v = (d22 * p - d21 * q) / det;
+                        *v = std::array::from_fn(|j| (d22 * p[j] - d21 * q[j]) / det);
                     }
                     if let Some(v) = y.get_mut(c + 1) {
-                        *v = (d11 * q - d21 * p) / det;
+                        *v = std::array::from_fn(|j| (d11 * q[j] - d21 * p[j]) / det);
                     }
                     c += 2;
                 } else {
+                    let d = t.at(c, c);
                     if let Some(v) = y.get_mut(c) {
-                        *v /= t.at(c, c);
+                        for e in v.iter_mut() {
+                            *e /= d;
+                        }
                     }
                     c += 1;
                 }
@@ -672,15 +996,23 @@ pub(crate) fn solve_supernodes<T: Supernode>(n: usize, perm: &[usize], s: &Struc
                 Some(Pivot::First) => (c + 1, c + 2),
                 _ => (c, c + 1),
             };
-            let mut sum = get(y, q);
+            let mut sum = y.get(q).copied().unwrap_or([T::ZERO; K]);
             for (v, l) in y.get(end..w).unwrap_or_default().iter().zip(t.column(q, end, w - end)) {
-                sum -= l * v;
+                for j in 0..K {
+                    sum[j] -= *l * v[j];
+                }
             }
             for (&r, l) in rows.get(w..).unwrap_or_default().iter().zip(t.column(q, w, m - w)) {
-                sum -= l * get(tail, r.wrapping_sub(f + w));
+                let v = tail.get(r.wrapping_sub(f + w)).copied().unwrap_or([T::ZERO; K]);
+                for j in 0..K {
+                    sum[j] -= *l * v[j];
+                }
             }
             if pivots.is_none() {
-                sum /= t.data.get(offset(m, q)).copied().unwrap_or(1.0);
+                let d = t.data.get(offset(m, q)).copied().unwrap_or(T::ONE);
+                for e in &mut sum {
+                    *e /= d;
+                }
             }
             if let Some(v) = y.get_mut(q) {
                 *v = sum;
@@ -688,15 +1020,17 @@ pub(crate) fn solve_supernodes<T: Supernode>(n: usize, perm: &[usize], s: &Struc
         }
         if let Some(order) = order {
             for (pos, &c) in order.iter().enumerate() {
-                if let Some(v) = own.get_mut(c) {
-                    *v = get(&scratch, pos);
+                if let (Some(v), Some(src)) = (own.get_mut(c), scratch.get(pos)) {
+                    *v = *src;
                 }
             }
         }
     }
-    for (&j, v) in perm.iter().zip(&x) {
-        if let Some(t) = b.get_mut(j) {
-            *t = *v;
+    for (&p, v) in perm.iter().zip(&x) {
+        for (j, b) in bs.iter_mut().enumerate() {
+            if let (Some(t), Some(e)) = (b.get_mut(p), v.get(j)) {
+                *t = *e;
+            }
         }
     }
     Ok(())
@@ -706,21 +1040,22 @@ fn internal(what: &str) -> FactorError {
     FactorError::Internal(format!("supernodal factorization: {what}"))
 }
 
-impl Context<'_> {
+impl<T: Scalar> Context<'_, T> {
     /// Supernode `j` assembled into `own`: its columns of A minus the update L_K Y_Kᵀ of every
     /// descendant K that reaches it (Y = L, or L D), in supernode order; the descendants are
     /// `done[k - base]`.
-    pub(crate) fn assemble<T: Supernode>(&self, j: usize, done: &[T], base: usize, own: &mut [f64]) -> std::result::Result<(), FactorError> {
+    pub(crate) fn assemble<S: Supernode<T>>(&self, j: usize, done: &[S], base: usize, own: &mut [T]) -> std::result::Result<(), FactorError> {
         let rows = self.s.rows(j);
         let cols = self.s.cols(j);
         let (m, w, f) = (rows.len(), cols.len(), cols.start);
         if own.len() != trapezoid(m, w) {
             return Err(internal("supernode size"));
         }
-        own.fill(0.0);
+        own.fill(T::ZERO);
         // The columns of A.
         for c in 0..w {
-            let (ai, av) = self.a.column(f + c);
+            let range = self.pattern.range(f + c);
+            let (ai, av) = (self.pattern.idx.get(range.clone()).unwrap_or_default(), self.a.val.get(range).unwrap_or_default());
             for (r, v) in ai.iter().zip(av) {
                 let at = rows.binary_search(r).map_err(|_| internal("an entry of A outside the structure"))?;
                 if at < c {
@@ -731,16 +1066,19 @@ impl Context<'_> {
                 }
             }
         }
-        // The descendants' updates, in supernode order.
-        let mut relative = Vec::new();
-        for u in self.updates.get(j).map(Vec::as_slice).unwrap_or_default() {
+        // The descendants' updates, subtracted in supernode order. Their products are computed
+        // several at a time, as many as hold `self.batch` entries together: each is a sum over
+        // one descendant's own columns, the same whichever thread computes it and whenever.
+        let list = self.updates.get(j).map(Vec::as_slice).unwrap_or_default();
+        // An update's product by tiles, and where its rows are in J's structure.
+        let product = |u: &Update| -> std::result::Result<(Vec<Vec<T>>, Vec<usize>), FactorError> {
             let done_k = done.get(u.k.wrapping_sub(base)).ok_or_else(|| internal("an update from outside the subtree"))?;
-            let lk = done_k.values();
             let (kr, kw) = (self.s.rows(u.k), self.s.cols(u.k).len());
             let below = kr.get(u.p1..).unwrap_or_default();
             let (mu, wu) = (below.len(), u.p2 - u.p1);
             // Positions of K's rows in J's structure (both sorted).
-            relative.clear();
+            let mut relative = Vec::new();
+            relative.try_reserve_exact(mu).map_err(|_| FactorError::OutOfMemory { entries: mu })?;
             let mut at = 0;
             for r in below {
                 while rows.get(at).is_some_and(|x| x < r) {
@@ -751,12 +1089,44 @@ impl Context<'_> {
                 }
                 relative.push(at);
             }
-            let tiles = products(&Panel { m: kr.len(), data: lk }, 0..kw, u.p1, mu, wu, done_k.pivots());
-            subtract(own, m, &tiles, mu, wu, |i| relative.get(i).copied().unwrap_or(0));
+            let tiles = products(&Panel { m: kr.len(), data: done_k.values() }, 0..kw, u.p1, mu, wu, done_k.pivots())?;
+            Ok((tiles, relative))
+        };
+        let mut take = |u: &Update, (tiles, relative): (Vec<Vec<T>>, Vec<usize>)| {
+            subtract(own, m, &tiles, relative.len(), u.p2 - u.p1, |i| relative.get(i).copied().unwrap_or(0))
+        };
+        let size = |u: &Update| self.s.rows(u.k).len().saturating_sub(u.p1).saturating_mul(u.p2 - u.p1);
+        // What a product holds while it waits: its whole tiles, far more than its entries when
+        // the update has few rows.
+        let held =
+            |i: usize| list.get(i).map_or(0, |u| product_held(self.s.rows(u.k).len().saturating_sub(u.p1), u.p2 - u.p1, self.s.cols(u.k).len()));
+        let mut from = 0;
+        while from < list.len() {
+            let to = batch_end(from, list.len(), self.batch, held);
+            let several = list.get(from..to).unwrap_or_default();
+            // Little work is done here, by the thread that has it.
+            let work = several.iter().fold(0usize, |sum, u| sum.saturating_add(size(u).saturating_mul(self.s.cols(u.k).len())));
+            if several.len() > 1 && work >= PARALLEL_WORK {
+                #[cfg(test)]
+                count_run(&PARALLEL_BATCHES);
+                let found = parallel::map(several.len(), |i| several.get(i).map_or_else(|| Err(internal("an update is missing")), product));
+                for (u, result) in several.iter().zip(found) {
+                    take(u, result?)?;
+                }
+            } else {
+                // One after another: each product is subtracted while it is in the cache.
+                for u in several {
+                    take(u, product(u)?)?;
+                }
+            }
+            from = to;
         }
         Ok(())
     }
+}
 
+/// Cholesky's numeric factorization of a supernode (real: the diagonal is a square root).
+impl Context<'_, f64> {
     /// Factor supernode `j` into `own`; its descendants' values are `done[k - base]`. Fails with
     /// the first column (postorder) whose pivot is not positive.
     fn supernode(&self, j: usize, done: &[Vec<f64>], base: usize, own: &mut [f64]) -> std::result::Result<(), FactorError> {
@@ -770,8 +1140,8 @@ impl Context<'_> {
             let pw = c1 - c0;
             if c0 > 0 {
                 // The panel minus its products with the columns before it.
-                let tiles = products(&Panel { m, data: own }, 0..c0, c0, m - c0, pw, None);
-                subtract(own, m, &tiles, m - c0, pw, |i| c0 + i);
+                let tiles = products(&Panel { m, data: own }, 0..c0, c0, m - c0, pw, None)?;
+                subtract(own, m, &tiles, m - c0, pw, |i| c0 + i)?;
             }
             // The diagonal block, column by column.
             for c in c0..c1 {
@@ -827,7 +1197,7 @@ pub(crate) struct Symbolic {
     /// `perm[k]`: the original column that is column k of the factor.
     pub(crate) perm: Vec<usize>,
     pub(crate) structure: Structure,
-    a: Lower,
+    pattern: Pattern,
     updates: Vec<Vec<Update>>,
     /// Subtrees factored as parallel tasks, and the supernodes above them, in order.
     tasks: Vec<std::ops::Range<usize>>,
@@ -839,7 +1209,7 @@ pub(crate) struct Symbolic {
 impl Symbolic {
     /// The structure of the factor of `a`, refused before any numeric memory is taken when the
     /// factor would hold more than `max_entries` entries.
-    pub(crate) fn new(a: &UpperColumns, max_entries: usize) -> std::result::Result<Symbolic, FactorError> {
+    pub(crate) fn new<T>(a: &UpperColumns<T>, max_entries: usize) -> std::result::Result<Symbolic, FactorError> {
         let n = a.n;
         let internal = |what: &str| FactorError::Internal(format!("supernodal structure: {what}"));
         let (parent0, counts0) = symbolic(a);
@@ -861,7 +1231,7 @@ impl Symbolic {
         let parent: Vec<usize> =
             perm.iter().map(|&j| parent0.get(j).copied().filter(|p| *p != NONE).and_then(|p| inverse.get(p).copied()).unwrap_or(NONE)).collect();
         let counts: Vec<usize> = perm.iter().map(|&j| counts0.get(j).copied().unwrap_or(1)).collect();
-        let a = Lower::new(a, &inverse);
+        let pattern = Pattern::new(a, &inverse);
 
         // Fundamental supernodes: column j joins column j − 1's supernode when it is j − 1's
         // parent, j − 1 is its only child, and their structures nest.
@@ -921,7 +1291,7 @@ impl Symbolic {
             };
             for j in f..l {
                 add(j, &mut set);
-                for &r in a.column(j).0 {
+                for &r in pattern.rows(j) {
                     add(r, &mut set);
                 }
             }
@@ -1004,7 +1374,7 @@ impl Symbolic {
             }
         }
 
-        Ok(Symbolic { n, perm, structure, a, updates, tasks, top, entries: total })
+        Ok(Symbolic { n, perm, structure, pattern, updates, tasks, top, entries: total })
     }
 
     /// Supernodes.
@@ -1017,16 +1387,50 @@ impl Symbolic {
         self.perm.get(column).copied().unwrap_or(column)
     }
 
+    /// The values of `a` in the analysed order. `a` must have the pattern the analysis was made
+    /// from.
+    pub(crate) fn numeric<T: Scalar>(&self, a: &UpperColumns<T>) -> std::result::Result<Lower<T>, FactorError> {
+        let p = &self.pattern;
+        if a.ptr != p.upper_ptr || a.idx != p.upper_idx || a.val.len() != p.slot.len() {
+            return Err(internal("the matrix's pattern differs from the analysed one"));
+        }
+        let mut val = vec![T::ZERO; p.idx.len()];
+        let mut diag = vec![T::ZERO; self.n];
+        let mut scale = vec![0.0f64; self.n];
+        for (e, (&v, &(r, c))) in a.val.iter().zip(&p.coords).enumerate() {
+            if let Some(x) = p.slot.get(e).and_then(|&at| val.get_mut(at)) {
+                *x = v;
+            }
+            if r == c
+                && let Some(d) = diag.get_mut(c)
+            {
+                *d = v;
+            }
+            for x in [r, c] {
+                if let Some(s) = scale.get_mut(x) {
+                    *s = s.max(v.modulus());
+                }
+            }
+        }
+        Ok(Lower { val, diag, scale })
+    }
+
     /// Zeroed memory for every supernode's trapezoid, taken without aborting.
-    pub(crate) fn allocate(&self) -> std::result::Result<Vec<Vec<f64>>, FactorError> {
+    pub(crate) fn allocate<T: Scalar>(&self) -> std::result::Result<Vec<Vec<T>>, FactorError> {
         let ns = self.supernodes();
-        let mut values: Vec<Vec<f64>> = Vec::new();
+        let mut values: Vec<Vec<T>> = Vec::new();
         values.try_reserve_exact(ns).map_err(|_| FactorError::OutOfMemory { entries: self.entries })?;
-        for s in 0..ns {
-            let mut v = Vec::new();
-            v.try_reserve_exact(self.structure.size(s)).map_err(|_| FactorError::OutOfMemory { entries: self.entries })?;
-            v.resize(self.structure.size(s), 0.0);
-            values.push(v);
+        values.resize_with(ns, Vec::new);
+        // Each supernode's memory is taken and zeroed by a task: the system hands it out page
+        // by page as it is first written, which is most of the time this takes.
+        // One that is refused stays empty.
+        parallel::for_each_mut(&mut values, |s, v| {
+            if v.try_reserve_exact(self.structure.size(s)).is_ok() {
+                v.resize(self.structure.size(s), T::ZERO);
+            }
+        });
+        if values.iter().enumerate().any(|(s, v)| v.len() != self.structure.size(s)) {
+            return Err(FactorError::OutOfMemory { entries: self.entries });
         }
         Ok(values)
     }
@@ -1036,15 +1440,29 @@ impl Symbolic {
     /// supernodes above them in order. A numeric failure is the first failing column in
     /// postorder (the one a pass in order would meet first, whichever thread meets it), named by
     /// its original column.
-    pub(crate) fn factor<T: Supernode>(
+    pub(crate) fn factor<T: Scalar, S: Supernode<T>>(
         &self,
-        values: &mut [T],
-        supernode: impl Fn(&Context, usize, &[T], usize, &mut T) -> std::result::Result<(), FactorError> + Sync,
+        a: &Lower<T>,
+        values: &mut [S],
+        supernode: impl Fn(&Context<T>, usize, &[S], usize, &mut S) -> std::result::Result<(), FactorError> + Sync,
     ) -> std::result::Result<(), FactorError> {
-        let context = Context { a: &self.a, s: &self.structure, updates: &self.updates };
+        // A supernode above the tasks has the threads to itself and computes the products of
+        // its updates in batches of [`BATCH_BYTES`]. Inside a task the other threads have
+        // subtrees of their own, and the products are computed and subtracted one at a time: no
+        // task holds a batch, so the batches take [`BATCH_BYTES`] in all. One thread has nothing
+        // to compute at the same time: it subtracts each product while it is in the cache.
+        let batch = if parallel::current_threads() > 1 { BATCH_BYTES / std::mem::size_of::<T>().max(1) } else { 0 };
+        let context = Context { a, pattern: &self.pattern, s: &self.structure, updates: &self.updates, batch };
+        let within = Context { batch: 0, ..context };
+        // The workspace of the dense kernels is asked for without aborting; what is missing is
+        // reported as the factorization's.
+        let whole = |e: FactorError| match e {
+            FactorError::OutOfMemory { .. } => FactorError::OutOfMemory { entries: self.entries },
+            e => e,
+        };
         // The tasks run in parallel, each through its supernodes in order.
-        let mut pieces: Vec<(std::ops::Range<usize>, &mut [T], Option<FactorError>)> = Vec::with_capacity(self.tasks.len());
-        let mut rest: &mut [T] = values;
+        let mut pieces: Vec<(std::ops::Range<usize>, &mut [S], Option<FactorError>)> = Vec::with_capacity(self.tasks.len());
+        let mut rest: &mut [S] = values;
         let mut at = 0;
         for range in &self.tasks {
             let (_, tail) = std::mem::take(&mut rest).split_at_mut(range.start - at);
@@ -1067,7 +1485,7 @@ impl Symbolic {
                 }
                 let (done, own) = piece.split_at_mut(j - range.start);
                 let Some(own) = own.first_mut() else { break };
-                match supernode(&context, j, done, range.start, own) {
+                match supernode(&within, j, done, range.start, own) {
                     Ok(()) => {}
                     Err(e) if e.column().is_some() => {
                         *failed = Some(e);
@@ -1083,7 +1501,7 @@ impl Symbolic {
             }
         });
         if let Some(e) = broken.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner) {
-            return Err(e);
+            return Err(whole(e));
         }
         // The first failing column in postorder is the one a pass in order would meet first:
         // the supernodes above the tasks run up to it.
@@ -1102,7 +1520,7 @@ impl Symbolic {
             }
             let (done, own) = values.split_at_mut(j);
             let Some(own) = own.first_mut() else { break };
-            supernode(&context, j, done, 0, own).map_err(named)?;
+            supernode(&context, j, done, 0, own).map_err(|e| whole(named(e)))?;
         }
         match earliest {
             Some(e) => Err(named(e)),
@@ -1125,12 +1543,13 @@ pub struct Factor {
 
 impl Factor {
     pub fn new(a: &UpperColumns, max_entries: usize) -> std::result::Result<Factor, FactorError> {
-        Factor::from_symbolic(&Symbolic::new(a, max_entries)?)
+        Factor::from_symbolic(&Symbolic::new(a, max_entries)?, a)
     }
 
-    pub(crate) fn from_symbolic(symbolic: &Symbolic) -> std::result::Result<Factor, FactorError> {
+    pub(crate) fn from_symbolic(symbolic: &Symbolic, a: &UpperColumns) -> std::result::Result<Factor, FactorError> {
+        let lower = symbolic.numeric(a)?;
         let mut values = symbolic.allocate()?;
-        symbolic.factor(&mut values, |context, j, done, base, own| context.supernode(j, done, base, own))?;
+        symbolic.factor(&lower, &mut values, |context, j, done, base, own| context.supernode(j, done, base, own))?;
         Ok(Factor { n: symbolic.n, perm: symbolic.perm.clone(), structure: symbolic.structure.clone(), values, entries: symbolic.entries })
     }
 
@@ -1143,16 +1562,31 @@ impl Factor {
     pub fn solve(&self, b: &mut [f64]) -> Result<()> {
         solve_supernodes(self.n, &self.perm, &self.structure, &self.values, b)
     }
+
+    /// Solve A x = b in place for each of `bs`, reading the factor once: each the same bit for
+    /// bit as [`Factor::solve`].
+    pub fn solve_many(&self, bs: &mut [&mut [f64]]) -> Result<()> {
+        solve_supernodes_many(self.n, &self.perm, &self.structure, &self.values, bs)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ldlt::LdltFactor;
     use crate::sparse::Csr;
+    use num_complex::Complex64;
 
     /// [`products`] one output column at a time, its sum over k in order: the reference the
     /// micro-tiles reorganise.
-    fn products_by_columns(l: &Panel, cols: std::ops::Range<usize>, p: usize, mu: usize, wu: usize, pivots: Option<&[Pivot]>) -> Vec<Vec<f64>> {
+    fn products_by_columns(
+        l: &Panel<'_, f64>,
+        cols: std::ops::Range<usize>,
+        p: usize,
+        mu: usize,
+        wu: usize,
+        pivots: Option<&[Pivot]>,
+    ) -> Vec<Vec<f64>> {
         let (k0, kw) = (cols.start, cols.len());
         let mut yt = vec![0.0; wu * kw];
         for k in 0..kw {
@@ -1216,7 +1650,7 @@ mod tests {
                 })
                 .collect();
             for piv in [None, Some(&pivots[..])] {
-                let got = products(&l, k0..k0 + kw, p, mu, wu, piv);
+                let got = products(&l, k0..k0 + kw, p, mu, wu, piv).unwrap();
                 let expected = products_by_columns(&l, k0..k0 + kw, p, mu, wu, piv);
                 let bits = |t: &Vec<Vec<f64>>| t.iter().map(|v| v.iter().map(|x| x.to_bits()).collect::<Vec<u64>>()).collect::<Vec<_>>();
                 assert_eq!(bits(&got), bits(&expected), "m {m}, cols {k0}..{}, p {p}, mu {mu}, wu {wu}, pivots {}", k0 + kw, piv.is_some());
@@ -1379,9 +1813,387 @@ mod tests {
         let widest = (0..supernodes).map(|s| one.structure.cols(s).len()).max().unwrap();
         assert!(widest > 2 * PANEL, "a supernode spans panels: {widest}");
         check_solve(&csr, &one, 1e-12);
+        // Several right-hand sides at once: each the same bit for bit as solved alone.
+        let rhs: Vec<Vec<f64>> = (0..5).map(|s| (0..n).map(|i| ((i * 7 + s * 13) as f64 * 0.11).sin()).collect()).collect();
+        let alone: Vec<Vec<f64>> = rhs
+            .iter()
+            .map(|b| {
+                let mut x = b.clone();
+                one.solve(&mut x).unwrap();
+                x
+            })
+            .collect();
+        let mut together = rhs.clone();
+        one.solve_many(&mut together.iter_mut().map(Vec::as_mut_slice).collect::<Vec<_>>()).unwrap();
+        let bits = |v: &[Vec<f64>]| v.iter().map(|x| x.iter().map(|y| y.to_bits()).collect::<Vec<_>>()).collect::<Vec<_>>();
+        assert_eq!(bits(&together), bits(&alone));
         for threads in [2, 7] {
             let other = parallel::with_threads(threads, || Factor::new(&upper, usize::MAX)).unwrap();
             assert!(one.values.iter().flatten().zip(other.values.iter().flatten()).all(|(a, b)| a.to_bits() == b.to_bits()), "{threads} threads");
+        }
+        // The products of a supernode's updates one at a time, a few at a time or all at once:
+        // they are subtracted in the same order, so the factor is the same.
+        let symbolic = Symbolic::new(&upper, usize::MAX).unwrap();
+        assert!(symbolic.updates.iter().any(|list| list.len() > 8), "a supernode with many updates");
+        let lower = symbolic.numeric(&upper).unwrap();
+        for batch in [0, 4096, usize::MAX] {
+            let mut values = symbolic.allocate().unwrap();
+            let runs = parallel::with_threads(5, || {
+                PARALLEL_BATCHES.with(|c| c.set(0));
+                symbolic
+                    .factor(&lower, &mut values, |context, j, done, base, own| Context { batch, ..*context }.supernode(j, done, base, own))
+                    .unwrap();
+                PARALLEL_BATCHES.with(std::cell::Cell::get)
+            });
+            // Only an unlimited batch runs the parallel branch, which the test must reach.
+            assert_eq!(runs > 0, batch == usize::MAX, "parallel batches of {batch}");
+            assert!(one.values.iter().flatten().zip(values.iter().flatten()).all(|(a, b)| a.to_bits() == b.to_bits()), "batches of {batch}");
+        }
+        // The same structure in Complex64, a symmetric matrix (not Hermitian) factored by LDLᵀ
+        // on one thread and on five: the same solution bit for bit, and the parallel batches
+        // run on five threads only.
+        let complex = Csr { n, ptr: csr.ptr.clone(), idx: csr.idx.clone(), val: csr.val.iter().map(|v| Complex64::new(*v, 0.5 * v)).collect() };
+        let complex_upper = UpperColumns::from_symmetric(&complex);
+        let rhs: Vec<Complex64> = (0..n).map(|i| Complex64::new((i as f64 * 0.7).sin(), (i as f64 * 0.3).cos())).collect();
+        let solve_with = |threads: usize| {
+            parallel::with_threads(threads, || {
+                PARALLEL_BATCHES.with(|c| c.set(0));
+                let factor = LdltFactor::<Complex64>::new(&complex_upper, usize::MAX).unwrap();
+                let mut x = rhs.clone();
+                factor.solve(&mut x).unwrap();
+                (x, PARALLEL_BATCHES.with(std::cell::Cell::get))
+            })
+        };
+        let (x_one, runs_one) = solve_with(1);
+        let (x_five, runs_five) = solve_with(5);
+        assert_eq!(runs_one, 0);
+        assert!(runs_five > 0, "the complex factor runs a parallel batch");
+        assert!(x_one.iter().zip(&x_five).all(|(a, b)| a.re.to_bits() == b.re.to_bits() && a.im.to_bits() == b.im.to_bits()));
+        let residual = (0..n)
+            .map(|i| {
+                let row = csr.ptr[i]..csr.ptr[i + 1];
+                let ax: Complex64 = row.map(|k| complex.val[k] * x_one[complex.idx[k]]).sum();
+                (ax - rhs[i]).norm()
+            })
+            .fold(0.0, f64::max);
+        assert!(residual < 1e-10, "complex residual {residual}");
+        // A batch is held only by the supernodes above the subtree tasks, which are factored one
+        // after another: the batches take BATCH_BYTES in all, whatever the number of threads.
+        // One thread holds none.
+        assert!(!symbolic.tasks.is_empty() && !symbolic.top.is_empty());
+        for threads in [5, 1] {
+            let seen = std::sync::Mutex::new(Vec::new());
+            let mut values = symbolic.allocate().unwrap();
+            let several = parallel::with_threads(threads, || {
+                symbolic
+                    .factor(&lower, &mut values, |context, j, done, base, own| {
+                        seen.lock().unwrap().push((j, context.batch));
+                        context.supernode(j, done, base, own)
+                    })
+                    .unwrap();
+                parallel::current_threads() > 1
+            });
+            assert!(threads > 1 || !several);
+            let seen = seen.into_inner().unwrap();
+            assert_eq!(seen.len(), symbolic.supernodes());
+            for (j, batch) in seen {
+                let above = several && symbolic.top.contains(&j);
+                assert_eq!(batch, if above { BATCH_BYTES / std::mem::size_of::<f64>() } else { 0 }, "supernode {j}, {threads} threads");
+            }
+            assert!(one.values.iter().flatten().zip(values.iter().flatten()).all(|(a, b)| a.to_bits() == b.to_bits()), "{threads} threads");
+        }
+    }
+
+    /// A large update (over PARALLEL_ENTRIES entries) is subtracted column by column in parallel,
+    /// and each entry takes the one subtraction the naive loop gives, bit for bit on any number
+    /// of threads; a small one takes the serial branch.
+    #[test]
+    fn a_large_update_is_subtracted_in_parallel_bit_for_bit() {
+        let (m, w) = (400, 300);
+        let (mu, wu) = (400, 300);
+        assert!(mu * wu >= PARALLEL_ENTRIES);
+        let tiles: Vec<Vec<f64>> = (0..mu.div_ceil(TILE)).map(|t| (0..wu * TILE).map(|x| ((t * 7919 + x) as f64 * 1e-3).sin()).collect()).collect();
+        let start: Vec<f64> = (0..trapezoid(m, w)).map(|x| (x as f64 * 0.5).cos()).collect();
+        let mut naive = start.clone();
+        for c in 0..wu {
+            for i in c..mu {
+                naive[offset(m, c) + i - c] -= tiles[i / TILE][c * TILE + i % TILE];
+            }
+        }
+        let expected: Vec<u64> = naive.iter().map(|v| v.to_bits()).collect();
+        for threads in [1, 5] {
+            let (bits, runs) = parallel::with_threads(threads, || {
+                PARALLEL_SUBTRACTIONS.with(|c| c.set(0));
+                let mut own = start.clone();
+                subtract(&mut own, m, &tiles, mu, wu, |i| i).unwrap();
+                (own.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), PARALLEL_SUBTRACTIONS.with(std::cell::Cell::get))
+            });
+            assert_eq!(bits, expected, "{threads} threads");
+            assert_eq!(runs, 1, "the parallel branch ran on {threads} threads");
+        }
+        // Below PARALLEL_ENTRIES the subtraction is serial.
+        let small = vec![vec![1.0; TILE * 2]];
+        let runs = parallel::with_threads(5, || {
+            PARALLEL_SUBTRACTIONS.with(|c| c.set(0));
+            let mut own = vec![0.0; trapezoid(4, 2)];
+            subtract(&mut own, 4, &small, 4, 2, |i| i).unwrap();
+            PARALLEL_SUBTRACTIONS.with(std::cell::Cell::get)
+        });
+        assert_eq!(runs, 0);
+    }
+
+    /// A tile whose column the panel does not hold is an internal error, even when the thread's
+    /// packed rows hold values from an earlier tile: they are not multiplied in its place. The
+    /// first product fills the thread's rows with 1.5; the second asks for rows past the panel's
+    /// end, in a full tile and in a partial one.
+    #[test]
+    fn a_tile_past_its_panel_is_an_error() {
+        let data = vec![1.5f64; 64];
+        let panel = Panel { m: 64, data: &data };
+        assert!(products(&panel, 0..1, 0, 64, 1, None).is_ok());
+        assert!(matches!(products(&panel, 0..1, 0, 128, 1, None), Err(FactorError::Internal(_))));
+        assert!(matches!(products(&panel, 0..1, 0, 100, 1, None), Err(FactorError::Internal(_))));
+    }
+
+    /// The dense kernels ask for their workspace without aborting, and a factorization reports
+    /// what a kernel could not have as its own lack of memory.
+    #[test]
+    fn a_kernel_without_memory_is_an_error() {
+        assert_eq!(zeros(3, 1.5), Ok(vec![1.5; 3]));
+        assert_eq!(zeros(usize::MAX, 0.0), Err(FactorError::OutOfMemory { entries: usize::MAX }));
+        // More columns than any memory holds: refused before a value is read.
+        let refused = products(&Panel { m: 1, data: &[1.0] }, 0..1, 0, 1, usize::MAX / 16, None);
+        assert!(matches!(refused, Err(FactorError::OutOfMemory { .. })), "{refused:?}");
+        let dense = vec![vec![4.0, 1.0, 0.0], vec![1.0, 4.0, 1.0], vec![0.0, 1.0, 4.0]];
+        let upper = UpperColumns::from_symmetric(&dense_to_csr(&dense));
+        let symbolic = Symbolic::new(&upper, usize::MAX).unwrap();
+        let lower = symbolic.numeric(&upper).unwrap();
+        let mut values: Vec<Vec<f64>> = symbolic.allocate().unwrap();
+        let failed = symbolic.factor(&lower, &mut values, |_, _, _, _, _| Err(FactorError::OutOfMemory { entries: 1 }));
+        assert_eq!(failed, Err(FactorError::OutOfMemory { entries: symbolic.entries }));
+    }
+
+    /// An update whose columns are not in its supernode, one after another, is an error: the
+    /// subtraction does not stop short and leave a wrong factor.
+    #[test]
+    fn an_update_outside_its_supernode_is_an_error() {
+        let (m, w) = (4, 2);
+        let tiles = vec![vec![1.0; 2 * TILE]];
+        let mut own = vec![0.0; trapezoid(m, w)];
+        assert_eq!(subtract(&mut own, m, &tiles, 2, 2, |i| i), Ok(()));
+        assert_eq!(own.iter().filter(|x| **x == -1.0).count(), 3);
+        for rel in [(|i| 1 - i.min(1)) as fn(usize) -> usize, |i| 4 + i, |i| i + 2] {
+            let mut own = vec![0.0; trapezoid(m, w)];
+            let failed = subtract(&mut own, m, &tiles, 2, 2, rel);
+            assert!(matches!(failed, Err(FactorError::Internal(_))), "{failed:?}");
+        }
+    }
+
+    /// A batch counts what its products take, whole tiles: updates of one row are not held by
+    /// the million because each has one entry.
+    #[test]
+    fn a_batch_counts_the_tiles_of_its_products() {
+        for (mu, wu) in [(1, 1), (2, 1), (33, 5), (64, 64), (65, 3), (136, 6), (200, 130), (260, 50)] {
+            // A trapezoid of one column above the rows of the product.
+            let data = vec![0.0; trapezoid(1 + mu, 1)];
+            let tiles = products(&Panel { m: 1 + mu, data: &data }, 0..1, 1, mu, wu, None).unwrap();
+            assert_eq!(tiles.iter().map(Vec::len).sum::<usize>(), product_entries(mu, wu), "{mu} rows, {wu} columns");
+        }
+        assert_eq!(product_entries(1, 1), TILE);
+        assert_eq!(product_entries(0, 0), 0);
+        // 100 rows and 5 columns of a 3-column block: tiles 320 + 320, coefficients 5 · 3 + 2 · 3 · 4,
+        // and 100 row positions.
+        assert_eq!(product_held(100, 5, 3), 640 + 39 + 100);
+        assert_eq!(product_held(0, 0, 3), 0);
+        // 4096 entries hold 64 updates of one row and one column, not 4096 of them.
+        assert_eq!(batch_end(0, 10_000, 4096, |_| product_entries(1, 1)), 4096 / TILE);
+        assert_eq!(batch_end(128, 10_000, 4096, |_| product_entries(1, 1)), 128 + 4096 / TILE);
+        // An update larger than the limit goes alone; the list's end ends the batch.
+        assert_eq!(batch_end(3, 10, 10, |_| 1000), 4);
+        assert_eq!(batch_end(3, 10, 0, |_| 1000), 4);
+        assert_eq!(batch_end(3, 10, usize::MAX, |_| usize::MAX), 10);
+        assert_eq!(batch_end(10, 10, 4096, |_| 1), 10);
+    }
+
+    /// A matrix of blocks of three unknowns has its tree and its column counts from the
+    /// blocks' matrix, the same as column by column; any other matrix is taken column by column.
+    #[test]
+    fn the_structure_of_uniform_blocks_is_the_structure_by_columns() {
+        let nodes = 40;
+        let mut seed = 7u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize
+        };
+        let mut dense = vec![vec![0.0; BLOCK * nodes]; BLOCK * nodes];
+        let couple = |dense: &mut Vec<Vec<f64>>, a: usize, b: usize| {
+            for i in 0..BLOCK {
+                for j in 0..BLOCK {
+                    dense[BLOCK * a + i][BLOCK * b + j] = if a == b && i == j { 100.0 } else { 0.5 };
+                    dense[BLOCK * b + j][BLOCK * a + i] = dense[BLOCK * a + i][BLOCK * b + j];
+                }
+            }
+        };
+        for a in 0..nodes {
+            couple(&mut dense, a, a);
+            for _ in 0..3 {
+                let b = next() % nodes;
+                couple(&mut dense, a.max(b), a.min(b));
+            }
+        }
+        let upper = UpperColumns::from_symmetric(&dense_to_csr(&dense));
+        let blocks = uniform_blocks(&upper).expect("blocks of three");
+        assert_eq!((blocks.n, blocks.ptr.len()), (nodes, nodes + 1));
+        assert_eq!(symbolic(&upper), symbolic_by_columns(&upper));
+        let f = Factor::new(&upper, usize::MAX).unwrap();
+        check_solve(&dense_to_csr(&dense), &f, 1e-10);
+        // One entry short of a block, one unknown short of whole blocks: column by column.
+        let (a, b) = (BLOCK * (nodes - 1), 1);
+        assert!(dense[a][b] == 0.0 || dense[a][b] == 0.5);
+        let mut other = dense.clone();
+        let was = other[a][b];
+        other[a][b] = if was == 0.0 { 0.5 } else { 0.0 };
+        other[b][a] = other[a][b];
+        let ragged = UpperColumns::from_symmetric(&dense_to_csr(&other));
+        assert!(uniform_blocks(&ragged).is_none());
+        assert_eq!(symbolic(&ragged), symbolic_by_columns(&ragged));
+        let shorter: Vec<Vec<f64>> = dense.iter().take(BLOCK * nodes - 1).map(|row| row[..BLOCK * nodes - 1].to_vec()).collect();
+        assert!(uniform_blocks(&UpperColumns::from_symmetric(&dense_to_csr(&shorter))).is_none());
+    }
+
+    /// The stiffness matrix the static analysis factors for a block of n³ hex8 elements held
+    /// at its base: assembled, reduced by the constraints and in the fill-reducing order, as
+    /// `solve_static` builds it. With `roller`, one more node is held in x alone.
+    fn solid_stiffness(n: usize, roller: bool) -> Csr {
+        use crate::analysis::{Setup, assemble, budget, pattern, reduction};
+        use fieldcraft_model::{
+            BoundaryCondition, Elastic, ElementKind, Formulation, Material, Model, Procedure, Section, SectionKind, Set, Step, Target,
+        };
+        let mut model = Model::default();
+        let label = |i: usize, j: usize, k: usize| (1 + i + (n + 1) * (j + (n + 1) * k)) as u32;
+        let (mut base, mut elements) = (Vec::new(), Vec::new());
+        for k in 0..=n {
+            for j in 0..=n {
+                for i in 0..=n {
+                    model.set_node(label(i, j, k), [i as f64, j as f64, k as f64]).unwrap();
+                    if k == 0 {
+                        base.push(label(i, j, k));
+                    }
+                }
+            }
+        }
+        for k in 0..n {
+            for j in 0..n {
+                for i in 0..n {
+                    let e = (1 + i + n * (j + n * k)) as u32;
+                    let corners = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1)];
+                    model.set_element(e, ElementKind::Hex8, corners.iter().map(|(a, b, c)| label(i + a, j + b, k + c)).collect()).unwrap();
+                    elements.push(e);
+                }
+            }
+        }
+        model.add_set("all", Set { elements, ..Set::default() }).unwrap();
+        model.add_set("base", Set { nodes: base, ..Set::default() }).unwrap();
+        model.add_set("corner", Set { nodes: vec![label(n, n, n)], ..Set::default() }).unwrap();
+        model.add_material("Mat", Material { elastic: Some(Elastic::Isotropic { young: 1000.0, poisson: 0.3 }), ..Material::default() }).unwrap();
+        model
+            .add_section(
+                "solid",
+                Section { set: "all".into(), material: "Mat".into(), kind: SectionKind::Solid {}, formulation: Formulation::default() },
+            )
+            .unwrap();
+        let mut step = Step::new("Load", Procedure::Static {});
+        model.add_boundary_condition("fixed", BoundaryCondition::Fixed { target: Target::Set("base".into()) }).unwrap();
+        step.boundary_conditions.insert("fixed".into());
+        if roller {
+            let values = [Some(0.0), None, None, None, None, None];
+            model.add_boundary_condition("roller", BoundaryCondition::Displacement { target: Target::Set("corner".into()), values }).unwrap();
+            step.boundary_conditions.insert("roller".into());
+        }
+        model.add_step(step, None).unwrap();
+        let resolved = model.resolve().unwrap();
+        let step = model.select_step(None, |p| matches!(p, Procedure::Static {}), "static").unwrap();
+        let limits = crate::Limits::default();
+        let mesh = crate::system::Mesh::new(&model, &resolved, limits.max_dofs).unwrap();
+        let (graph, order) = pattern(&mesh);
+        let setup = Setup { model: &model, resolved: &resolved, mesh: &mesh, step };
+        let reduced = reduction(&setup, true, &order, budget(&limits, &mesh, &graph, 1), &mut Vec::new()).unwrap();
+        let [kff] = reduced.reduce([&assemble(&mesh, &graph, None).unwrap().k]).unwrap();
+        kff
+    }
+
+    /// The matrix a solid model's static analysis factors, ordered and constrained, is made of
+    /// uniform blocks when its supports hold whole nodes, and its analysis by blocks is the
+    /// analysis column by column. A node held in one direction alone leaves a block of two, and
+    /// the whole matrix is analysed column by column.
+    #[test]
+    fn a_solid_models_stiffness_is_analysed_by_blocks() {
+        let n = 5;
+        let held = solid_stiffness(n, false);
+        assert_eq!(held.n, BLOCK * n * (n + 1) * (n + 1));
+        let upper = UpperColumns::from_symmetric(&held);
+        let blocks = uniform_blocks(&upper).expect("whole nodes are held");
+        assert_eq!(blocks.n, n * (n + 1) * (n + 1));
+        assert_eq!(symbolic(&upper), symbolic_by_columns(&upper));
+        check_solve(&held, &Factor::new(&upper, usize::MAX).unwrap(), 1e-9);
+        let rolling = solid_stiffness(n, true);
+        assert_eq!(rolling.n, held.n - 1);
+        let upper = UpperColumns::from_symmetric(&rolling);
+        assert!(uniform_blocks(&upper).is_none());
+        assert_eq!(symbolic(&upper), symbolic_by_columns(&upper));
+        check_solve(&rolling, &Factor::new(&upper, usize::MAX).unwrap(), 1e-9);
+    }
+
+    /// The matrix in another order keeps every column's rows sorted and every value, and its
+    /// upper triangle by columns is the rows' entries up to the diagonal, however many columns
+    /// a task takes.
+    #[test]
+    fn the_matrix_is_copied_and_reordered_whole() {
+        let n = 3 * SORTED + 17;
+        let mut seed = 99u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize
+        };
+        // A band with a few entries far off it, by full rows.
+        let mut rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+        for i in 0..n {
+            rows[i].push((i, 10.0 + i as f64));
+            for j in [i.saturating_sub(1), i.saturating_sub(7), next() % (i + 1)] {
+                if j < i && !rows[i].iter().any(|(c, _)| *c == j) {
+                    let v = 1.0 + (next() % 100) as f64 / 100.0;
+                    rows[i].push((j, v));
+                    rows[j].push((i, v));
+                }
+            }
+        }
+        let (mut ptr, mut idx, mut val) = (vec![0], Vec::new(), Vec::new());
+        for row in &mut rows {
+            row.sort_by_key(|(c, _)| *c);
+            idx.extend(row.iter().map(|(c, _)| *c));
+            val.extend(row.iter().map(|(_, v)| *v));
+            ptr.push(idx.len());
+        }
+        let upper = UpperColumns::from_symmetric(&Csr { n, ptr, idx, val });
+        for k in 0..n {
+            let expected: Vec<(usize, f64)> = rows[k].iter().copied().filter(|(c, _)| *c <= k).collect();
+            let (r, v) = upper.column(k);
+            assert_eq!(r.iter().copied().zip(v.iter().copied()).collect::<Vec<_>>(), expected, "column {k}");
+        }
+        // Reversed: column j of the lower triangle is the old column n − 1 − j, its rows turned,
+        // and every entry of the upper columns is found where its row and column say.
+        let inverse: Vec<usize> = (0..n).map(|i| n - 1 - i).collect();
+        let pattern = Pattern::new(&upper, &inverse);
+        for j in 0..n {
+            let r = pattern.rows(j);
+            assert!(r.windows(2).all(|w| w[0] < w[1]) && r.first() == Some(&j), "column {j}: {r:?}");
+            let mut expected: Vec<usize> = rows[n - 1 - j].iter().filter(|(c, _)| *c <= n - 1 - j).map(|(c, _)| n - 1 - c).collect();
+            expected.sort_unstable();
+            assert_eq!(r, expected.as_slice(), "column {j}");
+        }
+        for (entry, &(row, column)) in pattern.coords.iter().enumerate() {
+            let at = pattern.slot[entry];
+            assert!(pattern.range(column).contains(&at) && pattern.idx[at] == row, "entry {entry}");
         }
     }
 

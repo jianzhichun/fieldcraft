@@ -134,9 +134,10 @@ language and answers `{"ok":true,"result":{"lang":"zh"|"en"}}`; the next frame i
 label reads in it. The server starts in `--lang` (or `FIELDCRAFT_LANG`, else `zh`); `en` keeps the
 English interface. With `"probe": true` the result also carries a sample for tests:
 `{"lang":"zh","catalogue":{"ui.hide":"隐藏",…,"cap.mesh.tet.generate":"四面体网格"},
-"chrome":{"Solve":"求解","File":"文件",…}}` — five catalogue ids (one of them the `cap.<id>` of a
-ribbon label) and five chrome literals. An unknown `lang` is answered `{"ok":false,"error":…}`
-and leaves the language as it was.
+"chrome":{"Solve":"求解","File":"文件",…},"drawn":"zh"}` — five catalogue ids (one of them the
+`cap.<id>` of a ribbon label), five chrome literals, and the language the app draws its passes in
+(its language preference). An unknown `lang` is answered `{"ok":false,"error":…}` and leaves the
+language as it was.
 
 **`ui.operations`** (new here): `{"op": name?, "cancel": name|"agent"}`.
 

@@ -70,7 +70,7 @@ Numbers are in the model's display units, here SI (set by `model.units`), or car
 | `sigma` | above 0, at most 1 | 0.99 | The hybrid collision's σ (`hrr` only; [Collision operators](collision.md)). |
 | `magic` | above 0, at most 1 | 3/16 | The two-relaxation-time parameter Λ. Warned about with any other collision. |
 | `turbulence` | `{"type": "smagorinsky", …}`, `{"type": "vreman", …}` | none | Smagorinsky's or Vreman's subgrid eddy viscosity, Van Driest damping (Smagorinsky's) and the wall model ([Turbulence](turbulence.md), [Large-eddy simulation](les.md)). |
-| `walls` | `"halfway"`, `"interpolated"` | `"halfway"` | Where obstacle walls lie: halfway between cells (a staircase), or where the surface crosses each link (Bouzidi et al. 2001; [Boundary conditions](boundary-conditions.md)). |
+| `walls` | `"halfway"`, `"interpolated"`, `"interpolated_quadratic"` | `"halfway"` | Where obstacle walls lie: halfway between cells (a staircase), or where the surface crosses each link (Bouzidi et al. 2001; linear, or quadratic from three nodes in line; [Boundary conditions](boundary-conditions.md)). |
 | `steady` | `{…}` | none | Stop once the flow stops changing ([Steady state and averaging](steady-state-and-averaging.md)). |
 
 ### The solve (`solve.fluid`)
@@ -161,7 +161,7 @@ The setup refuses a step, naming the numbers and what to change, when:
 | Check | Limit | Reason |
 |---|---|---|
 | Lattice Mach number U Δt/(Δx c_s) | at most 0.3 | The scheme is weakly compressible and loses stability towards Ma ≈ 0.5. |
-| τ⁺ | at least 0.505; 0.5001 with a turbulence model | The stable velocity range shrinks to nothing as τ → ½ (Lallemand & Luo 2000). The message gives the cell Reynolds number and suggests refining, a longer time step or a turbulence model. |
+| τ⁺ | at least 0.505; 0.5001 with a turbulence model (0.50354 with `"mrt"`) | The stable velocity range shrinks to nothing as τ → ½ (Lallemand & Luo 2000). The message gives the cell Reynolds number and suggests refining, a longer time step or a turbulence model. |
 | Lattice acceleration a Δt²/Δx | at most 0.01 | |
 | Thermal τ_T | at least 0.505 | With heat; the message gives the cell Péclet number. |
 | Cells across an inlet or outlet face | at least 2 | |
@@ -196,7 +196,8 @@ vents](fans-and-vents.md)). Open boundaries prescribe the velocity with the half
 
 The grid fills the box: cell (i, j, k) has its centre at min + (i + ½, j + ½, k + ½) Δx. Each
 obstacle body is triangulated at the domain's `tolerance` (default Δx/10) from the open design, or
-taken from an imported surface, and its surface must bound a solid (closed and oriented). A cell is
+taken from an imported surface (a 3MF, STL, OBJ, PLY or glTF file, `geometry.import.mesh`; `geometry.stitch`
+closes small gaps), and its surface must bound a solid (closed and oriented). A cell is
 solid when its centre lies inside an obstacle: the winding number of the surface around the centre,
 counted along the ray in +x, is positive. Every crossing is decided with exact predicates
 (`orient2d`, `orient3d`), and degenerate positions (a ray through an edge or vertex, a centre on a

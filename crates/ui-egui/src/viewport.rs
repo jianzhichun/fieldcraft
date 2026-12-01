@@ -27,7 +27,6 @@ use crate::selection::{Filter, Mode};
 use crate::theme::Tokens;
 use crate::{ModelApp, NavMode};
 use solidcraft_ui_kit as kit;
-use solidcraft_ui_kit::BackingTooltipExt as _;
 
 /// Wheel zoom per point scrolled.
 const ZOOM_PER_POINT: f64 = 0.0015;
@@ -147,18 +146,20 @@ pub(crate) fn beside_card(app: &ModelApp, rect: Rect) -> Rect {
     for card in app.shell.cards.iter().filter(|c| c.intersects(rect)) {
         content.min.y = kit::within(card.bottom() + gap, content.top(), content.bottom());
     }
-    if let Some(card) = app.shell.browser.filter(|c| c.intersects(rect)) {
-        content.min.x = kit::within(card.right() + gap, content.left(), content.right());
+    if let Some(top) = app.shell.top_dock_bottom {
+        content.min.y = kit::within(top + gap, content.top(), content.bottom());
     }
-    // The cards on the right (the form, properties, Results…), as the browser on the left.
-    if let Some(left) = app.shell.right.iter().filter(|c| c.intersects(rect)).map(|c| c.left()).reduce(f32::min) {
+    if let Some(bottom) = app.shell.bottom_dock_top {
+        content.max.y = kit::within(bottom - gap, content.top(), content.bottom());
+    }
+    if let Some(left) = app.shell.left_dock_right {
+        content.min.x = kit::within(left + gap, content.left(), content.right());
+    }
+    if let Some(right) = app.shell.right_dock_left {
+        content.max.x = kit::within(right - gap, content.left(), content.right());
+    }
+    if let Some(left) = app.shell.transient.iter().filter(|c| c.intersects(rect)).map(|c| c.left()).reduce(f32::min) {
         content.max.x = kit::within(left - gap, content.left(), content.right());
-    }
-    if let Some(history) = app.shell.history.filter(|h| h.intersects(rect)) {
-        match app.shell.history_dock {
-            crate::shell::HistoryDock::Bottom => content.max.y = kit::within(history.top() - gap, content.top(), content.bottom()),
-            crate::shell::HistoryDock::Top => content.min.y = kit::within(history.bottom() + gap, content.top(), content.bottom()),
-        }
     }
     content
 }
@@ -359,39 +360,53 @@ fn context_menu(app: &mut ModelApp, response: &egui::Response) {
     if response.secondary_clicked() {
         app.viewport.menu_target = response.interact_pointer_pos().and_then(|at| menu_target(app, at));
     }
-    crate::frame::context_menu(response, |ui| {
-        if let Some(target) = app.viewport.menu_target.clone() {
-            let Target::Def(def, name) = &target else { return };
-            crate::frame::menu_heading(ui, &format!("{} {name}", def.label()));
-            if let Some(action) = menu::show(app, ui, &target) {
-                menu::apply(app, target, action);
-                return;
-            }
-            kit::Menu::separator(ui);
-        }
-        let has = !app.pick.selection.is_empty();
-        if crate::frame::menu_row(ui, "selection.create_set", crate::words::ts("Create set from selection…"), None, has)
-            .backing_on_hover_text(crate::words::ts(CREATE_SET_TIP))
-            .clicked()
-        {
+    // Its rows are made only while its menu is asked for or open.
+    if !kit::Menu::context_active(response) {
+        return;
+    }
+    let target = app.viewport.menu_target.clone();
+    let Some(picked) = kit::Menu::context_items(response, &context_items(app, target.as_ref())) else { return };
+    if let (Some(target), Some(action)) = (target, menu::action(&picked)) {
+        menu::apply(app, target, action);
+        return;
+    }
+    match picked.id.as_str() {
+        "selection.create_set" => {
             let _ = app.create_set_from_selection();
-            ui.close();
         }
-        if crate::frame::menu_row(ui, "selection.clear", crate::words::ts("Clear selection"), Some(crate::words::ts("Esc")), has).clicked() {
-            app.clear_selection();
-            ui.close();
-        }
-        kit::Menu::separator(ui);
-        for f in Filter::ALL {
-            let label = crate::words::wfmt!("Select {}", crate::words::ts(f.label()).to_lowercase());
-            let mut row = kit::MenuItem::new(f.label(), &label, "");
-            row.checked = Some(app.pick.filter == f);
-            if row.show(ui).clicked() {
+        "selection.clear" => app.clear_selection(),
+        _ => {
+            if let Some(f) = Filter::ALL.into_iter().find(|f| f.label() == picked.id) {
                 app.pick.filter = f;
-                ui.close();
             }
         }
-    });
+    }
+}
+
+/// The viewport menu's rows: a definition's item menu under its name ([`menu::items`]) when the
+/// right click was on one, then the selection's rows and the pick filter (checked).
+fn context_items(app: &ModelApp, target: Option<&Target>) -> Vec<kit::Item> {
+    let mut items = Vec::new();
+    if let Some(target) = target {
+        // Only a datum or a partition is a target here ([`menu_target`]).
+        let Target::Def(def, name) = target else { return items };
+        items.push(kit::Item::heading(&format!("{} {name}", def.label())));
+        items.extend(menu::items(app, target));
+        items.push(kit::Item::sep());
+    }
+    let has = !app.pick.selection.is_empty();
+    let mut create = kit::Item::action("selection.create_set", crate::words::ts("Create set from selection…"), "");
+    create.enabled = has;
+    create.tip = Some(crate::words::owned(CREATE_SET_TIP));
+    let mut clear = kit::Item::action("selection.clear", crate::words::ts("Clear selection"), "").key(crate::words::ts("Esc"));
+    clear.enabled = has;
+    items.extend([create, clear, kit::Item::sep()]);
+    // A filter's row is `menu:<filter>` (its English name) in either language.
+    items.extend(Filter::ALL.into_iter().map(|f| {
+        let label = crate::words::wfmt!("Select {}", crate::words::ts(f.label()).to_lowercase());
+        kit::Item::action(f.label(), &label, "").checked(app.pick.filter == f)
+    }));
+    items
 }
 
 const SELECTION_BAR: &str = "fc_selection_bar";
@@ -516,7 +531,12 @@ fn navigate(app: &mut ModelApp, ui: &egui::Ui, response: &egui::Response, rect: 
     if response.double_clicked() || (response.hovered() && ui.input(|i| i.key_pressed(egui::Key::F) && i.modifiers.is_none())) {
         app.fit_view();
     }
-    if response.hovered() {
+    // The wheel belongs to the topmost surface under the pointer: a panel, card or menu over the
+    // viewport (docked, floating or transient: `Shell::covered`, or an egui layer above the
+    // viewport's) scrolls itself, and the viewport does not zoom under it.
+    let pointer = ui.input(|i| i.pointer.hover_pos());
+    let covered = pointer.is_some_and(|p| app.shell.covered().any(|r| r.contains(p)) || ui.ctx().layer_id_at(p).is_some_and(|l| l != ui.layer_id()));
+    if response.hovered() && !covered {
         let options = ui.ctx().options(|o| o.input_options);
         let (scroll, pinch, at) = ui.input(|i| (wheel_points(i, &options), i.zoom_delta(), i.pointer.hover_pos()));
         let factor = (-f64::from(scroll) * ZOOM_PER_POINT * zoom_sign(app)).exp() / f64::from(pinch).max(MIN_PINCH);
@@ -749,11 +769,12 @@ fn axis_view(app: &mut ModelApp, ui: &mut egui::Ui, rect: Rect) {
         orbiting: false,
         snap_hint: false,
         home_label: crate::words::ts("Home view").into(),
+        turn_around_label: None,
     };
     match kit::view_compass::show(ui, &compass) {
         Some(kit::view_compass::ViewAction::Snap { direction: [x, y, z], .. }) => app.set_view(view_along(Vec3::new(x, y, z))),
         Some(kit::view_compass::ViewAction::Home) => app.home_view(),
-        None => {}
+        Some(kit::view_compass::ViewAction::TurnAround) | None => {}
     }
 }
 
@@ -811,11 +832,13 @@ mod tests {
         let gap = solidcraft_ui_kit::SHELL_GAP;
         app.shell.clear(crate::shell::HistoryDock::Top);
         app.shell.cards = vec![egui::Rect::from_min_max(egui::pos2(7.0, 47.0), egui::pos2(1393.0, 157.0))];
-        app.shell.history = Some(egui::Rect::from_min_max(egui::pos2(7.0, 164.0), egui::pos2(1393.0, 204.0)));
+        app.shell.record_top_dock(egui::Rect::from_min_max(egui::pos2(7.0, 164.0), egui::pos2(1393.0, 204.0)));
         let top = super::beside_card(&app, view);
         assert_eq!((top.top(), top.bottom()), (204.0 + gap, 900.0));
-        app.shell.history_dock = crate::shell::HistoryDock::Bottom;
-        app.shell.history = Some(egui::Rect::from_min_max(egui::pos2(7.0, 853.0), egui::pos2(1393.0, 893.0)));
+        app.shell.clear(crate::shell::HistoryDock::Bottom);
+        app.shell.cards = vec![egui::Rect::from_min_max(egui::pos2(7.0, 47.0), egui::pos2(1393.0, 157.0))];
+        app.shell
+            .set_panel_geometry(solidcraft_panel_layout::Zone::Bottom, egui::Rect::from_min_max(egui::pos2(7.0, 853.0), egui::pos2(1393.0, 893.0)));
         let bottom = super::beside_card(&app, view);
         assert_eq!((bottom.top(), bottom.bottom()), (157.0 + gap, 853.0 - gap));
     }

@@ -51,6 +51,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("solver", Class::Layer(2)),
     ("explicit", Class::Layer(2)),
     ("lbm", Class::Layer(2)),
+    ("fcm", Class::Layer(2)),
     // L3: coupling between solvers (`fsi`, later).
     // L4 and up: the document, files, commands, UI.
     ("doc", Class::Layer(4)),
@@ -74,6 +75,9 @@ pub const TABLE: &[(&str, Class)] = &[
 
 /// Explicit orderings *within* a layer (earlier may be used by later).
 pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
+    // The finite cell solver assembles into the implicit solver's sparse matrices and factors
+    // with its Cholesky.
+    &["solver", "fcm"],
     // The window draws through the GPU crate's pipelines.
     &["gpu", "ui-egui"],
     // The MCP server's headless screenshots draw with them too.
@@ -107,10 +111,13 @@ fn is_solidcraft_crate(name: &str) -> bool {
 
 /// The one exception to [`SOLIDCRAFT_GATEWAY`] (owner decision, 2026-11-10): the desktop UI draws
 /// with SolidCraft's UI kit, the token contract it draws from and SolidCraft's look (its icons,
-/// glyphs, faces and themes), the kit's widget registry and its message catalogues, and with nothing
-/// else of SolidCraft's. Short crate name, then the SolidCraft crates it may use.
-pub const SOLIDCRAFT_UI_KIT: (&str, &[&str]) =
-    ("ui-egui", &["solidcraft-ui-kit", "solidcraft-theme", "solidcraft-look", "solidcraft-ui-registry", "solidcraft-ui-text"]);
+/// glyphs, faces and themes), the kit's widget registry, its message catalogues, and its panel
+/// layout core (`solidcraft-panel-layout`), and with nothing else of SolidCraft's. Short crate name,
+/// then the SolidCraft crates it may use.
+pub const SOLIDCRAFT_UI_KIT: (&str, &[&str]) = (
+    "ui-egui",
+    &["solidcraft-ui-kit", "solidcraft-theme", "solidcraft-look", "solidcraft-ui-registry", "solidcraft-ui-text", "solidcraft-panel-layout"],
+);
 
 /// Whether `krate` (short name) may depend on the SolidCraft crate `dep`.
 fn may_use_solidcraft(krate: &str, dep: &str) -> bool {
@@ -378,7 +385,9 @@ mod tests {
 
     #[test]
     fn only_the_ui_uses_the_ui_kit_and_nothing_else_of_solidcraft() {
-        for kit in ["solidcraft-ui-kit", "solidcraft-theme", "solidcraft-look", "solidcraft-ui-registry", "solidcraft-ui-text"] {
+        for kit in
+            ["solidcraft-ui-kit", "solidcraft-theme", "solidcraft-look", "solidcraft-ui-registry", "solidcraft-ui-text", "solidcraft-panel-layout"]
+        {
             assert!(check(&[c("fieldcraft-ui-egui", &[(kit, Normal, false)])]).is_empty(), "{kit}");
             let v = check(&[c("fieldcraft-engine", &[(kit, Normal, false)])]);
             assert!(matches!(v[..], [Violation::SolidCraftOutsideGeometry { .. }]), "{kit}");

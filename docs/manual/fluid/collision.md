@@ -29,7 +29,7 @@ lattice of a flow with heat always collides with two relaxation times.
 |---|---|---|---|
 | `collision` | `"trt"` | default | Two relaxation times. Most flows: bounce-back walls sit exactly halfway between cells, so it is the most accurate of the three on a given grid. |
 | | `"regularized"` | | Recursive regularised. Flows the two-relaxation-time scheme cannot hold on the grid you can afford: τ⁺ below about 0.52, fast inlets and fans, sharp corners. It costs 15–35 % more per step and its staircase walls are less accurate. Uniform pressure outlets extrapolate interior stress; their previous equilibrium closure caused 3–8 % error near the outlet (Theory). |
-| | `"mrt"` | | Multiple relaxation times. The collision the wall model is validated with ([Large-eddy simulation](les.md)). |
+| | `"mrt"` | | Multiple relaxation times. Refused below τ⁺ = 0.50354, where it is linearly unstable at rest ([its stability bound](#the-stability-bound)); not a collision for large-eddy simulation close to τ⁺ = ½. |
 | | `"hrr"` | | Hybrid recursive regularised. The regularised collision with its stress blended with the one the finite-difference strain rate gives (`sigma`), which damps the shortest waves: for large-eddy simulation. |
 | `magic` | above 0, at most 1 | 3/16 | The two-relaxation-time parameter Λ. With `regularized`, `mrt` or `hrr` it has no effect, and the solve warns. |
 | `sigma` | above 0, at most 1 | 0.99 | The hybrid collision's σ: its share of the populations' own stress. 1 is `regularized` exactly; lower adds more hyperviscosity. `"dynamic"`: σ per cell and step from the turbulence model's eddy viscosity, which then stays out of τ (needs `turbulence`; Theory). With another collision it has no effect, and the solve warns. |
@@ -146,6 +146,60 @@ the model's ν_t, and with heat α_t = ν_t / Pr_t still reaches the scalar latt
 continuous model's estimate; near τ̄ = ½ the scheme's own hyperviscosity is several times larger
 (above), so there dynamic σ dissipates more than the subgrid model it matches.
 
+### Trace relaxation (opt-in)
+
+A fluid step with `"collision": "hrr"` takes `"trace_bulk_one": true` (a boolean, off by default; the setup refuses it with another
+collision). It relaxes one mode of the hybrid collision at its own rate: the non-equilibrium density (trace) mode, the Hermite component
+`H = |c|² − 1` of the populations, at the bulk rate ω_b = 1 in every hybrid cell. The CPU and the GPU run it the same way. The step carries it,
+so a restored run goes on with it (a checkpoint of a run with the relaxation is refused by a model without it), and off the collision is bit
+for bit what it was (a test pins the 8-cell duct's fields after 500 steps).
+
+The populations lose `1.5 a w_q H_q` with `a = Σ f_q H_q − ρ u² − u·F`, which leaves density and momentum alone, since `H` is orthogonal to
+both and `Σ w H² = 2/3` on D3Q19; the `u·F` is the trace Guo's forcing puts in the populations at this rate (`(1 − ω_b/2) · 2 u·F`), which
+stays. The bulk rate is a free parameter of the collision, independent of the shear rate (Dellar 2001, "Bulk and shear viscosities in lattice
+Boltzmann equations", Phys. Rev. E 64:031203). The value 1 is derived, not fitted: the mode's non-equilibrium part is multiplied by
+`1 − ω_b` in each collision, which is stable for 0 < ω_b < 2 and changes sign every step for ω_b > 1, a cell-to-cell alternation of its own; so
+the fastest rate without the alternation is ω_b = 1, which removes the mode in one collision and leaves it no memory. A single trace rate gives the bulk
+viscosity ζ = (2/9)(1/ω_b − ½) in lattice units (d'Humières 2002, eq. 3.16), against the shear viscosity ν = (1/3)(1/ω − ½). The removal acts on the outgoing
+populations before the mass and momentum projection, on the CPU and on the device, and at every σ, σ = 1 included.
+
+The rate of the trace, taken from the populations after the collision of a uniformly accelerated periodic box, is `ρ u² + u·F` to round-off
+(`tests/trace_bulk.rs`): the equilibrium's `ρ u²` and the forcing's share at ω_b = 1, with u the velocity of the half force.
+
+Measured against theory, the bulk viscosity it sets. A plane density wave of amplitude 1e-4 and one wavelength of N cells in a periodic box
+(ν = 0.01 lattice) decays at Γ = (k²/2)(4ν/3 + ζ), k = 2π/N. Off, the hybrid collision has ζ = 2ν/3 and Γ = νk²; on, ζ = 1/9 and the wave
+decays six times faster at N = 32. Relative error of the measured rate (the bar, set before the run: at most (2π/N)²):
+
+| σ | N | off | on | bar |
+|---|---|---|---|---|
+| 0.99 | 32 | 0.079 % | 0.166 % | 3.86 % |
+| 0.99 | 64 | 0.020 % | 0.042 % | 0.96 % |
+| 1 | 32 | 0.000 % | 0.175 % | 3.86 % |
+| 1 | 64 | 0.000 % | 0.045 % | 0.96 % |
+
+The observed order of the error in N is 1.97 with the relaxation on. Anything unsteady that carries density waves changes with it on, start-up
+transients included.
+
+What it does, measured on its own (σ 0.99, hybrid collision). On a bed with no trace mode it changes nothing measurable: a periodic square
+duct at τ̄ − ½ = 6e-3, flow rate over the exact laminar series (Boussinesq), with the series summed at the cell centres (the midpoint
+rule's bias of the cell-centre mean, 1.85, 0.82 and 0.46 % at 8, 12 and 16 cells) divided out:
+
+| cells | plain hybrid | with the trace relaxation |
+|---|---|---|
+| 8 | 0.92736 | 0.92750 |
+| 12 | 0.96295 | 0.96304 |
+| 16 | 0.97529 | 0.97537 |
+
+and a slot between two plates driven at a held speed (6 and 8 cells, τ̄ − ½ = 1.8e-3 and 2.4e-3) has the same cell-to-cell alternation along
+the flow with it as without (4.1e-3 against 4.0e-3 in the wall row at 6 cells). The deficit of the hybrid collision in the duct is the
+blend's own, not the trace's: the relaxation is for flows where a treatment elsewhere in the collision leaves the density mode undamped
+and it grows into a cell-to-cell mode, not a correction of the plain collision.
+
+**Limits.** The bulk rate fixes ζ against ν: at τ̄ − ½ = 3e-3 and ω_b = 1, ζ is about 110 ν. The dilatational mode, which carries sound, is
+damped two orders of magnitude harder than the shear. That suits steady and low-Mach flows (RANS, the incompressible limit), where the
+density mode carries noise. It does not suit aeroacoustics, compressible transients (waves, fronts, the dilatational dissipation are the
+physics there), or lattice Mach numbers above 0.1, where the setup already warns of the compressibility error of the lattice. Switching it on changes the answer of every hybrid flow it is on for; keep it off for those.
+
 ### Multiple relaxation times
 
 The populations are mapped to 19 orthogonal moments m = M f, each relaxed towards its equilibrium
@@ -182,6 +236,44 @@ equilibrium is printed as (11/2) ρ (3 − u²); FieldCraft uses d'Humières et 
 single-relaxation-time-equivalent 3 ρ − 11/2 ρ u² (w_ε = 3, w_εj = −11/2), the choice the paper's
 other equilibria (the quartic modes at −½) correspond to. The equilibria use j·j/ρ (the paper's
 ρ u u); d'Humières et al. use j·j/ρ₀.
+
+#### The stability bound
+
+With these rates and equilibria the collision is **linearly unstable in fluid at rest below a lattice viscosity
+ν Δt/Δx² of 1.1801 × 10⁻³ (τ⁺ = 0.50354)**, and `solve.fluid` refuses a step below it, naming the bound. The
+analysis is Lallemand & Luo's (2000), the one d'Humières et al. chose the rates with: about a uniform state a
+plane wave of wavevector k advances by G(k) = diag(e^(−ik·c_q)) J, J the collision's Jacobian at the
+equilibrium, and grows where the spectral radius of G(k) exceeds one. `crates/lbm/tests/mrt_stability.rs` runs it
+on `mrt::collide` itself.
+
+| Lattice viscosity (τ⁺) | Largest growth per step, at rest |
+|---|---|
+| 5 × 10⁻⁵ (0.50015) | 7.9 × 10⁻³, at k = π (0.20, 0.59, 0.59) |
+| 2 × 10⁻⁴ (0.5006) | 6.7 × 10⁻³ |
+| 1 × 10⁻³ (0.503) | 1.0 × 10⁻³ |
+| 1.1801 × 10⁻³ (0.50354) and above | none; the last wave to settle is k = π (0.25, 0.42, 0.42) |
+
+- **A subgrid model does not lift the bound.** Smagorinsky's and Vreman's eddy viscosities are zero where the
+  strain rate is, so the growth starts wherever the flow is uniform. A periodic box at rest with Smagorinsky's
+  model (C 0.1) and a disturbance of 10⁻⁹ fills with isotropic grid-scale noise within 4000 steps and stays at a
+  lattice speed of about 7 × 10⁻³ rms per component, with ⟨ν_t⟩/ν ≈ 8; at ν = 1.3 × 10⁻³ the same box decays.
+- **The bound rises with the flow's speed.** About a uniform stream it is 1.2295 × 10⁻³ (τ⁺ 0.50369) at lattice
+  Mach 0.1, 1.40 × 10⁻³ (0.50421) at 0.2 and 1.90 × 10⁻³ (0.50569) at 0.3, highest for a stream along (1, ½, ½).
+  A step between the bound at rest and the one at Mach 0.1 is warned about. At Mach 0.1 nothing grows one per cent above
+  the bound, over 45 sampled directions of the stream; past it slower waves grow at larger viscosities too: 2 × 10⁻⁶ per step at Mach 0.15 (up to
+  ν ≈ 1.7 × 10⁻³), 3 × 10⁻⁵ at 0.2 (≈ 3 × 10⁻³), 2 × 10⁻⁴ at 0.3 (≈ 6 × 10⁻³). A single relaxation time has none
+  of these at the same points.
+- **Where it comes from.** The stresses relax at a rate close to 2 while the quartic modes relax at 1.4; with the
+  quartic modes at the stresses' rate the state of rest is stable at ν = 5 × 10⁻⁵. The equilibria of the energy
+  square do not matter at rest. This is a diagnosis: the rates are the published ones and are not changed.
+- **The published bound.** d'Humières et al. (appendix A) state "a maximum speed of 0.19 … and a viscosity
+  ν > 2.54 × 10⁻³" for these rates with their optimised equilibria (w_ε = 0, w_εj = −475/63, w_xx = 0), and note
+  that boundaries may lower the stability further. FieldCraft's bound is the one of its own equilibria; it is
+  not the paper's number.
+- **The other collisions close to τ⁺ = ½.** None is linearly stable in a stream there. At ν = 5 × 10⁻⁵ and a
+  lattice speed of 0.05 the regularised collision grows by at most 5 × 10⁻⁵ per step (stable at rest, and
+  stable in the stream from ν = 10⁻³), the two-relaxation-time one with Λ = 3/16 by 1.7 × 10⁻² along (1, 1, 0)
+  (stable at rest).
 
 With halfway bounce-back the MRT wall lies half a cell out up to an error of order Δx² that depends
 on τ: the rates are fixed, and there is no Λ to put it exactly halfway. Its uniform pressure faces use
@@ -358,6 +450,8 @@ The two-relaxation-time results did not change when the regularised collision wa
 | Plane Poiseuille, 16 cells, τ = 1 | Parabola | 3.0e-3 of the peak | 4 × 10⁻³ (GPU suite) | `plane_poiseuille_matches_the_analytic_profile_and_the_cpu` (`fieldcraft-lbm-gpu`) |
 | Couette, 16 cells, lattice speed 0.1 | Linear profile | Compressibility error | 2 × 10⁻³ of the wall speed | `couette_flow_is_linear` |
 | Taylor–Green, 16/32/64 cells | exp(−2νt) | 2.2e-2, 5.5e-3, 1.4e-3 (orders 2.015, 2.004) | finest < 2 × 10⁻³, order > 1.8 | `taylor_green_decays_at_the_viscous_rate_to_second_order` |
+| Linear stability about rest and a stream | Von Neumann analysis of `mrt::collide` | grows 6.1e-5 per step at 0.99 of the bound, decays 6.1e-5 at 1.01; no wave of a 32³ box grows above it | ±1 % of `MIN_VISCOSITY` | `the_state_of_rest_is_unstable_below_the_bound_and_stable_above_it`, `no_wave_grows_above_the_bound_and_the_bound_rises_with_the_stream` (`mrt_stability.rs`) |
+| A step below the bound | refused, naming the bound | refused at ν 5e-5 and at 0.99 of the bound; warned up to the Mach 0.1 bound | exact | `below_its_stability_bound_the_collision_is_refused` |
 | Couette with Smagorinsky's model | ν_t = (C Δx)² U/h, wall shear ρ (ν + ν_t) U/h | | shear 2 × 10⁻³, ν_t/ν 2 × 10⁻² | `smagorinsky_couette_flow_takes_the_closed_form_eddy_viscosity` |
 | Determinism | One thread against several | Bit for bit | exact | `results_are_bit_for_bit_the_same_on_one_and_many_threads` |
 
@@ -439,6 +533,42 @@ time, and the cavity cases of the oracle, run at τ_T 0.62–0.8, stay within th
 
 ### Stability
 
+**The stream limit of two relaxation times** (#1063). About a uniform stream the collision is linearly stable up
+to a lattice speed proportional to τ⁺ − ½: |u| ≤ C (τ⁺ − ½), a cell Reynolds number |u| Δx/ν of 3 C. With
+Λ = 3/16, C = 5.6 is the smallest onset found over the stream's direction (`setup::TRT_STREAM_LIMIT`; cell
+Reynolds number 16.8). The onset is 5.606, a long wave beside the staggered mode k = π e_y, for a stream along
+(1, 0.437, 0.01); it is rounded down. Between 5.6 and 6.18 the growth is at most 2e-5 per step. It rests on a search
+over directions, so it is sampled, not proved, and not published. Along (1, 1, 0) C is 6.18 (cell Reynolds number
+18.5), on a standing wave normal to the stream, k = π (0.336, −0.336, 0.673); 5.61–6.9 over 91 sampled oblique
+directions; along a lattice axis 24.5, and 9.3 already 9.5° off it. The (1, 1, 0) law holds from τ⁺ = 0.5001 to 0.53; above, that limit flattens
+(0.26 at 0.55, 0.42 from 0.7). As τ⁺ → ½ at a fixed Λ the symmetric modes relax by −(1 − 4(τ⁺ − ½)) and the
+antisymmetric ones by 1 − (τ⁺ − ½)/Λ, neither damped in the limit, and the stream couples them at a rate
+proportional to its speed. Past its (1, 1, 0) limit a diagonal stream grows by about 0.33 (|u| − 6.18 (τ⁺ − ½)) per step.
+
+| τ⁺ | largest growth-free lattice speed, smallest oblique onset | along an axis |
+|---|---|---|
+| 0.5001 | 0.0006 | 0.0024 |
+| 0.505 (the floor) | 0.028 | 0.12 |
+| 0.5081 | 0.045 (Mach 0.08; the automatic time step's 0.05 is past it) | above Mach 0.3 |
+| 0.516 | 0.090 (Mach 0.16) | above Mach 0.3 |
+| 0.528 | 0.157 (Mach 0.27) | above Mach 0.3 |
+
+A periodic 32³ box through the solver, 10⁻⁹ disturbance: at τ⁺ = 0.505 and 0.05 along (1, 1, 0) it grows by
+6.0e-3 per step (analysis 6.2e-3) and stops as unstable at step 3831; along x, or at 0.02, it decays. A subgrid
+model does not lift it (its eddy viscosity is zero in a uniform stream): with Smagorinsky's model (C 0.1) the same
+box saturates with a disturbance of 0.16 of the stream at τ⁺ = 0.505 and 0.5 of it at 0.5001. The regularised and
+hybrid collisions decay in the same boxes; at τ⁺ = 0.5001 they grow only near Mach 0.3 (2.9e-3 and 1.2e-3 per
+step at lattice speed 0.17). No fixed Λ removes the limit (the smallest C over four sampled directions at τ⁺ = 0.505: 4.5 at 1/24, 5.0 at
+1/12, 6.7 at 1/8, 6.0 at 3/16, 5.3 at 1/4, 3.7 at 1/2; the 3/16 figures there are the earlier four-direction
+search, not the 5.6 onset); the limit is measured at Λ = 3/16 only, and the solve says
+so at any other Λ; a single relaxation time (Λ = (τ⁺ − ½)²) holds to 0.154 there, but
+moves the bounce-back wall. The cell Reynolds number does not depend on the time step: a finer spacing or
+another collision is what changes it. The solve warns when the characteristic lattice velocity is past the limit;
+the local speed around a body is higher, which is why the runs below fail from 2.8 (τ⁺ − ½) of the inlet's.
+The analysis is the von Neumann one of Sterling & Chen (1996) and Wissocq, Sagaut & Boussuge (2019);
+`crates/lbm/tests/trt_stability.rs` holds the (1, 1, 0) limit and the warning. Wissocq & Sagaut (2022, Sec. 7.8) analyse the scheme at
+τ/Δt = 10⁻³ for a stream and waves along x only, where it is stable.
+
 **The flow-past sample** (#557): the bracket in a 240 × 120 × 100 mm box, air, the inlet raised,
 initial velocity 25 mm/s, 16 s, automatic time step, on the GPU (Apple M4 Max); the CPU gives the
 same outcome where run (75 and 90 mm/s at 2.5 mm: the two-relaxation-time scheme unstable at steps
@@ -519,11 +649,14 @@ exact 1.547615e-2 (−4.2e-7; tolerance 1e-3: `a_shear_wave_decays_at_the_exact_
 ## Limitations
 
 - D3Q19 only: no cumulant collision (it needs D3Q27).
+- Two relaxation times are linearly unstable past a cell Reynolds number of 16.8 where the flow is oblique to the grid, at the smallest oblique onset found ([Stability](#stability)); the solve warns by the characteristic velocity at Λ = 3/16 only, and says the limit is not established at any other Λ.
 - The regularised collision's walls are less accurate than the two-relaxation-time scheme's.
   Its local fallback at blocked pressure faces and convective backflow still discards stress.
 - Below τ⁺ ≈ 0.508 even the regularised collision went unstable on a coarse bluff-body grid: the
   inlet and outlet reflect pressure waves. There are no absorbing layers.
 - MRT's rates are fixed (no Λ): its wall is second-order accurate with a τ-dependent constant.
+- MRT is linearly unstable at rest below τ⁺ = 0.50354 and is refused there
+  ([the stability bound](#the-stability-bound)); a subgrid model does not change that.
 - MRT went unstable with a velocity inlet and a pressure outlet at τ⁺ ≈ 0.54 (the flow-past sample
   and a channel, [Worked example](#worked-example)), where the other two collisions ran.
 - The thermal lattice's linear equilibrium diffuses along the flow by 4 u² of the diffusivity.
@@ -542,10 +675,12 @@ exact 1.547615e-2 (−4.2e-7; tolerance 1e-3: `a_shear_wave_decays_at_the_exact_
 ## References
 
 - I. Ginzburg, F. Verhaeghe, D. d'Humières. *Two-relaxation-time lattice Boltzmann scheme: about parametrization, velocity, pressure and mixed boundary conditions.* Commun. Comput. Phys. 3(2):427–478, 2008. doi:[10.4208/cicp.2008.v3.p427](https://doi.org/10.4208/cicp.2008.v3.p427)
+- G. Wissocq, P. Sagaut. *Hydrodynamic limits and numerical errors of isothermal lattice Boltzmann schemes.* J. Comput. Phys., 2022, article 110858. doi:[10.1016/j.jcp.2021.110858](https://doi.org/10.1016/j.jcp.2021.110858)
 - J. Latt, B. Chopard. *Lattice Boltzmann method with regularized pre-collision distribution functions.* Math. Comput. Simul. 72:165–168, 2006. doi:[10.1016/j.matcom.2006.05.017](https://doi.org/10.1016/j.matcom.2006.05.017)
 - C. Coreixas, G. Wissocq, G. Puigt, J.-F. Boussuge, P. Sagaut. *Recursive regularization step for high-order lattice Boltzmann methods.* Phys. Rev. E 96:033306, 2017. doi:[10.1103/PhysRevE.96.033306](https://doi.org/10.1103/PhysRevE.96.033306)
 - C. Coreixas, B. Chopard, J. Latt. *Comprehensive comparison of collision models in the lattice Boltzmann framework: Theoretical investigations.* Phys. Rev. E 100:033305, 2019. doi:[10.1103/PhysRevE.100.033305](https://doi.org/10.1103/PhysRevE.100.033305)
 - D. d'Humières, I. Ginzburg, M. Krafczyk, P. Lallemand, L.-S. Luo. *Multiple-relaxation-time lattice Boltzmann models in three dimensions.* Phil. Trans. R. Soc. Lond. A 360:437–451, 2002. doi:[10.1098/rsta.2001.0955](https://doi.org/10.1098/rsta.2001.0955)
+- P. Lallemand, L.-S. Luo. *Theory of the lattice Boltzmann method: dispersion, dissipation, isotropy, Galilean invariance, and stability.* Phys. Rev. E 61:6546–6562, 2000. doi:[10.1103/PhysRevE.61.6546](https://doi.org/10.1103/PhysRevE.61.6546)
 - O. Malaspinas, P. Sagaut. *Wall model for large-eddy simulation based on the lattice Boltzmann method.* J. Comput. Phys. 275:25–40, 2014. doi:[10.1016/j.jcp.2014.06.020](https://doi.org/10.1016/j.jcp.2014.06.020)
 - Z. Guo, C. Zheng, B. Shi. *Discrete lattice effects on the forcing term in the lattice Boltzmann method.* Phys. Rev. E 65:046308, 2002. doi:[10.1103/PhysRevE.65.046308](https://doi.org/10.1103/PhysRevE.65.046308)
 - M. Geier, M. Schönherr, A. Pasquali, M. Krafczyk. *The cumulant lattice Boltzmann equation in three dimensions: Theory and validation.* Comput. Math. Appl. 70:507–547, 2015. doi:[10.1016/j.camwa.2015.05.001](https://doi.org/10.1016/j.camwa.2015.05.001)

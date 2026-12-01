@@ -27,6 +27,8 @@ fn fluid(end_time: f64, time_step: f64, steady: Option<Steady>) -> Procedure {
         turbulence: None,
         steady,
         walls: Default::default(),
+        inlet_ramp: None,
+        trace_bulk_one: false,
     }
 }
 
@@ -180,6 +182,8 @@ fn an_unstable_flow_stops_as_diverged() {
                 turbulence: None,
                 steady,
                 walls: Default::default(),
+                inlet_ramp: None,
+                trace_bulk_one: false,
             },
         )
     };
@@ -246,7 +250,7 @@ fn shedding(end_time: f64, tolerance: f64, start: Option<f64>) -> FluidResult {
     let dx = d / cells;
     let mut dom = domain([0.0; 3], [l, h, dx], dx);
     dom.faces.x_min = FaceCondition::Velocity { velocity: [um, 0.0, 0.0], profile: fieldcraft_model::Profile::Parabolic };
-    dom.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow: fieldcraft_model::Outflow::Convective };
+    dom.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow: fieldcraft_model::Outflow::Convective, sigma: None };
     dom.faces.z_min = PERIODIC;
     dom.faces.z_max = PERIODIC;
     dom.initial_velocity = [2.0 / 3.0 * um, 0.0, 0.0];

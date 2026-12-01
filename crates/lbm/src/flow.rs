@@ -20,8 +20,8 @@
 //!   wall-function bounce (`spalding_bounce`, [`crate::bounce`]) the outermost cell layer at a
 //!   wall face is the wall instead: those boundary nodes run their eq. 14 in place of the
 //!   collision and are not fluid cells.
-//! - **Interpolated walls** (`walls: "interpolated"`): each link into an obstacle bounces back
-//!   where the obstacle's surface crosses it, at the fraction `q` of the link from the fluid
+//! - **Interpolated walls** (`walls: "interpolated"` or `"interpolated_quadratic"`): each link
+//!   into an obstacle bounces back where the obstacle's surface crosses it, at the fraction `q` of the link from the fluid
 //!   cell ([`crate::voxel::link_fraction`]), by the linear interpolation of M. Bouzidi,
 //!   M. Firdaouss, P. Lallemand, *Momentum transfer of a Boltzmann-lattice fluid with
 //!   boundaries*, Phys. Fluids 13(11):3452, 2001. With `f*` the post-collision populations,
@@ -33,7 +33,11 @@
 //!   At `q = ½` both are halfway bounce-back. A link with `q < ½` whose `x_ff` is not a fluid
 //!   cell (another wall, a box face that is not periodic) has no second node to interpolate
 //!   from and keeps halfway bounce-back, as does a link no crossing was found on; both are
-//!   counted ([`WallLinks`]) and reported. The scheme is not mass conservative: the populations
+//!   counted ([`WallLinks`]) and reported. `"interpolated_quadratic"` reads the same characteristic
+//!   from three nodes in line ([`bouzidi_quadratic`]: Lagrange interpolation, the coefficients sum
+//!   to one and both lines are halfway bounce-back at `q = ½`) on links of walls at rest whose
+//!   nodes are fluid, and keeps the linear form on the others (counted in [`WallLinks`] and warned).
+//!   The scheme is not mass conservative: the populations
 //!   a wall sends back no longer sum to those it received. The box's walls lie halfway along
 //!   their links already and keep halfway bounce-back, as do thin walls and, with heat, the
 //!   temperature lattice.
@@ -44,6 +48,9 @@
 //!   corrected on the diagonal unknowns as M. Hecht and J. Harting do for D3Q19 (*Implementation
 //!   of on-site velocity boundary conditions for D3Q19 lattice Boltzmann simulations*, J. Stat.
 //!   Mech. 2010, P01018). The prescribed velocity is the one with the half force of Guo's scheme.
+//!   TRT velocity inlets then replace the non-equilibrium stress trace and high-frequency
+//!   density residual from two inner cells ([`crate::inlet`]), suppressing the alternating
+//!   boundary mode without changing the prescribed velocity or deviatoric stress.
 //!   Uniform pressure faces instead extrapolate the inner cell's normal velocity and
 //!   non-equilibrium populations (Guo, Zheng & Shi 2002, doi:10.1088/1009-1963/11/4/310),
 //!   imposing density and zero tangential velocity without discarding viscous stress. The
@@ -63,7 +70,7 @@
 //!   interfacial dynamics in lattice Boltzmann simulations*, JCP 266:161–170, 2014), `f'` the
 //!   interpolated population; at rest it is the same as the others'. Under the wall model a wall also
 //!   takes the momentum each reconstruction of its wall cells removes ([`crate::wall`]); under
-//!   the on-node bounce, the momentum its boundary nodes take from the fluid ([`crate::bounce`]).
+//!   the on-node bounce, the momentum its boundary nodes take from the fluid and the body force of their half cells ([`crate::bounce`]).
 //! - **Fans and porous zones:** a porous zone (a vent, grille, filter or perforated plate) adds
 //!   the Darcy–Forchheimer force per volume `−ρ (α u + β |u| u)` (α = ν/K, β = C₂/2) to its
 //!   cells through Guo's term; because it depends on the velocity it defines, the velocity comes
@@ -145,11 +152,12 @@ use fieldcraft_model::{BoxFace, Collision, FaceCondition, Outflow, Profile, Ther
 
 use fieldcraft_parallel as parallel;
 
-use crate::bounce::{WallNode, WallNodes};
+use crate::bounce::{MATCHING_ROWS, NodeLaw, WallNode, WallNodes};
 use crate::conduction::{Interface, Layout, SolidHeat};
 use crate::lattice::{C, Q, W, c, equilibrium, moving_wall, opposite};
 use crate::outlet::{Action, Outlets, Populations};
 use crate::rheology::{Clamp, Clamps, Rheology};
+use crate::sa::{SaField, SaInput, Side};
 use crate::setup::{MAX_LATTICE_SPEED, Obstacle, PhaseSetup, Setup, ZoneKind, ZoneSetup};
 use crate::surface::{Kind, Surface, SurfaceReport};
 use crate::voxel::{Grid, TriangleTree, voxelise};
@@ -203,23 +211,50 @@ pub fn bouzidi(frac: f64, out: f64, next_out: f64, same: f64, du: f64) -> f64 {
     if frac < 0.5 { 2.0 * frac * out + (1.0 - 2.0 * frac) * next_out + du } else { (out + (2.0 * frac - 1.0) * same + du) / (2.0 * frac) }
 }
 
+/// The quadratic form of [`bouzidi`]: the same characteristic read from three nodes in line
+/// (Lagrange interpolation; the coefficients sum to one and both lines are halfway bounce-back at
+/// `frac = ½`). For `frac < ½` the populations leaving toward the wall of the cell (`out`), of the
+/// next cell (`next_out`) and of the one after it (`next2_out`); otherwise `out`, the cell's `same`
+/// and the next cell's (`next_same`). Walls at rest: there is no moving-wall term.
+#[inline(always)]
+pub fn bouzidi_quadratic(frac: f64, out: f64, next_out: f64, next2_out: f64, same: f64, next_same: f64) -> f64 {
+    if frac < 0.5 {
+        frac * (1.0 + 2.0 * frac) * out + (1.0 - 4.0 * frac * frac) * next_out - frac * (1.0 - 2.0 * frac) * next2_out
+    } else {
+        out / (frac * (2.0 * frac + 1.0)) + (2.0 * frac - 1.0) / frac * same - (2.0 * frac - 1.0) / (2.0 * frac + 1.0) * next_same
+    }
+}
+
 /// An interpolated wall link's data ([`Rule::Interpolated`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Interpolation {
     /// The fluid cell one link further from the wall (at `+c_q`, across periodic faces), read
     /// when `q < ½` (the link's own cell otherwise).
     pub next: u32,
-    /// The fraction of the link from the cell to where the surface crosses it,
-    /// `[crate::voxel::MIN_LINK_FRACTION, 1]`.
+    /// The fraction of the link from the cell to where the surface crosses it, in `[0, 1]`.
     pub q: f64,
     /// Ladd's moving-wall term, as for [`Rule::Bounce`].
     pub du: f64,
+    /// Whether the link takes the quadratic form ([`bouzidi_quadratic`]): the walls ask for it, the
+    /// wall is at rest and the nodes it reads are fluid.
+    pub quadratic: bool,
+    /// The fluid cell two links further from the wall, read by the quadratic form when `q < ½`
+    /// (the link's own cell otherwise).
+    pub next2: u32,
 }
 
 /// [`bouzidi`] on the populations `f` (direction stride `s`) of cell `cell`, direction `q`.
 #[inline(always)]
 fn interpolated_value(f: &[f64], s: usize, cell: usize, q: usize, link: Interpolation) -> Option<f64> {
     let out = *f.get(opposite(q) * s + cell)?;
+    if link.quadratic {
+        let (next, next2) = (link.next as usize, link.next2 as usize);
+        return Some(if link.q < 0.5 {
+            bouzidi_quadratic(link.q, out, *f.get(opposite(q) * s + next)?, *f.get(opposite(q) * s + next2)?, 0.0, 0.0)
+        } else {
+            bouzidi_quadratic(link.q, out, 0.0, 0.0, *f.get(q * s + cell)?, *f.get(q * s + next)?)
+        });
+    }
     let next_out = if link.q < 0.5 { *f.get(opposite(q) * s + link.next as usize)? } else { 0.0 };
     let same = if link.q < 0.5 { 0.0 } else { *f.get(q * s + cell)? };
     Some(bouzidi(link.q, out, next_out, same, link.du))
@@ -235,12 +270,26 @@ pub struct WallLinks {
     pub no_second_node: u64,
     /// Links on which no crossing with the surface was found: halfway bounce-back.
     pub no_crossing: u64,
+    /// Of the interpolated links, those that take the quadratic form (`interpolated_quadratic`
+    /// walls).
+    pub quadratic: u64,
+    /// With `interpolated_quadratic` walls, the interpolated links that keep the linear form because
+    /// their wall moves (the quadratic form has no moving-wall term).
+    pub linear_moving_wall: u64,
+    /// With `interpolated_quadratic` walls, the interpolated links that keep the linear form because
+    /// the nodes in line it reads are not all fluid.
+    pub linear_too_few_nodes: u64,
 }
 
 impl WallLinks {
     /// The links that fell back to halfway bounce-back.
     pub fn halfway(&self) -> u64 {
         self.no_second_node + self.no_crossing
+    }
+
+    /// With `interpolated_quadratic` walls, the interpolated links that kept the linear form.
+    pub fn linear(&self) -> u64 {
+        self.linear_moving_wall + self.linear_too_few_nodes
     }
 }
 
@@ -349,6 +398,181 @@ fn cell_state(fq: &mut [f64; Q], cell: usize, a: [f64; 3], walls: Option<&Walls>
     Some(CellState { rho, u, force, wall })
 }
 
+/// The two-relaxation-time collision of one cell's populations `fq` into `out`, with density
+/// `rho`, velocity `u` and force per volume `force` from [`cell_state`] (Guo's forcing when
+/// `forced`), and the rates `[ω⁺, ω⁻, 1 − ω⁺/2, 1 − ω⁻/2]`: each pair of opposite directions'
+/// symmetric part relaxes with ω⁺, its antisymmetric part with ω⁻, the rest population with ω⁺.
+#[inline(always)]
+fn trt(fq: &[f64; Q], rho: f64, u: [f64; 3], force: [f64; 3], forced: bool, [wp, wm, sp, sm]: [f64; 4], out: &mut [f64; Q]) {
+    let uu = u[0] * u[0] + u[1] * u[1] + u[2] * u[2];
+    let uf = u[0] * force[0] + u[1] * force[1] + u[2] * force[2];
+    // Rest population: symmetric only.
+    let eq0 = W[0] * rho * (1.0 - 1.5 * uu);
+    let mut out0 = fq[0] - wp * (fq[0] - eq0);
+    if forced {
+        out0 += sp * W[0] * (-3.0 * uf);
+    }
+    out[0] = out0;
+    for q in (1..Q).step_by(2) {
+        let o = q + 1;
+        let cq = C[q];
+        let cv = [f64::from(cq[0]), f64::from(cq[1]), f64::from(cq[2])];
+        let cu = cv[0] * u[0] + cv[1] * u[1] + cv[2] * u[2];
+        let w = W[q];
+        let eq_plus = w * rho * (1.0 + 4.5 * cu * cu - 1.5 * uu);
+        let eq_minus = w * rho * 3.0 * cu;
+        let plus = 0.5 * (fq[q] + fq[o]);
+        let minus = 0.5 * (fq[q] - fq[o]);
+        let relax_plus = wp * (plus - eq_plus);
+        let relax_minus = wm * (minus - eq_minus);
+        let (mut s_plus, mut s_minus) = (0.0, 0.0);
+        if forced {
+            let cf = cv[0] * force[0] + cv[1] * force[1] + cv[2] * force[2];
+            s_plus = sp * w * (9.0 * cu * cf - 3.0 * uf);
+            s_minus = sm * w * 3.0 * cf;
+        }
+        out[q] = fq[q] - relax_plus - relax_minus + s_plus + s_minus;
+        out[o] = fq[o] - relax_plus + relax_minus + s_plus - s_minus;
+    }
+}
+
+/// Cells per chunk of [`collide_plain_trt`]: its working arrays (about 17 kB) stay in L1.
+const CHUNK: usize = 64;
+
+/// The two-relaxation-time collision of one block of cells (`f`: the block's slice of each
+/// direction) where no model changes a cell's state or rates: no wall model, zone, phase change,
+/// subgrid model or shear-dependent viscosity. Every fluid cell (`fluid(i)`, `i` from the
+/// block's start) goes through the operations of [`cell_state`] and [`trt`] in their order, so
+/// the populations are the same bit for bit as the general collision's; they are only arranged
+/// direction by direction over chunks of [`CHUNK`] cells, which the compiler vectorises. `accel`
+/// gives a cell's body acceleration, `u_out` (with heat) takes the fluid cells' velocities.
+/// Returns the block's largest u², or NaN at the first fluid cell whose density is not a positive
+/// number, the cells from it on left as they were (as the general collision leaves them).
+fn collide_plain_trt(
+    f: &mut [&mut [f64]],
+    fluid: impl Fn(usize) -> bool,
+    accel: impl Fn(usize) -> [f64; 3],
+    forced: bool,
+    [wp, wm, sp, sm]: [f64; 4],
+    mut u_out: Option<&mut [[f64; 3]]>,
+) -> f64 {
+    let len = f.first().map_or(0, |d| d.len());
+    let mut max_u2 = 0.0f64;
+    // The working arrays, made once (zeroing them for every chunk took about 4 % of the
+    // collision): each chunk overwrites them before it reads them, past `m` with values that are
+    // worked out and never stored.
+    let mut fq = [[0.0f64; CHUNK]; Q];
+    let mut is_fluid = [false; CHUNK];
+    let mut a = [[0.0; CHUNK]; 3];
+    let (mut rho, mut j) = ([0.0; CHUNK], [[0.0; CHUNK]; 3]);
+    let (mut u, mut force, mut uu, mut uf) = ([[0.0; CHUNK]; 3], [[0.0; CHUNK]; 3], [0.0; CHUNK], [0.0; CHUNK]);
+    let mut start = 0;
+    while start < len {
+        let m = CHUNK.min(len - start);
+        let cells = start..start + m;
+        // The chunk's populations (past `m`, the last chunk's: worked out and never stored).
+        for (x, d) in fq.iter_mut().zip(f.iter()) {
+            if let (Some(x), Some(d)) = (x.get_mut(..m), d.get(cells.clone())) {
+                x.copy_from_slice(d);
+            }
+        }
+        for (i, cell) in cells.clone().enumerate().take(CHUNK) {
+            is_fluid[i] = fluid(cell);
+            let ai = accel(cell);
+            for k in 0..3 {
+                a[k][i] = ai[k];
+            }
+        }
+        // Density and momentum, summed over the directions in order from 0.0
+        // ([`density_momentum`]): the first direction starts the sums.
+        for (q, x) in fq.iter().enumerate() {
+            let cq = C[q];
+            let cv = [f64::from(cq[0]), f64::from(cq[1]), f64::from(cq[2])];
+            if q == 0 {
+                for i in 0..CHUNK {
+                    let v = x[i];
+                    rho[i] = 0.0 + v;
+                    j[0][i] = 0.0 + v * cv[0];
+                    j[1][i] = 0.0 + v * cv[1];
+                    j[2][i] = 0.0 + v * cv[2];
+                }
+                continue;
+            }
+            for i in 0..CHUNK {
+                let v = x[i];
+                rho[i] += v;
+                j[0][i] += v * cv[0];
+                j[1][i] += v * cv[1];
+                j[2][i] += v * cv[2];
+            }
+        }
+        let end = (0..m).find(|&i| is_fluid[i] && !(rho[i] > 0.0 && rho[i].is_finite())).unwrap_or(m);
+        // Velocity and force ([`velocity_force`] without a zone).
+        for i in 0..CHUNK {
+            for k in 0..3 {
+                force[k][i] = rho[i] * a[k][i];
+                u[k][i] = (j[k][i] + 0.5 * force[k][i]) / rho[i];
+            }
+            uu[i] = u[0][i] * u[0][i] + u[1][i] * u[1][i] + u[2][i] * u[2][i];
+            uf[i] = u[0][i] * force[0][i] + u[1][i] * force[1][i] + u[2][i] * force[2][i];
+        }
+        for i in (0..end).filter(|&i| is_fluid[i]) {
+            max_u2 = max_u2.max(uu[i]);
+            if let Some(slot) = u_out.as_deref_mut().and_then(|o| o.get_mut(start + i)) {
+                *slot = [u[0][i], u[1][i], u[2][i]];
+            }
+        }
+        // [`trt`], direction pair by direction pair.
+        for i in 0..CHUNK {
+            let eq0 = W[0] * rho[i] * (1.0 - 1.5 * uu[i]);
+            let mut out0 = fq[0][i] - wp * (fq[0][i] - eq0);
+            if forced {
+                out0 += sp * W[0] * (-3.0 * uf[i]);
+            }
+            fq[0][i] = out0;
+        }
+        for q in (1..Q).step_by(2) {
+            let cq = C[q];
+            let cv = [f64::from(cq[0]), f64::from(cq[1]), f64::from(cq[2])];
+            let w = W[q];
+            let (low, high) = fq.split_at_mut(q + 1);
+            let (Some(xq), Some(xo)) = (low.last_mut(), high.first_mut()) else { continue };
+            for i in 0..CHUNK {
+                let cu = cv[0] * u[0][i] + cv[1] * u[1][i] + cv[2] * u[2][i];
+                let eq_plus = w * rho[i] * (1.0 + 4.5 * cu * cu - 1.5 * uu[i]);
+                let eq_minus = w * rho[i] * 3.0 * cu;
+                let plus = 0.5 * (xq[i] + xo[i]);
+                let minus = 0.5 * (xq[i] - xo[i]);
+                let relax_plus = wp * (plus - eq_plus);
+                let relax_minus = wm * (minus - eq_minus);
+                let (mut s_plus, mut s_minus) = (0.0, 0.0);
+                if forced {
+                    let cf = cv[0] * force[0][i] + cv[1] * force[1][i] + cv[2] * force[2][i];
+                    s_plus = sp * w * (9.0 * cu * cf - 3.0 * uf[i]);
+                    s_minus = sm * w * 3.0 * cf;
+                }
+                let (x, y) = (xq[i], xo[i]);
+                xq[i] = x - relax_plus - relax_minus + s_plus + s_minus;
+                xo[i] = y - relax_plus + relax_minus + s_plus - s_minus;
+            }
+        }
+        // Stored for the fluid cells before `end` only.
+        for (x, d) in fq.iter().zip(f.iter_mut()) {
+            if let Some(d) = d.get_mut(start..start + end) {
+                // A select rather than a conditional store, so it vectorises.
+                for ((d, v), keep) in d.iter_mut().zip(x).zip(&is_fluid) {
+                    *d = if *keep { *v } else { *d };
+                }
+            }
+        }
+        if end < m {
+            return f64::NAN;
+        }
+        start += m;
+    }
+    max_u2
+}
+
 /// The fluid cell next to the cell at `p` along `axis` (towards `+axis` with `up`): across a
 /// periodic face its periodic image, as streaming pulls; `None` when that cell is not a fluid
 /// cell or lies outside a face that is not periodic.
@@ -368,6 +592,39 @@ fn neighbour(grid: &Grid, periodic: [bool; 3], fluid: &[bool], p: [usize; 3], ax
     *q.get_mut(axis)? = next;
     let cell = grid.index(q);
     fluid.get(cell).copied().unwrap_or(false).then_some(cell)
+}
+
+/// The cell next to the cell at `p` along `axis` (towards `+axis` with `up`), fluid or not, across
+/// a periodic face its periodic image; `None` outside a face that is not periodic.
+fn across(grid: &Grid, periodic: [bool; 3], p: [usize; 3], axis: usize, up: bool) -> Option<usize> {
+    let n = *grid.cells.get(axis)?;
+    let i = *p.get(axis)?;
+    let periodic = periodic.get(axis).copied().unwrap_or(false);
+    let next = match (up, i) {
+        (true, i) if i + 1 < n => i + 1,
+        (true, _) if periodic => 0,
+        (false, 0) if periodic => n.checked_sub(1)?,
+        (false, 0) | (true, _) => return None,
+        (false, i) => i - 1,
+    };
+    let mut q = p;
+    *q.get_mut(axis)? = next;
+    Some(grid.index(q))
+}
+
+/// Relax the non-equilibrium density (trace) mode of the populations `post`, which carry the body force `force` (`uf = u·F`), at the bulk rate
+/// ω_b = 1: the Hermite component `H = |c|² − 1` (c_s² = 1/3, so the trace of the equilibrium second moment is ρ(1 + u²)). Guo's forcing adds
+/// `(1 − ω_b/2) · 2 u·F` to the trace, which is `u·F` at ω_b = 1 and stays: with `a = Σ post H − ρ u² − u·F` and `Σ w H² = 2/3`, the removed
+/// component is `1.5 a w H`; the density and the momentum are untouched (H is orthogonal to both).
+fn remove_density_mode(post: &mut [f64; Q], rho: f64, uu: f64, uf: f64) {
+    let h = |q: usize| {
+        let c = C[q];
+        f64::from(c[0] * c[0] + c[1] * c[1] + c[2] * c[2]) - 1.0
+    };
+    let a: f64 = post.iter().enumerate().map(|(q, v)| v * h(q)).sum::<f64>() - rho * uu - uf;
+    for (q, v) in post.iter_mut().enumerate() {
+        *v -= 1.5 * a * W[q] * h(q);
+    }
 }
 
 /// A cell's action: its zone's, with the resistance of its liquid fraction `liquid` (with a phase
@@ -586,6 +843,12 @@ pub struct Flow {
     /// The links that do not stream by the shifted copies, in cell order.
     links: Vec<Link>,
     open: Vec<OpenCell>,
+    /// The steps over which the velocity faces rise (0: none), from the initial field `inlet_from` to their targets.
+    inlet_ramp_steps: u64,
+    /// The lattice velocity the ramp starts from: the initial field's (rest unless the domain gives it one).
+    inlet_from: [f64; 3],
+    /// Under an inlet ramp: every open cell's full target, in the order of `open` (empty without a ramp).
+    inlet_full: Vec<Target>,
     omega_plus: f64,
     omega_minus: f64,
     collision: Collision,
@@ -600,6 +863,8 @@ pub struct Flow {
     cell_nu_t: Vec<f64>,
     /// The largest eddy viscosity over the fluid's own of the last collision (0 without one).
     eddy_ratio: f64,
+    /// The Spalart–Allmaras model: ν̃, each cell's wall distance and vorticity.
+    sa: Option<SaState>,
     /// With Van Driest's damping or the wall model: the wall cells (and with damping every
     /// cell's wall distance and the friction velocities).
     walls: Option<Walls>,
@@ -607,6 +872,11 @@ pub struct Flow {
     wall_model: bool,
     /// Whether the wall-function bounce gives the walls their stress (`spalding_bounce_halfway`).
     wall_bounce: bool,
+    /// Tests only: run the general collision where the plain one would apply.
+    #[cfg(test)]
+    general_collision: bool,
+    /// The hybrid collision's trace relaxation (the step's `trace_bulk_one`, [`Flow::trace_bulk_one`]): off by default.
+    trace_bulk_one: bool,
     /// Han et al.'s on-node wall-function bounce (`spalding_bounce`): its boundary nodes.
     nodes: Option<WallNodes>,
     /// With it, the cells that collide: the fluid cells less the boundary nodes (empty
@@ -620,6 +890,9 @@ pub struct Flow {
     acceleration: [f64; 3],
     /// The momentum transferred to each group in the last step (lattice units).
     forces: Vec<[f64; 3]>,
+    /// The shares of a batch of links in their groups' momentum, worked out in parallel and summed
+    /// in link order ([`LINK_BATCH`] at most; kept for its capacity).
+    link_terms: Vec<[f64; 3]>,
     groups: Vec<Group>,
     /// With interpolated walls: each group's wall velocity (lattice units), for the Galilean
     /// invariant momentum exchange, and how the obstacles' links bounce back (empty and `None`
@@ -669,11 +942,32 @@ pub struct Flow {
     pub(crate) block: usize,
     /// Each open cell's populations after its boundary, in the step (kept for its capacity).
     open_scratch: Vec<[f64; Q]>,
+    inlets: crate::inlet::Inlets,
+    /// The characteristic outlet ([`Flow::characteristic_outlet`]): its cells in open-cell order
+    /// (empty without one), its relaxation rate K, and how many cell updates kept their last state
+    /// because the balance was not finite and positive.
+    characteristic: Vec<crate::outlet::Characteristic>,
+    characteristic_rate: f64,
+    characteristic_held: u64,
     /// The free surface: which fluid cells hold liquid, with a free surface.
     pub(crate) surface: Option<Surface>,
 }
 
 const NONE: u32 = u32::MAX;
+
+/// The Spalart–Allmaras model's state in the flow ([`crate::sa`]): ν̃ on the cells that collide,
+/// each cell's distance to the nearest no-slip wall ([`crate::distance`]) and the vorticity of the
+/// step's velocities (rebuilt each step before ν̃ advances).
+#[derive(Debug, Clone)]
+struct SaState {
+    field: SaField,
+    distance: crate::distance::WallDistance,
+    vorticity: Vec<f64>,
+    /// A fixed sub-step count ([`Flow::set_sa_substeps`]); none: as many as the bound needs.
+    substeps: Option<u32>,
+    /// Whether the model's sources act ([`Flow::set_sa_model`]; off: ν̃'s transport alone).
+    model: bool,
+}
 
 /// Cells per parallel block of the collision and the streaming: about a 256th of the grid, so a
 /// machine with many threads still has several blocks per thread (4096-cell blocks left 45 for
@@ -700,6 +994,11 @@ fn populated_mask<'a>(fluid: &'a [bool], bulk: &'a [bool], surface: Option<&'a S
     }
 }
 
+/// Links per parallel task of the wall forces, and per batch of tasks: a batch's shares are held
+/// at once (at most 1.5 MB).
+const LINK_BLOCK: usize = 4096;
+pub(crate) const LINK_BATCH: usize = 16 * LINK_BLOCK;
+
 /// The first `n` populations of each direction of an array with direction stride `stride`, cut
 /// into blocks of `block` cells: block b holds the Q directions' slices of cells b·block.. .
 pub(crate) fn cell_blocks(data: &mut [f64], stride: usize, n: usize, block: usize) -> Vec<Vec<&mut [f64]>> {
@@ -711,6 +1010,25 @@ pub(crate) fn cell_blocks(data: &mut [f64], stride: usize, n: usize, block: usiz
         }
     }
     blocks
+}
+
+/// The shifted copy of one direction of a streaming block: `dst[i] = src[start + i − off]` for
+/// every `i` whose source lies in `src`, the others left as they are. The cells with a source
+/// form one range, so it is one contiguous copy instead of a checked index per cell.
+fn shifted_copy(dst: &mut [f64], src: &[f64], start: usize, off: isize) {
+    let (Ok(start), Ok(len), Ok(n)) = (isize::try_from(start), isize::try_from(dst.len()), isize::try_from(src.len())) else {
+        return;
+    };
+    // 0 ≤ start + i − off < n  ⇔  off − start ≤ i < n + off − start
+    let lo = off.saturating_sub(start).clamp(0, len);
+    let hi = n.saturating_add(off).saturating_sub(start).clamp(lo, len);
+    let from = start.saturating_add(lo).saturating_sub(off);
+    let (Ok(lo), Ok(hi), Ok(from)) = (usize::try_from(lo), usize::try_from(hi), usize::try_from(from)) else {
+        return;
+    };
+    if let (Some(d), Some(s)) = (dst.get_mut(lo..hi), src.get(from..from + (hi - lo))) {
+        d.copy_from_slice(s);
+    }
 }
 
 /// A vector allocated without aborting when memory runs out.
@@ -765,7 +1083,8 @@ impl Flow {
             trees.push((TriangleTree::new(&o.surface), o.surface.tri_face(), &o.exact[..]));
             base.push(groups.len() as u32);
             groups.extend(faces.names.iter().map(|name| Group { name: name.clone(), body: Some(o.body.clone()) }));
-            obstacle_walls.extend((0..faces.names.len()).map(|t| Some(setup.to_lattice(faces.velocities.get(t).copied().unwrap_or([0.0; 3])))));
+            // `faces.velocities` are in lattice units already (Setup scales them).
+            obstacle_walls.extend((0..faces.names.len()).map(|t| Some(faces.velocities.get(t).copied().unwrap_or([0.0; 3]))));
         }
 
         // Conducting cells: per grid cell its index among them (empty without conducting solids),
@@ -807,7 +1126,9 @@ impl Flow {
             FaceCondition::Wall {} => Some([0.0; 3]),
             _ => None,
         };
-        let is_slip = |face: BoxFace| matches!(domain.faces.get(face), FaceCondition::Slip {});
+        // A symmetry plane is a slip face to the flow (and adiabatic: the model holds it so).
+        let is_slip = |face: BoxFace| domain.faces.get(face).is_slip();
+        let is_symmetry = |face: BoxFace| domain.faces.get(face).is_symmetry();
         // The wall-function bounce reflects at its walls instead of bouncing back; only at rest.
         let wall_bounce = setup.wall_model == Some(WallModel::SpaldingBounceHalfway);
         if wall_bounce && let Some(face) = BoxFace::ALL.iter().find(|f| matches!(domain.faces.get(**f), FaceCondition::MovingWall { .. })) {
@@ -817,16 +1138,30 @@ impl Flow {
             )));
         }
         // Han et al.'s on-node wall-function bounce: the outermost cell layer at each wall face
-        // is its boundary nodes ([`crate::bounce`]).
-        let on_node = setup.wall_model == Some(WallModel::SpaldingBounce);
+        // is its boundary nodes ([`crate::bounce`]), with Spalding's law or the Spalart–Allmaras
+        // model's own.
+        let on_node = setup.wall_model.is_some_and(WallModel::is_on_node);
+        let matched = setup.wall_model == Some(WallModel::SpaldingBounceMatched);
+        let (node_law, node_model) = match setup.wall_model {
+            Some(WallModel::SpalartAllmarasBounce) => (NodeLaw::SpalartAllmaras, "spalart_allmaras_bounce"),
+            Some(WallModel::SpaldingBounceMatched) => (NodeLaw::Spalding, "spalding_bounce_matched"),
+            _ => (NodeLaw::Spalding, "spalding_bounce"),
+        };
+        // The rows from each boundary node's interior node to the law's sample (the matched wall reads
+        // the law higher up and relaxes the rows below it, [`crate::bounce::MATCHING_ROWS`]).
+        let rows = if matched { MATCHING_ROWS } else { 1 };
         let mut node_list: Vec<WallNode> = Vec::new();
+        let mut layer_cells: Vec<u32> = Vec::new();
         let mut bulk = Vec::new();
         if on_node {
             let refuse = |what: String| {
                 Err(Error::Invalid(format!(
-                    "not supported yet: Han et al.'s on-node wall-function bounce (`spalding_bounce`) {what}; choose another supported wall treatment"
+                    "not supported yet: Han et al.'s on-node wall-function bounce (`{node_model}`) {what}; choose another supported wall treatment"
                 )))
             };
+            if matched && setup.van_driest.is_some() {
+                return refuse("with Van Driest's damping (`van_driest`): the rows below the matching height have their own damping".to_string());
+            }
             if let Some(face) = BoxFace::ALL.iter().find(|f| matches!(domain.faces.get(**f), FaceCondition::MovingWall { .. })) {
                 return refuse(format!("on a moving wall (`{}`)", face.name()));
             }
@@ -846,8 +1181,11 @@ impl Flow {
                         other.name()
                     ));
                 }
-                if grid.cells[a] < 3 {
-                    return refuse(format!("on a box {} cells across its wall `{}`: it needs at least 3", grid.cells[a], face.name()));
+                // The boundary node, its interior node and the sample rows must lie inside the box, and
+                // the two walls' layers must not meet: 2 rows + 1 cells across the wall.
+                let needed = 2 * rows + 1;
+                if grid.cells[a] < needed {
+                    return refuse(format!("on a box {} cells across its wall `{}`: it needs at least {needed}", grid.cells[a], face.name()));
                 }
                 let (t1, t2) = ((a + 1) % 3, (a + 2) % 3);
                 let (layer, inward) = if face.is_max() { (grid.cells[a] - 1, -1i32) } else { (0, 1) };
@@ -859,19 +1197,33 @@ impl Flow {
                         ijk[t2] = j;
                         let cell = grid.index(ijk);
                         ijk[a] = if inward > 0 { layer + 1 } else { layer - 1 };
+                        let interior = grid.index(ijk);
+                        ijk[a] = if inward > 0 { layer + rows } else { layer - rows };
                         node_list.push(WallNode {
                             cell: cell as u32,
-                            interior: grid.index(ijk) as u32,
+                            interior: interior as u32,
+                            sample: grid.index(ijk) as u32,
                             axis: a as u8,
                             inward: inward as i8,
                             group: face.index() as u32,
+                            friction: 0.0,
                             stress: [0.0; 3],
                             taken: [0.0; 3],
+                            body: [0.0; 3],
                         });
                     }
                 }
             }
             node_list.sort_by_key(|w| w.cell);
+            // The layer cells: rows 1 … rows − 1 of each node, in the sorted node order.
+            for w in &node_list {
+                let a = usize::from(w.axis);
+                let mut ijk = grid.coords(w.cell as usize);
+                for _ in 1..rows {
+                    ijk[a] = if w.inward > 0 { ijk[a] + 1 } else { ijk[a] - 1 };
+                    layer_cells.push(grid.index(ijk) as u32);
+                }
+            }
             bulk = fluid.clone();
             for w in &node_list {
                 if let Some(b) = bulk.get_mut(w.cell as usize) {
@@ -903,16 +1255,36 @@ impl Flow {
         };
         // With interpolated walls, an obstacle link's bounce-back where the surface crosses it
         // (Bouzidi et al.), or halfway when it has no crossing or no second fluid cell.
-        let interpolate = setup.walls == WallTreatment::Interpolated;
+        let interpolate = setup.walls.is_interpolated();
+        let quadratic_walls = setup.walls == WallTreatment::InterpolatedQuadratic;
         let mut wall_links = interpolate.then(WallLinks::default);
         let mut interpolations: Vec<Interpolation> = Vec::new();
         let interpolated = |cell: usize, solid: u32, q: usize, rule: Rule, counts: &mut WallLinks, slots: &mut Vec<Interpolation>| -> Rule {
             let Rule::Bounce { group, du } = rule else { return rule };
             let k = owner.get(solid as usize).copied().unwrap_or(NONE) as usize;
             let Some((tree, tags, exact)) = trees.get(k) else { return rule };
-            let (centre, cq) = (grid.centre(cell), c(q));
-            // The solid centre where the link really ends (unwrapped across a periodic face).
-            let end = [0, 1, 2].map(|a| centre[a] - cq[a] * grid.spacing);
+            let (mut centre, cq) = (grid.centre(cell), c(q));
+            // The solid end is the centre the voxeliser classified for that cell, so the link meets
+            // the surface exactly where the voxeliser put it (a centre computed here by stepping
+            // from the fluid centre can differ by an ulp and land on the wrong side of the surface).
+            let end = grid.centre(solid as usize);
+            // The unwrapped solid end (one cell beyond the fluid centre) tells whether the link
+            // crosses a periodic face: it then lies half a cell outside the box, so rounding cannot
+            // change the decision. The fluid end moves by a box length to the solid cell's side.
+            for a in 0..3 {
+                let length = grid.cells[a] as f64 * grid.spacing;
+                let unwrapped = centre[a] - cq[a] * grid.spacing;
+                let shift = if unwrapped < grid.origin[a] {
+                    length
+                } else if unwrapped > grid.origin[a] + length {
+                    -length
+                } else {
+                    0.0
+                };
+                if periodic[a] && shift != 0.0 {
+                    centre[a] += shift;
+                }
+            }
             let Some(frac) = crate::voxel::link_fraction(tree, tags, exact, centre, end) else {
                 counts.no_crossing += 1;
                 return rule;
@@ -923,9 +1295,23 @@ impl Flow {
                 counts.no_second_node += 1;
                 return rule;
             }
+            // The quadratic form reads one node more in line, on walls at rest.
+            let next2 =
+                next.and_then(|n| crate::surface::neighbour(&grid, periodic, grid.coords(n), q)).filter(|n| fluid.get(*n).copied().unwrap_or(false));
+            let nodes = next.is_some() && (frac >= 0.5 || next2.is_some());
+            let quadratic = quadratic_walls && du == 0.0 && nodes;
             counts.interpolated += 1;
+            if quadratic_walls {
+                if quadratic {
+                    counts.quadratic += 1;
+                } else if du != 0.0 {
+                    counts.linear_moving_wall += 1;
+                } else {
+                    counts.linear_too_few_nodes += 1;
+                }
+            }
             let slot = slots.len() as u32;
-            slots.push(Interpolation { next: next.unwrap_or(cell) as u32, q: frac, du });
+            slots.push(Interpolation { next: next.unwrap_or(cell) as u32, q: frac, du, quadratic, next2: next2.unwrap_or(cell) as u32 });
             Rule::Interpolated { group, slot }
         };
 
@@ -988,7 +1374,10 @@ impl Flow {
                     }
                     Some(_) => {
                         // The specular reflection at `face`: from the same cell layer, the
-                        // tangential components shifted; bounce-back at an edge or corner.
+                        // tangential components shifted; bounce-back at an edge or corner. A
+                        // symmetry plane mirrors the obstacles too: a population reflected from
+                        // an obstacle cell bounces back off the obstacle's mirror image, its
+                        // momentum the obstacle's.
                         let reflect = |face: BoxFace| {
                             let a = face.axis();
                             let mut m = s;
@@ -1001,6 +1390,9 @@ impl Flow {
                             match inside.then(|| index(m)) {
                                 Some(from) if single && fluid.get(from as usize).copied().unwrap_or(false) => {
                                     Rule::Reflect { from, q: q2 as u8, group: face.index() as u32 }
+                                }
+                                Some(from) if single && is_symmetry(face) && owner.get(from as usize).is_some_and(|k| *k != NONE) => {
+                                    obstacle_link(cell, from, q)
                                 }
                                 _ => Rule::Bounce { group: face.index() as u32, du: 0.0 },
                             }
@@ -1056,13 +1448,25 @@ impl Flow {
                             if profile == Profile::Parabolic {
                                 for t in [t1, t2].into_iter().filter(|t| !periodic[*t]) {
                                     let s = (ijk[t] as f64 + 0.5) / grid.cells[t] as f64;
+                                    // A symmetry plane at one end is the middle of the whole
+                                    // model's profile (the half of a channel); at both, the
+                                    // direction is unbounded, as a periodic one.
+                                    let s = match (is_symmetry(BoxFace::of(t, false)), is_symmetry(BoxFace::of(t, true))) {
+                                        (false, false) => s,
+                                        (false, true) => s / 2.0,
+                                        (true, false) => 0.5 + s / 2.0,
+                                        (true, true) => 0.5,
+                                    };
                                     scale *= 4.0 * s * (1.0 - s);
                                 }
                             }
                             Target::Velocity(setup.to_lattice(velocity).map(|v| v * scale))
                         }
-                        FaceCondition::Pressure { pressure, outflow: Outflow::Uniform } => Target::Density(setup.lattice_density(pressure)),
-                        FaceCondition::Pressure { pressure, outflow: Outflow::Convective } => Target::Convective(setup.lattice_density(pressure)),
+                        // A characteristic outlet starts as a uniform one ([`Flow::characteristic_outlet`]).
+                        FaceCondition::Pressure { pressure, outflow: Outflow::Uniform | Outflow::Characteristic, .. } => {
+                            Target::Density(setup.lattice_density(pressure))
+                        }
+                        FaceCondition::Pressure { pressure, outflow: Outflow::Convective, .. } => Target::Convective(setup.lattice_density(pressure)),
                         _ => break,
                     };
                     if let Some(t) = taken.get_mut(cell) {
@@ -1190,8 +1594,17 @@ impl Flow {
                         let wall = wall_velocity(face).is_some() || is_slip(face);
                         wall.then(|| ts.faces.get(face.index()).copied().unwrap_or_default())
                     });
-                    let layout =
-                        Layout { grid: &grid, periodic, conducting: &conducting, walls, kf: ts.conductivity, contacts: &ts.contacts, zero: ts.zero };
+                    let mirrors = BoxFace::ALL.map(is_symmetry);
+                    let layout = Layout {
+                        grid: &grid,
+                        periodic,
+                        conducting: &conducting,
+                        walls,
+                        mirrors,
+                        kf: ts.conductivity,
+                        contacts: &ts.contacts,
+                        zero: ts.zero,
+                    };
                     Some(SolidHeat::build(
                         &layout,
                         solids,
@@ -1253,18 +1666,68 @@ impl Flow {
             Vec::new()
         };
         let nu = (setup.tau_plus - 0.5) / 3.0;
+        // The interior nodes next to the boundary nodes: (cell, normal axis, inward sign, group).
+        let node_cells: Vec<(u32, usize, i32, u32)> =
+            node_list.iter().map(|w| (w.interior, usize::from(w.axis), i32::from(w.inward), w.group)).collect();
         let walls = if on_node {
-            // Van Driest's damping from the interior nodes next to the boundary nodes.
-            let cells: Vec<(u32, usize, i32, u32)> =
-                node_list.iter().map(|w| (w.interior, usize::from(w.axis), i32::from(w.inward), w.group)).collect();
-            setup.van_driest.map(|a| Walls::on_node(&grid, &bulk, &cells, Some(a), nu)).transpose()?
+            // Van Driest's damping from the interior nodes.
+            setup.van_driest.map(|a| Walls::on_node(&grid, &bulk, &node_cells, Some(a), nu)).transpose()?
         } else if setup.van_driest.is_some() || setup.wall_model.is_some() {
             Some(Walls::new(&grid, &fluid, &links, &group_walls, setup.van_driest, nu)?)
         } else {
             None
         };
+        let sa = match setup.spalart_allmaras {
+            None => None,
+            Some(sa) => {
+                // The cells that collide: the fluid less the boundary nodes of the on-node wall (the
+                // only wall model Setup::new allows with the model). A face to a boundary node is
+                // the on-node wall, one cell away; a face to a solid cell a halfway wall.
+                let mask: &[bool] = if bulk.is_empty() { &fluid } else { &bulk };
+                let face_side = |face: BoxFace| match domain.faces.get(face) {
+                    FaceCondition::Wall {} | FaceCondition::MovingWall { .. } => Side::Wall,
+                    FaceCondition::Velocity { .. } => Side::Inflow,
+                    FaceCondition::Slip {} | FaceCondition::Symmetry {} | FaceCondition::Pressure { .. } | FaceCondition::Periodic {} => Side::Open,
+                };
+                let mut sides = filled(n, [Side::Open; 6], "Spalart–Allmaras faces")?;
+                for (cell, out) in sides.iter_mut().enumerate() {
+                    if !mask.get(cell).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    let p = grid.coords(cell);
+                    for (k, side) in out.iter_mut().enumerate() {
+                        let (axis, up) = (k / 2, k % 2 == 1);
+                        *side = match neighbour(&grid, periodic, mask, p, axis, up) {
+                            Some(nb) => Side::Cell(nb as u32),
+                            // A boundary node or a solid cell across, or the box face.
+                            None => match across(&grid, periodic, p, axis, up) {
+                                Some(nb) if is_node(nb) => Side::Node,
+                                Some(_) => Side::Wall,
+                                None => face_side(BoxFace::of(axis, up)),
+                            },
+                        };
+                    }
+                }
+                // On the on-node wall every no-slip wall is a box face of boundary nodes (Flow::new
+                // refuses obstacles with it), and its plane passes through their centres.
+                let surface = if on_node {
+                    crate::distance::WallSurface::from_nodes(&grid, &node_cells)?
+                } else {
+                    let no_slip: Vec<bool> = group_walls.iter().map(Option::is_some).collect();
+                    crate::distance::WallSurface::from_links(&grid, &links, &no_slip)?
+                };
+                let distance = crate::distance::WallDistance::new(&grid, mask, &surface, periodic, &setup.limits)?;
+                let inflow = sa.inflow_ratio * nu;
+                let field = SaField::new(sides, mask.to_vec(), inflow, inflow)?;
+                Some(SaState { field, distance, vorticity: filled(n, 0.0, "vorticities")?, substeps: None, model: true })
+            }
+        };
         open.shrink_to_fit();
+        let inlet_full = if setup.inlet_ramp_steps > 0 { open.iter().map(|c| c.target).collect() } else { Vec::new() };
         let mut flow = Flow {
+            inlet_ramp_steps: setup.inlet_ramp_steps,
+            inlet_from: setup.initial_velocity,
+            inlet_full,
             grid,
             n,
             stride,
@@ -1281,15 +1744,20 @@ impl Flow {
             vreman: setup.vreman,
             cell_nu_t: if setup.turbulent() && setup.thermal.is_some() { filled(n, 0.0, "eddy viscosities")? } else { Vec::new() },
             eddy_ratio: 0.0,
+            sa,
             walls,
             wall_model: setup.wall_model == Some(WallModel::Musker),
             wall_bounce: setup.wall_model == Some(WallModel::SpaldingBounceHalfway),
-            nodes: on_node.then(|| WallNodes::new(node_list, nu)),
+            #[cfg(test)]
+            general_collision: false,
+            trace_bulk_one: setup.trace_bulk_one,
+            nodes: on_node.then(|| WallNodes::new(node_list, nu, node_law, rows, grid.len(), layer_cells)),
             bulk,
-            rheology: setup.rheology,
+            rheology: setup.rheology.clone(),
             clamps: Clamps::default(),
             acceleration: setup.acceleration,
             forces: vec![[0.0; 3]; groups.len()],
+            link_terms: Vec::new(),
             groups,
             wall_velocity: wall_velocities,
             wall_links,
@@ -1305,7 +1773,11 @@ impl Flow {
             sigma: setup.sigma,
             dynamic: setup.dynamic_sigma,
             sigma_stats: None,
-            gradient_u: if setup.collision == Collision::Hrr || setup.vreman > 0.0 { filled(n, [0.0; 3], "cell velocities")? } else { Vec::new() },
+            gradient_u: if setup.collision == Collision::Hrr || setup.vreman > 0.0 || setup.spalart_allmaras.is_some() {
+                filled(n, [0.0; 3], "cell velocities")?
+            } else {
+                Vec::new()
+            },
             periodic,
             fan_rise: vec![0.0; setup.zones.len()],
             zones: setup.zones.clone(),
@@ -1315,9 +1787,20 @@ impl Flow {
             outlets: Outlets::default(),
             block: block_cells(n),
             open_scratch: Vec::new(),
+            inlets: crate::inlet::Inlets::default(),
+            characteristic: Vec::new(),
+            characteristic_rate: 0.0,
+            characteristic_held: 0,
             surface,
         };
         flow.outlets = Outlets::new(&flow.open, &View { flow: &flow, f: &flow.f });
+        // A moving liquid/gas interface does not provide two fixed inner fluid samples.
+        if setup.collision == Collision::Trt && flow.surface.is_none() && flow.open.iter().any(|oc| matches!(oc.target, Target::Velocity(_))) {
+            flow.inlets = crate::inlet::Inlets::new(&grid, &flow.open, periodic, &flow.fluid)?;
+        }
+        if let Some((face, sigma)) = setup.domain.characteristic_outlet() {
+            flow.characteristic_outlet(face, sigma)?;
+        }
         if let Some(s) = &mut flow.surface {
             s.initial_mass = s.total_mass(&flow.f, flow.stride);
         }
@@ -1327,6 +1810,11 @@ impl Flow {
     /// What the convective outlet cells keep between steps.
     pub fn outlets(&self) -> &Outlets {
         &self.outlets
+    }
+
+    /// Geometry-derived reconstruction stencils for TRT velocity inlets, shared with the GPU.
+    pub fn inlet_stencils(&self) -> &[crate::inlet::Stencil] {
+        self.inlets.stencils()
     }
 
     /// The free surface, when the flow has one.
@@ -1531,13 +2019,17 @@ impl Flow {
             + bytes(&self.cell_u)
             + bytes(&self.cell_nu_t)
             + bytes(&self.gradient_u)
+            + self.sa.as_ref().map_or(0, |s| s.field.heap_bytes() + bytes(&s.vorticity) + size_of_val(s.distance.as_slice()) as u64)
             + bytes(&self.zone_of)
             + bytes(&self.open_scratch)
+            + bytes(&self.characteristic)
             + bytes(&self.baffles)
             + bytes(&self.interpolations)
             + bytes(&self.wall_velocity)
+            + bytes(&self.link_terms)
             + self.zone_cells.iter().map(bytes).sum::<u64>()
-            + self.outlets.heap_bytes();
+            + self.outlets.heap_bytes()
+            + self.inlets.heap_bytes();
         if let Some(t) = &self.thermal {
             total += bytes(&t.g) + bytes(&t.g2) + bytes(&t.temperature) + bytes(&t.open) + bytes(&t.reset);
             total += t.phase.as_ref().map_or(0, |p| bytes(&p.liquid));
@@ -1595,6 +2087,11 @@ impl Flow {
         self.nodes.as_ref()
     }
 
+    /// The relaxation rate of a layer cell of the matched wall (`spalding_bounce_matched`), else `None`.
+    pub fn layer_rate(&self, cell: usize) -> Option<f64> {
+        self.nodes.as_ref().and_then(|n| n.layer_rate(cell))
+    }
+
     pub fn groups(&self) -> &[Group] {
         &self.groups
     }
@@ -1626,6 +2123,22 @@ impl Flow {
 
     pub fn steps_done(&self) -> u64 {
         self.steps_done
+    }
+
+    /// The steps over which the velocity faces rise from the initial field (0: none).
+    pub fn inlet_ramp_steps(&self) -> u64 {
+        self.inlet_ramp_steps
+    }
+
+    /// Every open cell's target at the full velocities, in the order of [`Flow::open_cells`]: the targets a device
+    /// starts from (under an inlet ramp, the full ones; the open cells' own otherwise).
+    pub fn inlet_targets(&self) -> Vec<Target> {
+        if self.inlet_ramp_steps == 0 { self.open.iter().map(|c| c.target).collect() } else { self.inlet_full.clone() }
+    }
+
+    /// The lattice velocity an inlet ramp starts from: the initial field's (rest unless the domain gives it one).
+    pub fn inlet_ramp_from(&self) -> [f64; 3] {
+        self.inlet_from
     }
 
     /// The links that do not stream from the neighbour at `−c_q`, in cell order.
@@ -1670,13 +2183,30 @@ impl Flow {
 
     /// Whether a subgrid model (Smagorinsky's or Vreman's) gives the cells an eddy viscosity.
     pub fn turbulent(&self) -> bool {
-        self.smagorinsky > 0.0 || self.vreman > 0.0
+        self.smagorinsky > 0.0 || self.vreman > 0.0 || self.sa.is_some()
+    }
+
+    /// The Spalart–Allmaras field, with that model.
+    pub fn spalart_allmaras(&self) -> Option<&SaField> {
+        self.sa.as_ref().map(|s| &s.field)
+    }
+
+    /// With the Spalart–Allmaras model, each cell's wall distance it reads (lattice units).
+    pub fn sa_wall_distance(&self) -> Option<&[f64]> {
+        self.sa.as_ref().map(|s| s.distance.as_slice())
     }
 
     /// With the hybrid collision's dynamic σ, its smallest and mean value over the fluid cells in
     /// the last step (a diagnostic; `None` without dynamic σ or before the first step).
     pub fn dynamic_sigma(&self) -> Option<(f64, f64)> {
         self.sigma_stats
+    }
+
+    /// Whether the hybrid collision relaxes its non-equilibrium density (trace) mode at the bulk rate ω_b = 1 in every cell (the step's
+    /// `trace_bulk_one`, off by default; the setup refuses it with another collision). It changes every hybrid flow it is on for. See
+    /// docs/manual/fluid/collision.md, "Trace relaxation".
+    pub fn trace_bulk_one(&self) -> bool {
+        self.trace_bulk_one
     }
 
     /// The hybrid collision's σ, fixed or dynamic (`None` with another collision; [`crate::hrr`]).
@@ -1710,6 +2240,35 @@ impl Flow {
     /// turbulence model).
     pub fn eddy_viscosity_ratio(&self) -> f64 {
         self.eddy_ratio
+    }
+
+    /// With the Spalart–Allmaras model: take exactly `n` equal sub-steps of ν̃ per lattice step
+    /// ([`SaInput::substeps`]), the reference a device backend with a fixed count is checked
+    /// against; `None` (the default) takes as many as the monotone bound needs.
+    #[doc(hidden)]
+    pub fn set_sa_substeps(&mut self, n: Option<u32>) {
+        if let Some(sa) = &mut self.sa {
+            sa.substeps = n;
+        }
+    }
+
+    /// With the Spalart–Allmaras model: whether its production and destruction act (on by
+    /// default); off, ν̃ is only transported, for verification ([`SaInput::model`]).
+    #[doc(hidden)]
+    pub fn set_sa_model(&mut self, on: bool) {
+        if let Some(sa) = &mut self.sa {
+            sa.model = on;
+        }
+    }
+
+    /// With the Spalart–Allmaras model: set ν̃ in every cell (lattice units; one finite value per
+    /// cell, 0 kept outside the fluid), for verification and restarts from another field.
+    #[doc(hidden)]
+    pub fn set_sa_nu_tilde(&mut self, values: &[f64]) -> Result<()> {
+        match &mut self.sa {
+            Some(sa) => sa.field.set_nu_tilde(values),
+            None => Err(Error::Invalid("the flow has no Spalart–Allmaras model".into())),
+        }
     }
 
     /// The body acceleration in lattice units.
@@ -1792,6 +2351,7 @@ impl Flow {
     /// One time step. Fails with [`Error::Unstable`] when a density stops being a positive
     /// number or a lattice speed exceeds [`MAX_LATTICE_SPEED`].
     pub fn step(&mut self) -> Result<()> {
+        self.ramp_inlets();
         self.targets()?;
         self.refresh_buoyancy();
         self.refresh_fans();
@@ -1800,6 +2360,7 @@ impl Flow {
         self.sample_stress();
         self.sample_nodes();
         self.gradient_velocities();
+        self.advance_sa()?;
         let max_u2 = self.collide();
         self.collide_nodes();
         if !(max_u2 <= MAX_LATTICE_SPEED * MAX_LATTICE_SPEED) {
@@ -1833,10 +2394,31 @@ impl Flow {
         Ok(())
     }
 
+    /// Under an inlet ramp: every velocity face's target for this step, u(t) = u0 + r(t) (u − u0) with u0 the initial
+    /// field's lattice velocity, u the full target and r the share of [`crate::inlet::ramp`].
+    fn ramp_inlets(&mut self) {
+        // One step past the ramp's end is still written, so the targets end on the full velocities exactly.
+        if self.inlet_ramp_steps == 0 || self.steps_done > self.inlet_ramp_steps {
+            return;
+        }
+        let share = crate::inlet::ramp(self.steps_done + 1, self.inlet_ramp_steps);
+        let from = self.inlet_from;
+        for (oc, full) in self.open.iter_mut().zip(&self.inlet_full) {
+            if let Target::Velocity(u) = full {
+                let target = if share >= 1.0 { *u } else { std::array::from_fn(|c| from[c] + share * (u[c] - from[c])) };
+                oc.target = Target::Velocity(target);
+            }
+        }
+    }
+
     /// The streaming targets (the second arrays of populations), allocated before the first step.
     fn targets(&mut self) -> Result<()> {
         if self.g.len() < self.f.len() {
             self.g = filled(self.f.len(), 0.0, "populations")?;
+        }
+        let batch = self.links.len().min(LINK_BATCH);
+        if self.link_terms.len() != batch {
+            self.link_terms = filled(batch, [0.0; 3], "wall link forces")?;
         }
         if let Some(t) = &mut self.thermal
             && t.g2.len() < t.g.len()
@@ -1853,10 +2435,15 @@ impl Flow {
             return;
         }
         let (a, b, t0) = (self.acceleration, t.buoyancy, t.initial);
-        for (force, temp) in self.cell_force.iter_mut().zip(&t.temperature) {
-            let dt = temp - t0;
-            *force = [a[0] + b[0] * dt, a[1] + b[1] * dt, a[2] + b[2] * dt];
-        }
+        // Each cell's own value: blocks of cells in parallel (one after another this was a tenth
+        // of a heated step on one thread, and a fixed share on many).
+        let (temperature, block) = (&t.temperature, self.block);
+        parallel::chunks_mut(&mut self.cell_force, block, |k, forces| {
+            for (force, temp) in forces.iter_mut().zip(temperature.get(k * block..).unwrap_or_default()) {
+                let dt = temp - t0;
+                *force = [a[0] + b[0] * dt, a[1] + b[1] * dt, a[2] + b[2] * dt];
+            }
+        });
     }
 
     /// Two-relaxation-time collision of the scalar lattice, in place, with the velocity of the
@@ -1938,14 +2525,7 @@ impl Flow {
             let start = b * block;
             for (q, dst) in out.iter_mut().enumerate().take(QT) {
                 let off = offset.get(q).copied().unwrap_or(0);
-                let src = g.get(q * s..q * s + n).unwrap_or_default();
-                for (i, x) in dst.iter_mut().enumerate() {
-                    if let Some(from) = (start + i).checked_add_signed(-off)
-                        && let Some(v) = src.get(from)
-                    {
-                        *x = *v;
-                    }
-                }
+                shifted_copy(dst, g.get(q * s..q * s + n).unwrap_or_default(), start, off);
             }
             let first = links.partition_point(|l| (l.cell as usize) < start);
             for link in links.get(first..).unwrap_or_default().iter().take_while(|l| (l.cell as usize) < start + block) {
@@ -2066,29 +2646,40 @@ impl Flow {
     /// The temperature (and with a phase change the liquid fraction) of every fluid cell from its
     /// populations; false when one is not finite.
     fn update_temperature(&mut self) -> bool {
-        let n = self.n;
-        let s = self.stride;
+        let (n, s, block) = (self.n, self.stride, self.block);
         let fluid = &self.fluid;
         let Some(t) = &mut self.thermal else { return true };
-        let mut finite = true;
-        for cell in 0..n {
-            if !fluid.get(cell).copied().unwrap_or(false) {
-                continue;
-            }
-            let mut e = 0.0;
-            for q in 0..QT {
-                e += t.g.get(q * s + cell).copied().unwrap_or(0.0);
-            }
-            finite &= e.is_finite();
-            let (temp, liquid) = t.phase.as_ref().map_or((e, 1.0), |p| p.rule.split(e));
-            if let Some(slot) = t.temperature.get_mut(cell) {
+        let g = &t.g;
+        // Each cell reads its own populations and writes its own temperature and liquid
+        // fraction: blocks of cells in parallel (one after another this was a fixed share of a
+        // heated step on many threads); whether all are finite does not depend on the order.
+        let (rule, liquid) = match &mut t.phase {
+            Some(p) => (Some(&p.rule), &mut p.liquid[..]),
+            None => (None, &mut [][..]),
+        };
+        let cells = n.min(t.temperature.len());
+        let temperature = t.temperature.get_mut(..cells).unwrap_or_default();
+        let liquid = liquid.chunks_mut(block).map(Some).chain(std::iter::repeat_with(|| None));
+        let mut work: Vec<(&mut [f64], Option<&mut [f64]>, bool)> = temperature.chunks_mut(block).zip(liquid).map(|(t, l)| (t, l, true)).collect();
+        parallel::for_each_mut(&mut work, |b, (temps, liquid, finite)| {
+            for (i, slot) in temps.iter_mut().enumerate() {
+                let cell = b * block + i;
+                if !fluid.get(cell).copied().unwrap_or(false) {
+                    continue;
+                }
+                let mut e = 0.0;
+                for q in 0..QT {
+                    e += g.get(q * s + cell).copied().unwrap_or(0.0);
+                }
+                *finite &= e.is_finite();
+                let (temp, fraction) = rule.map_or((e, 1.0), |r| r.split(e));
                 *slot = temp;
+                if let Some(x) = liquid.as_mut().and_then(|l| l.get_mut(i)) {
+                    *x = fraction;
+                }
             }
-            if let Some(slot) = t.phase.as_mut().and_then(|p| p.liquid.get_mut(cell)) {
-                *slot = liquid;
-            }
-        }
-        finite
+        });
+        work.iter().all(|w| w.2)
     }
 
     /// With Van Driest's damping: each wall cell's friction velocity from the flow before the
@@ -2102,6 +2693,130 @@ impl Flow {
         let Some(mut walls) = self.walls.take() else { return };
         walls.sample(|cell| self.moments(cell).map_or([0.0; 3], |m| m.1));
         self.walls = Some(walls);
+    }
+
+    /// A characteristic (partially non-reflecting) pressure outlet on `face`, opt-in, before the
+    /// first step, on a uniform pressure outlet. Instead of holding the reference density ρ₀ with
+    /// the inner cell's normal velocity, each outlet cell carries its own density ρ_b and outward
+    /// normal velocity u_b, advanced by the linearised characteristic (LODI) balance of T. J.
+    /// Poinsot, S. K. Lele, *Boundary conditions for direct simulations of compressible viscous
+    /// flows*, J. Comput. Phys. 101:104–129, 1992, in density units (p = c_s² ρ): the outgoing
+    /// wave `L₅ = (u_b + c_s)[(ρ_b − ρ₁) + (ρ₀/c_s)(u_b − u₁)]`, one-sided from the inner cell, and
+    /// the incoming wave only the relaxation of the pressure, `L₁ = K (ρ_b − ρ₀)`, K = σ c_s / L
+    /// (L the box's extent along the face's axis, in cells; their σ, without their 1 − M² factor):
+    /// `ρ_b ← ρ_b − ½ (L₅ + L₁)`, `u_b ← u_b − (c_s / 2ρ₀)(L₅ − L₁)`. The cell then takes the
+    /// equilibrium at ρ_b and u_b (no tangential velocity, as the uniform outlet) plus the inner
+    /// cell's non-equilibrium part (Guo, Zheng & Shi). Returns the outlet's cell count.
+    pub fn characteristic_outlet(&mut self, face: BoxFace, sigma: f64) -> Result<usize> {
+        if self.steps_done > 0 {
+            return Err(Error::Invalid("the characteristic outlet is set before the first step".into()));
+        }
+        if !self.characteristic.is_empty() {
+            return Err(Error::Invalid(format!(
+                "not supported yet: a characteristic outlet on more than one face (`{}` would be the second)",
+                face.name()
+            )));
+        }
+        if !(sigma > 0.0 && sigma <= 1.0) {
+            return Err(Error::Invalid(format!("the characteristic outlet's σ is {sigma}: give one above 0 and at most 1")));
+        }
+        let axis = face.axis();
+        let on = |oc: &OpenCell| oc.axis == axis && (oc.inward < 0.0) == face.is_max();
+        let mut cells = Vec::with_capacity(self.open.iter().filter(|oc| on(oc)).count());
+        for (k, oc) in self.open.iter().enumerate() {
+            if !on(oc) {
+                continue;
+            }
+            let Target::Density(rho0) = oc.target else {
+                return Err(Error::Invalid(format!(
+                    "the characteristic outlet replaces a uniform pressure outlet; `{}` is not one (a convective outlet keeps its own closure)",
+                    face.name()
+                )));
+            };
+            let open = u32::try_from(k).map_err(|_| Error::Limit("too many open cells".into()))?;
+            cells.push(crate::outlet::Characteristic { open, density: rho0, velocity: f64::NAN });
+        }
+        if cells.is_empty() {
+            return Err(Error::Invalid(format!("the characteristic outlet goes on a pressure outlet; `{}` has none", face.name())));
+        }
+        let extent = self.grid.cells.get(axis).copied().unwrap_or(1).max(1);
+        self.characteristic_rate = sigma * crate::lattice::CS2.sqrt() / extent as f64;
+        self.characteristic = cells;
+        Ok(self.characteristic.len())
+    }
+
+    /// Advance the characteristic outlet's boundary state ([`Flow::characteristic_outlet`]) by
+    /// one step from the streamed inner cells, before any open cell is written.
+    fn advance_characteristic(&mut self) {
+        let mut cells = std::mem::take(&mut self.characteristic);
+        let mut held = 0;
+        for cell in &mut cells {
+            let Some(oc) = self.open.get(cell.open as usize) else { continue };
+            let Target::Density(rho0) = oc.target else { continue };
+            // Without a fluid cell inside (an obstacle in the inner layer), the cell takes the
+            // local closure at ρ₀ and does not absorb: counted, as a held update.
+            let Some((_, fi, inner_half)) = self.inner_cell(oc) else {
+                held += 1;
+                continue;
+            };
+            let (mut rho1, mut j) = (0.0, 0.0);
+            for (q, f) in fi.iter().enumerate() {
+                rho1 += f;
+                j += f * c(q).get(oc.axis).copied().unwrap_or(0.0);
+            }
+            // The inner cell's outward physical velocity, as the closure reads it.
+            let u1 = -oc.inward * (j / rho1 + inner_half.get(oc.axis).copied().unwrap_or(0.0));
+            if !cell.advance(rho1, u1, rho0, self.characteristic_rate) {
+                held += 1;
+            }
+        }
+        self.characteristic = cells;
+        self.characteristic_held += held;
+    }
+
+    /// The streamed inner cell of pressure-outlet cell `oc` (one layer inside, when fluid): its
+    /// index, populations and half force per mass, with a fan's, a porous zone's or a mushy
+    /// cell's action as the collision applies it. Both pressure closures read it.
+    fn inner_cell(&self, oc: &OpenCell) -> Option<(usize, [f64; Q], [f64; 3])> {
+        let s = self.stride;
+        let [nx, ny, _] = self.grid.cells;
+        let step = [1, nx, nx * ny].get(oc.axis).copied().unwrap_or(0);
+        let cell = oc.cell as usize;
+        let inside = if oc.inward > 0.0 { cell.checked_add(step) } else { cell.checked_sub(step) };
+        let inner = inside.filter(|&i| self.is_fluid(i))?;
+        let fi = std::array::from_fn(|q| self.g.get(q * s + inner).copied().unwrap_or(0.0));
+        let mut inner_half = self.force_at(inner).map(|v| 0.5 * v);
+        let action = cell_action(self.action_at(inner), self.liquid_fraction(inner));
+        if action.is_some() {
+            let inner_rho: f64 = fi.iter().sum();
+            let mut j = [0.0; 3];
+            for (q, f) in fi.iter().enumerate() {
+                for (ja, ca) in j.iter_mut().zip(c(q)) {
+                    *ja += f * ca;
+                }
+            }
+            let (_, force) = velocity_force(inner_rho, j, self.force_at(inner), action.as_ref());
+            inner_half = force.map(|f| 0.5 * f / inner_rho);
+        }
+        Some((inner, fi, inner_half))
+    }
+
+    /// How many cell updates of the characteristic outlet did not advance its state (0 without
+    /// one): where its balance was not finite and positive, or where the cell has no fluid cell
+    /// inside it (an obstacle in the outlet's inner layer). The outlet does not absorb there.
+    pub fn characteristic_held(&self) -> u64 {
+        self.characteristic_held
+    }
+
+    /// The characteristic outlet's state of open cell `k`, once it has one.
+    fn characteristic_at(&self, k: usize) -> Option<crate::outlet::Characteristic> {
+        let i = self.characteristic.binary_search_by_key(&k, |c| c.open as usize).ok()?;
+        self.characteristic.get(i).copied().filter(|c| c.density.is_finite() && c.velocity.is_finite())
+    }
+
+    /// The characteristic outlet's cell count (0 without one).
+    pub fn characteristic_outlet_cells(&self) -> usize {
+        self.characteristic.len()
     }
 
     /// With the wall-function bounce: each wall cell's stress from its own density and velocity
@@ -2119,7 +2834,7 @@ impl Flow {
     /// before the collision.
     fn sample_nodes(&mut self) {
         let Some(mut nodes) = self.nodes.take() else { return };
-        nodes.sample(|cell| self.moments(cell));
+        nodes.sample(|cell| self.moments(cell), |cell| self.force_at(cell));
         self.nodes = Some(nodes);
     }
 
@@ -2136,7 +2851,11 @@ impl Flow {
             for (q, x) in fq.iter_mut().enumerate() {
                 *x = self.f.get(q * s + cell).copied().unwrap_or(0.0);
             }
-            w.taken = crate::bounce::on_node(&mut fq, usize::from(w.axis), i32::from(w.inward), w.stress);
+            // The node hands the fluid the law's stress less its half cell's body force; the wall
+            // receives that force with what the node takes from the fluid ([`crate::bounce`]).
+            let handed = [0, 1, 2].map(|k| w.stress[k] - w.body[k]);
+            let flux = crate::bounce::on_node(&mut fq, usize::from(w.axis), i32::from(w.inward), handed);
+            w.taken = [0, 1, 2].map(|k| flux[k] + w.body[k]);
             for (q, v) in fq.iter().enumerate() {
                 if let Some(x) = self.f.get_mut(q * s + cell) {
                     *x = *v;
@@ -2251,6 +2970,55 @@ impl Flow {
         });
     }
 
+    /// With the Spalart–Allmaras model: each cell's vorticity from the finite-difference gradient
+    /// of the velocities [`Flow::gradient_velocities`] gathered (as the hybrid collision's and
+    /// Vreman's), then one lattice step of ν̃ ([`SaField::advance`]), before the collision reads
+    /// its ν_t.
+    fn advance_sa(&mut self) -> Result<()> {
+        let Some(sa) = &mut self.sa else { return Ok(()) };
+        let (grid, periodic, block, steps) = (self.grid, self.periodic, self.block, self.steps_done);
+        let fluid = populated_mask(&self.fluid, &self.bulk, self.surface.as_ref());
+        let u = &self.gradient_u;
+        parallel::chunks_mut(&mut sa.vorticity, block, |b, out| {
+            for (i, w) in out.iter_mut().enumerate() {
+                let cell = b * block + i;
+                *w = 0.0;
+                // targets() always runs before this pass, so a skipped cell is one that holds no populations
+                let (true, Some(&uc)) = (fluid.get(cell).copied().unwrap_or(false), u.get(cell)) else { continue };
+                let p = grid.coords(cell);
+                let nb: crate::hrr::Neighbours =
+                    [0, 1, 2].map(|axis| [false, true].map(|up| neighbour(&grid, periodic, fluid, p, axis, up).and_then(|c| u.get(c).copied())));
+                *w = crate::sa::vorticity(&crate::hrr::gradient(uc, &nb));
+            }
+        });
+        let nu = (1.0 / self.omega_plus - 0.5) / 3.0;
+        let input = SaInput { u, vorticity: &sa.vorticity, length: sa.distance.as_slice(), nu, model: sa.model, source: None, substeps: sa.substeps };
+        sa.field.advance(&input).map_err(|e| match e {
+            Error::Unstable(m) => Error::Unstable(format!("{m} (at time step {})", steps + 1)),
+            other => other,
+        })?;
+        // The model's own wall law (Spalart & Allmaras, AIAA-92-0439, eqs. 7–9: χ = κ y⁺ to the wall): at each interior node of the
+        // on-node wall, ν̃ = κ u_τ y with this step's u_τ and its wall distance y (one cell), set
+        // after the transport so the collision reads it. Not with the sources off (the transport
+        // alone).
+        if let Some(nodes) = self.nodes.as_ref().filter(|n| sa.model && n.law() == NodeLaw::SpalartAllmaras) {
+            let fixed: Vec<(usize, f64)> = nodes
+                .nodes()
+                .iter()
+                .map(|w| {
+                    let cell = w.interior as usize;
+                    let d = sa
+                        .distance
+                        .get(cell)
+                        .ok_or_else(|| Error::Invalid(format!("Spalart–Allmaras: no wall distance at the wall law's node {cell}")))?;
+                    Ok((cell, crate::sa::KAPPA * w.friction * d))
+                })
+                .collect::<Result<_>>()?;
+            sa.field.impose(&fixed)?;
+        }
+        Ok(())
+    }
+
     /// The collision with Guo forcing (two relaxation times, or recursive regularised), in place,
     /// by blocks of [`block_cells`] cells in parallel. Returns the largest squared lattice speed, or
     /// NaN when a density is not positive.
@@ -2258,9 +3026,10 @@ impl Flow {
         let block = self.block;
         let n = self.n;
         let hybrid = self.collision == Collision::Hrr;
+        let trace_bulk = self.trace_bulk_one;
         // The neighbours' velocities of the pass before the collision, for the finite-difference
         // gradient (the hybrid collision, Vreman's model).
-        let gradients = !self.gradient_u.is_empty();
+        let gradients = !self.gradient_u.is_empty() && (hybrid || self.vreman > 0.0);
         let regularized = self.collision.is_regularized();
         let mrt = self.collision == Collision::Mrt;
         let (sigma, gradient_u, grid, periodic) = (self.sigma, &self.gradient_u, self.grid, self.periodic);
@@ -2269,6 +3038,7 @@ impl Flow {
         let (wp, wm) = (self.omega_plus, self.omega_minus);
         let (sp, sm) = (1.0 - 0.5 * wp, 1.0 - 0.5 * wm);
         let (smagorinsky, vreman) = (self.smagorinsky, self.vreman);
+        let sa = self.sa.as_ref().map(|s| &s.field);
         let turbulent = self.turbulent();
         // Dynamic σ (set only with the hybrid collision), and the fluid's own viscosity (lattice
         // units) it compares the eddy viscosity with.
@@ -2277,6 +3047,8 @@ impl Flow {
         let walls = self.walls.as_ref();
         let wall_model = self.wall_model;
         let model_walls = walls.filter(|_| wall_model);
+        // The matched wall's layer cells relax with their own rates ([`WallNodes::layer_rate`]).
+        let layer = self.nodes.as_ref();
         let rheology = self.rheology.as_ref();
         // The lattice temperatures a temperature-dependent viscosity reads (the last step's).
         let temperatures: &[f64] = self.thermal.as_ref().map_or(&[], |t| &t.temperature);
@@ -2325,7 +3097,18 @@ impl Flow {
         {
             work.push((f, m, u_iter.next(), nu_iter.next(), e, r, sg, c));
         }
+        // No model that changes a cell's state or rates: the plain two-relaxation-time collision,
+        // the same arithmetic vectorised over chunks of cells.
+        let plain = !regularized && !mrt && !turbulent && rheology.is_none() && model_walls.is_none() && zone_of.is_empty() && liquid.is_none();
+        #[cfg(test)]
+        let plain = plain && !self.general_collision;
         parallel::for_each_mut(&mut work, |b, (f, block_max, u_out, nu_out, max_nu, removed, sigma_stats, block_clamped)| {
+            if plain {
+                let at = |i: usize| cell_force.get(b * block + i).copied().unwrap_or(constant);
+                **block_max =
+                    collide_plain_trt(f, |i| fluid.get(b * block + i).copied().unwrap_or(false), at, forced, [wp, wm, sp, sm], u_out.as_deref_mut());
+                return;
+            }
             let mut fq = [0.0; Q];
             let mut post = [0.0; Q];
             // The block's largest speed, kept here and stored once: the blocks' maxima share
@@ -2353,12 +3136,12 @@ impl Flow {
                     removed.push(((b * block + i) as u32, taken));
                     rate
                 });
+                let wall_rate = wall_rate.or_else(|| layer.and_then(|l| l.layer_rate(b * block + i)));
                 let uu = u[0] * u[0] + u[1] * u[1] + u[2] * u[2];
                 max_u2 = max_u2.max(uu);
                 if let Some(slot) = u_out.as_mut().and_then(|u| u.get_mut(i)) {
                     *slot = u;
                 }
-                let uf = u[0] * force[0] + u[1] * force[1] + u[2] * force[2];
                 let mut put = |q: usize, v: f64| {
                     if let Some(x) = f.get_mut(q).and_then(|d| d.get_mut(i)) {
                         *x = v;
@@ -2384,14 +3167,17 @@ impl Flow {
                     (crate::hrr::gradient(u, &nb), nb)
                 });
                 let grad = local.as_ref().map(|(g, _)| g);
-                // Vreman's explicit eddy viscosity (not at a wall cell under the wall model, which
-                // keeps its own rate), and the rate it gives, τ̄ = 3 (ν + ν_t) + ½; none where
-                // ν_t = 0, so the cell keeps the fluid's own rates bit for bit.
-                let nu_vreman = match &grad {
-                    Some(g) if vreman > 0.0 && wall_rate.is_none() => crate::vreman::eddy_viscosity(g, vreman),
+                // Vreman's or the Spalart–Allmaras explicit eddy viscosity (not at a wall cell under
+                // the wall model, which keeps its own rate: it replaces the model's, never adds),
+                // and the rate it gives, τ̄ = 3 (ν + ν_t) + ½; none where ν_t = 0, so the cell
+                // keeps the fluid's own rates bit for bit.
+                let nu_explicit = match (&grad, sa) {
+                    _ if wall_rate.is_some() => 0.0,
+                    (Some(g), _) if vreman > 0.0 => crate::vreman::eddy_viscosity(g, vreman),
+                    (_, Some(field)) => field.nu_t(b * block + i, nu0),
                     _ => 0.0,
                 };
-                let explicit = (nu_vreman > 0.0).then(|| 1.0 / (1.0 / wp + 3.0 * nu_vreman));
+                let explicit = (nu_explicit > 0.0).then(|| 1.0 / (1.0 / wp + 3.0 * nu_explicit));
                 // Smagorinsky's implicit rate of the cell's own flux (Hou et al.).
                 let flux = || crate::turbulence::flux(&fq, rho, u, force, forced);
                 let implicit = || crate::turbulence::omega(&flux(), rho, wp, cell_c);
@@ -2429,7 +3215,7 @@ impl Flow {
                                         let p = crate::turbulence::flux(&fq, rho, u, force, forced);
                                         crate::turbulence::eddy_viscosity(&p, rho, wp, cell_c, crate::turbulence::flux_round_off(rho))
                                     } else {
-                                        nu_vreman
+                                        nu_explicit
                                     };
                                     nu_model = Some(nu_t);
                                     crate::hrr::dynamic_sigma(g, &crate::hrr::laplacian(u, nb), nu_t, nu0, l_max)
@@ -2463,6 +3249,10 @@ impl Flow {
                         );
                     if turbulent {
                         eddy(nu_model.unwrap_or_else(|| from_rate(w)));
+                    }
+                    if trace_bulk {
+                        let uf = if forced { u[0] * force[0] + u[1] * force[1] + u[2] * force[2] } else { 0.0 };
+                        remove_density_mode(&mut post, rho, uu, uf);
                     }
                     for (q, v) in post.iter().enumerate() {
                         put(q, *v);
@@ -2503,33 +3293,9 @@ impl Flow {
                     }
                     None => (wp, wm, sp, sm),
                 };
-                // Rest population: symmetric only.
-                let eq0 = W[0] * rho * (1.0 - 1.5 * uu);
-                let mut out0 = fq[0] - wp * (fq[0] - eq0);
-                if forced {
-                    out0 += sp * W[0] * (-3.0 * uf);
-                }
-                put(0, out0);
-                for q in (1..Q).step_by(2) {
-                    let o = q + 1;
-                    let cq = C[q];
-                    let cv = [f64::from(cq[0]), f64::from(cq[1]), f64::from(cq[2])];
-                    let cu = cv[0] * u[0] + cv[1] * u[1] + cv[2] * u[2];
-                    let w = W[q];
-                    let eq_plus = w * rho * (1.0 + 4.5 * cu * cu - 1.5 * uu);
-                    let eq_minus = w * rho * 3.0 * cu;
-                    let plus = 0.5 * (fq[q] + fq[o]);
-                    let minus = 0.5 * (fq[q] - fq[o]);
-                    let relax_plus = wp * (plus - eq_plus);
-                    let relax_minus = wm * (minus - eq_minus);
-                    let (mut s_plus, mut s_minus) = (0.0, 0.0);
-                    if forced {
-                        let cf = cv[0] * force[0] + cv[1] * force[1] + cv[2] * force[2];
-                        s_plus = sp * w * (9.0 * cu * cf - 3.0 * uf);
-                        s_minus = sm * w * 3.0 * cf;
-                    }
-                    put(q, fq[q] - relax_plus - relax_minus + s_plus + s_minus);
-                    put(o, fq[o] - relax_plus + relax_minus + s_plus - s_minus);
+                trt(&fq, rho, u, force, forced, [wp, wm, sp, sm], &mut post);
+                for (q, v) in post.iter().enumerate() {
+                    put(q, *v);
                 }
             }
             **block_max = max_u2;
@@ -2569,14 +3335,7 @@ impl Flow {
             // cells in the box; the others are overwritten by their rules below.
             for (q, dst) in g.iter_mut().enumerate() {
                 let off = offset.get(q).copied().unwrap_or(0);
-                let src = f.get(q * s..q * s + n).unwrap_or_default();
-                for (i, x) in dst.iter_mut().enumerate() {
-                    if let Some(from) = (start + i).checked_add_signed(-off)
-                        && let Some(v) = src.get(from)
-                    {
-                        *x = *v;
-                    }
-                }
+                shifted_copy(dst, f.get(q * s..q * s + n).unwrap_or_default(), start, off);
             }
             let first = links.partition_point(|l| (l.cell as usize) < start);
             for link in links.get(first..).unwrap_or_default().iter().take_while(|l| (l.cell as usize) < start + block) {
@@ -2594,44 +3353,61 @@ impl Flow {
                 }
             }
         });
+        // Each wall link's share of its group's momentum, in parallel by batches of links (one
+        // loop over the links did this on one thread, a fixed part of every step), each batch's
+        // shares then summed per group in link order, as that loop summed them.
         self.forces.fill([0.0; 3]);
-        for link in &self.links {
-            let (cell, q) = (link.cell as usize, link.q as usize);
-            let cq = c(q);
-            match link.rule {
-                Rule::Bounce { group, du } => {
-                    let out = self.f[opposite(q) * s + cell];
-                    let back = out + du;
-                    if let Some(force) = self.forces.get_mut(group as usize) {
-                        // c_out f* − c_in f' with c_out = −c_q.
-                        for a in 0..3 {
-                            force[a] -= cq[a] * (out + back);
+        let (f, g, wall_velocity, forces) = (&self.f, &self.g, &self.wall_velocity, &mut self.forces);
+        for batch in self.links.chunks(LINK_BATCH) {
+            let Some(terms) = self.link_terms.get_mut(..batch.len()) else { continue };
+            parallel::chunks_mut(terms, LINK_BLOCK, |k, terms| {
+                for (term, link) in terms.iter_mut().zip(batch.get(k * LINK_BLOCK..).unwrap_or_default()) {
+                    let (cell, q) = (link.cell as usize, link.q as usize);
+                    let cq = c(q);
+                    *term = match link.rule {
+                        // c_out f* − c_in f' with c_out = −c_q (subtracted below).
+                        Rule::Bounce { du, .. } => {
+                            let out = f.get(opposite(q) * s + cell).copied().unwrap_or(0.0);
+                            let back = out + du;
+                            [cq[0] * (out + back), cq[1] * (out + back), cq[2] * (out + back)]
+                        }
+                        // (c_out − u_w) f* − (c_in − u_w) f' with c_out = −c_q (Wen et al. 2014),
+                        // subtracted below.
+                        Rule::Interpolated { group, .. } => {
+                            let out = f.get(opposite(q) * s + cell).copied().unwrap_or(0.0);
+                            // What the streaming just sent back (the same interpolation, not
+                            // recomputed).
+                            let back = g.get(q * s + cell).copied().unwrap_or(out);
+                            let uw = wall_velocity.get(group as usize).copied().unwrap_or([0.0; 3]);
+                            [0, 1, 2].map(|a| cq[a] * (out + back) + uw[a] * (out - back))
+                        }
+                        Rule::Reflect { from, q: q2, .. } => {
+                            let out = f.get(q2 as usize * s + from as usize).copied().unwrap_or(0.0);
+                            let c2 = c(q2 as usize);
+                            [c2[0] * out - cq[0] * out, c2[1] * out - cq[1] * out, c2[2] * out - cq[2] * out]
+                        }
+                        Rule::Pull { .. } | Rule::Open => [0.0; 3],
+                    };
+                }
+            });
+            for (link, term) in batch.iter().zip(terms.iter()) {
+                match link.rule {
+                    Rule::Bounce { group, .. } | Rule::Interpolated { group, .. } => {
+                        if let Some(force) = forces.get_mut(group as usize) {
+                            for a in 0..3 {
+                                force[a] -= term[a];
+                            }
                         }
                     }
-                }
-                Rule::Interpolated { group, .. } => {
-                    let out = self.f.get(opposite(q) * s + cell).copied().unwrap_or(0.0);
-                    // What the streaming just sent back (the same interpolation, not recomputed).
-                    let back = self.g.get(q * s + cell).copied().unwrap_or(out);
-                    let uw = self.wall_velocity.get(group as usize).copied().unwrap_or([0.0; 3]);
-                    if let Some(force) = self.forces.get_mut(group as usize) {
-                        // (c_out − u_w) f* − (c_in − u_w) f' with c_out = −c_q (Wen et al. 2014).
-                        for a in 0..3 {
-                            force[a] -= cq[a] * (out + back) + uw[a] * (out - back);
+                    Rule::Reflect { group, .. } => {
+                        if let Some(force) = forces.get_mut(group as usize) {
+                            for a in 0..3 {
+                                force[a] += term[a];
+                            }
                         }
                     }
+                    Rule::Pull { .. } | Rule::Open => {}
                 }
-                Rule::Reflect { from, q: q2, group } => {
-                    let q2 = q2 as usize;
-                    let out = self.f[q2 * s + from as usize];
-                    let c2 = c(q2);
-                    if let Some(force) = self.forces.get_mut(group as usize) {
-                        for a in 0..3 {
-                            force[a] += c2[a] * out - cq[a] * out;
-                        }
-                    }
-                }
-                Rule::Pull { .. } | Rule::Open => {}
             }
         }
         // The on-node wall-function bounce's share: the momentum each boundary node took from the
@@ -2661,19 +3437,25 @@ impl Flow {
     }
 
     /// Zou–He velocity, extrapolated pressure and convective boundaries. Every inner-cell read
-    /// uses the streamed populations before any open cell is changed, so cells are worked out
-    /// in parallel (blocks of [`OPEN_BLOCK`]) and
+    /// uses the streamed populations before any open cell is changed, TRT inlet residuals
+    /// included, so cells are worked out in parallel (blocks of [`OPEN_BLOCK`]) and
     /// stored afterwards in cell order: done one after another they were a tenth of a step on
     /// one thread, which capped the speed-up of many (#643).
     fn open_boundaries(&mut self) {
         let s = self.stride;
         let regularized = self.collision.is_regularized();
+        let mrt = self.collision == Collision::Mrt;
         let mut outlets = std::mem::take(&mut self.outlets);
         let [nx, ny, _] = self.grid.cells;
         outlets.convect(&self.open, &View { flow: self, f: &self.g }, [1, nx, nx * ny]);
+        let mut inlets = std::mem::take(&mut self.inlets);
+        inlets.stage(&self.open, &View { flow: self, f: &self.g });
         let mut done = std::mem::take(&mut self.open_scratch);
         done.clear();
         done.resize(self.open.len(), [0.0; Q]);
+        // The characteristic outlet's boundary state this step, from the streamed inner cells
+        // before any open cell is written.
+        self.advance_characteristic();
         {
             let (flow, outlets) = (&*self, &outlets);
             parallel::chunks_mut(&mut done, OPEN_BLOCK, |b, chunk| {
@@ -2688,27 +3470,15 @@ impl Flow {
                     let (axis, sign) = (oc.axis, oc.inward);
                     // Guo, Zheng & Shi's non-equilibrium extrapolation. Read the streamed
                     // inner cell before any open boundary is written, including at edges.
-                    if let Target::Density(rho) = oc.target {
-                        let step = [1, nx, nx * ny].get(axis).copied().unwrap_or(0);
-                        let inside = if sign > 0.0 { cell.checked_add(step) } else { cell.checked_sub(step) };
-                        if let Some(inner) = inside.filter(|&i| flow.is_fluid(i)) {
-                            let fi = std::array::from_fn(|q| flow.g.get(q * s + inner).copied().unwrap_or(0.0));
-                            let mut inner_half = flow.force_at(inner).map(|v| 0.5 * v);
-                            let action = cell_action(flow.action_at(inner), flow.liquid_fraction(inner));
-                            if action.is_some() {
-                                let inner_rho: f64 = fi.iter().sum();
-                                let mut j = [0.0; 3];
-                                for (q, f) in fi.iter().enumerate() {
-                                    for (ja, ca) in j.iter_mut().zip(c(q)) {
-                                        *ja += f * ca;
-                                    }
-                                }
-                                let (_, force) = velocity_force(inner_rho, j, flow.force_at(inner), action.as_ref());
-                                inner_half = force.map(|f| 0.5 * f / inner_rho);
-                            }
-                            *p = crate::outlet::extrapolate_pressure(fi, rho, axis, inner_half, a_half);
-                            continue;
-                        }
+                    if let Target::Density(rho) = oc.target
+                        && let Some((_, fi, inner_half)) = flow.inner_cell(oc)
+                    {
+                        let (density, normal) = match flow.characteristic_at(k) {
+                            Some(b) => (b.density, crate::outlet::Normal::Given(-sign * b.velocity)),
+                            None => (rho, crate::outlet::Normal::Extrapolated(inner_half)),
+                        };
+                        *p = crate::outlet::pressure_closure(fi, density, axis, normal, a_half);
+                        continue;
                     }
                     // The cell's populations alone: direction stride 1, cell 0.
                     match (oc.target, outlets.action(k)) {
@@ -2722,8 +3492,13 @@ impl Flow {
                                 *x += w * shift;
                             }
                         }
-                        (Target::Convective(rho), Action::Hold) => zou_he(p, 1, 0, axis, sign, a_half, crate::outlet::backflow(rho), regularized),
-                        (target, _) => zou_he(p, 1, 0, axis, sign, a_half, target, regularized),
+                        (Target::Convective(rho), Action::Hold) => {
+                            zou_he(p, 1, 0, axis, sign, a_half, crate::outlet::backflow(rho), regularized, false)
+                        }
+                        (target, _) => zou_he(p, 1, 0, axis, sign, a_half, target, regularized, mrt),
+                    }
+                    if let Target::Velocity(u) = oc.target {
+                        inlets.apply(k, p, std::array::from_fn(|a| u[a] - a_half[a]));
                     }
                 }
             });
@@ -2746,6 +3521,7 @@ impl Flow {
         }
         self.open_scratch = done;
         self.outlets = outlets;
+        self.inlets = inlets;
         if let Some(surface) = &mut self.surface {
             surface.injected += injected;
         }
@@ -2783,7 +3559,7 @@ impl Populations for View<'_> {
 /// density and that normal velocity: the fallback when a pressure cell has no inner fluid cell,
 /// and a convective outlet's cell where the flow comes back in ([`crate::outlet::backflow`]).
 #[allow(clippy::too_many_arguments)]
-fn zou_he(g: &mut [f64], s: usize, cell: usize, axis: usize, sign: f64, a_half: [f64; 3], target: Target, regularized: bool) {
+fn zou_he(g: &mut [f64], s: usize, cell: usize, axis: usize, sign: f64, a_half: [f64; 3], target: Target, regularized: bool, project: bool) {
     let ci = |q: usize| f64::from(C[q][axis]);
     let at = |g: &[f64], q: usize| g.get(q * s + cell).copied().unwrap_or(0.0);
     // Tangential (c_n = 0) and outgoing (c_n = −s, known) sums.
@@ -2836,6 +3612,36 @@ fn zou_he(g: &mut [f64], s: usize, cell: usize, axis: usize, sign: f64, a_half: 
             }
         }
     }
+    // A velocity inlet under a collision that relaxes the raw non-equilibrium (`project`): keep only
+    // its second-order, hydrodynamic part (Latt et al. 2008, regularised boundary conditions),
+    // f_q = f_q^eq + w_q / (2 c_s^4) (c_q c_q - c_s^2 I) : Pi^neq, as the regularised collisions do.
+    if project && matches!(target, Target::Velocity(_)) {
+        let mut pi = [[0.0f64; 3]; 3];
+        for q in 0..Q {
+            let v = at(g, q);
+            for a in 0..3 {
+                for b in 0..3 {
+                    pi[a][b] += v * f64::from(C[q][a]) * f64::from(C[q][b]);
+                }
+            }
+        }
+        for a in 0..3 {
+            for b in 0..3 {
+                pi[a][b] -= rho * bare[a] * bare[b] + if a == b { rho * crate::lattice::CS2 } else { 0.0 };
+            }
+        }
+        for q in 0..Q {
+            let mut contracted = 0.0;
+            for a in 0..3 {
+                for b in 0..3 {
+                    contracted += (f64::from(C[q][a]) * f64::from(C[q][b]) - if a == b { crate::lattice::CS2 } else { 0.0 }) * pi[a][b];
+                }
+            }
+            if let Some(x) = g.get_mut(q * s + cell) {
+                *x = equilibrium(q, rho, bare) + W[q] * contracted / (2.0 * crate::lattice::CS2 * crate::lattice::CS2);
+            }
+        }
+    }
 }
 
 /// Set every streamed population of open cell `cell` to the equilibrium of `rho` and `bare` (the
@@ -2876,6 +3682,9 @@ impl crate::backend::Backend for Flow {
 
     fn checkpoint(&mut self, a: &mut dyn crate::checkpoint::Archive) -> Result<()> {
         use crate::checkpoint::{boolean, doubles, f64, fixed, u64, vectors};
+        if !self.characteristic.is_empty() {
+            return Err(Error::Invalid("not supported yet: a checkpoint of a characteristic outlet".into()));
+        }
         // Streaming targets are allocated once, not cloned into a separate snapshot.
         self.targets()?;
         // Every field is named here, without `..`: a new field does not compile until it is
@@ -2898,17 +3707,27 @@ impl crate::backend::Backend for Flow {
             vreman,
             cell_nu_t,
             eddy_ratio,
+            sa,
             walls,
             wall_model,
             wall_bounce,
+            #[cfg(test)]
+                general_collision: _,
+            trace_bulk_one,
             nodes,
             bulk: _,
             rheology,
             clamps,
             acceleration,
             forces,
+            // Overwritten before use; its capacity is not state.
+            link_terms: _,
             groups,
-            // Fixed by the setup (the links carry their rules and are saved).
+            // Fixed by the setup (the links carry their rules and are saved). The ramp's targets are
+            // rewritten from `steps_done` at each step, so a resumed flow needs nothing saved for them.
+            inlet_ramp_steps: _,
+            inlet_from: _,
+            inlet_full: _,
             wall_velocity: _,
             wall_links: _,
             interpolations,
@@ -2936,6 +3755,11 @@ impl crate::backend::Backend for Flow {
             block: _,
             // Overwritten before use; its capacity is not state.
             open_scratch: _,
+            inlets: _,
+            // `checkpoint` refuses a characteristic outlet until it has a restart layout.
+            characteristic: _,
+            characteristic_rate: _,
+            characteristic_held: _,
             surface,
         } = self;
         let n = *n;
@@ -2958,9 +3782,16 @@ impl crate::backend::Backend for Flow {
             Collision::Mrt => 2,
             Collision::Hrr => 3,
         };
-        for flag in [collision, u64::from(*wall_model), u64::from(*wall_bounce), u64::from(*dynamic), u64::from(rheology.is_some())]
-            .into_iter()
-            .chain(periodic.map(u64::from))
+        for flag in [
+            collision,
+            u64::from(*wall_model),
+            u64::from(*wall_bounce),
+            u64::from(*dynamic),
+            u64::from(*trace_bulk_one),
+            u64::from(rheology.is_some()),
+        ]
+        .into_iter()
+        .chain(periodic.map(u64::from))
         {
             fixed(a, flag)?;
         }
@@ -2989,6 +3820,10 @@ impl crate::backend::Backend for Flow {
                     fixed(a, i.next as u64)?;
                     fixed(a, i.q.to_bits())?;
                     fixed(a, i.du.to_bits())?;
+                    fixed(a, u64::from(i.quadratic))?;
+                    if i.quadratic {
+                        fixed(a, i.next2 as u64)?;
+                    }
                 }
                 Rule::Reflect { from, q, group } => {
                     fixed(a, 2)?;
@@ -3035,6 +3870,11 @@ impl crate::backend::Backend for Flow {
         fixed(a, u64::from(nodes.is_some()))?;
         if let Some(w) = nodes {
             w.checkpoint(a)?;
+        }
+        // ν̃; the wall distance is fixed by the setup and the vorticity rebuilt in each step.
+        fixed(a, u64::from(sa.is_some()))?;
+        if let Some(s) = sa {
+            s.field.archive(a)?;
         }
         vectors(a, forces, groups.len())?;
         let nf = cell_force.len();
@@ -3217,12 +4057,20 @@ impl crate::backend::Backend for Flow {
         Flow::eddy_viscosity_ratio(self)
     }
 
+    fn nu_tilde(&mut self) -> Result<Option<Vec<f64>>> {
+        Ok(self.spalart_allmaras().map(|f| f.nu_tilde().to_vec()))
+    }
+
     fn wall_y_plus(&self) -> Option<f64> {
         Flow::wall_y_plus(self)
     }
 
     fn viscosity_clamps(&self) -> Option<Clamps> {
         Flow::viscosity_clamps(self)
+    }
+
+    fn characteristic_held(&self) -> u64 {
+        Flow::characteristic_held(self)
     }
 
     fn empty_obstacles(&self) -> &[String] {
@@ -3235,5 +4083,331 @@ impl crate::backend::Backend for Flow {
 
     fn conducting(&self) -> &[Vec<u32>] {
         self.thermal.as_ref().and_then(|t| t.solid.as_ref()).map_or(&[], |s| &s.by_solid)
+    }
+
+    fn power_share(&self) -> &[f64] {
+        self.thermal.as_ref().and_then(|t| t.solid.as_ref()).map_or(&[], |s| &s.power_share)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The general collision of a block, cell by cell, as `Flow::collide` runs it when no model
+    /// changes a cell's state or rates.
+    fn general_trt(f: &mut [Vec<f64>], fluid: &[bool], accel: &[[f64; 3]], forced: bool, rates: [f64; 4], u_out: &mut [[f64; 3]]) -> f64 {
+        let mut max_u2 = 0.0f64;
+        for i in 0..f[0].len() {
+            if !fluid[i] {
+                continue;
+            }
+            let mut fq = [0.0; Q];
+            for q in 0..Q {
+                fq[q] = f[q][i];
+            }
+            let Some(CellState { rho, u, force, .. }) = cell_state(&mut fq, i, accel[i], None, None) else {
+                return f64::NAN;
+            };
+            max_u2 = max_u2.max(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
+            u_out[i] = u;
+            let mut post = [0.0; Q];
+            trt(&fq, rho, u, force, forced, rates, &mut post);
+            for q in 0..Q {
+                f[q][i] = post[q];
+            }
+        }
+        max_u2
+    }
+
+    /// The wall forces summed in link order from the shares worked out in parallel, by batches,
+    /// are the serial loop's bit for bit: still walls and a moving wall (bounce-back with and
+    /// without the wall term), slip walls (reflection) and a moving obstacle with interpolated
+    /// walls (Bouzidi's bounce-back), on a box with more links than a batch.
+    #[test]
+    fn wall_forces_are_the_serial_loops_bit_for_bit() {
+        use fieldcraft_mesh::surface::{BoundarySurface, SurfaceOptions};
+        use fieldcraft_model::{
+            BoxFaces, Fluid, FluidDomain, GeometryRef, Material, Model, Procedure, Step, SurfaceBoundary, SurfaceCondition, WallTreatment,
+        };
+        let faces = BoxFaces {
+            x_min: FaceCondition::Wall {},
+            x_max: FaceCondition::MovingWall { velocity: [0.0, 0.02, 0.01] },
+            y_min: FaceCondition::Slip {},
+            y_max: FaceCondition::Wall {},
+            z_min: FaceCondition::MovingWall { velocity: [0.03, 0.0, 0.0] },
+            z_max: FaceCondition::Slip {},
+        };
+        // A block whose sides cut the links at fractions other than a half, its top moving.
+        let (lo, hi) = ([20.3, 18.6, 5.3], [40.7, 44.2, 15.6]);
+        let corner = |i: usize| [0, 1, 2].map(|a| if i >> a & 1 == 0 { lo[a] } else { hi[a] });
+        let positions: Vec<[f64; 3]> = (0..8).map(corner).collect();
+        // Quads counter-clockwise seen from outside: x_min, x_max, y_min, y_max, z_min, z_max.
+        let quads = [[0, 4, 6, 2], [1, 3, 7, 5], [0, 1, 5, 4], [2, 6, 7, 3], [0, 2, 3, 1], [4, 5, 7, 6]];
+        let triangles: Vec<[u32; 3]> = quads.iter().flat_map(|q| [[q[0], q[1], q[2]], [q[0], q[2], q[3]]]).collect();
+        let tags: Vec<u32> = (0..6).flat_map(|k| [k; 2]).collect();
+        let block = crate::Obstacle {
+            body: "Block".into(),
+            surface: BoundarySurface::new(&positions, &triangles, &tags, &SurfaceOptions::default()).unwrap(),
+            faces: ["x_min", "x_max", "y_min", "y_max", "z_min", "z_max"].map(String::from).to_vec(),
+            exact: Vec::new(),
+        };
+        let domain = FluidDomain {
+            material: "Fluid".into(),
+            min: [0.0; 3],
+            max: [64.0, 64.0, 24.0],
+            spacing: 1.0,
+            faces,
+            obstacles: vec!["Block".into()],
+            surfaces: vec![SurfaceBoundary {
+                face: GeometryRef::face("Block", "z_max").unwrap(),
+                condition: SurfaceCondition::MovingWall { velocity: [0.02, -0.01, 0.0] },
+            }],
+            initial_velocity: [0.01, -0.005, 0.0],
+            acceleration: [1e-5, 0.0, 2e-6],
+            tolerance: None,
+            thermal: None,
+            porous: vec![],
+            fans: vec![],
+            baffles: vec![],
+            free_surface: None,
+            layers: Vec::new(),
+        };
+        let mut m = Model::default();
+        m.add_material("Fluid", Material { density: Some(1.0), fluid: Some(Fluid::Newtonian { viscosity: 0.1 }), ..Material::default() }).unwrap();
+        m.add_fluid_domain("Flow", domain).unwrap();
+        let procedure = Procedure::Fluid {
+            domain: "Flow".into(),
+            end_time: None,
+            steps: Some(10),
+            time_step: Some(1.0),
+            frames: 1,
+            magic: None,
+            sigma: None,
+            collision: None,
+            turbulence: None,
+            steady: None,
+            walls: WallTreatment::Interpolated,
+            inlet_ramp: None,
+            trace_bulk_one: false,
+        };
+        m.add_step(Step::new("Run", procedure), None).unwrap();
+        let obstacles = [block];
+        let setup = Setup::new(&m, None, &obstacles, &crate::Limits::default()).unwrap();
+        let mut flow = Flow::new(&setup, &obstacles).unwrap();
+        assert!(flow.links.len() > LINK_BATCH, "{} links", flow.links.len());
+        assert!(flow.wall_links.as_ref().is_some_and(|w| w.interpolated > 0), "{:?}", flow.wall_links);
+        assert!(flow.wall_velocity.iter().any(|u| *u != [0.0; 3]));
+        flow.step().unwrap();
+        flow.stream();
+        // The loop the shares replaced, over the populations streaming read and wrote.
+        let s = flow.stride;
+        let mut serial = vec![[0.0f64; 3]; flow.forces.len()];
+        for link in &flow.links {
+            let (cell, q) = (link.cell as usize, link.q as usize);
+            let cq = c(q);
+            match link.rule {
+                Rule::Bounce { group, du } => {
+                    let out = flow.f[opposite(q) * s + cell];
+                    let back = out + du;
+                    for a in 0..3 {
+                        serial[group as usize][a] -= cq[a] * (out + back);
+                    }
+                }
+                Rule::Interpolated { group, .. } => {
+                    let out = flow.f[opposite(q) * s + cell];
+                    let back = flow.g[q * s + cell];
+                    let uw = flow.wall_velocity[group as usize];
+                    for a in 0..3 {
+                        serial[group as usize][a] -= cq[a] * (out + back) + uw[a] * (out - back);
+                    }
+                }
+                Rule::Reflect { from, q: q2, group } => {
+                    let out = flow.f[q2 as usize * s + from as usize];
+                    let c2 = c(q2 as usize);
+                    for a in 0..3 {
+                        serial[group as usize][a] += c2[a] * out - cq[a] * out;
+                    }
+                }
+                Rule::Pull { .. } | Rule::Open => {}
+            }
+        }
+        let bits = |v: &[[f64; 3]]| v.iter().map(|f| f.map(f64::to_bits)).collect::<Vec<_>>();
+        assert!(serial.iter().flatten().any(|&x| x != 0.0));
+        assert_eq!(bits(&flow.forces), bits(&serial));
+    }
+
+    /// `Flow::collide` with the plain two-relaxation-time path and with the general path forced
+    /// give the same populations bit for bit after a few steps (walls, a moving wall, slip, a
+    /// body force and an initial velocity).
+    #[test]
+    fn flow_collide_plain_path_matches_the_general_path_bit_for_bit() {
+        use fieldcraft_model::{BoxFaces, Fluid, FluidDomain, Material, Model, Procedure, Step, WallTreatment};
+        let faces = BoxFaces {
+            x_min: FaceCondition::Wall {},
+            x_max: FaceCondition::MovingWall { velocity: [0.0, 0.02, 0.01] },
+            y_min: FaceCondition::Slip {},
+            y_max: FaceCondition::Wall {},
+            z_min: FaceCondition::Wall {},
+            z_max: FaceCondition::Slip {},
+        };
+        let domain = FluidDomain {
+            material: "Fluid".into(),
+            min: [0.0; 3],
+            max: [20.0, 12.0, 9.0],
+            spacing: 1.0,
+            faces,
+            obstacles: vec![],
+            surfaces: vec![],
+            initial_velocity: [0.01, -0.005, 0.0],
+            acceleration: [1e-5, 0.0, 2e-6],
+            tolerance: None,
+            thermal: None,
+            porous: vec![],
+            fans: vec![],
+            baffles: vec![],
+            free_surface: None,
+            layers: Vec::new(),
+        };
+        let mut m = Model::default();
+        m.add_material("Fluid", Material { density: Some(1.0), fluid: Some(Fluid::Newtonian { viscosity: 0.1 }), ..Material::default() }).unwrap();
+        m.add_fluid_domain("Flow", domain).unwrap();
+        let procedure = Procedure::Fluid {
+            domain: "Flow".into(),
+            end_time: None,
+            steps: Some(10),
+            time_step: Some(1.0),
+            frames: 1,
+            magic: None,
+            sigma: None,
+            collision: None,
+            turbulence: None,
+            steady: None,
+            walls: WallTreatment::Halfway,
+            inlet_ramp: None,
+            trace_bulk_one: false,
+        };
+        m.add_step(Step::new("Run", procedure), None).unwrap();
+        let setup = Setup::new(&m, None, &[], &crate::Limits::default()).unwrap();
+        let run = |general: bool| {
+            let mut flow = Flow::new(&setup, &[]).unwrap();
+            flow.general_collision = general;
+            for _ in 0..5 {
+                flow.step().unwrap();
+            }
+            flow.f.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+        };
+        let (plain, general) = (run(false), run(true));
+        assert!(plain.iter().any(|&b| f64::from_bits(b) != 0.0));
+        assert!(plain == general, "the plain path differs from the general path");
+    }
+
+    /// The vectorised plain collision gives the general collision's populations, velocities and
+    /// largest speed bit for bit: blocks shorter and longer than a chunk, solid cells, forced or
+    /// not, and a block that stops at a cell whose density is not positive.
+    #[test]
+    fn plain_trt_matches_the_general_collision_bit_for_bit() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut random = move || {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let rates = [1.7, 1.2, 1.0 - 0.5 * 1.7, 1.0 - 0.5 * 1.2];
+        for len in [1, 5, CHUNK - 1, CHUNK, CHUNK + 1, 3 * CHUNK + 17] {
+            for forced in [false, true] {
+                for bad in [None, Some(len / 2)] {
+                    let mut pops: Vec<Vec<f64>> = (0..Q).map(|q| (0..len).map(|_| W[q] * (0.9 + 0.2 * random())).collect()).collect();
+                    let fluid: Vec<bool> = (0..len).map(|i| i % 7 != 3).collect();
+                    let accel: Vec<[f64; 3]> = (0..len)
+                        .map(|_| if forced { [1e-3 * (random() - 0.5), 1e-3 * (random() - 0.5), 1e-3 * (random() - 0.5)] } else { [0.0; 3] })
+                        .collect();
+                    // A solid cell with a negative density is skipped; a fluid one stops the block.
+                    for q in 0..Q {
+                        pops[q][3 % len] = -1.0;
+                        if let Some(b) = bad {
+                            pops[q][b] = -1.0;
+                        }
+                    }
+                    let mut expected = pops.clone();
+                    let mut expected_u = vec![[9.0; 3]; len];
+                    let expected_max = general_trt(&mut expected, &fluid, &accel, forced, rates, &mut expected_u);
+                    let mut got_u = vec![[9.0; 3]; len];
+                    let mut slices: Vec<&mut [f64]> = pops.iter_mut().map(|d| &mut d[..]).collect();
+                    let got_max = collide_plain_trt(&mut slices, |i| fluid[i], |i| accel[i], forced, rates, Some(&mut got_u));
+                    let what = format!("len {len}, forced {forced}, bad {bad:?}");
+                    assert_eq!(got_max.to_bits(), expected_max.to_bits(), "{what}: largest u²");
+                    for q in 0..Q {
+                        let (g, e): (Vec<u64>, Vec<u64>) =
+                            (pops[q].iter().map(|v| v.to_bits()).collect(), expected[q].iter().map(|v| v.to_bits()).collect());
+                        assert_eq!(g, e, "{what}: direction {q}");
+                    }
+                    let bits = |u: &[[f64; 3]]| u.iter().flat_map(|v| v.map(f64::to_bits)).collect::<Vec<u64>>();
+                    assert_eq!(bits(&got_u), bits(&expected_u), "{what}: velocities");
+                }
+            }
+        }
+    }
+
+    /// The contiguous shifted copy writes exactly the cells, and the values, of a checked copy
+    /// cell by cell, for blocks inside, across and beyond both ends of the source.
+    #[test]
+    fn shifted_copy_matches_the_cell_by_cell_copy() {
+        let n = 37;
+        let src: Vec<f64> = (0..n).map(|i| i as f64 + 0.5).collect();
+        for start in [0, 1, 5, 30, 36, 40] {
+            for len in [0, 1, 7, 12] {
+                for off in [-50, -38, -37, -9, -1, 0, 1, 2, 9, 37, 38, 50] {
+                    let mut expected = vec![-1.0; len];
+                    for (i, x) in expected.iter_mut().enumerate() {
+                        if let Some(from) = (start + i).checked_add_signed(-off)
+                            && let Some(v) = src.get(from)
+                        {
+                            *x = *v;
+                        }
+                    }
+                    let mut got = vec![-1.0; len];
+                    shifted_copy(&mut got, &src, start, off);
+                    assert_eq!(got, expected, "start {start}, len {len}, off {off}");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod trace_tests {
+    use super::*;
+
+    /// The trace relaxation at ω_b = 1 leaves the trace the forcing puts in the populations (Guo: `u·F`), takes the rest of the
+    /// non-equilibrium trace, and leaves density and momentum alone.
+    #[test]
+    fn the_trace_relaxation_keeps_the_forcing_trace_and_removes_the_rest() {
+        let mut fq = [0.0; Q];
+        for (q, v) in fq.iter_mut().enumerate() {
+            *v = W[q] * (1.0 + 0.03 * ((q * 7 % 5) as f64 - 2.0));
+        }
+        let rho: f64 = fq.iter().sum();
+        let force = [3e-3, -1e-3, 2e-3];
+        let j: [f64; 3] = [0, 1, 2].map(|k| fq.iter().enumerate().map(|(q, v)| v * f64::from(C[q][k])).sum());
+        let u = [0, 1, 2].map(|k| (j[k] + 0.5 * force[k]) / rho);
+        let uu: f64 = u.iter().map(|x| x * x).sum();
+        let uf: f64 = (0..3).map(|k| u[k] * force[k]).sum();
+        assert!(uf.abs() > 1e-6, "the test needs u·F ≠ 0");
+        let mut post = [0.0; Q];
+        crate::regularized::rebuild(&fq, rho, u, force, true, None, &mut post, |_| 1.7);
+        let moments = |p: &[f64; Q]| {
+            let h: f64 = p.iter().enumerate().map(|(q, v)| v * (f64::from(C[q][0].pow(2) + C[q][1].pow(2) + C[q][2].pow(2)) - 1.0)).sum();
+            let j: [f64; 3] = [0, 1, 2].map(|k| p.iter().enumerate().map(|(q, v)| v * f64::from(C[q][k])).sum());
+            (p.iter().sum::<f64>(), j, h)
+        };
+        let (r0, j0, h0) = moments(&post);
+        assert!((h0 - rho * uu - uf).abs() > 1e-5, "the populations carry a non-equilibrium trace to remove");
+        remove_density_mode(&mut post, rho, uu, uf);
+        let (r1, j1, h1) = moments(&post);
+        assert!((r1 - r0).abs() < 1e-15 && (0..3).all(|k| (j1[k] - j0[k]).abs() < 1e-15), "density and momentum are untouched");
+        assert!((h1 - rho * uu - uf).abs() < 1e-14, "the trace is ρu² + u·F: {} against {}", h1, rho * uu + uf);
     }
 }

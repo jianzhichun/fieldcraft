@@ -3,13 +3,38 @@
 #![allow(dead_code)]
 
 pub mod curved_cht;
+pub mod inlet;
+pub mod lee_moser;
 pub mod pressure_zone;
+pub mod ramp_tube;
+pub mod slot_bed;
 
 use std::collections::BTreeMap;
 
 use fieldcraft_lbm::{Flow, Limits, Obstacle, Setup};
 use fieldcraft_mesh::surface::{BoundarySurface, SurfaceOptions};
 use fieldcraft_model::{BoxFaces, Collision, Fluid, FluidDomain, Material, Model, Procedure, Step};
+
+/// A plane channel two high (walls on the y faces, half-height δ = 1), periodic in x and z (four
+/// cells each), driven by u_τ²/δ with u_τ = 1 at Re_τ 180 (ν = 1/180) with `collision` and
+/// `turbulence`, from a uniform 15.7 (Moser, Kim & Mansour's bulk speed) for 60 steps at lattice
+/// speed 0.1. Wall-resolved: Δy⁺ = 2, the first cell's centre at y⁺ 1, as a model with no wall law
+/// needs (τ⁺ ≈ 0.5096).
+pub fn resolved_channel(collision: Collision, turbulence: fieldcraft_model::Turbulence) -> Model {
+    let dx = 1.0 / 90.0;
+    let mut d = domain([0.0; 3], [4.0 * dx, 2.0, 4.0 * dx], dx);
+    for f in [&mut d.faces.x_min, &mut d.faces.x_max, &mut d.faces.z_min, &mut d.faces.z_max] {
+        *f = fieldcraft_model::FaceCondition::Periodic {};
+    }
+    d.acceleration = [1.0, 0.0, 0.0];
+    d.initial_velocity = [15.7, 0.0, 0.0];
+    let dt = 0.1 * dx / 15.7;
+    let mut p = collide(60.0 * dt, dt, None, collision);
+    if let Procedure::Fluid { turbulence: t, .. } = &mut p {
+        *t = Some(turbulence);
+    }
+    model(1.0, 1.0 / 180.0, d, p)
+}
 
 /// A domain over [min, max] with walls on every face.
 pub fn domain(min: [f64; 3], max: [f64; 3], spacing: f64) -> FluidDomain {
@@ -29,6 +54,7 @@ pub fn domain(min: [f64; 3], max: [f64; 3], spacing: f64) -> FluidDomain {
         fans: vec![],
         baffles: vec![],
         free_surface: None,
+        layers: Vec::new(),
     }
 }
 
@@ -51,6 +77,8 @@ pub fn collide(end_time: f64, time_step: f64, magic: Option<f64>, collision: Col
         turbulence: None,
         steady: None,
         walls: Default::default(),
+        inlet_ramp: None,
+        trace_bulk_one: false,
     }
 }
 
@@ -64,7 +92,7 @@ pub fn ball_channel(
 ) -> (Model, Obstacle) {
     let mut d = domain([0.0; 3], [2.0, 1.0, 1.0], 0.05);
     d.faces.x_min = fieldcraft_model::FaceCondition::Velocity { velocity: [0.1, 0.02, 0.0], profile: fieldcraft_model::Profile::Parabolic };
-    d.faces.x_max = fieldcraft_model::FaceCondition::Pressure { pressure: 0.0, outflow: fieldcraft_model::Outflow::Uniform };
+    d.faces.x_max = fieldcraft_model::FaceCondition::Pressure { pressure: 0.0, outflow: fieldcraft_model::Outflow::Uniform, sigma: None };
     d.faces.z_max = fieldcraft_model::FaceCondition::Slip {};
     d.obstacles = vec!["Ball".into()];
     d.acceleration = [0.0, 0.0, -0.01];
@@ -81,6 +109,8 @@ pub fn ball_channel(
         turbulence,
         steady: None,
         walls: Default::default(),
+        inlet_ramp: None,
+        trace_bulk_one: false,
     };
     (model(1.0, 0.01, d, p), ball)
 }
@@ -144,9 +174,9 @@ pub fn sci(v: &[f64]) -> String {
 
 /// The least-squares slope of ln|error| against ln(cells): the order of convergence over several
 /// grids (the error of a curved wall on a lattice moves with how the wall cuts each grid's links,
-/// so the order between two grids alone is noisy).
-pub fn fitted_order(cells: &[usize], errors: &[f64]) -> f64 {
-    let x: Vec<f64> = cells.iter().map(|k| (*k as f64).ln()).collect();
+/// so the order between two grids alone is noisy). `cells` holds each grid's cells across.
+pub fn fitted_order(cells: &[f64], errors: &[f64]) -> f64 {
+    let x: Vec<f64> = cells.iter().map(|k| k.ln()).collect();
     let y: Vec<f64> = errors.iter().map(|e| e.abs().ln()).collect();
     let n = x.len() as f64;
     let (mx, my) = (x.iter().sum::<f64>() / n, y.iter().sum::<f64>() / n);
@@ -532,7 +562,7 @@ pub fn halfway_diagnostic_setup(model: &Model, obstacles: &[Obstacle]) -> Setup 
     let mut m = model.clone();
     let mut step = m.steps().first().unwrap().clone();
     let Procedure::Fluid { turbulence: Some(t), .. } = &mut step.procedure else { panic!("expected a turbulent fluid diagnostic") };
-    let (Turbulence::Smagorinsky { wall_model, .. } | Turbulence::Vreman { wall_model, .. }) = t;
+    let (Turbulence::Smagorinsky { wall_model, .. } | Turbulence::Vreman { wall_model, .. } | Turbulence::SpalartAllmaras { wall_model, .. }) = t;
     assert_eq!(*wall_model, Some(WallModel::SpaldingBounceHalfway));
     *wall_model = None;
     m.replace_step(step).unwrap();
@@ -547,3 +577,57 @@ pub fn prepare_halfway_diagnostic(model: &Model, obstacles: &[Obstacle]) -> (Set
     let flow = Flow::new(&setup, obstacles).unwrap();
     (setup, flow)
 }
+
+/// A parallelepiped from `origin` along three edge vectors, faces tagged as [`cuboid`]'s; each
+/// triangle turned to face away from the centre.
+pub fn parallelepiped(origin: [f64; 3], e: [[f64; 3]; 3]) -> BoundarySurface {
+    let corner = |k: usize| [0, 1, 2].map(|c| origin[c] + (0..3).map(|a| if k >> a & 1 == 1 { e[a][c] } else { 0.0 }).sum::<f64>());
+    let positions: Vec<[f64; 3]> = (0..8).map(corner).collect();
+    let centre = [0, 1, 2].map(|c| origin[c] + 0.5 * (e[0][c] + e[1][c] + e[2][c]));
+    let mut tris = Vec::new();
+    let mut tags = Vec::new();
+    for axis in 0..3 {
+        let (t1, t2) = ((axis + 1) % 3, (axis + 2) % 3);
+        for side in 0..2u32 {
+            let v = |a: u32, b: u32| ((side as usize) << axis | (a as usize) << t1 | (b as usize) << t2) as u32;
+            tris.push([v(0, 0), v(1, 0), v(1, 1)]);
+            tris.push([v(0, 0), v(1, 1), v(0, 1)]);
+            tags.extend([2 * axis as u32 + side; 2]);
+        }
+    }
+    surface(positions, tris, tags, move |c, _| [c[0] - centre[0], c[1] - centre[1], c[2] - centre[2]])
+}
+
+/// The open plane channel the interpolated-wall tests share: [`OPEN_WIDTH`] cells across on a grid of
+/// [`OPEN_CELLS`] per metre, `nx` cells long, a uniform velocity inlet at the exact mean speed
+/// ([`OPEN_U_LAT`] in lattice units, viscosity [`OPEN_NU_LAT`]) and a pressure outlet, periodic across y and z,
+/// its one wall a slab whose face cuts the cells, run for `steps` steps with the wall treatment `walls`.
+/// Returns the model and its obstacles.
+pub fn open_channel_model(nx: usize, steps: u64, walls: fieldcraft_model::WallTreatment) -> (Model, Vec<Obstacle>) {
+    use fieldcraft_model::{FaceCondition, Outflow, Profile};
+    let dx = 1.0 / OPEN_CELLS as f64;
+    let dt = OPEN_NU_LAT * dx * dx;
+    let u_phys = OPEN_U_LAT * dx / dt;
+    let ny = (OPEN_WIDTH + 4.0).ceil() as usize;
+    let nz = 4usize;
+    let (lx, ly, lz) = (nx as f64 * dx, ny as f64 * dx, nz as f64 * dx);
+    // The wall runs from the channel's width to the box's far face (periodic across y, so the channel's
+    // other side is the face at 0, which lies on a cell face), through inlet and outlet.
+    let obstacles = vec![obstacle("Wall", cuboid([-2.0 * dx, OPEN_WIDTH * dx, -dx], [lx + 2.0 * dx, ly, lz + dx]), &CUBOID_FACES)];
+    let mut d = domain([0.0; 3], [lx, ly, lz], dx);
+    for f in [&mut d.faces.y_min, &mut d.faces.y_max, &mut d.faces.z_min, &mut d.faces.z_max] {
+        *f = FaceCondition::Periodic {};
+    }
+    d.faces.x_min = FaceCondition::Velocity { velocity: [u_phys, 0.0, 0.0], profile: Profile::Uniform };
+    d.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Uniform, sigma: None };
+    d.initial_velocity = [u_phys, 0.0, 0.0];
+    d.obstacles = vec!["Wall".into()];
+    let p = with_walls(step(steps as f64 * dt, dt, None), walls);
+    (model(1.0, 1.0, d, p), obstacles)
+}
+
+/// The grid, width, lattice viscosity and exact mean speed of [`open_channel_model`].
+pub const OPEN_CELLS: usize = 8;
+pub const OPEN_WIDTH: f64 = 8.5;
+pub const OPEN_NU_LAT: f64 = 0.05;
+pub const OPEN_U_LAT: f64 = 0.02;

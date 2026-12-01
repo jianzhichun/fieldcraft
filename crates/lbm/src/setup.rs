@@ -14,26 +14,31 @@
 //! characteristic velocity is the largest of the inlet and wall velocities, the initial velocity,
 //! `√(2 Δp / ρ)` across pressure faces and, for a driving acceleration `a`, the smaller of the
 //! viscous plane-channel peak `a H² / (8 ν)` (H the box's smallest extent) and the free-fall speed
-//! `√(2 a L)` (L its largest).
+//! `√(2 a L)` (L its largest). With a viscosity table both take its thinnest viscosity: the
+//! fastest flow, and the smallest τ⁺.
 //!
 //! # Limits
 //! A run is refused, naming the numbers and what to change, when the lattice Mach number of the
 //! characteristic velocity exceeds [`MAX_MACH`] (the scheme is weakly compressible and loses
 //! stability toward Ma ≈ 0.5), when `τ⁺ < `[`MIN_TAU`] (the grid cannot resolve this viscosity at
 //! this velocity; linear stability analysis, Lallemand & Luo 2000, shows the stable velocity range
-//! shrinks to nothing as τ → ½), or when the lattice acceleration exceeds [`MAX_LATTICE_ACCELERATION`].
+//! shrinks to nothing as τ → ½), when the multiple-relaxation-time collision's lattice viscosity is below
+//! [`crate::mrt::MIN_VISCOSITY`] (linearly unstable at rest), or when the lattice acceleration exceeds
+//! [`MAX_LATTICE_ACCELERATION`].
 //! While running, a lattice speed above [`MAX_LATTICE_SPEED`] or a non-finite or non-positive
 //! density stops the run with [`crate::Error::Unstable`].
+//! A two-relaxation-time run whose characteristic lattice velocity is past [`TRT_STREAM_LIMIT`] `(τ⁺ − ½)` is warned about at Λ = 3/16;
+//! at any other Λ the setup warns that the stream limit is not established for it.
 
 use fieldcraft_mesh::surface::BoundarySurface;
 use fieldcraft_model::fluid_zones::DEFAULT_FAN_RELAXATION;
 use fieldcraft_model::units::kelvin_above;
 use fieldcraft_model::{
-    BoxFace, Collision, Directional, FaceCondition, FluidDomain, HrrSigma, Model, Procedure, Resistance, SurfaceCondition, ThermalCondition,
-    Turbulence, WallModel, WallTreatment,
+    BoxFace, Collision, Directional, FaceCondition, FluidDomain, HrrSigma, Model, Outflow, Procedure, Resistance, SurfaceCondition,
+    TemperatureDependent, ThermalCondition, Turbulence, WallModel, WallTreatment,
 };
 
-use crate::rheology::{Rheology, shear_rate_at_stress};
+use crate::rheology::{Rheology, ViscosityTable, shear_rate_at_stress};
 use crate::voxel::Grid;
 use crate::{Error, Limits, Result};
 
@@ -45,8 +50,10 @@ pub const AUTO_TAU_MAX: f64 = 1.0;
 pub const MAX_MACH: f64 = 0.3;
 /// The smallest symmetric relaxation time τ⁺.
 pub const MIN_TAU: f64 = 0.505;
-/// The smallest τ⁺ of the fluid itself with a turbulence model: the eddy viscosity raises each
-/// sheared cell's own relaxation time above it, which is what lets a coarse grid hold a fast
+/// The smallest τ⁺ of the fluid itself with a subgrid model, or the Spalart–Allmaras model with
+/// its wall law and the regularised or hybrid collision (not on resolved walls, where its ν_t is
+/// 0): the eddy viscosity raises each sheared cell's own relaxation time
+/// above it, which is what lets a coarse grid hold a fast
 /// flow (a cell Reynolds number of 90 is τ⁺ ≈ 0.503 at lattice speed 0.1).
 pub const MIN_TAU_TURBULENT: f64 = 0.5001;
 /// The largest lattice acceleration `a Δt² / Δx`.
@@ -67,9 +74,22 @@ pub const TURBULENT_PRANDTL: std::ops::RangeInclusive<f64> = 0.1..=10.0;
 /// The range of Van Driest's damping constant A⁺ a step takes (26 is Van Driest's; 25 to 30 is
 /// usual).
 pub const VAN_DRIEST: std::ops::RangeInclusive<f64> = 1.0..=100.0;
+
+/// The range of the Spalart–Allmaras inflow ratio ν̃/ν.
+pub const SA_INFLOW_RATIO: std::ops::RangeInclusive<f64> = 0.0..=100.0;
 /// The default two-relaxation-time parameter Λ: bounce-back walls exactly halfway between cells
 /// (Ginzburg, Verhaeghe & d'Humières 2008).
 pub const DEFAULT_MAGIC: f64 = 3.0 / 16.0;
+/// The smallest growth-free stream speed over τ⁺ − ½ of the two-relaxation-time collision at Λ = 3/16,
+/// over the sampled directions, measured on this scheme; unpublished. A uniform stream of lattice speed
+/// |u| ≤ TRT_STREAM_LIMIT (τ⁺ − ½) is linearly stable in every sampled direction, a cell Reynolds number
+/// |u| Δx/ν of 3 × this (16.8). The limit is found by a von Neumann analysis of the collision (Sterling &
+/// Chen 1996; Wissocq, Sagaut & Boussuge 2019, App. B.2). The smallest onset, 5.606, is a long wave beside
+/// the staggered mode k = π e_y, for a stream along (1, 0.437, 0.01); it is rounded down. The value rests on
+/// a search over the stream's direction, so it is sampled, not a proof. Along (1, 1, 0) the limit is 6.18 and
+/// along a lattice axis 24.5 (`docs/manual/fluid/collision.md`, `tests/trt_stability.rs`); the axis-aligned
+/// analysis it extends is Wissocq & Sagaut (2022, Sec. 7.8).
+pub const TRT_STREAM_LIMIT: f64 = 5.6;
 /// The thermal lattice's two-relaxation-time parameter `Λ_T = (τ_T⁺ − ½)(τ_T⁻ − ½)` (#629). With
 /// `Λ_T` fixed a steady temperature field, its anti-bounce-back walls included, does not depend
 /// on `τ_T`, so neither do the local wall heat fluxes. At 1/12 the heat an anti-bounce-back link
@@ -83,7 +103,7 @@ pub const DEFAULT_MAGIC: f64 = 3.0 / 16.0;
 pub const THERMAL_MAGIC: f64 = 1.0 / 12.0;
 /// A lattice Mach number above this (with its round-off) is warned about: the compressibility
 /// error, of order Ma², becomes visible.
-const MACH_WARNING: f64 = 0.1 + 1e-12; // unit-factors: a Mach number, with its round-off
+pub(crate) const MACH_WARNING: f64 = 0.1 + 1e-12; // unit-factors: a Mach number, with its round-off
 
 /// The surface of an obstacle body and the persistent name of each of its faces (by the
 /// triangles' face tags); prepared by the caller from the geometry.
@@ -215,6 +235,10 @@ pub struct SolidSetup {
     pub limit: Option<f64>,
     /// Radiation from its faces that touch the fluid, when it radiates.
     pub radiation: Option<RadiationSetup>,
+    /// Its share of one body of the whole model, which its power is for: ½ per symmetry plane
+    /// its geometry reaches (it continues across the plane as its mirror image), else 1. Its
+    /// power is spread over its cells in the box over this, so the box generates this share.
+    pub share: f64,
 }
 
 /// A conducting solid's radiation to its surroundings, in the fluid's lattice heat units: each
@@ -247,6 +271,8 @@ pub struct Setup {
     pub viscosity: f64,
     pub time_step: f64,
     pub steps: u64,
+    /// The steps over which the velocity faces rise from the initial field (0: no ramp).
+    pub inlet_ramp_steps: u64,
     pub frames: u32,
     /// τ⁺ and τ⁻ (Λ = (τ⁺ − ½)(τ⁻ − ½)).
     pub tau_plus: f64,
@@ -260,6 +286,8 @@ pub struct Setup {
     /// Whether the hybrid collision's σ is dynamic: set per cell and step from the subgrid
     /// model's eddy viscosity, which then does not enter the relaxation time ([`crate::hrr`]).
     pub dynamic_sigma: bool,
+    /// The hybrid collision's trace relaxation ([`crate::Flow::trace_bulk_one`]; only with that collision).
+    pub trace_bulk_one: bool,
     /// Smagorinsky's constant C of the subgrid eddy viscosity (C Δx)² |S| (0: none), and the
     /// turbulent Prandtl number Pr_t of its heat diffusivity ν_t / Pr_t.
     pub smagorinsky: f64,
@@ -267,6 +295,9 @@ pub struct Setup {
     /// Vreman's model constant c = 2.5 C_s² of its eddy viscosity ([`crate::vreman`]; 0: none).
     /// At most one of `smagorinsky` and `vreman` is above 0.
     pub vreman: f64,
+    /// The Spalart–Allmaras model, when the step takes it ([`crate::sa`]): its eddy viscosity
+    /// then comes from the transported ν̃. Neither `smagorinsky` nor `vreman` is set with it.
+    pub spalart_allmaras: Option<SaSetup>,
     /// Van Driest's damping constant A⁺ of the length scale near walls (none: no damping).
     pub van_driest: Option<f64>,
     /// The wall model of the fluid cells next to no-slip walls (none: the bounce-back alone).
@@ -296,6 +327,15 @@ pub struct Setup {
     /// the cells' range, and that range.
     pub shear_dependent_tau: Option<crate::solve::ShearDependentTau>,
     pub warnings: Vec<String>,
+    /// The run's work caps, for what is built after the setup (the wall distance's transform).
+    pub limits: Limits,
+}
+
+/// The Spalart–Allmaras model's settings ([`crate::sa`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SaSetup {
+    /// ν̃/ν at inflows and in the initial field.
+    pub inflow_ratio: f64,
 }
 
 /// What a zone of the domain does, in lattice units.
@@ -317,6 +357,9 @@ pub struct ZoneSetup {
     pub hi: [usize; 3],
     /// The axis the flow goes through it along (its thickness and its reported flow).
     pub axis: usize,
+    /// Its share of one zone of the whole model: ½ per symmetry plane it reaches (it continues
+    /// across the plane as its mirror image), else 1. A fan's curve is read at its flow over this.
+    pub share: f64,
 }
 
 impl ZoneSetup {
@@ -347,6 +390,151 @@ fn cell_range(grid: &Grid, min: [f64; 3], max: [f64; 3]) -> Option<([usize; 3], 
     Some((lo, hi))
 }
 
+/// The symmetry planes a part of the model (a fan, porous zone or solid) is continued across:
+/// every plane but those of an axis whose two faces are both planes (an unbounded strip, which
+/// has no whole model).
+pub(crate) fn mirror_planes(domain: &FluidDomain) -> Vec<BoxFace> {
+    domain.symmetry_planes().filter(|p| !domain.faces.get(p.opposite()).is_symmetry()).collect()
+}
+
+/// The obstacles a symmetry plane cuts off their middle, one message each: an obstacle that
+/// reaches past the plane is solved as its part in the box and that part's mirror image, which
+/// is not the obstacle unless its extent across the plane is symmetric about it. (Its bounding
+/// box is checked, which an asymmetric shape can pass; one that ends at the plane is the half
+/// of a body the half model is meant to solve and is not warned about.)
+fn obstacle_symmetry_warnings(domain: &FluidDomain, obstacles: &[Obstacle]) -> Vec<String> {
+    const SYMMETRIC: f64 = 1e-6; // unit-factors: relative to the spacing
+    let mut out = Vec::new();
+    for plane in domain.symmetry_planes() {
+        let at = domain.face_at(plane);
+        for o in obstacles.iter().filter(|o| domain.obstacles.contains(&o.body)) {
+            let (lo, hi) = extent(o, plane.axis());
+            if !domain.plane_cuts(plane, lo, hi) {
+                continue;
+            }
+            if ((at - lo) - (hi - at)).abs() > SYMMETRIC * domain.spacing {
+                out.push(format!(
+                    "symmetry plane {}: it cuts obstacle `{}` off its middle, so the half model solves its part in the box and that part's mirror image, not the obstacle",
+                    plane.name(),
+                    o.body
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// Obstacle `o`'s extent along `axis`, from its surface's points.
+fn extent(o: &Obstacle, axis: usize) -> (f64, f64) {
+    let along = o.surface.points().iter().filter_map(|p| p.get(axis).copied());
+    along.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| (lo.min(x), hi.max(x)))
+}
+
+/// Whether the obstacle's surface staircases: some region of it crosses lattice planes obliquely, which halfway
+/// bounce-back turns into a staircase of cell faces. A region is measured along the axis of its normal: the spread
+/// of its vertices' coordinate along that axis. It staircases when the spread is at least one lattice cell
+/// (`spacing`), since then it crosses a lattice plane obliquely. No tolerance enters: a face parallel to a lattice
+/// plane has the same coordinate at all its vertices up to rounding, far below `spacing`, and a sliver's shape does
+/// not matter, only its vertices' spread. Each triangle takes the axis of its own largest normal component, and the
+/// triangles that share a vertex and an axis form one region. The regions are taken per axis rather than from the
+/// summed normal of a region, because a closed body's whole surface sums to no normal at all. A region of a curved
+/// body covers about ±45° about its axis, so a sphere of radius R rises 0.29 R along it: the warning fires from
+/// R ≥ Δx / (1 − cos 45°) ≈ 3.4 Δx, about 7 cells across; a faceted surface flags slightly earlier, because its
+/// regions reach past 45°.
+fn has_staircase(o: &Obstacle, spacing: f64) -> bool {
+    let points = o.surface.points();
+    let triangles = o.surface.triangles();
+    // The corners of a triangle, when all its vertex indices are in range.
+    let corners = |t: &[u32; 3]| {
+        let [i, j, k] = *t;
+        let p = |v: u32| points.get(v as usize).copied();
+        Some([p(i)?, p(j)?, p(k)?])
+    };
+    // Each triangle's axis: its largest normal component (None for a degenerate or out-of-range triangle).
+    let axis: Vec<Option<usize>> = triangles
+        .iter()
+        .map(|t| {
+            let [a, b, c] = corners(t)?;
+            let (u, v) = ([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]]);
+            let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+            if n.iter().map(|x| x * x).sum::<f64>() <= 0.0 {
+                return None;
+            }
+            Some((1..3).fold(0, |best, k| if n[k].abs() > n[best].abs() { k } else { best }))
+        })
+        .collect();
+    // Triangles that share a vertex and an axis are joined into one region.
+    let mut parent: Vec<usize> = (0..triangles.len()).collect();
+    let mut first: Vec<[Option<usize>; 3]> = vec![[None; 3]; points.len()];
+    for (t, tri) in triangles.iter().enumerate() {
+        let Some(k) = axis.get(t).copied().flatten() else { continue };
+        for v in *tri {
+            let Some(seen) = first.get_mut(v as usize) else { continue };
+            match seen[k] {
+                Some(other) => join_regions(&mut parent, t, other),
+                None => seen[k] = Some(t),
+            }
+        }
+    }
+    // Each region's spread along its axis; a region's triangles all share that axis.
+    let mut lo = vec![f64::INFINITY; triangles.len()];
+    let mut hi = vec![f64::NEG_INFINITY; triangles.len()];
+    for (t, tri) in triangles.iter().enumerate() {
+        let Some(k) = axis.get(t).copied().flatten() else { continue };
+        let root = region_root(&mut parent, t);
+        for v in *tri {
+            let Some(p) = points.get(v as usize) else { continue };
+            if let (Some(l), Some(h)) = (lo.get_mut(root), hi.get_mut(root)) {
+                *l = (*l).min(p[k]);
+                *h = (*h).max(p[k]);
+            }
+        }
+    }
+    lo.iter().zip(&hi).any(|(l, h)| h - l >= spacing)
+}
+
+/// The root of triangle `i`'s region in the union-find forest `parent`, halving the path as it goes.
+fn region_root(parent: &mut [usize], mut i: usize) -> usize {
+    loop {
+        let Some(&p) = parent.get(i) else { return i };
+        if p == i {
+            return i;
+        }
+        let Some(&g) = parent.get(p) else { return p };
+        if let Some(slot) = parent.get_mut(i) {
+            *slot = g;
+        }
+        i = g;
+    }
+}
+
+/// Joins the regions of triangles `a` and `b`, under the smaller root, so the forest does not depend on the order.
+fn join_regions(parent: &mut [usize], a: usize, b: usize) {
+    let (ra, rb) = (region_root(parent, a), region_root(parent, b));
+    if ra != rb
+        && let Some(slot) = parent.get_mut(ra.max(rb))
+    {
+        *slot = ra.min(rb);
+    }
+}
+
+/// The share of a part of the model in the box whose geometry spans `min..max`: a part that
+/// reaches a symmetry plane is half of one part of the whole model, continued across the plane
+/// as its mirror image, so ½ per plane it reaches; 1 for one clear of every plane (its mirror
+/// image is a second part). Decided from the geometry, as [`FluidDomain::symmetry_warnings`]
+/// does, never from the cells it falls in: a part a fraction of a cell short of a plane can
+/// still have cells on it.
+fn mirror_share(domain: &FluidDomain, min: [f64; 3], max: [f64; 3]) -> f64 {
+    let span = |axis: usize| (min.get(axis).copied().unwrap_or(0.0), max.get(axis).copied().unwrap_or(0.0));
+    mirror_planes(domain)
+        .iter()
+        .filter(|p| {
+            let (lo, hi) = span(p.axis());
+            domain.reaches_plane(**p, lo, hi)
+        })
+        .fold(1.0, |share, _| share * 0.5)
+}
+
 /// The domain's porous zones and fans in lattice units.
 fn zones(domain: &FluidDomain, grid: &Grid, viscosity: f64, dt: f64, density: f64) -> Result<Vec<ZoneSetup>> {
     let h = grid.spacing;
@@ -369,27 +557,52 @@ fn zones(domain: &FluidDomain, grid: &Grid, viscosity: f64, dt: f64, density: f6
         if !(alpha.is_finite() && beta.is_finite()) {
             return Err(Error::Invalid(format!("porous zone `{}`: its resistance is too large for this lattice", z.name)));
         }
-        out.push(ZoneSetup { name: z.name.clone(), kind: ZoneKind::Porous { alpha, beta }, lo, hi, axis });
+        let share = mirror_share(domain, z.min, z.max);
+        out.push(ZoneSetup { name: z.name.clone(), kind: ZoneKind::Porous { alpha, beta }, lo, hi, axis, share });
     }
     for f in &domain.fans {
         let (lo, hi) = place("fan", &f.name, f.min, f.max)?;
         let (axis, sign) = f.direction.axis_sign();
-        let curve: Vec<[f64; 2]> = f.curve.iter().map(|p| [p[0] / volume_flow_scale, p[1] / pressure_scale]).collect();
+        // A fan that reaches a symmetry plane is part of one fan of the whole model, so its flow
+        // in the box is its share of the whole fan's: its curve is read at the whole fan's flow.
+        let share = mirror_share(domain, f.min, f.max);
+        let curve: Vec<[f64; 2]> = f.curve.iter().map(|p| [share * p[0] / volume_flow_scale, p[1] / pressure_scale]).collect();
         if curve.iter().flatten().any(|v| !v.is_finite()) {
             return Err(Error::Invalid(format!("fan `{}`: its curve does not fit this lattice", f.name)));
         }
         let relaxation = f.relaxation.unwrap_or(DEFAULT_FAN_RELAXATION);
-        out.push(ZoneSetup { name: f.name.clone(), kind: ZoneKind::Fan { sign, curve, relaxation }, lo, hi, axis });
+        out.push(ZoneSetup { name: f.name.clone(), kind: ZoneKind::Fan { sign, curve, relaxation }, lo, hi, axis, share });
     }
     Ok(out)
 }
 
-/// The domain's conducting obstacles in lattice units (`rho_c` the fluid's `ρ c`).
-fn solids(model: &Model, t: &fieldcraft_model::FluidThermal, obstacles: &[String], rho_c: f64, dt: f64, h: f64) -> Result<Vec<SolidSetup>> {
+/// The conductivity, specific heat and density tables of `d` the fluid solver does not follow
+/// yet, as the end of a warning: "conductivity, density at their constants (…)".
+fn held_tables(d: &TemperatureDependent) -> Option<String> {
+    let held: Vec<&str> = d.tables().map(|(what, _)| what).filter(|what| *what != "viscosity").collect();
+    let its = if held.len() == 1 { "its" } else { "their" };
+    (!held.is_empty())
+        .then(|| format!("{} at {its} constant (the values the material keeps), not following {its} temperature table yet", held.join(", ")))
+}
+
+/// The domain's conducting obstacles in lattice units (`rho_c` the fluid's `ρ c`), their
+/// geometry from `geometry` (the caller's obstacles); a solid whose material has temperature
+/// tables is warned of in `warnings` (its constants hold).
+fn solids(
+    model: &Model,
+    domain: &FluidDomain,
+    t: &fieldcraft_model::FluidThermal,
+    geometry: &[Obstacle],
+    rho_c: f64,
+    dt: f64,
+    h: f64,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<SolidSetup>> {
     let scale = dt / (h * h);
     let mut out = Vec::with_capacity(t.solids.len());
     for c in &t.solids {
-        let obstacle = obstacles
+        let obstacle = domain
+            .obstacles
             .iter()
             .position(|o| *o == c.body)
             .ok_or_else(|| Error::NotFound(format!("conducting solid `{}` is not an obstacle of the domain", c.body)))?;
@@ -399,6 +612,9 @@ fn solids(model: &Model, t: &fieldcraft_model::FluidThermal, obstacles: &[String
                 "conducting solid `{}`: a phase change in a conducting solid is not supported yet (only the fluid melts and freezes)",
                 c.body
             )));
+        }
+        if let Some(held) = m.and_then(|m| m.temperature_dependent.as_ref()).and_then(held_tables) {
+            warnings.push(format!("conducting solid `{}`: the fluid solver holds material `{}`'s {held}", c.body, c.material));
         }
         let props = m.and_then(|m| m.thermal.as_ref());
         let (Some(k), Some(cp), Some(density)) = (props.and_then(|p| p.conductivity), props.and_then(|p| p.specific_heat), m.and_then(|m| m.density))
@@ -421,7 +637,14 @@ fn solids(model: &Model, t: &fieldcraft_model::FluidThermal, obstacles: &[String
                 Ok(RadiationSetup { emit, ambient: rad.ambient })
             })
             .transpose()?;
-        out.push(SolidSetup { body: c.body.clone(), obstacle, conductivity, capacity, capacity_scale: 1.0, power, limit: c.limit, radiation });
+        let share = geometry.iter().find(|o| o.body == c.body).map_or(1.0, |o| {
+            let (min, max) = (0..3).fold(([0.0; 3], [0.0; 3]), |(mut min, mut max), axis| {
+                (min[axis], max[axis]) = extent(o, axis);
+                (min, max)
+            });
+            mirror_share(domain, min, max)
+        });
+        out.push(SolidSetup { body: c.body.clone(), obstacle, conductivity, capacity, capacity_scale: 1.0, power, limit: c.limit, radiation, share });
     }
     Ok(out)
 }
@@ -519,7 +742,22 @@ impl Setup {
     pub fn new(model: &Model, step: Option<&str>, obstacles: &[Obstacle], limits: &Limits) -> Result<Setup> {
         // The model checked the domain and its material when they were defined.
         let (s, domain) = fluid_step(model, step)?;
-        let Procedure::Fluid { end_time, steps, time_step, frames, magic, sigma, collision, turbulence, steady, walls, .. } = &s.procedure else {
+        let Procedure::Fluid {
+            end_time,
+            steps,
+            time_step,
+            frames,
+            magic,
+            sigma,
+            collision,
+            turbulence,
+            steady,
+            walls,
+            inlet_ramp,
+            trace_bulk_one,
+            ..
+        } = &s.procedure
+        else {
             return Err(Error::Invalid(format!("step `{}` is not a fluid step", s.name)));
         };
         if turbulence.as_ref().is_some_and(|t| t.wall_model() == Some(WallModel::SpaldingBounceHalfway)) {
@@ -527,11 +765,19 @@ impl Setup {
                 "wall_model `spalding_bounce_halfway` is disabled because its wall-row checkerboard mode grows; remove `wall_model` for resolved no-slip walls, or explicitly choose and validate another wall treatment. `spalding_bounce` uses a different, on-node wall location".into(),
             ));
         }
+        if turbulence
+            .as_ref()
+            .is_some_and(|t| t.wall_model() == Some(WallModel::SpalartAllmarasBounce) && !matches!(t, Turbulence::SpalartAllmaras { .. }))
+        {
+            return Err(Error::Invalid(
+                "wall_model `spalart_allmaras_bounce` is the Spalart–Allmaras model's own wall law: use it with `spalart_allmaras` turbulence, or `spalding_bounce` with a subgrid model".into(),
+            ));
+        }
         // Interpolated walls replace the bounce-back of the obstacles' links; the wall models and
         // the free surface rebuild or reflect those populations their own way.
-        if *walls == WallTreatment::Interpolated {
+        if walls.is_interpolated() {
             let refuse = |what: String| {
-                Err(Error::Invalid(format!("not supported yet: interpolated walls (`walls: \"interpolated\"`) {what}; use `walls: \"halfway\"`")))
+                Err(Error::Invalid(format!("not supported yet: interpolated walls (`walls: \"{}\"`) {what}; use `walls: \"halfway\"`", walls.name())))
             };
             if turbulence.as_ref().and_then(|t| t.wall_model()).is_some() {
                 return refuse("with a wall model (`wall_model`)".into());
@@ -539,25 +785,19 @@ impl Setup {
             if domain.free_surface.is_some() {
                 return refuse("with a free surface (`free_surface`)".into());
             }
+            if matches!(turbulence, Some(Turbulence::SpalartAllmaras { .. })) {
+                return refuse("with the Spalart–Allmaras model (`spalart_allmaras`)".into());
+            }
         }
         let walls = *walls;
         let domain = domain.clone();
-        let (smagorinsky, vreman, turbulent_prandtl, van_driest, wall_model) = match turbulence {
-            None => (0.0, 0.0, 0.9, None, None),
+        if !domain.layers.is_empty() {
+            return Err(Error::Invalid("not supported yet: absorbing layers (`layers`) in the fluid solve; remove them (model.fluid_domain.absorbing_layer with remove) to solve".into()));
+        }
+        let (smagorinsky, vreman, spalart_allmaras, turbulent_prandtl, van_driest, wall_model) = match turbulence {
+            None => (0.0, 0.0, None, 0.9, None, None),
             Some(t) => {
-                let (constant, prandtl, van_driest) = (t.constant(), t.prandtl(), t.van_driest());
-                let (smagorinsky, vreman, what, usual) = match t {
-                    Turbulence::Smagorinsky { .. } => (constant, 0.0, "the Smagorinsky constant", "0.1 to 0.2"),
-                    Turbulence::Vreman { .. } => (
-                        0.0,
-                        crate::vreman::model_constant(constant),
-                        "the constant of Vreman's model (the Smagorinsky-equivalent C_s of c = 2.5 C_s²)",
-                        "0.17 to 0.18",
-                    ),
-                };
-                if !(constant.is_finite() && constant > 0.0 && constant <= MAX_SMAGORINSKY) {
-                    return Err(Error::Invalid(format!("{what} is {constant}: give one above 0 and at most {MAX_SMAGORINSKY} ({usual} is usual)")));
-                }
+                let (prandtl, van_driest) = (t.prandtl(), t.van_driest());
                 if !(prandtl.is_finite() && TURBULENT_PRANDTL.contains(&prandtl)) {
                     return Err(Error::Invalid(format!(
                         "the turbulent Prandtl number is {prandtl}: give one from {} to {} (0.85 to 0.9 is usual)",
@@ -565,14 +805,51 @@ impl Setup {
                         TURBULENT_PRANDTL.end()
                     )));
                 }
-                if let Some(a_plus) = van_driest.filter(|a| !(a.is_finite() && VAN_DRIEST.contains(a))) {
-                    return Err(Error::Invalid(format!(
-                        "Van Driest's damping constant A⁺ is {a_plus}: give one from {} to {} (26 is usual)",
-                        VAN_DRIEST.start(),
-                        VAN_DRIEST.end()
-                    )));
+                let subgrid = |smagorinsky: f64, vreman: f64, constant: f64, what: &str, usual: &str| {
+                    if !(constant.is_finite() && constant > 0.0 && constant <= MAX_SMAGORINSKY) {
+                        return Err(Error::Invalid(format!(
+                            "{what} is {constant}: give one above 0 and at most {MAX_SMAGORINSKY} ({usual} is usual)"
+                        )));
+                    }
+                    if let Some(a_plus) = van_driest.filter(|a| !(a.is_finite() && VAN_DRIEST.contains(a))) {
+                        return Err(Error::Invalid(format!(
+                            "Van Driest's damping constant A⁺ is {a_plus}: give one from {} to {} (26 is usual)",
+                            VAN_DRIEST.start(),
+                            VAN_DRIEST.end()
+                        )));
+                    }
+                    Ok((smagorinsky, vreman, None, prandtl, van_driest, t.wall_model()))
+                };
+                match *t {
+                    Turbulence::Smagorinsky { constant, .. } => subgrid(constant, 0.0, constant, "the Smagorinsky constant", "0.1 to 0.2")?,
+                    Turbulence::Vreman { constant, .. } => subgrid(
+                        0.0,
+                        crate::vreman::model_constant(constant),
+                        constant,
+                        "the constant of Vreman's model (the Smagorinsky-equivalent C_s of c = 2.5 C_s²)",
+                        "0.17 to 0.18",
+                    )?,
+                    // No subgrid constant and no Van Driest damping (the variant has no such field).
+                    Turbulence::SpalartAllmaras { inflow_ratio, .. } => {
+                        if !(inflow_ratio.is_finite() && SA_INFLOW_RATIO.contains(&inflow_ratio)) {
+                            return Err(Error::Invalid(format!(
+                                "the Spalart–Allmaras inflow ratio ν̃/ν is {inflow_ratio}: give one from {} to {} (3 is usual)",
+                                SA_INFLOW_RATIO.start(),
+                                SA_INFLOW_RATIO.end()
+                            )));
+                        }
+                        // Another law's stress at the wall would disagree with the ν̃ the model keeps
+                        // there; the model's own law (`spalart_allmaras_bounce`) is the one that agrees
+                        // with it ([`crate::sa_law`]).
+                        let wall_model = t.wall_model();
+                        if wall_model.is_some_and(|w| w != WallModel::SpalartAllmarasBounce) {
+                            return Err(Error::Invalid(
+                                "not supported yet: this wall model (`wall_model`) with the Spalart–Allmaras model (`spalart_allmaras`): use the model's own wall law (`spalart_allmaras_bounce`), or resolve the wall (the first cell at y⁺ 1 or below) and leave `wall_model` out".into(),
+                            ));
+                        }
+                        (0.0, 0.0, Some(SaSetup { inflow_ratio }), prandtl, None, wall_model)
+                    }
                 }
-                (smagorinsky, vreman, prandtl, van_driest, t.wall_model())
             }
         };
         let material = model.material(&domain.material);
@@ -603,6 +880,13 @@ impl Setup {
                     z.name
                 )));
             }
+        }
+        // `Flow::characteristic_outlet` keeps one face's state and relaxation rate.
+        if let Some((face, _)) = domain.characteristic_outlets().nth(1) {
+            return Err(Error::Invalid(format!(
+                "not supported yet: a characteristic outflow on more than one box face (a second on `{}`)",
+                face.name()
+            )));
         }
         // A free surface runs with walls, slip faces, periodic faces and velocity inlets, on a
         // Newtonian isothermal fluid without zones or a turbulence model; everything else is
@@ -652,6 +936,42 @@ impl Setup {
         let grid = Grid { origin: domain.min, spacing: domain.spacing, cells };
         let h = domain.spacing;
 
+        // A half model whose inputs cross its symmetry plane solves something else than half.
+        let mut warnings = domain.symmetry_warnings();
+        warnings.extend(obstacle_symmetry_warnings(&domain, obstacles));
+        // A Newtonian fluid's viscosity table, followed cell by cell when the fluid carries heat
+        // (each cell's temperature) and nothing needs one viscosity (a turbulence model, porous
+        // zones); otherwise the constant holds. The fluid's other tables hold their constants.
+        let tables = material.and_then(|m| m.temperature_dependent.as_ref());
+        let table = match tables.and_then(|d| d.viscosity.as_ref()).filter(|_| newtonian.is_some()) {
+            Some(t) if domain.thermal.is_some() && turbulence.is_none() && domain.porous.is_empty() => {
+                Some(ViscosityTable::new(t).ok_or_else(|| {
+                    Error::Invalid(format!(
+                        "material `{}`: the viscosity table must have 2 to {} points, at increasing finite temperatures, each with a finite positive viscosity",
+                        domain.material,
+                        crate::rheology::MAX_TABLE_POINTS,
+                    ))
+                })?)
+            }
+            Some(_) => {
+                // A free surface carries no heat yet, so adding heat is no remedy there.
+                let remedy = if domain.free_surface.is_some() { "; a free-surface flow carries no heat yet, so it keeps the constant" } else { "" };
+                warnings.push(format!(
+                    "material `{}`: the viscosity is held at its constant {:e}; the fluid solver follows the viscosity table only with heat in the fluid (`thermal`) and without a turbulence model or porous zones{remedy}",
+                    domain.material,
+                    fluid.newtonian().unwrap_or_default()
+                ));
+                None
+            }
+            None => None,
+        };
+        if let Some(held) = tables.and_then(held_tables) {
+            warnings.push(format!("material `{}`: the fluid solver holds the {held}", domain.material));
+        }
+        // The thinnest kinematic viscosity a cell takes: a viscosity table's lowest, else the
+        // constant (a shear-dependent fluid has none).
+        let thinnest = table.as_ref().map(|t| t.range()[0] / density).or(newtonian);
+
         // The characteristic velocity.
         let mut u_char: f64 = norm(domain.initial_velocity);
         let mut pressures = Vec::new();
@@ -659,7 +979,7 @@ impl Setup {
             match *domain.faces.get(face) {
                 FaceCondition::MovingWall { velocity } | FaceCondition::Velocity { velocity, .. } => u_char = u_char.max(norm(velocity)),
                 FaceCondition::Pressure { pressure, .. } => pressures.push(pressure),
-                FaceCondition::Wall {} | FaceCondition::Slip {} | FaceCondition::Periodic {} => {}
+                FaceCondition::Wall {} | FaceCondition::Slip {} | FaceCondition::Symmetry {} | FaceCondition::Periodic {} => {}
             }
         }
         for sb in &domain.surfaces {
@@ -688,7 +1008,8 @@ impl Setup {
             u_char = u_char.max((2.0 * a * large).sqrt());
         } else if a > 0.0 {
             let large = extents.iter().copied().fold(0.0, f64::max);
-            let viscous = match newtonian {
+            // The thinnest viscosity flows fastest, so the Mach check holds in every cell.
+            let viscous = match thinnest {
                 Some(viscosity) => a * small * small / (8.0 * viscosity),
                 // A plane channel's wall stress ρ a H / 2 holds for any fluid; at its wall shear
                 // rate γ̇_w the Newtonian peak speed is γ̇_w H / 4.
@@ -718,7 +1039,9 @@ impl Setup {
         };
 
         // The time step and the number of steps.
-        let diffusive = (AUTO_TAU_MAX - 0.5) * h * h / (3.0 * viscosity);
+        // Sized at the thinnest viscosity, whose τ⁺ is the smallest, so a step the solver chose
+        // never puts a cell below the floor.
+        let diffusive = (AUTO_TAU_MAX - 0.5) * h * h / (3.0 * thinnest.unwrap_or(viscosity));
         let auto = if u_char > 0.0 { (TARGET_LATTICE_VELOCITY * h / u_char).min(diffusive) } else { diffusive };
         let (dt, n) = match (*time_step, *end_time, *steps) {
             (Some(dt), Some(t), _) => {
@@ -739,6 +1062,25 @@ impl Setup {
         if !(dt > 0.0 && dt.is_finite()) {
             return Err(Error::Invalid(format!("the time step {dt} is not a positive number")));
         }
+        let inlet_ramp_steps = match *inlet_ramp {
+            None => 0,
+            // The model checked the time is positive and finite (`Procedure::validate`).
+            Some(t) => {
+                if !BoxFace::ALL.iter().any(|f| matches!(domain.faces.get(*f), FaceCondition::Velocity { .. })) {
+                    return Err(Error::Invalid("`inlet_ramp` needs a velocity face: this domain has none".into()));
+                }
+                if domain.free_surface.is_some() {
+                    return Err(Error::Invalid("not supported yet: `inlet_ramp` with a free surface".into()));
+                }
+                let ramp_steps = (t / dt).ceil();
+                if !(ramp_steps <= n) {
+                    return Err(Error::Invalid(format!(
+                        "the inlet ramp ({t} s, {ramp_steps} steps) is longer than the step ({n} steps): the faces would never reach their velocities"
+                    )));
+                }
+                ramp_steps as u64
+            }
+        };
         if !(n <= limits.max_steps as f64) {
             return Err(Error::Limit(format!(
                 "the step needs {n} time steps of {dt}, above the cap of {}; shorten it or raise `max_steps`",
@@ -765,27 +1107,54 @@ impl Setup {
                 "the lattice Mach number is {mach:.3} (velocity {u_char} with time step {dt} and spacing {h}), above {MAX_MACH}: lower the time step"
             )));
         }
-        let mut warnings = Vec::new();
         // A shear-dependent fluid in lattice units; its temperatures count from the scalar
         // lattice's zero.
-        let rheology = newtonian.is_none().then(|| Rheology {
+        let viscosity_scale = dt / (density * h * h);
+        // A viscosity table's τ range, from its thinnest to its most viscous point: a cell's
+        // temperature never takes it outside, so no cell is clamped.
+        let table_tau = table.as_ref().map(|t| t.range().map(|mu| 0.5 + 3.0 * mu * viscosity_scale));
+        let rheology = (newtonian.is_none() || table.is_some()).then(|| Rheology {
             fluid,
             rate_scale: 1.0 / dt,
-            viscosity_scale: dt / (density * h * h),
-            tau: [MIN_TAU, crate::rheology::MAX_TAU],
+            viscosity_scale,
+            tau: table_tau.map_or([MIN_TAU, crate::rheology::MAX_TAU], |[_, high]| [MIN_TAU, high.max(crate::rheology::MAX_TAU)]),
             zero: domain.thermal.as_ref().map_or(initial_kelvin, |t| t.temperature_zero),
+            table,
         });
         let shear_dependent_tau = rheology.as_ref().map(|r| crate::solve::ShearDependentTau { characteristic: tau_plus, range: r.tau });
-        let tau_plus = if let Some(r) = &rheology {
+        let tau_plus = if let Some([thinnest, _]) = table_tau {
+            // A viscosity table: the thinnest viscosity sets the smallest τ⁺ a cell takes, refused
+            // below the floor as a constant viscosity is.
+            if !(thinnest >= MIN_TAU) {
+                return Err(Error::Invalid(format!(
+                    "the relaxation time τ = {thinnest:.5} at the thinnest viscosity of material `{}`'s viscosity table is below {MIN_TAU}: the grid cannot resolve it at this time step; refine the spacing or raise the time step",
+                    domain.material
+                )));
+            }
+            tau_plus.max(thinnest)
+        } else if let Some(r) = &rheology {
             // A shear-dependent fluid: τ⁺ at the characteristic shear rate, while each cell takes
             // its own within [τ_min, τ_max]. A cell sheared past τ_min's viscosity is floored
             // there (counted), so only a fluid floored at every shear rate is refused.
             shear_dependent_floor(r, &domain, initial_kelvin, tau_plus, &mut warnings)?;
             tau_plus.clamp(r.tau[0], r.tau[1])
         } else {
-            let min_tau = if turbulence.is_some() { MIN_TAU_TURBULENT } else { MIN_TAU };
+            // The Spalart–Allmaras model on resolved walls keeps the laminar floor: its ν_t goes to 0
+            // at a wall (ν̃ = 0 there), so the wall cells, the most sheared, keep the fluid's own τ⁺.
+            // With its wall law the wall is the boundary nodes, which do not collide, and the first
+            // cells that do carry ν̃ = κ u_τ y, the model's log-layer value, like a subgrid model's:
+            // the turbulent floor, with the regularised and hybrid collisions only. The TRT collision
+            // keeps the laminar floor (#1063: unstable in an oblique stream near the floor); MRT has
+            // its own bound. Revisit when the stream-stability analysis of the regularised and
+            // hybrid collisions near τ⁺ ½ (the LES study, #785) lands.
+            let regularized = collision.unwrap_or_default().is_regularized();
+            let eddy = turbulence.as_ref().is_some_and(|t| match t {
+                Turbulence::SpalartAllmaras { wall_model, .. } => wall_model.is_some() && regularized,
+                _ => true,
+            });
+            let min_tau = if eddy { MIN_TAU_TURBULENT } else { MIN_TAU };
             if !(tau_plus >= min_tau) {
-                let model = if turbulence.is_some() { "" } else { ", or add a turbulence model (`turbulence`)" };
+                let model = if turbulence.is_none() { ", or add a turbulence model (`turbulence`)" } else { "" };
                 return Err(Error::Invalid(format!(
                     "the relaxation time τ = {tau_plus:.5} is below {min_tau}: the grid cannot resolve viscosity {viscosity} at this time step (cell Reynolds number {:.1}); refine the spacing or raise the time step{model}",
                     if nu > 0.0 { lattice_velocity / nu } else { f64::INFINITY }
@@ -793,6 +1162,8 @@ impl Setup {
             }
             tau_plus
         };
+        // The smallest τ⁺ a cell takes, for the stability warnings below: a table's thinnest.
+        let smallest_tau = table_tau.map_or(tau_plus, |[thinnest, _]| thinnest);
         let magic_given = magic.is_some();
         let magic = magic.unwrap_or(DEFAULT_MAGIC);
         let tau_minus = 0.5 + magic / (tau_plus - 0.5);
@@ -884,7 +1255,7 @@ impl Setup {
                     faces,
                     heat_scale: rho_c * h * h * h / dt,
                     conductivity: alpha,
-                    solids: solids(model, t, &domain.obstacles, rho_c, dt, h)?,
+                    solids: solids(model, &domain, t, obstacles, rho_c, dt, h, &mut warnings)?,
                     contacts: contacts(t, rho_c, dt, h)?,
                     phase,
                 })
@@ -977,6 +1348,23 @@ impl Setup {
             ));
         }
         let collision = collision.unwrap_or_default();
+        // The multiple-relaxation-time collision is linearly unstable at rest below
+        // `mrt::MIN_VISCOSITY`, and a subgrid model does not lift it (tests/mrt_stability.rs).
+        let mrt_tau = |nu: f64| 3.0 * nu + 0.5;
+        if collision == Collision::Mrt && !(smallest_tau >= mrt_tau(crate::mrt::MIN_VISCOSITY)) {
+            return Err(Error::Invalid(format!(
+                "the relaxation time τ = {smallest_tau:.5}, a lattice viscosity ν Δt/Δx² of {:e}, is below {:.5}, the stability bound of the MRT collision (`collision: \"mrt\"`): under a lattice viscosity of {:e} it is linearly unstable in fluid at rest, with or without a turbulence model, and fills the flow with grid-scale noise (von Neumann analysis of its rates; d'Humières et al. 2002, appendix A, state ν > 2.54e-3 for theirs); use `collision: \"regularized\"` or `\"hrr\"`, or refine the spacing or raise the time step",
+                (smallest_tau - 0.5) / 3.0,
+                mrt_tau(crate::mrt::MIN_VISCOSITY),
+                crate::mrt::MIN_VISCOSITY
+            )));
+        }
+        if collision == Collision::Mrt && smallest_tau < mrt_tau(crate::mrt::MIN_VISCOSITY_AT_MACH_0_1) {
+            warnings.push(format!(
+                "τ = {smallest_tau:.5}: the MRT collision is stable at rest here, but its bound rises with the flow's speed to τ = {:.5} at lattice Mach 0.1; where the flow is faster than its bound allows it gains grid-scale noise; `collision: \"regularized\"` or `\"hrr\"`, a finer spacing or a longer time step avoids it",
+                mrt_tau(crate::mrt::MIN_VISCOSITY_AT_MACH_0_1)
+            ));
+        }
         // The model checked σ's range; a dynamic σ comes from a subgrid model's eddy viscosity.
         let dynamic_sigma = collision == Collision::Hrr && *sigma == Some(HrrSigma::Dynamic);
         if dynamic_sigma && turbulence.is_none() {
@@ -984,22 +1372,87 @@ impl Setup {
                 "dynamic σ needs a subgrid model's eddy viscosity: add `turbulence` (Vreman's or Smagorinsky's model)".into(),
             ));
         }
+        if dynamic_sigma && spalart_allmaras.is_some() {
+            return Err(Error::Invalid(
+                "not supported yet: dynamic σ with the Spalart–Allmaras model, whose Reynolds-averaged eddy viscosity is not a subgrid one; give a fixed `sigma`".into(),
+            ));
+        }
         let hybrid_sigma = HrrSigma::fixed(*sigma);
+        if *trace_bulk_one && collision != Collision::Hrr {
+            return Err(Error::Invalid(format!(
+                "`trace_bulk_one` is the hybrid collision's trace relaxation: it needs `collision: \"hrr\"`, not {}",
+                collision.name()
+            )));
+        }
         if collision != Collision::Hrr && sigma.is_some() {
             warnings.push(format!("the hybrid collision's σ (`sigma`) has no effect with the {} collision", collision.name()));
         }
-        if tau_plus < 0.51 && collision == Collision::Trt {
+        // The stream limit is measured at Λ = 3/16 only (tests/trt_stability.rs). Past TRT_STREAM_LIMIT
+        // (τ⁺ − ½) a stream oblique to the lattice is linearly unstable under two relaxation times; at any
+        // other Λ it is not established, and the setup says so once. The cell Reynolds number does not
+        // depend on the time step, so only the spacing or the collision changes it.
+        if collision == Collision::Trt && magic == DEFAULT_MAGIC {
+            if lattice_velocity > TRT_STREAM_LIMIT * (smallest_tau - 0.5) {
+                warnings.push(format!(
+                    "the lattice velocity {lattice_velocity:.4} is above {:.4} = {TRT_STREAM_LIMIT} (τ − ½) at τ = {smallest_tau:.4} with Λ = 3/16 (cell Reynolds number {:.1}, above {:.1}): there the two-relaxation-time collision is linearly unstable where the flow is oblique to the grid, and grid-scale waves grow; a finer spacing or the regularized collision (`collision: \"regularized\"`) avoids it, the time step does not change it",
+                    TRT_STREAM_LIMIT * (smallest_tau - 0.5),
+                    3.0 * lattice_velocity / (smallest_tau - 0.5),
+                    3.0 * TRT_STREAM_LIMIT
+                ));
+            }
+        } else if collision == Collision::Trt {
             warnings.push(format!(
-                "τ = {tau_plus:.4} is close to ½: under-resolved flows may go unstable; a finer spacing or the regularized collision (`collision: \"regularized\"`) is safer"
+                "the stream-stability limit of the two-relaxation-time collision has not been established for Λ = {magic} (`magic`): it is measured only at Λ = 3/16, where it is {TRT_STREAM_LIMIT} (τ − ½) in the smallest sampled direction; for example 3.7 (τ − ½) at Λ = ½ and 4.5 at Λ = 1/24, in four sampled directions; use Λ = 3/16 or `collision: \"regularized\"`"
             ));
         }
-        if tau_plus < REGULARIZED_TAU_LIMIT && collision.is_regularized() {
+        // Below MIN_TAU (reachable only with a turbulence model) the TRT velocity inlet did not
+        // hold a 1e-6 disturbance at #820's Mach number 0.087 (16³ box: departures of 2e-3–1e-2
+        // at τ = 0.5005, 5e-3 and more at 0.5025–0.503), and with Λ = 3/16 the uniform stream
+        // along x is itself linearly unstable for τ ≤ 0.502 at that speed (tests/trt_stability.rs); a
+        // uniform inflow has no eddy viscosity to lift the inlet cell's τ.
+        if smallest_tau < MIN_TAU
+            && collision == Collision::Trt
+            && domain.free_surface.is_none()
+            && BoxFace::ALL.iter().any(|f| matches!(domain.faces.get(*f), FaceCondition::Velocity { .. }))
+        {
             warnings.push(format!(
-                "τ = {tau_plus:.4} is below {REGULARIZED_TAU_LIMIT}, where even the regularized collision went unstable on a coarse bluff-body grid: the inlet and outlet still reflect pressure waves there; a finer spacing is safer"
+                "τ = {smallest_tau:.4} is below {MIN_TAU}, where the two-relaxation-time velocity inlet is not stable: a uniform inflow has no eddy viscosity to raise it; a finer spacing or a longer time step is safer"
+            ));
+        }
+        // Under MRT a velocity inlet below MIN_TAU with a uniform pressure outlet can carry a bounded
+        // plane stress wave (#1005): the deviatoric normal stress crosses the box and reflects off the
+        // outlet, and MRT relaxes it at about ω = 2, so it damps only with the bulk. Measured on
+        // 4-cell and 16-cell boxes, its growth vanishes at τ⁺ 0.5048; MRT is refused below
+        // `mrt::MIN_VISCOSITY` (τ⁺ 0.50354), so this applies to the band above that bound only.
+        // The convective outlet does not carry it.
+        if smallest_tau < MIN_TAU
+            && collision == Collision::Mrt
+            && domain.free_surface.is_none()
+            && BoxFace::ALL.iter().any(|f| matches!(domain.faces.get(*f), FaceCondition::Velocity { .. }))
+            && BoxFace::ALL.iter().any(|f| matches!(domain.faces.get(*f), FaceCondition::Pressure { outflow: Outflow::Uniform, .. }))
+        {
+            warnings.push(format!(
+                "τ = {smallest_tau:.4} is below {MIN_TAU}: with a velocity inlet and a uniform pressure outlet, a bounded plane stress wave can appear and persist under the MRT collision; the convective outflow (`outflow: \"convective\"`) on the pressure face avoids it, or a finer spacing or a longer time step"
+            ));
+        }
+        if smallest_tau < REGULARIZED_TAU_LIMIT && collision.is_regularized() {
+            warnings.push(format!(
+                "τ = {smallest_tau:.4} is below {REGULARIZED_TAU_LIMIT}, where even the regularized collision went unstable on a coarse bluff-body grid: the inlet and outlet still reflect pressure waves there; a finer spacing is safer"
             ));
         }
         if collision != Collision::Trt && magic_given {
             warnings.push(format!("the two-relaxation-time parameter Λ (`magic`) has no effect with the {} collision", collision.name()));
+        }
+        // A subgrid model on halfway walls: an oblique face of an obstacle is a staircase of cell faces, which the
+        // interpolated walls avoid (their refusals with a wall model or a free surface leave nothing to suggest).
+        let subgrid = turbulence.as_ref().is_some_and(|t| matches!(t, Turbulence::Smagorinsky { .. } | Turbulence::Vreman { .. }));
+        if subgrid && walls.is_halfway() && turbulence.as_ref().and_then(|t| t.wall_model()).is_none() && domain.free_surface.is_none() {
+            let staircase = domain.obstacles.iter().find(|body| obstacles.iter().any(|o| &o.body == *body && has_staircase(o, domain.spacing)));
+            if let Some(body) = staircase {
+                warnings.push(format!(
+                    "a subgrid model with halfway obstacle walls: obstacle `{body}` has faces that are not parallel to the grid, which halfway bounce-back turns into a staircase (measured: 13 % more drag on a circular cylinder at Re 3900 on 16 cells per diameter); `walls: \"interpolated\"` places the wall where the surface is"
+                ));
+            }
         }
 
         Ok(Setup {
@@ -1009,6 +1462,7 @@ impl Setup {
             viscosity,
             time_step: dt,
             steps: n,
+            inlet_ramp_steps,
             frames: *frames,
             tau_plus,
             tau_minus,
@@ -1016,8 +1470,10 @@ impl Setup {
             collision,
             sigma: hybrid_sigma,
             dynamic_sigma,
+            trace_bulk_one: *trace_bulk_one,
             smagorinsky,
             vreman,
+            spalart_allmaras,
             van_driest,
             wall_model,
             walls,
@@ -1036,6 +1492,7 @@ impl Setup {
             shear_dependent_tau,
             warnings,
             domain,
+            limits: *limits,
         })
     }
 
@@ -1044,9 +1501,10 @@ impl Setup {
         self.grid.spacing.powi(3) / self.time_step
     }
 
-    /// Whether a subgrid model (Smagorinsky's or Vreman's) gives the cells an eddy viscosity.
+    /// Whether a turbulence model (Smagorinsky's, Vreman's or Spalart–Allmaras) gives the cells
+    /// an eddy viscosity.
     pub fn turbulent(&self) -> bool {
-        self.smagorinsky > 0.0 || self.vreman > 0.0
+        self.smagorinsky > 0.0 || self.vreman > 0.0 || self.spalart_allmaras.is_some()
     }
 
     /// Model units per lattice unit of velocity, pressure and force.

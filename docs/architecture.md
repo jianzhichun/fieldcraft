@@ -20,12 +20,13 @@ crates in strictly lower layers.
 |---|---|---|---|
 | L0 | `fieldcraft-model` | Solver-neutral FE model: nodes and elements by label, their geometry tags, sets, materials, sections, couplings, BCs, loads and steps, the model check and the resolved view the writers read. Knows no file format and no geometry type. | started |
 | L0 | `fieldcraft-parallel` | Deterministic data parallelism for the solvers: fixed work partitions on a rayon pool, results in block order, the thread-count setting (`FIELDCRAFT_THREADS`, `threads`); sequential in the browser. No workspace dependencies. | started |
-| L1 | `fieldcraft-geometry` | The only door to SolidCraft: opens `.solidcraft` designs (rebuilt from their timeline, bodies with persistent face names), B-rep bodies, measures, tessellation into a face-tagged `SurfaceMesh`; face-tagged 3MF files read into the same type without the kernel (docs/formats/tagged-mesh.md). No SolidCraft type in its API. | started |
+| L1 | `fieldcraft-geometry` | The only door to SolidCraft: opens `.solidcraft` designs (rebuilt from their timeline, bodies with persistent face names), B-rep bodies, measures, tessellation into a face-tagged `SurfaceMesh`; what FieldCraft opens follows SolidCraft's format table (`formats`); triangle files (STL, OBJ, PLY, glTF through SolidCraft's mesh readers, `triangles`) and face-tagged 3MF files read into the same type, as surfaces that are never volume-meshed (docs/formats/tagged-mesh.md). No SolidCraft type in its API. | started |
 | L1 | `fieldcraft-mesh` | Surface preparation (weld, watertightness, feature edges), robust predicates, Delaunay tetrahedralization and refinement, Voronoi-based optimization, hex meshing, quality metrics. | started |
 | L1 | `fieldcraft-fem` | Element kernels shared by every structural solver: the element table (tet4, tet10, wedge6, hex8 full and incompatible modes, hex20 full and reduced), shape functions, quadrature, element stiffness, consistent and lumped mass, body and pressure loads, stresses and their extrapolation, isotropic and orthotropic elasticity, the uniform-strain (one-point) hex8 and tet4 kinematics, hourglass shape vectors and element frequency bounds of the explicit solver, objective stress rates and J2/Johnson–Cook return mapping. Pure functions, no solver loop. | started |
 | L1 | `fieldcraft-decks` | Abaqus input, Nastran bulk data and LS-DYNA keyword readers and writers, to and from `model`. Text out, no file system; `deck.write` saves it. | started |
 | L1 | `fieldcraft-render` | Display data without a GPU dependency: the visible faces, element edges and nodes of a model, the orbit camera, a CPU rasterizer for headless snapshots, geometry surfaces with their face boundaries, deformed shapes and banded contour plots of nodal results, slices, surface values and streamlines of flow fields on grids of cells, picking. | started |
 | L2 | `fieldcraft-solver` | Implicit solver: assembly from the resolved model, boundary conditions, sparse direct solution, linear static and modal analysis, stresses and reactions. | started |
+| L2 | `fieldcraft-fcm` | Finite cell solver: a linear static step of one body on a Cartesian background grid, with no body-fitted mesh. Integrated Legendre shape functions of degree 1 to 8 on the cells that hold material, cut cells integrated exactly from the surface's triangles, supports imposed weakly by Nitsche's method, cut-or-not and inside-or-outside decided by exact predicates. Uses `mesh` for the boundary surface and the predicates and `solver` for the sparse matrix, the ordering and the Cholesky factorization. A library so far: no command reaches it yet. | started |
 | L2 | `fieldcraft-explicit` | Explicit dynamics: central-difference time integration with lumped mass, one-point hex8 with hourglass control, nodal-pressure tet4, bulk viscosity, rigid walls, large deformation with objective rates, plasticity, damage and erosion, energy account, histories and field frames. | started |
 | L2 | `fieldcraft-lbm` | Lattice Boltzmann flow solver on the CPU: D3Q19 two-relaxation-time or recursive regularized scheme, bounce-back and slip walls, Zou–He inlets and outlets, convective outlets, obstacles voxelised from the face-tagged surface with exact predicates, momentum-exchange forces per face; a D3Q7 temperature lattice carried by the flow (held temperatures, heat fluxes, adiabatic faces, Boussinesq buoyancy, the heat into every face) and conjugate heat transfer: conduction through the obstacles that conduct, coupled to it at their faces. Uses `mesh` for the predicates and the boundary surface. | started |
 | L3 | `fieldcraft-fsi` | Fluid–structure coupling between the L2 solvers (later). | planned |
@@ -41,33 +42,41 @@ crates in strictly lower layers.
 
 Rules beyond the layer order:
 - Nothing below L7 uses egui, eframe, winit, wgpu or rfd.
-- Only `fieldcraft-geometry` uses `solidcraft-*` and `solidcore*`, pinned by rev in the workspace `Cargo.toml`
+- Only `fieldcraft-geometry` uses `solidcraft-*` and `solidcore*`, pinned by tag in the workspace `Cargo.toml`
   ("SolidCraft pin" below). One exception (owner decision, 2026-11-10): `fieldcraft-ui-egui` uses
   SolidCraft's UI kit and look, `solidcraft-ui-kit`, `solidcraft-theme` and `solidcraft-look`, with
-  the kit's widget registry `solidcraft-ui-registry` and message catalogues `solidcraft-ui-text`, and
-  nothing else of SolidCraft's.
+  the kit's widget registry `solidcraft-ui-registry`, message catalogues `solidcraft-ui-text`, and
+  panel layout core `solidcraft-panel-layout`, and nothing else of SolidCraft's.
 - Everything below the apps builds for `wasm32-unknown-unknown`.
 - `fieldcraft-geometry`'s non-default `scripts` feature builds designs from SolidCraft command
   scripts (`script_design`, through `solidcraft-engine`) for the test corpus; the library opens
   designs without it.
 
+Opening a STEP or IGES source uses SolidCraft’s in-memory import feature in
+`fieldcraft-geometry`. SolidCraft places each product occurrence and supplies body and
+face identities. The original CAD file is the geometry source referenced (or embedded)
+by the model. Reopening a revised file goes through the usual geometry reconciliation.
+A native open runs on the same background job as opening a SolidCraft design.
+
 ### SolidCraft pin
 
 `solidcraft-*` come from https://github.com/tangency-labs/solidcraft (formerly
-bherbruck/solidcraft, which redirects there), pinned in the workspace `Cargo.toml` to the commit
-of a SolidCraft release tag or, when FieldCraft needs a change not yet released, a commit on
-SolidCraft's main branch (now the v0.48.1 tag, e5bc928). From v0.40 SolidCraft's
+bherbruck/solidcraft, which redirects there), pinned in the workspace `Cargo.toml` by
+`tag = "v0.53.0"` (SolidCraft's release, after the relicence 615a4adc1f; this fork repinned it ahead of upstream FieldCraft, whose v0.9.1 pins v0.51.0) on every SolidCraft git line: the `solidcraft-*` and `solidcore-*` crates
+and the patches. They must all name the same commit, so they resolve to one; `Cargo.lock` records
+it. A bare commit needs an explicit owner exception, recorded beside the
+pin. The pin lines and the comments there name the tag, so a repin changes them together
+(docs/releasing.md, "Repinning SolidCraft"). From v0.40 SolidCraft's
 modelling kernel is solidcore (Apache-2.0, a Rust port of NVIDIA's SMLib), which replaced the
 truck crates; SolidCraft vendors it in its repository (`solidcore/`). SolidCraft's API takes and
 gives solidcore's records (`Vec3`, `Plane`, `Region2`, …), so `fieldcraft-geometry` also depends
-on `solidcore-record`, from SolidCraft's repository at the same rev: bump both together, or the
-build carries two copies of it whose types do not match. The desktop UI draws with SolidCraft's UI
-kit (`solidcraft-ui-kit`, and the `solidcraft-theme` tokens it draws from) at the same rev, so
+on `solidcore-record` and `solidcore-tess`, from SolidCraft's repository at the same commit: bump
+them together, or the build carries two copies of them whose types do not match. The desktop UI draws with SolidCraft's UI
+kit (`solidcraft-ui-kit`, and the `solidcraft-theme` tokens it draws from) at the same commit, so
 FieldCraft is on SolidCraft's egui line (0.37) and moves with it. SolidCraft's `[patch.crates-io]`
-does not reach dependents; the workspace repeats the patches its desktop app needs (SolidCraft
-vendors egui's whole repository, so every egui crate is patched to it, or a second egui would be
-built beside eframe's: among its changes `egui-wgpu` clamps MSAA to what the device supports, 1x on
-OpenGL adapters, so the 4x never fails pipeline validation at start; and `winit`) from the same rev. `solidcraft-engine` comes without its default
+does not reach dependents; the workspace repeats the patches its desktop app needs (`egui-wgpu`:
+MSAA clamped to what the device supports, 1x on OpenGL adapters, so the 4x never fails pipeline
+validation at start; `winit`) from the same commit. `solidcraft-engine` comes without its default
 `plugins` feature (from v0.42, a sandboxed WebAssembly plugin host on wasmtime): FieldCraft runs
 command scripts and loads no plugin.
 
@@ -77,8 +86,8 @@ than the pin reads (`fieldcraft_geometry::DESIGN_FORMAT`) fails with "this desig
 newer SolidCraft (format N); this FieldCraft reads up to M. Update FieldCraft to open it" (#605:
 FieldCraft 0.7.0 read up to format 21, SolidCraft 0.16.2 saves 27; #655: a FieldCraft on 0.16.2
 reads up to 27, SolidCraft 0.17 and 0.18 save 28; the pin after 0.40.1 reads up to 55, which
-SolidCraft 0.41.0 saves, and 0.42.0 saves 57; the pin at v0.48.1 reads up to 66, which
-0.48.1 saves).
+SolidCraft 0.41.0 saves, and 0.42.0 saves 57; SolidCraft 0.50.0 saves 69, 0.53.0 saves 76, and the v0.53.0 pin
+reads up to 76 and dropped `.solvecraft` from `solidcraft_io::DESIGN_EXTS`).
 
 A newer pin can also name the same geometry otherwise: SolidCraft 0.16 names the pieces of a
 split face from their history (`F9:face:4` became `F9:section`), so a model saved before names
@@ -100,7 +109,10 @@ without a migration: a full cylinder or sphere that truck made of two half faces
 and many faces of split bodies carry other names (the corpus bracket's frozen list lost 120 names
 and gained 114). From 2874e78 a face made from other faces names them in brackets
 (`F3:blend:F2:side:l3|F2:side:l4` is `F3:blend(F2:side:l3|F2:side:l4)`, `F2:inner:F1:+x` is
-`F2:inner(F1:+x)`, and the edges and vertices that name such a face with it). Opening a model saved before applies the checks above: a stale name is
+`F2:inner(F1:+x)`, and the edges and vertices that name such a face with it). Moving the pin to
+`88f676138` also swaps `F5:bore:side:0#1` and `F5:bore:side:0#2` across split cells `Bracket.10` and
+`Bracket.12` (12 edge/vertex names in `filleted-bracket-blocks.txt`, zero face base names lost).
+Opening a model saved before applies the checks above: a stale name is
 followed only where the model's mesh finds its face again unambiguously (one face, its area
 within 5 %), and every other use is refused and listed to be picked again, never remapped by
 guess.
@@ -272,7 +284,9 @@ module docs; ADR 0001 records why the linear algebra is our own.
 3. **Ordering and elimination** (`constraints`). Nested dissection of the nodes by coordinate
    bisection. Couplings become linear constraint rows: kinematic = rigid link of each coupled
    translation to the point's translation and rotation; distributing = the point follows the
-   least-squares rigid fit of the set's translations (equal weights, the deck writers' choice).
+   least-squares rigid fit of the set's translations: over the set's faces the L2 fit with the consistent
+   nodal weights (Zienkiewicz, Taylor & Zhu, *The Finite Element Method*, 7th ed., 2013, §6.6); over a set
+   of nodes only, equal weights.
    Prescribed values and rows are eliminated master–slave in a fixed order, one dependent degree
    of freedom per row (the coupled node or the distributing point while it is free, else the
    largest coefficient), giving u = T_f q + T_p u_p; the reduced matrix T_fᵀ K T_f stays
@@ -316,6 +330,53 @@ and first frequency), cantilever beams against Timoshenko (exact) and Euler–Be
 frequencies, a portal frame against slope-deflection, solids continued by rods and skinned by
 shells. `crates/solver/tests/benchmarks.rs` (published reference values, tagged with their
 source, separate from the analytic gate): the Scordelis–Lo roof and the pinched cylinder.
+
+## Finite cell solver
+
+`fieldcraft-fcm` solves a linear static step of one body on a Cartesian grid laid over it, with
+no volume mesh (the finite cell method of Parvizian, Düster and Rank; papers in the module docs
+and in docs/solvers/literature.md, Part T). It takes the welded, watertight, face-tagged
+boundary surface the meshers take, a material, supports and loads by face tag, a cell size and a
+degree, and gives displacement and stress at any point of the part, the reactions of the
+supported faces and the strain energy. It is a library so far: no command reaches it, and it
+keeps no unit, only a consistent set.
+
+1. **Grid** (`grid`, `reach`). Cubic cells over the bounding box. A cell a triangle reaches into
+   is cut; a triangle in the plane between two cells belongs to the one on the material side.
+   Both are signs of exact predicates (`fieldcraft_mesh::predicates`). Any other cell is inside
+   or outside by its centre (`inside`: the winding number along a ray, with exact predicates
+   and symbolic perturbation).
+2. **Basis** (`legendre`, `space`). Integrated Legendre polynomials of degree p, as the tensor
+   product or the trunk space; the modes on a shared vertex, edge or face of the grid are one
+   unknown. Cells outside the part carry none.
+3. **Cut cells** (`exact`, `moments`). The material in a cut cell is a polyhedron. Its Legendre
+   moments are integrated over the triangles in the cell by the divergence theorem, exact for
+   the triangulated body to rounding, and every cell matrix follows from the moments by sum
+   factorisation. A cell whose highest corner lies on the surface is left to a quadrature that
+   splits the cell where the surface and its edges cross, with an octree where the surface is
+   curved (`grid`); `Stats::exact_cells` counts the others. The volume outside the part is
+   given a small fraction of the material's stiffness, raised and reported
+   (`Stats::fictitious`) when a nearly incompressible material needs more.
+4. **Supports and loads** (`cell`). A cell face is not a face of the part, so a prescribed
+   displacement is imposed weakly by Nitsche's method on the face's own triangles, with the
+   parameter of each cell from that cell's eigenvalue problem. Pressures, tractions and forces
+   are integrated over the face's triangles, gravity over the material.
+5. **Solution** (`solve`). Assembled cell by cell in a fixed order into `fieldcraft-solver`'s
+   sparse matrix, ordered by its nested dissection of the cells
+   (`ordering::element_dissection`) and factored by its Cholesky; the caps on cells, matrix
+   entries and factor entries refuse a model that would not fit.
+
+The grid is uniform, so a stressed feature needs cells of its own size everywhere, and the
+stress is the derivative of a cell's polynomial, least accurate on the boundary of the part.
+
+Verification (`crates/fcm/tests`): patch tests, exact but for the fictitious stiffness
+(`patch.rs`, `hydrostatic.rs`);
+Lamé's cylinder with the measured orders of convergence, h^(p+1) in the displacement and h^p in
+the stress (`lame.rs`); NAFEMS LE1, MacNeal–Harder's cantilevers and thick cylinder and
+Kirsch's plate against their published targets, within the tolerances the oracle's cases of the
+same problems have (`benchmarks.rs`); the stress at a hole and at the fillet of the oracle's
+bracket over six positions of the grid (`hole.rs`, `bracket.rs`); every part of the meshing
+corpus under its own weight, for the volume and the reaction (`corpus.rs`).
 
 ## Explicit solver
 

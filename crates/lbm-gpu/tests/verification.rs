@@ -12,19 +12,21 @@
 
 #[path = "../../lbm/tests/common/mod.rs"]
 mod common;
+#[path = "verification/device.rs"]
+mod device;
+#[path = "verification/sa.rs"]
+mod sa;
 #[path = "../../lbm/tests/support/wall_balance.rs"]
 mod wall_balance;
 #[path = "verification/zones.rs"]
 mod zones;
 
-use std::ops::{Deref, DerefMut};
-use std::sync::{Mutex, MutexGuard};
-
 use common::*;
+use device::{Gpu, gpu, turn};
 use fieldcraft_gpu::select::{Policy, gpu_required};
 use fieldcraft_lbm::backend::Backend;
 use fieldcraft_lbm::statistics::Blocks;
-use fieldcraft_lbm::{Flow, Setup};
+use fieldcraft_lbm::{Error, Flow, Setup};
 use fieldcraft_lbm_gpu::{GpuFlow, Options, Streaming};
 use fieldcraft_model::{
     BoxFace, Collision, Directional, FaceCondition, Fluid, FluidDomain, FluidThermal, GeometryRef, HrrSigma, Material, Model, Outflow, Procedure,
@@ -33,56 +35,15 @@ use fieldcraft_model::{
 
 const PERIODIC: FaceCondition = FaceCondition::Periodic {};
 
-/// Whose turn it is on the GPU.
-static TURN: Mutex<()> = Mutex::new(());
-
-/// The next turn on the GPU (a test that failed while holding it leaves it to the next).
-fn turn() -> MutexGuard<'static, ()> {
-    TURN.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// A flow on the GPU, holding the turn until it is dropped (the flow first, then the turn).
-struct Gpu {
-    flow: GpuFlow,
-    _turn: MutexGuard<'static, ()>,
-}
-
-impl Deref for Gpu {
-    type Target = GpuFlow;
-    fn deref(&self) -> &GpuFlow {
-        &self.flow
-    }
-}
-
-impl DerefMut for Gpu {
-    fn deref_mut(&mut self) -> &mut GpuFlow {
-        &mut self.flow
-    }
-}
-
-/// The flow on the GPU `FIELDCRAFT_GPU` picks, or `None` to skip (a failure when a GPU is
-/// required).
-fn gpu(flow: &Flow, streaming: Streaming) -> Option<Gpu> {
-    let policy = Policy::from_env().expect("FIELDCRAFT_GPU names a policy");
-    let turn = turn();
-    match GpuFlow::with_options(flow, policy, Options { streaming, profile: false }) {
-        Ok(g) => {
-            println!("GPU: {} ({streaming:?})", g.adapter_name());
-            Some(Gpu { flow: g, _turn: turn })
-        }
-        Err(e) if gpu_required() => panic!("a GPU is required: {e}"),
-        // Only a missing device skips: a shader that does not compile is a failure anywhere.
-        Err(e) if e.to_string().contains("no GPU device") => {
-            println!("skipping: {e}");
-            None
-        }
-        Err(e) => panic!("{e}"),
-    }
-}
-
 /// Every collision (the multiple-relaxation-time one too) with every layout.
 fn cases() -> impl Iterator<Item = (Collision, Streaming)> {
     COLLISIONS.into_iter().chain([Collision::Mrt]).flat_map(|c| [Streaming::InPlace, Streaming::TwoBuffers].map(move |s| (c, s)))
+}
+
+/// [`cases`] for a set-up below the multiple-relaxation-time collision's stability bound
+/// (`fieldcraft_lbm::mrt::MIN_VISCOSITY`, τ⁺ 0.50354), where that collision is refused.
+fn cases_close_to_one_half() -> impl Iterator<Item = (Collision, Streaming)> {
+    COLLISIONS.into_iter().flat_map(|c| [Streaming::InPlace, Streaming::TwoBuffers].map(move |s| (c, s)))
 }
 
 /// Both backends through every step; the CPU's fields and the GPU's.
@@ -271,6 +232,8 @@ fn sphere_flow(collision: Collision, walls: WallTreatment, moving: Option<[f64; 
             turbulence: None,
             steady: None,
             walls,
+            inlet_ramp: None,
+            trace_bulk_one: false,
         },
     );
     prepare(&m, std::slice::from_ref(&ball))
@@ -329,6 +292,28 @@ fn interpolated_walls_match_the_cpu_fields_and_forces() {
     }
 }
 
+/// The sphere with quadratic interpolated walls (three nodes in line where the cell and the two
+/// behind it are fluid, linear elsewhere), at rest: the GPU's fields and skin force against the
+/// CPU's within the crate's tolerances, every collision and layout. A moving wall keeps the
+/// linear form on both, so only walls at rest are checked here.
+#[test]
+fn quadratic_interpolated_walls_match_the_cpu_fields_and_forces() {
+    for (collision, streaming) in cases() {
+        let (setup, flow) = sphere_flow(collision, WallTreatment::InterpolatedQuadratic, None);
+        let links = flow.wall_links().unwrap();
+        assert!(links.interpolated > 0 && links.halfway() == 0 && links.quadratic > 0, "{links:?}");
+        let fractions = flow.interpolations();
+        assert!(fractions.iter().any(|i| i.quadratic && i.q < 0.5) && fractions.iter().any(|i| i.quadratic && i.q > 0.5));
+        let Some((mut cpu, mut gpu)) = both(&setup, flow, streaming) else { continue };
+        assert_eq!(Backend::wall_links(&*gpu), Some(links));
+        let (du, drho) = field_difference(&mut cpu, &mut gpu);
+        let (fc, fg, dforce) = skin_forces(&mut cpu, &mut gpu);
+        println!("{collision:?} quadratic sphere: CPU/GPU velocity {du:.2e}, density {drho:.2e}; force CPU {fc:?} GPU {fg:?} ({dforce:.2e})");
+        assert!(du < 2e-5 && drho < 1e-6, "{du} {drho}");
+        assert!(dforce < 5e-5, "{dforce}");
+    }
+}
+
 /// Halfway walls, the default, stay halfway on the GPU: no link interpolates, and the sphere's
 /// GPU drag is the CPU's halfway drag within the tolerance, which interpolated walls move by
 /// far more than it (so the check tells the two apart).
@@ -365,7 +350,7 @@ fn zou_he_channel_matches_the_cpu() {
         let dx = h / 10.0;
         let mut d = domain([0.0; 3], [l, h, dx], dx);
         d.faces.x_min = FaceCondition::Velocity { velocity: [umax, 0.0, 0.0], profile: Profile::Parabolic };
-        d.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Uniform };
+        d.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Uniform, sigma: None };
         d.faces.z_min = PERIODIC;
         d.faces.z_max = PERIODIC;
         let m = model(1.0, nu, d, collide(2.0 * l / umax, 0.05 * dx / umax, None, collision));
@@ -374,6 +359,42 @@ fn zou_he_channel_matches_the_cpu() {
         let (du, drho) = field_difference(&mut cpu, &mut gpu);
         println!("{collision:?} Zou–He channel: CPU/GPU velocity {du:.2e}, density {drho:.2e}");
         assert!(du < 2e-5 && drho < 1e-6, "{du} {drho}");
+    }
+}
+
+/// The Zou–He channel of [`zou_he_channel_matches_the_cpu`], started with a uniform initial field and its inlet ramped
+/// from that field to the parabolic profile over half the run (`inlet_ramp`). The CPU and the GPU are compared in the
+/// middle of the ramp and at its end, where a difference in the ramp would not have decayed yet.
+#[test]
+fn a_ramped_inlet_matches_the_cpu() {
+    for (collision, streaming) in cases() {
+        let (h, l, umax, nu) = (1.0, 4.0, 0.1, 0.05);
+        let dx = h / 10.0;
+        let mut d = domain([0.0; 3], [l, h, dx], dx);
+        d.faces.x_min = FaceCondition::Velocity { velocity: [umax, 0.0, 0.0], profile: Profile::Parabolic };
+        d.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Uniform, sigma: None };
+        d.faces.z_min = PERIODIC;
+        d.faces.z_max = PERIODIC;
+        d.initial_velocity = [0.5 * umax, 0.0, 0.0];
+        let (end, dt) = (2.0 * l / umax, 0.05 * dx / umax);
+        let ramp = 0.5 * end;
+        let mut p = collide(end, dt, None, collision);
+        if let Procedure::Fluid { inlet_ramp, .. } = &mut p {
+            *inlet_ramp = Some(ramp);
+        }
+        let ramp_steps = (ramp / dt).round() as u64;
+        let (_, flow) = prepare(&model(1.0, nu, d, p), &[]);
+        assert_eq!(flow.inlet_ramp_steps(), ramp_steps);
+        let Some(mut gpu) = gpu(&flow, streaming) else { continue };
+        let mut cpu = flow;
+        for stop in [ramp_steps / 2, ramp_steps] {
+            let n = stop - cpu.steps_done();
+            cpu.advance(n).unwrap();
+            gpu.advance(n).unwrap();
+            let (du, drho) = field_difference(&mut cpu, &mut gpu);
+            println!("{collision:?} ramped Zou–He channel at step {stop}: CPU/GPU velocity {du:.2e}, density {drho:.2e}");
+            assert!(du < 2e-5 && drho < 1e-6, "step {stop}: {du} {drho}");
+        }
     }
 }
 
@@ -392,7 +413,7 @@ fn convective_outlet_matches_the_cpu_with_a_vortex_and_backflow() {
         let side = n as f64;
         let mut d = domain([0.0; 3], [side, side, 1.0], 1.0);
         d.faces.x_min = FaceCondition::Velocity { velocity: [u0, 0.0, 0.0], profile: Profile::Uniform };
-        d.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Convective };
+        d.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Convective, sigma: None };
         for f in [BoxFace::YMin, BoxFace::YMax, BoxFace::ZMin, BoxFace::ZMax] {
             *d.faces.get_mut(f) = PERIODIC;
         }
@@ -432,8 +453,8 @@ fn edges_of_two_pressure_faces_match_the_cpu() {
         for streaming in [Streaming::InPlace, Streaming::TwoBuffers] {
             let mut d = domain([0.0; 3], [16.0, 8.0, 1.0], 1.0);
             d.faces.x_min = FaceCondition::Velocity { velocity: [0.05, 0.0, 0.0], profile: Profile::Uniform };
-            d.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow };
-            d.faces.y_max = FaceCondition::Pressure { pressure: 0.0, outflow };
+            d.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow, sigma: None };
+            d.faces.y_max = FaceCondition::Pressure { pressure: 0.0, outflow, sigma: None };
             d.faces.z_min = PERIODIC;
             d.faces.z_max = PERIODIC;
             let m = model(1.0, 0.05, d, step(800.0, 1.0, None));
@@ -539,7 +560,7 @@ fn a_heated_channel_matches_the_cpu() {
         let dx = h / 8.0;
         let mut d = domain([0.0; 3], [l, h, dx], dx);
         d.faces.x_min = FaceCondition::Velocity { velocity: [umax, 0.0, 0.0], profile: Profile::Parabolic };
-        d.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Uniform };
+        d.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Uniform, sigma: None };
         d.faces.z_min = PERIODIC;
         d.faces.z_max = PERIODIC;
         let mut t = FluidThermal::default();
@@ -569,7 +590,7 @@ fn wall_heat_at_a_held_inlet_matches_the_cpu() {
         let alpha = 2.0 / 3.0 * umax * h / 200.0;
         let mut d = domain([0.0; 3], [l, h, dx], dx);
         d.faces.x_min = FaceCondition::Velocity { velocity: [umax, 0.0, 0.0], profile: Profile::Parabolic };
-        d.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Uniform };
+        d.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Uniform, sigma: None };
         d.faces.z_min = PERIODIC;
         d.faces.z_max = PERIODIC;
         let mut t = FluidThermal { initial_temperature: kelvin(0.0), ..FluidThermal::default() };
@@ -632,6 +653,7 @@ fn a_second_solve_reuses_the_compiled_kernels() {
 /// poll returns, which failed as "the readback did not complete" (#800).
 #[test]
 fn concurrent_solves_on_the_shared_device_read_back() {
+    const SOLVES: usize = 4;
     let mut d = domain([0.0; 3], [1.0, 1.0, 0.25], 0.0625);
     d.faces.z_min = PERIODIC;
     d.faces.z_max = PERIODIC;
@@ -641,25 +663,32 @@ fn concurrent_solves_on_the_shared_device_read_back() {
     // The other tests wait: these solves share the device only with each other.
     let _turn = turn();
     let solves: Vec<Option<std::result::Result<(), String>>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..4)
+        let handles: Vec<_> = (0..SOLVES)
             .map(|_| {
                 scope.spawn(|| {
                     let mut g = match GpuFlow::with_options(&flow, policy, Options { streaming: Streaming::InPlace, profile: false }) {
                         Ok(g) => g,
-                        Err(e) if !gpu_required() && e.to_string().contains("no GPU device") => return None,
+                        Err(Error::NoDevice) if !gpu_required() => return None,
                         Err(e) => return Some(Err(e.to_string())),
                     };
                     Some((0..40).try_for_each(|_| {
                         g.advance(2).map_err(|e| e.to_string())?;
-                        g.mass().map(|_| ()).map_err(|e| e.to_string())
+                        let mass = g.mass().map_err(|e| e.to_string())?;
+                        if mass.is_finite() && mass > 0.0 { Ok(()) } else { Err(format!("invalid mass read back: {mass}")) }
                     }))
                 })
             })
             .collect();
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
+    let mut completed = 0;
     for solve in solves.into_iter().flatten() {
         solve.unwrap();
+        completed += 1;
+    }
+    assert!(completed == SOLVES || (completed == 0 && !gpu_required()), "{completed} of {SOLVES} concurrent solves completed");
+    if completed == 0 {
+        println!("skipping: no GPU device for the concurrent readback test");
     }
 }
 
@@ -718,6 +747,8 @@ fn runs_to_steady_state_stop_where_the_cpu_does() {
         turbulence: None,
         steady,
         walls: Default::default(),
+        inlet_ramp: None,
+        trace_bulk_one: false,
     };
     let (h, nu, n) = (1.0, 1.0 / 6.0, 16usize);
     let dx = h / n as f64;
@@ -801,7 +832,7 @@ fn odd_even_and_chunk_readbacks_match_the_cpu_with_heat_open_and_slip_faces() {
     for (collision, streaming) in cases() {
         let mut d = domain([0.0; 3], [16.0, 8.0, 1.0], 1.0);
         d.faces.x_min = FaceCondition::Velocity { velocity: [0.01, 0.0, 0.0], profile: Profile::Uniform };
-        d.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Uniform };
+        d.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Uniform, sigma: None };
         d.faces.y_max = FaceCondition::Slip {};
         d.faces.z_min = PERIODIC;
         d.faces.z_max = PERIODIC;
@@ -827,6 +858,8 @@ fn odd_even_and_chunk_readbacks_match_the_cpu_with_heat_open_and_slip_faces() {
                 turbulence: None,
                 steady: None,
                 walls: Default::default(),
+                inlet_ramp: None,
+                trace_bulk_one: false,
             },
         );
         let (_, flow) = prepare(&m, &[]);
@@ -861,6 +894,8 @@ fn odd_even_and_chunk_readbacks_match_the_cpu_around_an_obstacle() {
                 turbulence: None,
                 steady: None,
                 walls: Default::default(),
+                inlet_ramp: None,
+                trace_bulk_one: false,
             },
         );
         let (_, flow) = prepare(&m, &[ball]);
@@ -1008,7 +1043,7 @@ fn heated_couette_flow_with_smagorinsky_matches_the_cpu() {
 /// four digits throughout, so its bound is the measured peak with a margin; TRT stays near 3e-6.
 #[test]
 fn a_cavity_held_by_the_closure_follows_the_cpu() {
-    for (collision, streaming) in cases() {
+    for (collision, streaming) in cases_close_to_one_half() {
         let (l, re, steps) = (48.0, 5000.0, 1000.0);
         let mut d = domain([0.0; 3], [l, l, 1.0], 1.0);
         d.faces.y_max = FaceCondition::MovingWall { velocity: [0.1, 0.0, 0.0] };
@@ -1057,6 +1092,63 @@ fn thin_walls_are_refused_clearly() {
     let (_, flow) = prepare(&hot_model(1.0, 0.1, 0.05, d, step(10.0, 1.0, None)), &[]);
     let e = GpuFlow::with_options(&flow, Policy::from_env().expect("FIELDCRAFT_GPU names a policy"), Options::default()).err().map(|e| e.to_string());
     assert!(e.as_deref().is_some_and(|e| e.contains("baffles") && e.contains("CPU")), "{e:?}");
+}
+
+/// The subgrid model the matched on-node wall is checked with: Smagorinsky's or Vreman's, never with Van
+/// Driest's damping (the CPU refuses the two together: the rows below the matching height carry their own).
+fn matched_on_node_turbulence(vreman: bool) -> Turbulence {
+    let wall_model = Some(fieldcraft_model::WallModel::SpaldingBounceMatched);
+    if vreman {
+        Turbulence::Vreman { constant: 0.18, prandtl: 0.9, wall_model }
+    } else {
+        Turbulence::Smagorinsky { constant: 0.1, prandtl: 0.9, van_driest: None, wall_model }
+    }
+}
+
+/// The matched on-node wall (`spalding_bounce_matched`: the law read at MATCHING_ROWS = 4 cells,
+/// the rows between relaxed by the mixing length) in the coarse channel of [`on_node_channel`],
+/// 150 steps on the regularised, hybrid and TRT collisions, both layouts: the fields, the walls'
+/// drag and the sampled stresses at [`check_on_node`]'s tolerances.
+#[test]
+#[ignore = "heavy: cargo xtask test --heavy (CI heavy job)"]
+fn the_matched_on_node_wall_follows_the_cpu() {
+    for (collision, sigma) in ON_NODE_COLLISIONS {
+        for streaming in [Streaming::InPlace, Streaming::TwoBuffers] {
+            let (setup, flow) = on_node_channel(matched_on_node_turbulence(false), collision, sigma, 150.0);
+            let Some(r) = on_node_difference(flow, setup.steps, streaming) else { return };
+            check_on_node(&format!("matched wall, {collision:?}, {streaming:?}"), &r);
+        }
+    }
+}
+
+/// The friction Reynolds number of the MRT cases. MRT is refused below a lattice viscosity of 1.1801e-3
+/// (its stability bound), and the Re_τ 180 channel's is 2.12e-4; the viscosity scales as 1 / Re_τ, so
+/// Re_τ 20 gives 1.9e-3, about 1.6 times the bound.
+const MRT_RE_TAU: f64 = 20.0;
+
+/// The matched on-node wall with Vreman's model on TRT, and with MRT (Smagorinsky's and Vreman's) at
+/// [`MRT_RE_TAU`], both layouts, the same tolerances: the layer cells' rate through every collision the GPU
+/// runs with it.
+#[test]
+#[ignore = "heavy: cargo xtask test --heavy (CI heavy job)"]
+fn the_matched_on_node_wall_follows_the_cpu_with_vreman_and_mrt() {
+    for (vreman, collision, re_tau) in [(true, Collision::Trt, 180.0), (false, Collision::Mrt, MRT_RE_TAU), (true, Collision::Mrt, MRT_RE_TAU)] {
+        for streaming in [Streaming::InPlace, Streaming::TwoBuffers] {
+            let (setup, flow) = on_node_channel_at(matched_on_node_turbulence(vreman), collision, None, 150.0, re_tau);
+            let Some(r) = on_node_difference(flow, setup.steps, streaming) else { return };
+            let model = if vreman { "Vreman" } else { "Smagorinsky" };
+            check_on_node(&format!("matched wall, {model}, {collision:?}, {streaming:?}"), &r);
+        }
+    }
+}
+
+/// The trunk gate's representative of [`the_matched_on_node_wall_follows_the_cpu`]: the TRT collision
+/// in one layout, the same channel and tolerances.
+#[test]
+fn the_matched_on_node_wall_follows_the_cpu_on_trt() {
+    let (setup, flow) = on_node_channel(matched_on_node_turbulence(false), Collision::Trt, None, 150.0);
+    let Some(r) = on_node_difference(flow, setup.steps, Streaming::InPlace) else { return };
+    check_on_node("matched wall, Trt, InPlace", &r);
 }
 
 /// A body force changed while the flow runs (`Backend::set_acceleration`, for a flow held at a
@@ -1120,7 +1212,7 @@ fn wall_modelled(mut p: Procedure, c: f64) -> Procedure {
 /// the f32 momentum exchange resolves; the channel below compares the wall drag.
 #[test]
 fn couette_flow_with_the_wall_model_matches_the_cpu() {
-    for (collision, streaming) in cases() {
+    for (collision, streaming) in cases_close_to_one_half() {
         let (h, nu, rho, u_wall, n, c) = (1.0, 5e-6, 1.2, 0.1, 8usize, 0.4);
         let dx = h / n as f64;
         let mut d = domain([0.0; 3], [dx, h, dx], dx);
@@ -1136,10 +1228,7 @@ fn couette_flow_with_the_wall_model_matches_the_cpu() {
         let (rc, rg) = (Backend::eddy_viscosity_ratio(&cpu), gpu.eddy_viscosity_ratio());
         println!("{collision:?} wall-modelled Couette, GPU vs CPU: velocity {du:.2e}, density {drho:.2e}; ν_t/ν CPU {rc:.4} GPU {rg:.4}");
         assert!(rc > 1.0, "the wall model's viscosity shows: {rc}");
-        // The multiple-relaxation-time collision's density keeps fewer f32 digits here (1.2e-5
-        // measured on the GB10; its velocity 6.3e-6).
-        let drho_max = if collision == Collision::Mrt { 3e-5 } else { 1e-6 };
-        assert!(du < 1e-4 && drho < drho_max, "{du} {drho}");
+        assert!(du < 1e-4 && drho < 1e-6, "{du} {drho}");
         assert!((rg - rc).abs() < 1e-3 * rc, "{rg} vs {rc}");
     }
 }
@@ -1151,12 +1240,12 @@ fn couette_flow_with_the_wall_model_matches_the_cpu() {
 /// bounce-back's exchange plus what the reconstruction takes, two parts about 450 times the body
 /// force in this start-up that nearly cancel (the net drag is 0.1 to 9 times the body force), so
 /// the states' f32 differences show in it magnified. Measured on the GB10 after 150 steps: velocity
-/// 2.3e-6 (TRT), 2.7e-6 (regularised) and 1.0e-6 (MRT), the wall cells at their imposed velocity
-/// within as much; wall drag 2.8e-4, 3.2e-4 and 9.8e-6 of itself, about 5e-6 of either part. The
+/// 2.3e-6 (TRT) and 2.7e-6 (regularised), the wall cells at their imposed velocity
+/// within as much; wall drag 2.8e-4 and 3.2e-4 of itself, about 5e-6 of either part. The
 /// steady channel below compares the drag to the force tests' tolerance.
 #[test]
 fn a_coarse_wall_modelled_channel_follows_the_cpu() {
-    for (collision, streaming) in cases() {
+    for (collision, streaming) in cases_close_to_one_half() {
         let (setup, flow) = coarse_channel(|p| wall_modelled(p, 0.1), collision);
         let grid = *flow.grid();
         let Some((mut cpu, mut gpu)) = both(&setup, flow, streaming) else { continue };
@@ -1243,16 +1332,16 @@ fn van_driest(mut p: Procedure, c: f64, wall_model: bool) -> Procedure {
 /// the wall model: every wall cell's u_τ from Spalding's law and every cell's damped constant
 /// change each step in a three-dimensional flow. Against the CPU after 150 steps, at the wall
 /// model's tolerances: the fields, the largest eddy viscosity ratio and the wall cells' largest
-/// y⁺ (`Backend::wall_y_plus`). Measured on the GB10, TRT / regularised / MRT: on the
-/// bounce-back walls, velocity 3.3e-6 / 5.6e-6 / 5.5e-7, density 5.3e-7 / 2.6e-7 / 7.1e-8, ν_t/ν
-/// 1.3e-5 / 1.4e-5 / 1.2e-4 of itself, y⁺ (11.8 to 12.6) 3.9e-6 / 6.3e-6 / 1.3e-6; under the wall
-/// model, velocity 2.1e-6 / 2.8e-6 / 9.8e-7, density 4.0e-7 / 2.0e-7 / 1.0e-7, ν_t/ν 1.1e-5 /
-/// 1.3e-5 / 2.3e-5, y⁺ (13.6 to 14.6) within 2e-7. With the damping left out of the GPU's
+/// y⁺ (`Backend::wall_y_plus`). Measured on the GB10, TRT / regularised: on the
+/// bounce-back walls, velocity 3.3e-6 / 5.6e-6, density 5.3e-7 / 2.6e-7, ν_t/ν
+/// 1.3e-5 / 1.4e-5 of itself, y⁺ (11.8 to 12.6) 3.9e-6 / 6.3e-6; under the wall
+/// model, velocity 2.1e-6 / 2.8e-6, density 4.0e-7 / 2.0e-7, ν_t/ν 1.1e-5 /
+/// 1.3e-5, y⁺ (13.6 to 14.6) within 2e-7. With the damping left out of the GPU's
 /// collision the velocity differs by 0.12 of the largest speed.
 #[test]
 fn a_coarse_channel_with_van_driest_damping_follows_the_cpu() {
     for wall_model in [false, true] {
-        for (collision, streaming) in cases() {
+        for (collision, streaming) in cases_close_to_one_half() {
             let (setup, flow) = coarse_channel(|p| van_driest(p, 0.1, wall_model), collision);
             assert!(flow.van_driest() && flow.wall_model() == wall_model);
             let Some((mut cpu, mut gpu)) = both(&setup, flow, streaming) else { continue };
@@ -1286,18 +1375,23 @@ fn on_node_turbulence(vreman: bool) -> Turbulence {
     }
 }
 
-/// The collisions the on-node bounce is checked with, and their σ: regularised, hybrid at σ 0.99,
-/// MRT and TRT.
-const ON_NODE_COLLISIONS: [(Collision, Option<HrrSigma>); 4] =
-    [(Collision::Regularized, None), (Collision::Hrr, Some(HrrSigma::Value(0.99))), (Collision::Mrt, None), (Collision::Trt, None)];
+/// The collisions the on-node bounce is checked with, and their σ: regularised, hybrid at σ 0.99
+/// and TRT.
+const ON_NODE_COLLISIONS: [(Collision, Option<HrrSigma>); 3] =
+    [(Collision::Regularized, None), (Collision::Hrr, Some(HrrSigma::Value(0.99))), (Collision::Trt, None)];
 
 /// The CPU's coarse on-node channel (`crates/lbm/tests/wall_bounce.rs`): 6 cells per half-height,
 /// Re_τ 180, periodic in x and z, the box 2δ + Δx high (13 cells) so that the walls through the
 /// outermost cells' centres are 2δ apart, started from a perturbed blunt profile, driven by a body
 /// force, `steps` steps.
 fn on_node_channel(turbulence: Turbulence, collision: Collision, sigma: Option<HrrSigma>, steps: f64) -> (Setup, Flow) {
+    on_node_channel_at(turbulence, collision, sigma, steps, 180.0)
+}
+
+/// [`on_node_channel`] at a friction Reynolds number `re_tau`: the lattice viscosity is ∝ 1 / re_tau.
+fn on_node_channel_at(turbulence: Turbulence, collision: Collision, sigma: Option<HrrSigma>, steps: f64, re_tau: f64) -> (Setup, Flow) {
     use std::f64::consts::PI;
-    let (n, re_tau, ub) = (6usize, 180.0, 15.7);
+    let (n, ub) = (6usize, 15.7);
     let dx = 1.0 / n as f64;
     let (lx, lz) = ((2.0 * PI * n as f64).round() * dx, (PI * n as f64).round() * dx);
     let mut d = domain([0.0; 3], [lx, 2.0 + dx, lz], dx);
@@ -1369,7 +1463,7 @@ fn on_node_difference(flow: Flow, steps: u64, streaming: Streaming) -> Option<On
 }
 
 /// Han, Ooka and Kikumoto's on-node bounce (their eq. 14) in the perturbed coarse channel, 150
-/// steps from the start (no warm-up), on the regularised, hybrid (σ 0.99), MRT and TRT
+/// steps from the start (no warm-up), on the regularised, hybrid (σ 0.99) and TRT
 /// collisions, with Smagorinsky's model and Van Driest's damping and with Vreman's, both layouts:
 /// the fields, the walls' drag and stresses at [`check_on_node`]'s tolerances.
 #[test]
@@ -1405,11 +1499,11 @@ fn the_on_node_wall_function_bounce_follows_the_cpu_in_han_s_a20_channel() {
     }
 }
 /// The on-node bounce twice on one device gives the same fields and wall forces bit for bit (the
-/// paper's MRT with Smagorinsky's model and Van Driest's damping, and the hybrid collision with
+/// regularised collision with Smagorinsky's model and Van Driest's damping, and the hybrid collision with
 /// Vreman's, in the coarse channel), both layouts.
 #[test]
 fn the_on_node_wall_function_bounce_is_deterministic_on_its_device() {
-    for (vreman, collision, sigma) in [(false, Collision::Mrt, None), (true, Collision::Hrr, Some(HrrSigma::Value(0.99)))] {
+    for (vreman, collision, sigma) in [(false, Collision::Regularized, None), (true, Collision::Hrr, Some(HrrSigma::Value(0.99)))] {
         for streaming in [Streaming::InPlace, Streaming::TwoBuffers] {
             let (setup, flow) = on_node_channel(on_node_turbulence(vreman), collision, sigma, 150.0);
             let run = || {
@@ -1553,7 +1647,7 @@ fn a_coarse_channel_with_the_wall_function_bounce_follows_the_cpu() {
         }
         p
     };
-    for (collision, streaming) in cases() {
+    for (collision, streaming) in cases_close_to_one_half() {
         let (setup, flow) = coarse_channel(bounce, collision);
         assert!(flow.wall_bounce() && flow.van_driest());
         let Some((mut cpu, mut gpu)) = both(&setup, flow, streaming) else { continue };
@@ -1719,7 +1813,7 @@ fn sigma_one_is_the_regularised_collision_on_the_gpu() {
 /// Vreman's model with every collision that takes it, in both cases and layouts, against the CPU.
 #[test]
 fn vreman_s_model_follows_the_cpu() {
-    for collision in [Collision::Trt, Collision::Regularized, Collision::Mrt] {
+    for collision in [Collision::Trt, Collision::Regularized] {
         les_cases("Vreman 0.18", 180.0, les(None, Some(VREMAN)), collision);
     }
     les_cases("Vreman 0.18", 180.0, les(Some(HrrSigma::Value(0.9)), Some(VREMAN)), Collision::Hrr);
@@ -1953,35 +2047,81 @@ fn a_thermal_contact_matches_the_cpu() {
     }
 }
 
+/// A channel 3 × `height` (8 cells per unit) with a parabolic inlet at 1 °C, an outlet, the roof
+/// `roof`, the floor `floor`, and a powered conducting block across y ∈ [0.375, 0.625], run part
+/// way to steady state on the CPU and the GPU (`None` without a GPU).
+fn heated_block_channel(
+    height: f64,
+    roof: FaceCondition,
+    floor: ThermalCondition,
+    power: f64,
+    collision: Collision,
+    streaming: Streaming,
+) -> Option<(Flow, Gpu)> {
+    let (n, nu, alpha) = (8usize, 0.02, 0.02);
+    let dx = 1.0 / n as f64;
+    let mut d = domain([0.0; 3], [3.0, height, dx], dx);
+    d.faces.x_min = FaceCondition::Velocity { velocity: [0.05, 0.0, 0.0], profile: Profile::Parabolic };
+    d.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Uniform, sigma: None };
+    d.faces.y_max = roof;
+    d.faces.z_min = PERIODIC;
+    d.faces.z_max = PERIODIC;
+    d.obstacles = vec!["Block".into()];
+    let mut t = FluidThermal { initial_temperature: kelvin(1.0), ..FluidThermal::default() };
+    t.faces.x_min = ThermalCondition::Temperature { value: kelvin(1.0) };
+    t.faces.y_min = floor;
+    t.solids = vec![conducting("Block", power)];
+    d.thermal = Some(t);
+    let dt = 0.25 * dx * dx / nu;
+    let m = cht_model([1.0, nu, alpha], (2.0, [0.5; 3], 1.0), d, collide(40.0, dt, None, collision));
+    let block = [obstacle("Block", cuboid([0.75, 0.375, -1.0], [1.25, 0.625, 1.0]), &CUBOID_FACES)];
+    let (setup, cpu) = prepare(&m, &block);
+    both(&setup, cpu, streaming)
+}
+
 /// A powered block conducting in a channel flow (parabolic inlet, outlet): the interface links
 /// under advection, against the CPU in velocity, temperature and every face's heat. lavapipe:
 /// temperature 2.5–2.7e-6, heat 3.2–3.3e-6, velocity 1.6–2.0e-6.
 #[test]
 fn a_heated_block_in_a_channel_matches_the_cpu() {
     for (collision, streaming) in cases() {
-        let (n, nu, alpha) = (8usize, 0.02, 0.02);
-        let dx = 1.0 / n as f64;
-        let mut d = domain([0.0; 3], [3.0, 1.0, dx], dx);
-        d.faces.x_min = FaceCondition::Velocity { velocity: [0.05, 0.0, 0.0], profile: Profile::Parabolic };
-        d.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Uniform };
-        d.faces.z_min = PERIODIC;
-        d.faces.z_max = PERIODIC;
-        d.obstacles = vec!["Block".into()];
-        let mut t = FluidThermal { initial_temperature: kelvin(1.0), ..FluidThermal::default() };
-        t.faces.x_min = ThermalCondition::Temperature { value: kelvin(1.0) };
-        t.solids = vec![conducting("Block", 0.01)];
-        d.thermal = Some(t);
-        let dt = 0.25 * dx * dx / nu;
-        let m = cht_model([1.0, nu, alpha], (2.0, [0.5; 3], 1.0), d, collide(40.0, dt, None, collision));
-        let block = [obstacle("Block", cuboid([0.75, 0.375, -1.0], [1.25, 0.625, 1.0]), &CUBOID_FACES)];
-        let (setup, cpu) = prepare(&m, &block);
-        let Some((mut cpu, mut gpu)) = both(&setup, cpu, streaming) else { continue };
+        let Some((mut cpu, mut gpu)) = heated_block_channel(1.0, FaceCondition::Wall {}, ThermalCondition::Adiabatic {}, 0.01, collision, streaming)
+        else {
+            continue;
+        };
         let (du, drho) = field_difference(&mut cpu, &mut gpu);
         let (dt, dh) = heat_difference(&mut cpu, &mut gpu);
         println!("{collision:?} heated block in a channel: GPU vs CPU: velocity {du:.2e} density {drho:.2e} temperature {dt:.2e} heat {dh:.2e}");
         // (the regularised collision round the block: density 1.4e-6 on lavapipe)
         assert!(du < 2e-5 && drho < 2e-6, "{du} {drho}");
         assert!(dt < 2e-5 && dh < 2e-5, "{dt} {dh}");
+    }
+}
+
+/// The lower half of [`heated_block_channel`] with its roof a symmetry plane through the block
+/// (crates/lbm/tests/symmetry.rs: the half is the whole's to round-off on the CPU): the plane's
+/// reflected links, the links reflected off the block's mirror image, the half parabola at the
+/// inlet, the solid cells facing their mirror image and the block's power spread over its
+/// mirror images too (it is given its whole power), all read from the CPU's setup, against the
+/// CPU in velocity, temperature, heat and force.
+#[test]
+fn a_half_channel_on_a_symmetry_plane_matches_the_cpu() {
+    for (collision, streaming) in cases() {
+        let floor = ThermalCondition::Temperature { value: kelvin(1.0) };
+        let Some((mut cpu, mut gpu)) = heated_block_channel(0.5, FaceCondition::Symmetry {}, floor, 0.01, collision, streaming) else {
+            continue;
+        };
+        let (du, drho) = field_difference(&mut cpu, &mut gpu);
+        let (dt, dh) = heat_difference(&mut cpu, &mut gpu);
+        let a = Backend::forces(&mut cpu).unwrap();
+        let b = gpu.forces().unwrap();
+        let scale = a.iter().flatten().map(|v| v.abs()).fold(0.0, f64::max).max(1e-30);
+        let df = a.iter().flatten().zip(b.iter().flatten()).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max) / scale;
+        println!(
+            "{collision:?} half channel on a symmetry plane: GPU vs CPU: velocity {du:.2e} density {drho:.2e} temperature {dt:.2e} heat {dh:.2e} force {df:.2e}"
+        );
+        assert!(du < 2e-5 && drho < 2e-6, "{du} {drho}");
+        assert!(dt < 2e-5 && dh < 2e-5 && df < 5e-5, "{dt} {dh} {df}");
     }
 }
 
@@ -1994,7 +2134,7 @@ fn a_conductor_through_the_inlet_and_the_outlet_matches_the_cpu() {
     let dx = 1.0 / n as f64;
     let mut d = domain([0.0; 3], [2.0, 1.0, dx], dx);
     d.faces.x_min = FaceCondition::Velocity { velocity: [0.05, 0.0, 0.0], profile: Profile::Uniform };
-    d.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Uniform };
+    d.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Uniform, sigma: None };
     d.faces.z_min = PERIODIC;
     d.faces.z_max = PERIODIC;
     d.obstacles = vec!["Plate".into()];
@@ -2353,11 +2493,13 @@ fn wall_modelled_channel(lm: &LeeMoser, n: usize) -> Option<ChannelResult> {
             }
             samples += 1;
         }
-        if monitor.samples_at(k)
-            && let Some(reason) = monitor.sample(&setup, &mut *gpu, k).unwrap()
-        {
-            stop = format!("{} at {:.1} δ/u_τ", reason.name(), k as f64 * dt);
-            break;
+        if monitor.samples_at(k) {
+            // The monitor watches the mass flow only; its wall forces are the last step's, as the backend gives them.
+            let wall_forces = gpu.forces().unwrap();
+            if let Some(reason) = monitor.sample(&setup, &mut *gpu, k, &wall_forces).unwrap() {
+                stop = format!("{} at {:.1} δ/u_τ", reason.name(), k as f64 * dt);
+                break;
+            }
         }
         if k % (setup.steps / 20).max(1) < every {
             println!("  Re_τ {} {n}/δ: t = {:.1} δ/u_τ, {:.0} s", lm.re_tau.round(), k as f64 * dt, clock.elapsed().as_secs_f64());
@@ -3222,6 +3364,8 @@ impl HanSetup {
                 "smagorinsky: estimate (C D)^2 sqrt(2 S:S) of the finite-difference strain, D Van Driest's at the nominal y+ (the device's is Hou's, from the flux)",
                 " (ν_t a finite-difference estimate)",
             ),
+            // Not a subgrid model: these channel cases never run it.
+            Turbulence::SpalartAllmaras { .. } => ("spalart_allmaras: not a subgrid model, not checked here", ""),
         }
     }
 }
@@ -3402,6 +3546,7 @@ impl ChannelStats {
                     let y_plus = (j as f64 + self.half).min((ny - 1 - j) as f64 + self.half) * self.dx * self.re_tau;
                     (constant * van_driest.map_or(1.0, |a| 1.0 - (-y_plus / a).exp())).powi(2)
                 }
+                Turbulence::SpalartAllmaras { .. } => 0.0,
             })
             .collect();
         let (first, last) = (self.wall_rows, ny - 1 - self.wall_rows);
@@ -3422,6 +3567,7 @@ impl ChannelStats {
             let nu_t = match self.turbulence {
                 Turbulence::Vreman { .. } => vreman::eddy_viscosity(&g, c),
                 Turbulence::Smagorinsky { .. } => c * (2.0 * ss).sqrt(),
+                Turbulence::SpalartAllmaras { .. } => 0.0,
             };
             let ratio = nu_t / self.nu;
             let sigma = match self.sigma {
@@ -4197,7 +4343,7 @@ fn study_taylor_green_vortex_dissipation() {
 fn uniform_pressure_departure(collision: Collision, streaming: Streaming, tau: f64, size: [usize; 3], steps: u64) -> Option<f64> {
     let mut d = domain([0.0; 3], size.map(|n| n as f64), 1.0);
     d.faces.x_min = FaceCondition::Velocity { velocity: [0.05, 0.0, 0.0], profile: Profile::Uniform };
-    d.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Uniform };
+    d.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Uniform, sigma: None };
     d.faces.y_min = PERIODIC;
     d.faces.y_max = PERIODIC;
     d.faces.z_min = PERIODIC;
@@ -4239,6 +4385,10 @@ fn uniform_pressure_outlet_acceptance_sweep() {
     for collision in [Collision::Trt, Collision::Mrt, Collision::Regularized, Collision::Hrr] {
         for streaming in [Streaming::InPlace, Streaming::TwoBuffers] {
             for tau in [0.5001, 0.505, 0.518, 0.55] {
+                // The MRT collision is refused below its own stability bound (`mrt::MIN_VISCOSITY`).
+                if collision == Collision::Mrt && (tau - 0.5) / 3.0 < fieldcraft_lbm::mrt::MIN_VISCOSITY {
+                    continue;
+                }
                 for size in [[4, 1, 1], [16, 8, 2]] {
                     if let Some(worst) = uniform_pressure_departure(collision, streaming, tau, size, 30_000) {
                         assert!(worst <= 1e-5, "{worst}");
@@ -4253,7 +4403,7 @@ fn uniform_pressure_outlet_acceptance_sweep() {
 #[test]
 fn wall_measurement_closes_cpu_and_gpu_momentum_budgets() {
     use wall_balance::{closed_step, musker_request, population_momentum};
-    for (collision, streaming) in cases() {
+    for (collision, streaming) in cases_close_to_one_half() {
         let (setup, mut cpu) = coarse_channel(|p| wall_modelled(p, 0.1), collision);
         let Some(mut device) = gpu(&cpu, streaming) else { return };
         let area = 2.0 * (setup.grid.cells[0] * setup.grid.cells[2]) as f64;
@@ -4328,5 +4478,56 @@ fn validity_extrema_match_injected_fields_and_cpu() {
         let (a, b) = (ForceIndicator::from_history(&cpu_force), ForceIndicator::from_history(&gpu_force));
         assert!((a.peak_over_mean.unwrap() - b.peak_over_mean.unwrap()).abs() < 1e-5, "{a:?} {b:?}");
         assert!((a.largest_jump_over_mean.unwrap() - b.largest_jump_over_mean.unwrap()).abs() < 1e-5, "{a:?} {b:?}");
+    }
+}
+
+/// #820: rotated inlet planes, both signs, and a thin tangential dimension. Odd/even chunks
+/// exercise both AA phases; the two-buffer backend uses the same staged reconstruction.
+#[test]
+fn inlet_reconstruction_matches_cpu_on_every_axis() {
+    for sides in ["slip", "periodic"] {
+        for streaming in [Streaming::InPlace, Streaming::TwoBuffers] {
+            for axis in 0..3 {
+                for sign in [-1.0, 1.0] {
+                    let mut size = [8; 3];
+                    size[(axis + 2) % 3] = 1;
+                    let mut cpu = common::inlet::box_flow(Collision::Trt, 0.505, sides, 0.0, size, axis, sign);
+                    common::inlet::broadband(&mut cpu, axis, sign, 1e-6);
+                    let Some(mut gpu) = gpu(&cpu, streaming) else { return };
+                    for steps in [1, 2, 17, 40] {
+                        cpu.advance(steps).unwrap();
+                        gpu.advance(steps).unwrap();
+                        let (du, drho) = field_difference(&mut cpu, &mut gpu);
+                        println!("#820 {streaming:?} axis={axis} sign={sign} step={} du={du:.3e} drho={drho:.3e}", cpu.steps_done());
+                        assert!(du <= 2e-5 && drho <= 1e-6, "{du} {drho}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The original #820 failure plus broadband controls, without changing collision or viscosity.
+#[test]
+#[ignore = "heavy: cargo xtask test --heavy (CI heavy job)"]
+fn inlet_perturbations_decay_for_thirty_thousand_steps() {
+    for streaming in [Streaming::InPlace, Streaming::TwoBuffers] {
+        for (tau, seed, random) in [(0.505, 1e-6, false), (0.505, -1e-6, false), (0.505, 1e-6, true), (0.518, 1e-6, true)] {
+            let mut cpu = common::inlet::box_flow(Collision::Trt, tau, "slip", seed, [16; 3], 0, 1.0);
+            if random {
+                common::inlet::broadband(&mut cpu, 0, 1.0, seed);
+            }
+            let Some(mut gpu) = gpu(&cpu, streaming) else { return };
+            let mut windows = [0.0f64; 6];
+            for step in 0..120 {
+                gpu.advance(250).unwrap();
+                windows[step / 20] = windows[step / 20].max(common::inlet::departures(&mut *gpu, 0, 1.0)[0]);
+            }
+            let peak = common::inlet::departures(&mut *gpu, 0, 1.0);
+            println!("#820 {streaming:?} tau={tau} seed={seed} random={random}: final={peak:?}, windows={windows:?}");
+            assert!(peak.into_iter().all(|v| v <= 1e-6), "{peak:?}");
+            // Single-precision roundoff sets the floor, as in the existing GPU uniform-flow tests.
+            assert!(windows[2..].windows(2).all(|w| w[1] <= w[0] + 1e-6), "{windows:?}");
+        }
     }
 }

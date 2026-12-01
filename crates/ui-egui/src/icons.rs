@@ -39,6 +39,7 @@ pub const ALIASES: &[(&str, &str, &str)] = &[
     ("diagnostics.bug_report", "bug_report", ""),
     ("model.material.create", "material", ""),
     ("results.cut", "section", ""),
+    ("view.section", "section", ""),
     ("geometry.datum", "plane", ""),
     ("geometry.datum.axis", "axis", ""),
     ("geometry.datum.point", "point", ""),
@@ -63,8 +64,10 @@ pub const ALIASES: &[(&str, &str, &str)] = &[
     ("deck.write.abaqus", "export", ""),
     ("deck.write.nastran", "export", ""),
     ("deck.write.lsdyna", "export", ""),
+    ("deck.openfoam", "export", ""),
     ("mesh.export.stl", "export", ""),
     ("results.read", "import", ""),
+    ("results.openfoam", "import", ""),
     ("results.export.vtu", "export", ""),
     ("results.animate", "play", ""),
     ("solve.probe", "measure", ""),
@@ -72,6 +75,10 @@ pub const ALIASES: &[(&str, &str, &str)] = &[
     ("model.step.resultant", "measure", ""),
     ("model.equation.create", "joint", ""),
     ("model.load.pressure_field", "import", ""),
+    // A closed box, until a cavity icon of FieldCraft's own is drawn (`cargo xtask icons`).
+    ("solve.cavity", "box", ""),
+    ("model.step.cavity", "box", ""),
+    ("model.material.electromagnetic", "box", ""),
 ];
 
 /// SolidCraft's icons with FieldCraft's masters and aliases over them.

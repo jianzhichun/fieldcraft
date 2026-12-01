@@ -6,13 +6,13 @@ use fieldcraft_explicit::{ExplicitResult, solve_explicit};
 use fieldcraft_lbm::{FluidResult, Obstacle};
 use fieldcraft_mesh::surface::{BoundarySurface, SurfaceOptions};
 use fieldcraft_mesh::tet::geometry::AnalyticSurface;
-use fieldcraft_model::DisplaySystem;
 use fieldcraft_model::FluidDomain;
 use fieldcraft_model::units::Quantity;
+use fieldcraft_model::{BoxFace, DisplaySystem};
 use fieldcraft_parallel as parallel;
 use fieldcraft_solver::{
-    FrequencyOptions, Limits, Location, MassKind, StaticResult, StepResult as ImplicitResult, solve_buckle, solve_frequency, solve_heat,
-    solve_nonlinear, solve_static,
+    FrequencyOptions, Limits, Location, MassKind, StaticResult, StepResult as ImplicitResult, solve_buckle, solve_cavity, solve_frequency,
+    solve_heat, solve_nonlinear, solve_static,
 };
 use serde_json::{Value, json};
 
@@ -70,6 +70,16 @@ pub const FREQUENCY: CommandSpec = CommandSpec {
     run: run_frequency,
 };
 
+pub const CAVITY: CommandSpec = CommandSpec {
+    id: "solve.cavity",
+    label: "Solve Cavity Step",
+    params: r#"{"step": "Modes", "max_dofs": 6000000, "max_factor_entries": 400000000, "max_iterations": 3000, "threads": 8} — the resonant modes of an electromagnetic cavity step (its modes, range and element order) on Nédélec edge elements of its tetrahedra, with perfect conductors on the faces of its active perfect_conductor and conductor boundary conditions: each mode's frequency and electric field (normalised to a largest |E| of 1), and with conductors its `quality` factor from their surface resistance (kept in the session, not saved with the results yet); `max_iterations` caps the Lanczos vectors; the result stays in the session; `max_factor_entries` and `threads` as for solve.static"#,
+    form: Some(super::forms::SOLVE_CAVITY),
+    kind: CommandKind::Model,
+    requires: &[Requirement::Analysable, Requirement::ElementMaterial, Requirement::ElementSection, Requirement::Step],
+    run: run_cavity,
+};
+
 pub const BUCKLE: CommandSpec = CommandSpec {
     id: "solve.buckle",
     label: "Solve Buckling Step",
@@ -110,10 +120,52 @@ pub const HISTORY: CommandSpec = CommandSpec {
     run: history,
 };
 
+pub const OUTLET_REFLECTION: CommandSpec = CommandSpec {
+    id: "solve.outlet_reflection",
+    label: "Outlet Reflection Check",
+    params: r#"{"sigma": 0.25 (required), "omegas"?: [0.01, 0.02, 0.04]} — the plane-pulse check of the characteristic pressure outlet (`outflow: "characteristic"`) with relaxation σ, in lattice units, on its own duct (the model is not used): a 2048-cell duct with a velocity inlet at rest and a pressure outlet, TRT τ 0.51, a right-going Gaussian pulse (width 40 cells, amplitude 1e-4) started at cell 1000 and a probe at cell 1300, run 7400 steps with the uniform outlet and with the characteristic one (about 5 s). Returns `rate` (K = σ c_s / L per step), the uniform outlet's `uniform_peak_ratio` (reflected over incident peak: the control, a fully reflecting end), and for the characteristic outlet: `largest_departure` (the largest difference between its reflection and the one-pole response of rate K/2 to the uniform outlet's, Selle, Nicoud & Poinsot 2004, over the incident peak, up to `record_steps`), `tail_level` and `fitted_rate` (the decay rate of its reflection's tail over K/2); per `omegas` (radians per step, at most 16) the `windowed` spectral ratio of reflected to incident pulse over ±5w/c_s steps for the characteristic outlet, the one-pole prediction and the uniform outlet. The windowed ratio includes the truncated relaxation tail: it is not the outlet's |R| at that frequency"#,
+    form: Some(super::forms::OUTLET_REFLECTION),
+    kind: CommandKind::Session,
+    requires: &[],
+    run: outlet_reflection,
+};
+
+/// `solve.outlet_reflection`: the plane-pulse check of the characteristic outlet.
+fn outlet_reflection(_: &mut Session, p: &Value) -> Result<Value> {
+    // Required, without a default: a run takes seconds, so only an explicit call starts one.
+    let sigma: f64 = req(p, "sigma")?;
+    let omegas = match p.get("omegas") {
+        None => vec![0.01, 0.02, 0.04],
+        Some(v) => {
+            let list = v.as_array().filter(|a| a.len() <= fieldcraft_lbm::reflection::MAX_FREQUENCIES).ok_or_else(|| {
+                EngineError::invalid("omegas", format!("must be a list of at most {} frequencies", fieldcraft_lbm::reflection::MAX_FREQUENCIES))
+            })?;
+            list.iter()
+                .map(|w| w.as_f64().ok_or_else(|| EngineError::invalid("omegas", "must be numbers (radians per step)")))
+                .collect::<Result<Vec<f64>>>()?
+        }
+    };
+    let r = fieldcraft_lbm::reflection::outlet_reflection(sigma, &omegas)?;
+    let rows = |w: &[fieldcraft_lbm::reflection::Windowed]| w.iter().map(|w| json!({"omega": w.omega, "ratio": w.ratio})).collect::<Vec<_>>();
+    Ok(json!({
+        "sigma": r.sigma,
+        "rate": r.rate,
+        "record_steps": r.record_steps,
+        "uniform_peak_ratio": r.uniform_peak_ratio,
+        "incident_peak": r.incident_peak,
+        "largest_departure": r.largest_departure,
+        "tail_level": r.tail_level,
+        "fitted_rate": r.fitted_rate,
+        "windowed": rows(&r.windowed),
+        "predicted_windowed": rows(&r.predicted_windowed),
+        "uniform_windowed": rows(&r.uniform_windowed),
+    }))
+}
+
 pub const FLUID: CommandSpec = CommandSpec {
     id: "solve.fluid",
     label: "Solve Fluid Step",
-    params: r#"{"step": "Flow", "backend": "cpu", "max_cells": 16000000, "max_steps": 10000000, "max_cell_updates": 1e12, "max_frame_bytes": 2e9, "threads": 8, "estimate": false} — runs a fluid step with the lattice Boltzmann solver (the only fluid step when `step` is left out): obstacles are triangulated from the open design or taken from imported surfaces; returns `execution` (`completed` or `diverged`), the time step, relaxation time, Mach number, mass, `validity` (density ratios and local Mach extrema including open layers, measured on the field reads the run makes anyway (frames, steady-monitor samples, the final field), at most one per `field_every_steps`, with the caps; force peak/jump ratios; the proposed 0.02 density-departure and 0.2 Mach envelope is a study diagnostic, never validation; excursions between samples are unknown), the largest speed of all frames (`max_speed`, at `max_speed_time`) and of the last frame (`final_max_speed`), over interior fluid cells (the open-boundary layers are excluded, convective outlets too, because a wake reaching a uniform pressure outlet distorts the last layer), the final force on every wall and, with heat, the thermal relaxation time, the fluid's temperature range and the heat into every wall, and per conducting solid (`solids`) its temperature range and mean, its power, the heat its faces give the fluid, its `peak` temperature (at `peak_time`: the steady value when the run reached steady state, else the highest over the frames), its `limit`, the `margin` (limit less peak; negative over it) and `ok`, and over them `components_ok` (null when no solid has a limit); `ports` reports each open box face's separate inflow and outflow: volume flow, reference-density mass flow, flow-weighted temperature and static gauge pressure, and advective sensible heat relative to its stated temperature reference (not a complete energy balance); the same ports follow the displayed frame in results.* replies and Results > Inlets and outlets; with fans and porous zones, each one's volume flow and its pressure rise (a fan's operating point: `pressure_rise` from its curve, and `measured_pressure_rise`) or `pressure_drop`; the measured values are the static-pressure difference between the fluid cell layers just outside the zone, so they include the wall friction over its thickness plus one cell (final and mean over the last quarter of the run); with a free surface, `free_surface`: the liquid's `initial_mass`, its `mass` at the end, what the inlets `injected` and the `mass_error` of that balance (round-off when all is well), the `fill` share of the fluid cells that is liquid and the counts of liquid, interface and gas cells; with a steady rule, `stop`: why and when the run stopped, its monitors' history (in the display units, `units`) and, with averaging, `averages`: per quantity its mean, its root mean square about the mean (`rms`, a difference: a temperature's in `rms_unit`, without the scale's offset) and its extremes over the samples averaged from `from` on; `backend` is `cpu` (the default: double precision, the same result on every machine) or `gpu` (the step on the GPU `FIELDCRAFT_GPU` picks, single precision, within the backend's stated tolerance of the CPU; an error when the build has none); left out, it is FIELDCRAFT_SOLVE_BACKEND's when that is set, else the step's saved preference (solve.settings), which on a machine with no suitable GPU falls back as it says, with a `notice` (the reply's `backend_choice` says what chose it), else the CPU; `max_steps` may only be lowered; `max_cells` (16000000 by default), `max_cell_updates` (1e12) and `max_frame_bytes` (2e9) may be raised up to what the machine's memory bound holds (half its physical memory), and a run with a raised `max_cells` or `max_frame_bytes` must fit in that bound; the reply's `memory` gives the run's estimate (`flow_bytes`, `frame_bytes` at about 16 bytes per cell per frame, 20 with heat, `total_bytes`) against `bound_bytes`, the `frames_that_fit` and each cap's `ceilings`, and on the GPU the population buffer against the device's limit per buffer; `"estimate": true` returns only that, without solving; a run over a cap is refused before it starts, saying what to change; `checkpoint` is an explicit native CPU restart path; `checkpoint_every` is required with a checkpoint path (including on resume) and saves every N steps and at a sound final stop; choose its interval for the run size and storage cost; `resume: true` restores it with matching model, triangulated geometry and solver settings; thread count and checkpoint cadence may change; checkpoints are kept after success/cancellation, use atomic replacement and report last_checkpoint/resumed_from; GPU/browser/other solvers and automatic discovery are not supported yet; `threads` as for solve.static"#,
+    params: r#"{"step": "Flow", "backend": "cpu", "max_cells": 16000000, "max_steps": 10000000, "max_cell_updates": 1e12, "max_frame_bytes": 2e9, "threads": 8, "estimate": false} — runs a fluid step with the lattice Boltzmann solver (the only fluid step when `step` is left out): obstacles are triangulated from the open design or taken from imported surfaces; returns `execution` (`completed` or `diverged`), the time step, relaxation time, Mach number (`mach`: an estimate from the characteristic velocity), `max_mach` and `max_lattice_speed` (the true largest local Mach number and lattice speed over every fluid cell at the sampled steps, open layers included; a run above Mach 0.1 warns; `mach_basis` is `lattice` for these), mass, `validity` (density ratios and local Mach extrema including open layers, measured on the field reads the run makes anyway (frames, steady-monitor samples, the final field), at most one per `field_every_steps`, with the caps; force peak/jump ratios; the proposed 0.02 density-departure and 0.2 Mach envelope is a study diagnostic, never validation; excursions between samples are unknown), the largest speed of all frames (`max_speed`, at `max_speed_time`) and of the last frame (`final_max_speed`), over interior fluid cells (the open-boundary layers are excluded, convective outlets too, because a wake reaching a uniform pressure outlet distorts the last layer), the final force on every wall and, with heat, the thermal relaxation time, the fluid's temperature range and the heat into every wall, and per conducting solid (`solids`) its temperature range and mean, its power, the heat its faces give the fluid, its `peak` temperature (at `peak_time`: the steady value when the run reached steady state, else the highest over the frames), its `limit`, the `margin` (limit less peak; negative over it) and `ok`, and over them `components_ok` (null when no solid has a limit); `ports` reports each open box face's separate inflow and outflow: volume flow, reference-density mass flow, flow-weighted temperature and static gauge pressure, and advective sensible heat relative to its stated temperature reference (not a complete energy balance); the same ports follow the displayed frame in results.* replies and Results > Inlets and outlets; with fans and porous zones, each one's volume flow and its pressure rise (a fan's operating point: `pressure_rise` from its curve, and `measured_pressure_rise`) or `pressure_drop`; the measured values are the static-pressure difference between the fluid cell layers just outside the zone, so they include the wall friction over its thickness plus one cell (final and mean over the last quarter of the run); with a free surface, `free_surface`: the liquid's `initial_mass`, its `mass` at the end, what the inlets `injected` and the `mass_error` of that balance (round-off when all is well), the `fill` share of the fluid cells that is liquid and the counts of liquid, interface and gas cells; with a steady rule, `stop`: why and when the run stopped, its monitors' history (in the display units, `units`) and, with averaging, `averages`: per quantity its mean, its root mean square about the mean (`rms`, a difference: a temperature's in `rms_unit`, without the scale's offset) and its extremes over the samples averaged from `from` on; `backend` is `cpu` (the default: double precision, the same result on every machine) or `gpu` (the step on the GPU `FIELDCRAFT_GPU` picks, single precision, within the backend's stated tolerance of the CPU; an error when the build has none); left out, it is FIELDCRAFT_SOLVE_BACKEND's when that is set, else the step's saved preference (solve.settings), which on a machine with no suitable GPU falls back as it says, with a `notice` (the reply's `backend_choice` says what chose it), else the CPU; `max_steps` may only be lowered; `max_cells` (16000000 by default), `max_cell_updates` (1e12) and `max_frame_bytes` (2e9) may be raised up to what the machine's memory bound holds (half its physical memory), and a run with a raised `max_cells` or `max_frame_bytes` must fit in that bound; the reply's `memory` gives the run's estimate (`flow_bytes`, `frame_bytes` at about 16 bytes per cell per frame, 20 with heat, `total_bytes`) against `bound_bytes`, the `frames_that_fit` and each cap's `ceilings`, and on the GPU the population buffer against the device's limit per buffer; `"estimate": true` returns only that, without solving; a run over a cap is refused before it starts, saying what to change; `checkpoint` is an explicit native CPU restart path; `checkpoint_every` is required with a checkpoint path (including on resume) and saves every N steps and at a sound final stop; choose its interval for the run size and storage cost; `resume: true` restores it with matching model, triangulated geometry and solver settings; thread count and checkpoint cadence may change; checkpoints are kept after success/cancellation, use atomic replacement and report last_checkpoint/resumed_from; GPU/browser/other solvers and automatic discovery are not supported yet; `threads` as for solve.static"#,
     form: Some(super::forms::SOLVE_FLUID),
     kind: CommandKind::Model,
     requires: &[Requirement::FluidDomain, Requirement::Step],
@@ -123,7 +175,7 @@ pub const FLUID: CommandSpec = CommandSpec {
 pub const PROBE: CommandSpec = CommandSpec {
     id: "solve.probe",
     label: "Probe Results",
-    params: r#"{"step": "Load", "nodes": [1, 2] (or "set": "fillet", a set's nodes), "mode": 1, "frame": 0} — the stored result at nodes (with `max_von_mises`, the largest among them, for static steps): displacement, rotation, reaction, reaction moment, stress, principal stresses (the values, largest first, without their directions) and von Mises (static, with `elements` each element's results: solid, 2D and truss nodal stresses (and, in a nonlinear step, the equivalent plastic strain at the integration points of a plastic element), shell section forces (N, M, Q per length in the element's axes) and bottom, middle and top stresses, beam end forces (N, V_y, V_z, T, M_y, M_z in its axes)), the shape of mode `mode` with its rotations (frequency, from 1), or displacement and velocity in field frame `frame` (explicit, from 0; the last by default) at `nodes` (or at the nodes nearest to points: "at": [[x, y, z], ...], lowest label on a tie, each entry then giving its `xyz` and `distance`) and, with `elements` (explicit), each element's stress, von Mises stress, strain, equivalent plastic strain, damage, temperature and whether it has eroded; a coupled reference point's label gives its six displacements (translations, rotations) and reactions (forces, moments). Heat transfer steps: `frame` selects temperature and heat_flux together (from 0, the last by default); reaction is included only in the last frame, including the sole frame of a steady step. Fluid steps: {"step": "Flow", "points": [[x, y, z]], "frame": 10 (default the last)} gives velocity, pressure and (with heat) temperature in the cells at the points; {"step": "Flow", "forces": ["x_min", "F2:top", "Body1/F2:top"]} gives those walls' force histories and {"step": "Flow", "heat": ["y_min"]} the heat into them over time (power, positive into the wall); {"step": "Flow", "line": {"from": [x, y, z], "to": [x, y, z], "count": 65 (default one point per cell spacing), "field": "velocity_x|velocity_y|velocity_z|speed|pressure|temperature|fill|wall_heat_flux", "face": "x_min" (wall_heat_flux: the box wall the line lies on)}, "frame": 10} gives the field at `count` points evenly along the line (`xyz`; trilinear between the cell centres, null outside the fluid; within half a cell of a box face the nearest cell centre's value, so a temperature line run onto a held wall reads the first cell, not the wall) and its `max` and `min` with their `xyz`, located between the samples by the parabola through the extreme sample and its neighbours; `wall_heat_flux` is the heat per area into a box wall (positive into the wall): at a held temperature from the second-order one-sided difference through the wall and the two cell layers beside it, at a flux face its flux, at an adiabatic face zero; `fill` is a free surface's fill level, 1 liquid to 0 gas; {"step": "Flow", "front": {"axis": "x", "end": "max", "at": [[x, y, z], …]}} gives a free surface's liquid front: the liquid's extent along the axis at every history time (the `max` (default) or `min` face of the cells at least half full) and its `volume`, and per point in `at` the time the extent first reached the point's coordinate along the axis, coming or going (`arrivals`; between two samples by linear interpolation; null when it never did); {"step": "Flow", "depth": {"axis": "z", "at": [[x, y, z], …]}, "frame": 10} gives, per point, the liquid in the column of cells through it along the axis in that frame (the fill levels summed times the spacing: a wave gauge's depth, a collapsing column's height at its wall)"#,
+    params: r#"{"step": "Load", "nodes": [1, 2] (or "set": "fillet", a set's nodes), "mode": 1, "frame": 0} — the stored result at nodes (with `max_von_mises`, the largest among them, for static steps): displacement, rotation, reaction, reaction moment, stress, principal stresses (the values, largest first, without their directions) and von Mises (static, with `elements` each element's results: solid, 2D and truss nodal stresses (and, in a nonlinear step, the equivalent plastic strain at the integration points of a plastic element), shell section forces (N, M, Q per length in the element's axes) and bottom, middle and top stresses, beam end forces (N, V_y, V_z, T, M_y, M_z in its axes; a pipe under a pipe pressure also gives `pipe`: the wall's `radial` and `hoop` stresses at the bore and at the outside, and its `axial` stress N/A at the two ends)), the shape of mode `mode` with its rotations (frequency, from 1), or displacement and velocity in field frame `frame` (explicit, from 0; the last by default) at `nodes` (or at the nodes nearest to points: "at": [[x, y, z], ...], lowest label on a tie, each entry then giving its `xyz` and `distance`) and, with `elements` (explicit), each element's stress, von Mises stress, strain, equivalent plastic strain, damage, temperature and whether it has eroded; a coupled reference point's label gives its six displacements (translations, rotations) and reactions (forces, moments). Heat transfer steps: `frame` selects temperature and heat_flux together (from 0, the last by default); reaction is included only in the last frame, including the sole frame of a steady step. Fluid steps: {"step": "Flow", "points": [[x, y, z]], "frame": 10 (default the last)} gives velocity, pressure and (with heat) temperature in the cells at the points; {"step": "Flow", "forces": ["x_min", "F2:top", "Body1/F2:top"]} gives those walls' force histories and {"step": "Flow", "heat": ["y_min"]} the heat into them over time (power, positive into the wall); {"step": "Flow", "line": {"from": [x, y, z], "to": [x, y, z], "count": 65 (default one point per cell spacing), "field": "velocity_x|velocity_y|velocity_z|speed|pressure|temperature|fill|wall_heat_flux", "face": "x_min" (wall_heat_flux: the box wall the line lies on)}, "frame": 10} gives the field at `count` points evenly along the line (`xyz`; trilinear between the cell centres, null outside the fluid; within half a cell of a box face the nearest cell centre's value, so a temperature line run onto a held wall reads the first cell, not the wall) and its `max` and `min` with their `xyz`, located between the samples by the parabola through the extreme sample and its neighbours; `wall_heat_flux` is the heat per area into a box wall (positive into the wall): at a held temperature from the second-order one-sided difference through the wall and the two cell layers beside it, at a flux face its flux, at an adiabatic face zero; `fill` is a free surface's fill level, 1 liquid to 0 gas; {"step": "Flow", "front": {"axis": "x", "end": "max", "at": [[x, y, z], …]}} gives a free surface's liquid front: the liquid's extent along the axis at every history time (the `max` (default) or `min` face of the cells at least half full) and its `volume`, and per point in `at` the time the extent first reached the point's coordinate along the axis, coming or going (`arrivals`; between two samples by linear interpolation; null when it never did); {"step": "Flow", "depth": {"axis": "z", "at": [[x, y, z], …]}, "frame": 10} gives, per point, the liquid in the column of cells through it along the axis in that frame (the fill levels summed times the spacing: a wave gauge's depth, a collapsing column's height at its wall)"#,
     form: Some(super::forms::SOLVE_PROBE),
     kind: CommandKind::Model,
     requires: &[Requirement::Result],
@@ -199,6 +251,14 @@ fn with_threads<R: Send>(threads: usize, f: impl FnOnce() -> R + Send) -> R {
     parallel::with_threads(threads, move || fieldcraft_model::progress::scoped(progress, f))
 }
 
+/// A solver's `warnings` and, after them, the temperature tables it read beyond their ranges
+/// (`ranges`, in kelvin) worded in the display system; `context` leads each of those.
+fn warnings_with(warnings: &[String], ranges: &[fieldcraft_model::TableRange], display: &DisplaySystem, context: &str) -> Vec<String> {
+    use fieldcraft_model::units::{Quantity, format_number};
+    let show = |kelvin: f64| Quantity::Temperature.format(kelvin, display).unwrap_or_else(|_| format!("{} K", format_number(kelvin)));
+    warnings.iter().cloned().chain(ranges.iter().map(|r| format!("{context}{}", r.message(show)))).collect()
+}
+
 fn run_all(s: &mut Session, _: &Value) -> Result<Value> {
     use fieldcraft_model::Procedure;
     type Solve = fn(&mut Session, &Value) -> Result<Value>;
@@ -216,6 +276,8 @@ fn run_all(s: &mut Session, _: &Value) -> Result<Value> {
                 Procedure::ExplicitDynamic(_) => (run_explicit, "solve.explicit"),
                 Procedure::Fluid { .. } => (run_fluid, "solve.fluid"),
                 Procedure::NonlinearStatic(_) => (run_nonlinear, "solve.nonlinear"),
+                Procedure::Cavity { .. } => (run_cavity, "solve.cavity"),
+                Procedure::Driven { .. } => (run_driven, "solve.driven"),
             };
             (st.name.clone(), st.procedure.name(), solve, id)
         })
@@ -296,7 +358,7 @@ fn run_static(s: &mut Session, p: &Value) -> Result<Value> {
         })).collect::<Vec<_>>(),
         "max_temperature": r.temperature.as_ref().map(|t| largest(r.nodes.iter().copied().zip(t.iter().copied()))),
         "energy": energy,
-        "warnings": r.warnings,
+        "warnings": warnings_with(&r.warnings, &r.table_ranges, s.units(), "the step's heat conduction: "),
     });
     s.store_result(StepResult::Implicit(ImplicitResult::Static(r)));
     Ok(summary)
@@ -339,7 +401,7 @@ fn run_nonlinear(s: &mut Session, p: &Value) -> Result<Value> {
             "displacement": p.displacement,
             "reaction": p.reaction,
         })).collect::<Vec<_>>(),
-        "warnings": r.warnings,
+        "warnings": warnings_with(&r.warnings, &r.table_ranges, s.units(), "the step's heat conduction: "),
     });
     s.store_result(StepResult::Implicit(ImplicitResult::Static(r)));
     Ok(summary)
@@ -363,7 +425,7 @@ fn run_heat(s: &mut Session, p: &Value) -> Result<Value> {
         "heat_supplied": r.applied_total,
         "heat_removed": r.reaction_total,
         "heat_flows": crate::results::heat_flows(&r, crate::units::si()),
-        "warnings": r.warnings,
+        "warnings": warnings_with(&r.warnings, &r.table_ranges, s.units(), ""),
     });
     s.store_result(StepResult::Implicit(ImplicitResult::Heat(r)));
     Ok(summary)
@@ -394,6 +456,42 @@ fn run_frequency(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(summary)
 }
 
+fn run_cavity(s: &mut Session, p: &Value) -> Result<Value> {
+    let limits = limits(p)?;
+    let step = opt::<String>(p, "step")?;
+    let model = &s.model;
+    let r = with_threads(threads(s, p)?, || solve_cavity(model, step.as_deref(), &limits))?;
+    let summary = json!({
+        "step": r.step,
+        "order": r.order,
+        "dofs": r.stats.dofs,
+        "equations": r.stats.equations,
+        "null_space": r.null_space,
+        "lanczos_vectors": r.stats.lanczos_vectors,
+        "modes": r
+            .modes
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                let mut mode = json!({"mode": i + 1, "frequency": m.frequency});
+                if let Some(q) = m.quality {
+                    mode["quality"] = json!(q);
+                }
+                mode
+            })
+            .collect::<Vec<_>>(),
+        "warnings": r.warnings,
+    });
+    s.store_result(StepResult::Implicit(ImplicitResult::Cavity(r)));
+    Ok(summary)
+}
+
+/// A driven step is defined and checked, and not solved yet: its solver follows (docs/rfc/0001-phase3-driven.md).
+fn run_driven(_: &mut Session, p: &Value) -> Result<Value> {
+    let step = opt::<String>(p, "step")?.unwrap_or_default();
+    Err(EngineError::Params(format!("step `{step}`: driven steps cannot be solved yet; their solver is the next part of phase 3")))
+}
+
 fn run_buckle(s: &mut Session, p: &Value) -> Result<Value> {
     let limits = limits(p)?;
     let step = opt::<String>(p, "step")?;
@@ -405,10 +503,10 @@ fn run_buckle(s: &mut Session, p: &Value) -> Result<Value> {
         "equations": r.stats.equations,
         "lanczos_vectors": r.stats.lanczos_vectors,
         "modes": r.modes.iter().enumerate().map(|(i, m)| json!({"mode": i + 1, "load_factor": m.eigenvalue})).collect::<Vec<_>>(),
-        "buckling": r.buckling,
+        "buckling": r.found,
         "warnings": r.warnings,
     });
-    s.store_result(StepResult::Implicit(ImplicitResult::Frequency(r)));
+    s.store_result(StepResult::Implicit(ImplicitResult::Buckling(r)));
     Ok(summary)
 }
 
@@ -557,18 +655,14 @@ fn nonlinear_history(s: &Session, step: &str, r: &fieldcraft_solver::StaticResul
 /// The surfaces of a fluid domain's obstacles: bodies of the open design (triangulated at the
 /// domain's tolerance) or imported surfaces, by name. The geometry is in millimetres; the
 /// surfaces come out in metres, as the domain is.
-fn obstacles(s: &Session, domain: &FluidDomain) -> Result<Vec<Obstacle>> {
-    let tolerance = crate::units::to_geometry_length(domain.tolerance.unwrap_or(domain.spacing / 10.0));
+pub(super) fn obstacles(s: &Session, domain: &FluidDomain) -> Result<Vec<Obstacle>> {
+    let tolerance = obstacle_tolerance(domain);
     let mut out = Vec::with_capacity(domain.obstacles.len());
     for body in &domain.obstacles {
-        let (mesh, faces, exact) = if let Some(shape) = s.design.as_deref().and_then(|d| d.body(body)) {
-            let exact = super::mesh::analytic_surfaces(shape).into_iter().map(|a| a.map(analytic_in_model)).collect();
-            (std::borrow::Cow::Owned(shape.tessellate(tolerance)?), shape.faces().iter().map(|f| f.name.clone()).collect(), exact)
-        } else if let Some(t) = s.surfaces.iter().find(|t| &t.name == body) {
-            // Imported faces have no names: the solver calls them face0, face1, ….
-            (std::borrow::Cow::Borrowed(&t.mesh), Vec::new(), Vec::new())
-        } else {
-            return Err(EngineError::Params(format!("obstacle `{body}` is neither a body of the open design nor an imported surface")));
+        let (mesh, faces) = obstacle_mesh(s, body, tolerance)?;
+        let exact = match s.design.as_deref().and_then(|d| d.body(body)) {
+            Some(shape) => super::mesh::analytic_surfaces(shape).into_iter().map(|a| a.map(analytic_in_model)).collect(),
+            None => Vec::new(),
         };
         let positions: Vec<[f64; 3]> = mesh.positions.iter().map(|p| crate::units::geometry_point(*p)).collect();
         let options = SurfaceOptions { weld_distance: crate::units::geometry_length(mesh.weld_distance), ..SurfaceOptions::default() };
@@ -577,6 +671,28 @@ fn obstacles(s: &Session, domain: &FluidDomain) -> Result<Vec<Obstacle>> {
         out.push(Obstacle { body: body.clone(), surface, faces, exact });
     }
     Ok(out)
+}
+
+/// An obstacle's triangles (geometry units) and its face names: a body of the open design
+/// tessellated at `tolerance` (geometry units), or an imported surface (its faces have no names:
+/// the solver calls them face0, face1, …).
+pub(super) fn obstacle_mesh<'s>(
+    s: &'s Session,
+    body: &str,
+    tolerance: f64,
+) -> Result<(std::borrow::Cow<'s, fieldcraft_geometry::SurfaceMesh>, Vec<String>)> {
+    if let Some(shape) = s.design.as_deref().and_then(|d| d.body(body)) {
+        Ok((std::borrow::Cow::Owned(shape.tessellate(tolerance)?), shape.faces().iter().map(|f| f.name.clone()).collect()))
+    } else if let Some(t) = s.surfaces.iter().find(|t| t.name == body) {
+        Ok((std::borrow::Cow::Borrowed(&t.mesh), Vec::new()))
+    } else {
+        Err(EngineError::Params(format!("obstacle `{body}` is neither a body of the open design nor an imported surface")))
+    }
+}
+
+/// The obstacle tolerance of `domain` (geometry units): its own, else a tenth of its spacing.
+pub(super) fn obstacle_tolerance(domain: &FluidDomain) -> f64 {
+    crate::units::to_geometry_length(domain.tolerance.unwrap_or(domain.spacing / 10.0))
 }
 
 /// An exact surface of the geometry (millimetres) in the model's units, as the obstacles'
@@ -596,7 +712,7 @@ fn analytic_in_model(a: AnalyticSurface) -> AnalyticSurface {
 
 /// A cap of a fluid solve that may be raised: its default when left out; when given, a whole
 /// number from 1 up to `ceiling`, what the session's memory bound (`bound`) holds.
-fn raisable(p: &Value, key: &str, default: u64, ceiling: u64, bound: u64) -> Result<u64> {
+pub(super) fn raisable(p: &Value, key: &str, default: u64, ceiling: u64, bound: u64) -> Result<u64> {
     let Some(v) = p.get(key) else { return Ok(default) };
     match whole(v) {
         Some(n) if (1..=ceiling).contains(&n) => Ok(n),
@@ -856,6 +972,24 @@ fn run_fluid(s: &mut Session, p: &Value) -> Result<Value> {
     if checkpoint_path.is_some() && estimate.memory.backend != fieldcraft_lbm::Choice::Cpu {
         return Err(EngineError::Params("checkpoint/resume currently supports CPU fluid solves only; choose backend: cpu explicitly".into()));
     }
+    let step = opt::<String>(p, "step")?;
+    let (selected_step, domain) = fieldcraft_lbm::fluid_step(&s.model, step.as_deref())?;
+    // The characteristic outflow steps on the CPU without checkpoints: refused here, before
+    // anything runs, rather than by the solver once it has started.
+    if let Some((face, _)) = domain.characteristic_outlet() {
+        if checkpoint_path.is_some() {
+            return Err(EngineError::Params(format!(
+                "not supported yet: a checkpoint of a characteristic outflow (box face {}); solve without `checkpoint`",
+                face.name()
+            )));
+        }
+        if estimate.memory.backend != fieldcraft_lbm::Choice::Cpu {
+            return Err(EngineError::Params(format!(
+                "the characteristic outflow (box face {}) is not supported on the GPU yet: solve on the CPU (`backend: \"cpu\"`)",
+                face.name()
+            )));
+        }
+    }
     if opt::<bool>(p, "estimate")? == Some(true) {
         let mut reply = json!({"memory": estimate.to_json()});
         if checkpoint_path.is_some() {
@@ -868,8 +1002,7 @@ fn run_fluid(s: &mut Session, p: &Value) -> Result<Value> {
     let limits = estimate.limits;
     let backend = estimate.memory.backend;
     let chosen = estimate.backend.clone();
-    let step = opt::<String>(p, "step")?;
-    let (selected_step, domain) = fieldcraft_lbm::fluid_step(&s.model, step.as_deref())?;
+    let planes: Vec<BoxFace> = domain.symmetry_planes().collect();
     let selected_step = selected_step.name.clone();
     let obstacles = obstacles(s, domain)?;
     let thread_count = threads(s, p)?;
@@ -899,6 +1032,13 @@ fn run_fluid(s: &mut Session, p: &Value) -> Result<Value> {
         None => EngineError::from(e),
     })?;
     let mut summary = fluid_summary(&r, s.units());
+    if let Some(whole) = whole_model(&summary, &planes) {
+        summary["whole_model"] = whole;
+    }
+    let peak = r.stats.validity.as_ref().and_then(|v| v.peak_mach()).map(|p| p.mach_max);
+    summary["max_mach"] = json!(peak);
+    summary["mach_basis"] = json!("lattice");
+    summary["max_lattice_speed"] = json!(peak.map(|m| m * fieldcraft_lbm::lattice::CS2.sqrt()));
     summary["memory"] = estimate.to_json();
     summary["backend_choice"] = chosen.to_json();
     if let Some(c) = checkpoint {
@@ -915,6 +1055,58 @@ fn run_fluid(s: &mut Session, p: &Value) -> Result<Value> {
     r.stats.validity = None;
     s.store_result(StepResult::Fluid(Box::new(r)));
     Ok(summary)
+}
+
+/// The totals of the whole symmetric model a half (or quarter, or eighth) model with symmetry
+/// `planes` stands for, from its reply `summary`: every wall with its mirror images, so each
+/// force's component normal to a plane cancels and the others double per plane, as do the
+/// heats, the solids' powers and heats and the zones' flows. The planes' own faces are inside the
+/// whole model and are left out. `None` without a plane, or when both faces of an axis are
+/// planes (the model is then unbounded along it, and has no whole).
+fn whole_model(summary: &Value, planes: &[BoxFace]) -> Option<Value> {
+    if planes.is_empty() {
+        return None;
+    }
+    let mut axes = [false; 3];
+    for p in planes {
+        let slot = axes.get_mut(p.axis())?;
+        if *slot {
+            return None;
+        }
+        *slot = true;
+    }
+    let factor = f64::from(1u32 << planes.len());
+    let scale = |v: &Value| v.as_f64().map_or(Value::Null, |x| json!(x * factor));
+    // A force's components: the normal one cancels against each mirror image; the others add up
+    // over all of them (`factor` images in all).
+    let mirror = |v: &Value| match v.as_array() {
+        Some(c) => Value::Array(c.iter().zip(axes).map(|(x, normal)| if normal { json!(0.0) } else { scale(x) }).collect()),
+        None => Value::Null,
+    };
+    let history = |v: &Value, total: &dyn Fn(&Value) -> Value| json!({"final": total(&v["final"]), "mean": total(&v["mean"])});
+    let on_plane = |f: &Value| f["body"].is_null() && planes.iter().any(|p| f["name"] == p.name());
+    let list = |key: &str| summary[key].as_array().into_iter().flatten().filter(|f| !on_plane(f));
+    let wall = |f: &Value, total: &dyn Fn(&Value) -> Value| {
+        let mut w = history(f, total);
+        w["name"] = f["name"].clone();
+        w["body"] = f["body"].clone();
+        w
+    };
+    let forces: Vec<Value> = list("forces").map(|f| wall(f, &mirror)).collect();
+    let heat: Vec<Value> = list("heat").map(|h| wall(h, &scale)).collect();
+    let solids: Vec<Value> = list("solids")
+        .map(|c| json!({"body": c["body"], "power": scale(&c["power"]), "heat_to_fluid": history(&c["heat_to_fluid"], &scale)}))
+        .collect();
+    let zones: Vec<Value> = list("zones").map(|z| json!({"name": z["name"], "flow": history(&z["flow"], &scale)})).collect();
+    Some(json!({
+        "planes": planes.iter().map(|p| p.name()).collect::<Vec<_>>(),
+        "factor": factor,
+        "note": format!("totals of the whole symmetric model, {factor} times this one about its symmetry planes: forces, heat, solids' power and heat, zones' flow; each entry is the named wall, solid or zone together with its mirror images (a wall opposite a plane and its image are two walls of the whole model), and a force's component normal to a plane cancels between them; a solid or zone that reaches a plane is part of one body or zone continued across it, so its power or curve was entered for that whole body or zone and this model holds its `power_share` or `share`"),
+        "forces": forces,
+        "heat": heat,
+        "solids": solids,
+        "zones": zones,
+    }))
 }
 
 /// The reply of a fluid solve, in SI but for the steady monitors' history, which is in `display`
@@ -970,6 +1162,10 @@ fn fluid_summary(r: &FluidResult, display: &DisplaySystem) -> Value {
                 "kind": if z.fan { "fan" } else { "porous" },
                 "flow": {"final": z.flow.last(), "mean": tail_mean(&z.flow)},
             });
+            // A zone that reaches a symmetry plane is part of one zone of the whole model.
+            if z.share < 1.0 {
+                v["share"] = json!(z.share);
+            }
             if z.fan {
                 v["pressure_rise"] = json!({"final": z.fan_rise.last(), "mean": tail_mean(&z.fan_rise)});
                 v["measured_pressure_rise"] = json!({"final": z.pressure.last(), "mean": tail_mean(&z.pressure)});
@@ -1005,6 +1201,10 @@ fn fluid_summary(r: &FluidResult, display: &DisplaySystem) -> Value {
             });
             if let Some(((_, lo), (_, hi))) = crate::results::range(&sr.cells, &temps) {
                 v["temperature"] = json!({"min": lo, "max": hi, "mean": temps.iter().sum::<f64>() / temps.len() as f64});
+            }
+            // A solid that reaches a symmetry plane is part of one body, whose power was entered.
+            if sr.power_share < 1.0 {
+                v["power_share"] = json!(sr.power_share);
             }
             if sr.capacity_scale != 1.0 {
                 v["capacity_scale"] = json!(sr.capacity_scale);
@@ -1044,6 +1244,9 @@ fn fluid_summary(r: &FluidResult, display: &DisplaySystem) -> Value {
             "interpolated": w.interpolated,
             "halfway_no_second_node": w.no_second_node,
             "halfway_no_crossing": w.no_crossing,
+            "quadratic": w.quadratic,
+            "linear_moving_wall": w.linear_moving_wall,
+            "linear_too_few_nodes": w.linear_too_few_nodes,
         })),
         "eddy_viscosity_ratio": r.stats.eddy_viscosity_ratio,
         "velocity_scale": r.stats.velocity,
@@ -1230,6 +1433,10 @@ fn probe_fluid(model: &fieldcraft_model::Model, r: &FluidResult, p: &Value) -> R
                 let mut v = json!({"point": pt, "cell": cell, "solid": r.solid.get(cell), "velocity": velocity, "pressure": pressure});
                 if let (Some(t), Some(obj)) = (temperature, v.as_object_mut()) {
                     obj.insert("temperature".into(), json!(t));
+                }
+                let density = r.frames.get(frame).and_then(|f| f.density.get(cell));
+                if let (Some(rho), Some(obj)) = (density, v.as_object_mut()) {
+                    obj.insert("density".into(), json!(rho));
                 }
                 v
             }
@@ -1426,7 +1633,7 @@ fn probe_quantity(r: &StepResult, display: &fieldcraft_model::DisplaySystem, key
     let q = match key {
         // A natural mode, mass-normalised: translations (and a reference point's rotations).
         "shape" => return Some(Show::Factor(if index < 3 { translation } else { rotation })),
-        "rotation" if matches!(r.kind(), crate::results::Kind::Frequency(_)) => return Some(Show::Factor(rotation)),
+        "rotation" if r.kind().modal().is_some() => return Some(Show::Factor(rotation)),
         "displacement" if len == 6 && index >= 3 => Q::Angle,
         "displacement" | "xyz" | "distance" | "gap" | "slip" | "point" | "at" | "max_penetration" => Q::Length,
         "rotation" => Q::Angle,
@@ -1435,6 +1642,8 @@ fn probe_quantity(r: &StepResult, display: &fieldcraft_model::DisplaySystem, key
         "reaction" | "force" | "final" | "mean" if !heat => Q::Force,
         "reaction_moment" => Q::Moment,
         "stress" | "principal" | "von_mises" | "pressure" | "shear" | "nodal" | "bottom" | "middle" | "top" | "value" => Q::Pressure,
+        // A pipe's wall stresses.
+        "radial" | "hoop" | "axial" => Q::Pressure,
         // Shell section forces N_x, N_y, N_xy, M_x, M_y, M_xy, Q_x, Q_y, per unit length.
         "forces" if len == 8 => {
             if (3..6).contains(&index) {
@@ -1452,6 +1661,7 @@ fn probe_quantity(r: &StepResult, display: &fieldcraft_model::DisplaySystem, key
             }
         }
         "temperature" => Q::Temperature,
+        "density" => Q::Density,
         "heat_flux" => Q::HeatFlux,
         "velocity" => Q::Velocity,
         "extent" | "depth" => Q::Length,
@@ -1484,6 +1694,15 @@ fn nearest_nodes(model: &fieldcraft_model::Model, with_result: &[u32], at: &[[f6
                 .ok_or_else(|| EngineError::Params("the result has no nodes to probe".into()))
         })
         .collect()
+}
+
+/// The modes and coupled reference points of a frequency or buckling result (none for another).
+fn modal_parts(r: &ImplicitResult) -> (&[fieldcraft_solver::Mode], &[(String, u32)]) {
+    match r {
+        ImplicitResult::Frequency(f) => (&f.modes, &f.reference_points),
+        ImplicitResult::Buckling(b) => (&b.modes, &b.reference_points),
+        ImplicitResult::Static(_) | ImplicitResult::Heat(_) | ImplicitResult::Cavity(_) => (&[], &[]),
+    }
 }
 
 /// The result of an implicit step at nodes.
@@ -1537,7 +1756,27 @@ fn probe_implicit(model: &fieldcraft_model::Model, result: &ImplicitResult, step
                 })
             })
             .collect::<Result<_>>()?,
-        ImplicitResult::Frequency(r) => {
+        ImplicitResult::Frequency(_) | ImplicitResult::Buckling(_) => {
+            if !elements.is_empty() {
+                return Err(EngineError::Params("element results are kept for static and explicit steps".into()));
+            }
+            let (modes, points) = modal_parts(result);
+            let mode = opt::<usize>(p, "mode")?.unwrap_or(1);
+            let m = mode
+                .checked_sub(1)
+                .and_then(|k| modes.get(k))
+                .ok_or_else(|| EngineError::Params(format!("`mode` must be from 1 to {}", modes.len())))?;
+            nodes
+                .iter()
+                .map(|&l| {
+                    Ok(match locate(l)? {
+                        Location::Point(k) => json!({"node": l, "reference_point": points.get(k).map(|p| &p.0), "shape": m.point_shape.get(k)}),
+                        Location::Node(i) => json!({"node": l, "shape": m.shape.get(i), "rotation": m.rotation.get(i)}),
+                    })
+                })
+                .collect::<Result<_>>()?
+        }
+        ImplicitResult::Cavity(r) => {
             if !elements.is_empty() {
                 return Err(EngineError::Params("element results are kept for static and explicit steps".into()));
             }
@@ -1549,12 +1788,8 @@ fn probe_implicit(model: &fieldcraft_model::Model, result: &ImplicitResult, step
             nodes
                 .iter()
                 .map(|&l| {
-                    Ok(match locate(l)? {
-                        Location::Point(k) => {
-                            json!({"node": l, "reference_point": r.reference_points.get(k).map(|p| &p.0), "shape": m.point_shape.get(k)})
-                        }
-                        Location::Node(i) => json!({"node": l, "shape": m.shape.get(i), "rotation": m.rotation.get(i)}),
-                    })
+                    let i = r.nodes.binary_search(&l).map_err(|_| EngineError::Params(format!("node {l} has no field (it belongs to no tetrahedron)")))?;
+                    Ok(json!({"node": l, "electric_field": m.field.get(i)}))
                 })
                 .collect::<Result<_>>()?
         }
@@ -1611,7 +1846,11 @@ fn element_result(r: &StaticResult, label: u32) -> Option<Value> {
         );
     }
     let e = by_label(&r.beams, label, |e| e.label)?;
-    Some(json!({"element": label, "kind": e.kind.name(), "axes": e.forces.axes, "ends": e.forces.ends}))
+    let mut v = json!({"element": label, "kind": e.kind.name(), "axes": e.forces.axes, "ends": e.forces.ends});
+    if let Some(pipe) = &e.pipe {
+        v["pipe"] = json!(pipe);
+    }
+    Some(v)
 }
 
 /// Displacement and velocity at nodes, and element results, in one field frame of an explicit
@@ -2016,6 +2255,59 @@ pub(crate) mod tests {
         assert_eq!(s.model, before);
     }
 
+    /// The Spalart–Allmaras model: hostile parameters refused with a message naming them on either
+    /// backend; never a panic, the model unchanged, nothing solved (what the GPU does not run yet
+    /// is lbm-gpu's tests). An unknown field is refused by the command. A valid model solves on the CPU,
+    /// reporting its largest ν_t/ν.
+    #[test]
+    fn spalart_allmaras_solves_on_the_cpu_and_hostile_parameters_are_named() {
+        use fieldcraft_model::{Procedure, Turbulence};
+        let mut s = Session::default();
+        couette(&mut s);
+        let sa = |prandtl: f64, inflow_ratio: f64| Turbulence::SpalartAllmaras { prandtl, wall_model: None, inflow_ratio };
+        let mut cases = Vec::new();
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 0.0, 1e300] {
+            cases.push((sa(bad, 3.0), "turbulent Prandtl number"));
+            if bad != 0.0 {
+                cases.push((sa(0.9, bad), "inflow ratio"));
+            }
+        }
+        for (turbulence, want) in cases {
+            let mut step = s.model.step("Shear").unwrap().clone();
+            if let Procedure::Fluid { turbulence: t, .. } = &mut step.procedure {
+                *t = Some(turbulence);
+            }
+            s.model.replace_step(step).unwrap();
+            // Compared as text: a NaN parameter is never equal to itself.
+            let before = format!("{:?}", s.model);
+            for backend in ["cpu", "gpu"] {
+                let error = s.execute("solve.fluid", &json!({"backend": backend})).unwrap_err().to_string();
+                assert!(error.contains(want), "{turbulence:?} on {backend}: {error}");
+                assert_eq!(format!("{:?}", s.model), before);
+                assert_eq!(s.solved_steps().count(), 0);
+            }
+        }
+        let error = s
+            .execute(
+                "model.step.create",
+                &json!({"name": "Bad", "procedure": {"type": "fluid", "domain": "Gap", "end_time": 1, "turbulence": {"type": "spalart_allmaras", "constant": 0.1}}}),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("constant"), "{error}");
+        let mut step = s.model.step("Shear").unwrap().clone();
+        if let Procedure::Fluid { turbulence: t, .. } = &mut step.procedure {
+            *t = Some(sa(0.9, 3.0));
+        }
+        s.model.replace_step(step).unwrap();
+        let reply = s.execute("solve.fluid", &json!({"backend": "cpu"})).unwrap();
+        // The gap runs at Re 1, where destruction takes ν̃ to 0: the ratio is reported, finite
+        // and not negative (the lbm tests' forced channel shows a positive one).
+        let ratio = reply.get("eddy_viscosity_ratio").and_then(serde_json::Value::as_f64);
+        assert!(ratio.is_some_and(|r| r.is_finite() && r >= 0.0), "{reply}");
+        assert_eq!(s.solved_steps().count(), 1);
+    }
+
     /// A channel filled by a velocity inlet behind a free surface: the solve reports the mass
     /// balance, a line reads the fill level, and `front` gives the liquid's extent and when it
     /// reached a point; hostile parameters are refused.
@@ -2092,6 +2384,11 @@ pub(crate) mod tests {
         assert!(normal.get("validation").is_none());
         assert!(normal["validity"]["samples"].as_array().is_some_and(|s| !s.is_empty()));
         assert_eq!(normal["validity"]["max_field_samples"], 258);
+        let peak = normal["validity"]["extrema"]["mach_max"].as_f64();
+        assert!(peak.is_some_and(|m| m > 0.0), "{normal}");
+        assert_eq!(normal["max_mach"].as_f64(), peak, "{normal}");
+        assert_eq!(normal["mach_basis"], "lattice", "an LBM run's Mach numbers are lattice Mach numbers: {normal}");
+        assert!(normal["max_lattice_speed"].as_f64().zip(peak).is_some_and(|(u, m)| (u * 3f64.sqrt() - m).abs() < 1e-12), "{normal}");
         assert!(normal["validity"]["field_every_steps"].as_u64().is_some_and(|n| n > 0));
         let base = s.clone();
         let request = json!({"backend":"cpu","threads":3,"checkpoint":path,"checkpoint_every":113});
@@ -2190,7 +2487,11 @@ pub(crate) mod tests {
         )
         .unwrap();
         let ri = s.execute("solve.fluid", &json!({})).unwrap();
-        assert_eq!(ri["wall_links"], json!({"interpolated": 0, "halfway_no_second_node": 0, "halfway_no_crossing": 0}), "{ri}");
+        assert_eq!(
+            ri["wall_links"],
+            json!({"interpolated": 0, "halfway_no_second_node": 0, "halfway_no_crossing": 0, "quadratic": 0, "linear_moving_wall": 0, "linear_too_few_nodes": 0}),
+            "{ri}"
+        );
         assert_eq!(ri["forces"], r["forces"], "{ri}");
         assert!(
             s.execute(
@@ -2307,6 +2608,128 @@ pub(crate) mod tests {
         assert!(e.is_err());
     }
 
+    /// The box of `fieldcraft-lbm`'s characteristic outlet test (64 × 4 × 4 cells of 1 m, a
+    /// uniform inlet at 0.05 m/s, periodic sides, TRT τ 0.55 at a time step of 1 s, 2000 steps,
+    /// a frame every 100),
+    /// started impulsively from rest, so the inlet sends a pressure wave down the box. In SI.
+    fn acoustic_box(s: &mut Session) {
+        let periodic = json!({"type": "periodic"});
+        let script = json!([
+            {"command": "model.units", "params": {"system": "m-kg-s-N-Pa"}},
+            {"command": "model.material.create", "params": {"name": "Air", "density": 1.0, "fluid": {"type": "newtonian", "viscosity": 0.05 / 3.0}}},
+            {"command": "model.fluid_domain.create", "params": {"name": "Box", "material": "Air", "min": [0, 0, 0], "max": [64, 4, 4], "spacing": 1,
+                "faces": {"x_min": {"type": "velocity", "velocity": [0.05, 0, 0]}, "x_max": {"type": "pressure", "pressure": 0},
+                    "y_min": periodic, "y_max": periodic, "z_min": periodic, "z_max": periodic}}},
+            {"command": "model.step.create", "params": {"name": "Ring", "procedure": {"type": "fluid", "domain": "Box", "end_time": 2000, "time_step": 1,
+                "frames": 20, "collision": "trt"}}},
+        ]);
+        s.run_script(&script).unwrap();
+    }
+
+    /// The gauge pressure's RMS over the box in each frame of the last fluid solve, in Pa.
+    fn pressure_rms(s: &Session) -> Vec<f64> {
+        let StepResult::Fluid(r) = s.result("Ring").unwrap().as_ref() else { panic!("not a fluid result") };
+        r.frames.iter().map(|f| (f.pressure.iter().map(|p| f64::from(*p).powi(2)).sum::<f64>() / f.pressure.len() as f64).sqrt()).collect()
+    }
+
+    /// `outflow: characteristic` set through the boundary command lets the start-up pressure wave
+    /// out of the box, where the uniform outlet reflects it back and forth; the model keeps σ
+    /// only when it is given, and refuses it out of range or with another outflow.
+    #[test]
+    fn a_characteristic_outlet_is_set_by_command_and_lets_the_start_up_wave_out() {
+        let mut s = Session::default();
+        acoustic_box(&mut s);
+        let faces = |s: &Session| serde_json::to_value(s.model.fluid_domain("Box").unwrap().faces).unwrap();
+        let set = |s: &mut Session, condition: Value| {
+            s.execute("model.fluid_domain.boundary", &json!({"domain": "Box", "at": "x_max", "condition": condition}))
+        };
+
+        s.execute("solve.fluid", &json!({"backend": "cpu"})).unwrap();
+        let uniform = pressure_rms(&s);
+
+        let before = s.model.clone();
+        for (condition, why) in [
+            (json!({"type": "pressure", "pressure": 0, "outflow": "characteristic", "sigma": 0}), "above 0 and at most 1"),
+            (json!({"type": "pressure", "pressure": 0, "outflow": "characteristic", "sigma": 1.5}), "above 0 and at most 1"),
+            (json!({"type": "pressure", "pressure": 0, "outflow": "uniform", "sigma": 0.25}), "characteristic outflow only"),
+            (json!({"type": "pressure", "pressure": 0, "sigma": 0.25}), "characteristic outflow only"),
+            (json!({"type": "pressure", "pressure": 0, "outflow": "characteristic", "sigma": "a lot"}), ""),
+        ] {
+            let e = set(&mut s, condition.clone()).unwrap_err().to_string();
+            assert!(e.contains(why), "{condition}: {e}");
+            assert_eq!(s.model, before);
+        }
+        set(&mut s, json!({"type": "pressure", "pressure": 0, "outflow": "characteristic", "sigma": 0.5})).unwrap();
+        assert_eq!(faces(&s)["x_max"], json!({"type": "pressure", "pressure": 0.0, "outflow": "characteristic", "sigma": 0.5}));
+        set(&mut s, json!({"type": "pressure", "pressure": 0, "outflow": "characteristic"})).unwrap();
+        assert_eq!(faces(&s)["x_max"], json!({"type": "pressure", "pressure": 0.0, "outflow": "characteristic"}));
+
+        let r = s.execute("solve.fluid", &json!({"backend": "cpu"})).unwrap();
+        assert_eq!(r["execution"], "completed", "{r}");
+        let characteristic = pressure_rms(&s);
+        for (k, (a, b)) in uniform.iter().zip(&characteristic).enumerate() {
+            println!("frame {k}: pressure RMS {a:.3e} Pa uniform outlet, {b:.3e} Pa characteristic");
+        }
+        // The wave has left: over the last quarter of the run (frames every 100 steps, against the
+        // mode's period of about 440, as the uniform outlet trades pressure for velocity), the
+        // largest RMS left is below a twentieth of the uniform outlet's.
+        let last = |v: &[f64]| v.iter().skip(15).fold(0.0_f64, |m, x| m.max(*x));
+        let (a, b) = (last(&uniform), last(&characteristic));
+        println!("last quarter: largest pressure RMS {a:.3e} Pa uniform outlet, {b:.3e} Pa characteristic");
+        assert!(b < 0.05 * a, "{b} vs {a}");
+    }
+
+    /// A characteristic outflow steps on the CPU without checkpoints: `backend: gpu` and a
+    /// checkpoint path are refused before anything runs or is written.
+    #[test]
+    fn a_characteristic_outlet_refuses_the_gpu_and_checkpoints_before_solving() {
+        let mut s = Session::default();
+        acoustic_box(&mut s);
+        s.execute(
+            "model.fluid_domain.boundary",
+            &json!({"domain": "Box", "at": "x_max", "condition": {"type": "pressure", "pressure": 0, "outflow": "characteristic"}}),
+        )
+        .unwrap();
+        let before = s.model.clone();
+        for p in [json!({"backend": "gpu"}), json!({"backend": "gpu", "estimate": true})] {
+            let e = s.execute("solve.fluid", &p).unwrap_err().to_string();
+            assert!(e.contains("characteristic outflow (box face x_max) is not supported on the GPU"), "{p}: {e}");
+        }
+        let path = std::env::temp_dir().join(format!("fieldcraft-characteristic-{}.restart", std::process::id()));
+        assert!(!path.exists());
+        let e = s.execute("solve.fluid", &json!({"backend": "cpu", "checkpoint": path, "checkpoint_every": 10})).unwrap_err().to_string();
+        assert!(e.contains("checkpoint of a characteristic outflow"), "{e}");
+        assert!(!path.exists(), "a refused solve writes no checkpoint");
+        assert_eq!(s.model, before);
+        assert_eq!(s.solved_steps().count(), 0);
+    }
+
+    /// The outlet reflection check refuses a missing or out-of-range σ and bad frequencies at
+    /// once, before any run (the run itself is the oracle case `characteristic-outlet-reflection`).
+    #[test]
+    fn the_outlet_reflection_check_refuses_bad_parameters_before_running() {
+        let mut s = Session::default();
+        let before = s.model.clone();
+        for p in [
+            json!({}),
+            crate::schema::prefill(super::super::forms::OUTLET_REFLECTION, &json!({})),
+            json!({"sigma": 0}),
+            json!({"sigma": 1.5}),
+            json!({"sigma": -0.25}),
+            json!({"sigma": "0.25"}),
+            json!({"sigma": 0.25, "omegas": [0.01, -1]}),
+            json!({"sigma": 0.25, "omegas": [0.01, 4.0]}),
+            json!({"sigma": 0.25, "omegas": ["fast"]}),
+            json!({"sigma": 0.25, "omegas": 0.01}),
+            json!({"sigma": 0.25, "omegas": vec![0.01; 17]}),
+        ] {
+            let started = std::time::Instant::now();
+            assert!(s.execute("solve.outlet_reflection", &p).is_err(), "{p}");
+            assert!(started.elapsed().as_secs_f64() < 0.5, "{p} ran");
+        }
+        assert_eq!(s.model, before);
+    }
+
     /// The Couette gap with heat: the sliding top wall held at 1, the bottom at 0, the fluid's
     /// diffusivity k / (ρ c) = 0.1.
     pub(crate) fn heated_couette(s: &mut Session) {
@@ -2331,6 +2754,68 @@ pub(crate) mod tests {
         .unwrap();
         s.execute("model.fluid_domain.thermal_boundary", &json!({"domain": "Gap", "at": "y_max", "condition": {"type": "temperature", "value": 1}}))
             .unwrap();
+    }
+
+    /// The heated Couette gap as a half model about its z_min face, a symmetry plane: the reply
+    /// adds the whole model's totals, labelled, each wall's force doubled along the plane and
+    /// cancelled across it, its heat doubled, the plane's own face left out. A wall velocity
+    /// across the plane is warned about when it is set.
+    #[test]
+    fn a_half_model_reports_the_whole_models_totals() {
+        let mut s = Session::default();
+        heated_couette(&mut s);
+        s.execute(
+            "model.fluid_domain.edit",
+            &json!({"name": "Gap", "material": "Oil", "min": [0, 0, 0], "max": [0.125, 1, 0.125], "spacing": 0.125,
+            "faces": {"x_min": {"type": "periodic"}, "x_max": {"type": "periodic"}, "z_min": {"type": "symmetry"}, "z_max": {"type": "slip"},
+                "y_max": {"type": "moving_wall", "velocity": [0.1, 0, 0]}},
+            "thermal": {"initial_temperature": 0.5, "faces": {"y_min": {"type": "temperature", "value": 0}, "y_max": {"type": "temperature", "value": 1}}}}),
+        )
+        .unwrap();
+        let r = s.execute("solve.fluid", &json!({})).unwrap();
+        let whole = &r["whole_model"];
+        assert_eq!((&whole["planes"], &whole["factor"]), (&json!(["z_min"]), &json!(2.0)), "{r}");
+        assert!(whole["note"].as_str().unwrap().contains("whole symmetric model"), "{whole}");
+        let named = |list: &Value, name: &str| list.as_array().unwrap().iter().find(|f| f["name"] == name).cloned();
+        for wall in ["y_min", "y_max"] {
+            let (half, all) = (named(&r["forces"], wall).unwrap(), named(&whole["forces"], wall).unwrap());
+            for key in ["final", "mean"] {
+                let (h, w) = (&half[key], &all[key]);
+                assert_eq!((w[0].as_f64().unwrap(), w[1].as_f64().unwrap()), (2.0 * h[0].as_f64().unwrap(), 2.0 * h[1].as_f64().unwrap()), "{wall}");
+                assert_eq!(w[2], 0.0, "{wall}: across the plane the mirror images cancel");
+            }
+            let (half, all) = (named(&r["heat"], wall).unwrap(), named(&whole["heat"], wall).unwrap());
+            assert_eq!(all["mean"].as_f64().unwrap(), 2.0 * half["mean"].as_f64().unwrap(), "{wall}");
+        }
+        assert!(named(&whole["forces"], "z_min").is_none(), "the plane is inside the whole model");
+
+        let reply = s
+            .execute(
+                "model.fluid_domain.boundary",
+                &json!({"domain": "Gap", "at": "y_max", "condition": {"type": "moving_wall", "velocity": [0.1, 0, 0.01]}}),
+            )
+            .unwrap();
+        let warnings = reply["warnings"].as_array().unwrap();
+        assert!(warnings.len() == 1 && warnings[0].as_str().unwrap().contains("symmetry plane z_min: the wall velocity on y_max"), "{reply}");
+        let reply = s
+            .execute(
+                "model.fluid_domain.boundary",
+                &json!({"domain": "Gap", "at": "y_max", "condition": {"type": "moving_wall", "velocity": [0.1, 0, 0]}}),
+            )
+            .unwrap();
+        assert!(reply.get("warnings").is_none(), "{reply}");
+    }
+
+    /// No whole model without a plane, nor when both faces of an axis are planes (a strip with
+    /// no whole); a quarter model's factor is 4, and only the force along both planes is kept.
+    #[test]
+    fn the_whole_model_needs_planes_that_bound_it() {
+        let summary = json!({"forces": [{"name": "F1", "body": "Pin", "final": [1.0, 2.0, 3.0], "mean": [1.0, 2.0, 3.0]}], "heat": [], "solids": [], "zones": []});
+        assert!(whole_model(&summary, &[]).is_none());
+        assert!(whole_model(&summary, &[BoxFace::YMin, BoxFace::YMax]).is_none());
+        let quarter = whole_model(&summary, &[BoxFace::XMin, BoxFace::YMax]).unwrap();
+        assert_eq!(quarter["factor"], 4.0);
+        assert_eq!(quarter["forces"][0]["final"], json!([0.0, 0.0, 12.0]));
     }
 
     #[test]
@@ -2588,6 +3073,27 @@ pub(crate) mod tests {
             {"command": "model.step.create", "params": {"name": "Blow", "procedure": {"type": "fluid", "domain": "Duct", "steps": 3000, "time_step": 1, "frames": 2}}},
         ]);
         s.run_script(&script).unwrap();
+    }
+
+    /// A fan and grille ending at a symmetry plane report their shares of the whole zones.
+    #[test]
+    fn symmetry_zone_shares_reach_the_solve_reply() {
+        let mut s = Session::default();
+        fan_duct(&mut s);
+        s.execute("model.fluid_domain.boundary", &json!({"domain": "Duct", "at": "z_min", "condition": {"type": "symmetry"}})).unwrap();
+        s.execute(
+            "model.step.edit",
+            &json!({"name": "Blow", "procedure": {"type": "fluid", "domain": "Duct", "steps": 2, "time_step": 1, "frames": 2}}),
+        )
+        .unwrap();
+        let r = s.execute("solve.fluid", &json!({})).unwrap();
+        for (zone, whole) in r["zones"].as_array().unwrap().iter().zip(r["whole_model"]["zones"].as_array().unwrap()) {
+            assert_eq!(zone["share"], 0.5, "{zone}");
+            assert_eq!(whole["name"], zone["name"]);
+            assert_eq!(whole["flow"]["final"].as_f64().unwrap(), 2.0 * zone["flow"]["final"].as_f64().unwrap());
+        }
+        assert_eq!(r["zones"].as_array().unwrap().len(), 2);
+        assert_eq!(r["whole_model"]["zones"].as_array().unwrap().len(), 2);
     }
 
     #[test]
@@ -3303,6 +3809,83 @@ pub(crate) mod tests {
         }
     }
 
+    /// A closed pipe under a pipe pressure through the commands: the pressure converts from the
+    /// display's MPa, and the probe gives Lamé's wall stresses (a = 10, b = 20, p = 100:
+    /// σ_θ = 500/3 and 200/3, σ_r = −100 and 0, σ_x = 100/3) and the stretch (1 − 2ν) σ_x L/E.
+    #[test]
+    fn pipe_pressure_stresses_the_wall() {
+        let mut s = Session::default();
+        let script = json!([
+            {"command": "mesh.node.add", "params": {"label": 1, "xyz": [0, 0, 0]}},
+            {"command": "mesh.node.add", "params": {"label": 2, "xyz": [1000, 0, 0]}},
+            {"command": "mesh.element.add", "params": {"label": 1, "kind": "beam2", "nodes": [1, 2]}},
+            {"command": "model.set.create", "params": {"name": "run", "elements": [1]}},
+            {"command": "model.set.create", "params": {"name": "anchor", "nodes": [1]}},
+            {"command": "model.material.create", "params": {"name": "Steel", "elastic": {"type": "isotropic", "young": 210000, "poisson": 0.3}}},
+            {"command": "model.section.create", "params": {"name": "pipe", "set": "run", "material": "Steel", "kind": {"type": "beam", "profile": {"type": "pipe", "radius": 20, "thickness": 10}, "orientation": [0, 0, 1]}}},
+            {"command": "model.boundary_condition.create", "params": {"name": "clamp", "type": "fixed", "target": {"set": "anchor"}}},
+            {"command": "model.load.create", "params": {"name": "steam", "type": "pipe_pressure", "set": "run", "internal": 100}},
+            {"command": "model.step.create", "params": {"name": "Press", "procedure": {"type": "static"}, "boundary_conditions": ["clamp"], "loads": ["steam"]}},
+        ]);
+        s.run_script(&script).unwrap();
+        let Some(fieldcraft_model::Load::PipePressure { internal, external, .. }) = s.model.load("steam") else { panic!("no pipe pressure") };
+        assert!((internal - 100e6).abs() < 1e-3 && *external == 0.0, "stored in pascals: {internal}");
+        s.execute("solve.static", &json!({"step": "Press"})).unwrap();
+        let probe = s.execute("solve.probe", &json!({"step": "Press", "nodes": [2], "elements": [1]})).unwrap();
+        let pipe = &probe["elements"][0]["pipe"];
+        let near = |v: &Value, want: f64| (v.as_f64().unwrap() - want).abs() < 1e-9 * 100.0;
+        assert!(near(&pipe["hoop"][0], 500.0 / 3.0) && near(&pipe["hoop"][1], 200.0 / 3.0), "{probe}");
+        assert!(near(&pipe["radial"][0], -100.0) && near(&pipe["radial"][1], 0.0), "{probe}");
+        assert!(near(&pipe["axial"][0], 100.0 / 3.0) && near(&pipe["axial"][1], 100.0 / 3.0), "{probe}");
+        let stretch = probe["nodes"][0]["displacement"][0].as_f64().unwrap();
+        assert!((stretch - 0.4 * (100.0 / 3.0) * 1000.0 / 210000.0).abs() < 1e-9 * 0.07, "{probe}");
+        assert_eq!(probe["units"]["hoop"], "MPa", "{probe}");
+        // On a beam that is no pipe the pressure is refused when the model is checked.
+        let circle = json!({"type": "beam", "profile": {"type": "circle", "radius": 20}, "orientation": [0, 0, 1]});
+        s.execute("model.section.edit", &json!({"name": "pipe", "set": "run", "material": "Steel", "kind": circle})).unwrap();
+        let err = s.execute("solve.static", &json!({"step": "Press"})).unwrap_err();
+        assert!(err.to_string().contains("pipe profile that has a bore"), "{err}");
+    }
+
+    /// A beam section given as a general profile with a rectangle's section properties, typed in
+    /// the display units (mm), is stored in SI and solves like the rectangle.
+    #[test]
+    fn a_general_beam_profile_from_commands_solves_like_its_shape() {
+        let p = fieldcraft_model::BeamProfile::Rectangle { width: 1.0, height: 2.0 }.properties(0.3);
+        let general =
+            json!({"type": "general", "area": p.area, "iy": p.iy, "iz": p.iz, "torsion": p.torsion, "shear_y": p.shear_y, "shear_z": p.shear_z});
+        let tip = |profile: Value| {
+            let mut s = Session::default();
+            s.run_script(&json!([
+                {"command": "mesh.node.add", "params": {"label": 1, "xyz": [0, 0, 0]}},
+                {"command": "mesh.node.add", "params": {"label": 2, "xyz": [0, 0, 100]}},
+                {"command": "mesh.element.add", "params": {"label": 1, "kind": "beam2", "nodes": [1, 2]}},
+                {"command": "model.set.create", "params": {"name": "post", "elements": [1]}},
+                {"command": "model.set.create", "params": {"name": "foot", "nodes": [1]}},
+                {"command": "model.set.create", "params": {"name": "top", "nodes": [2]}},
+                {"command": "model.material.create", "params": {"name": "Steel", "elastic": {"type": "isotropic", "young": 210000, "poisson": 0.3}}},
+                {"command": "model.section.create", "params": {"name": "post", "set": "post", "material": "Steel", "kind": {"type": "beam", "profile": profile, "orientation": [1, 0, 0]}}},
+                {"command": "model.boundary_condition.create", "params": {"name": "clamp", "type": "fixed", "target": {"set": "foot"}}},
+                {"command": "model.load.create", "params": {"name": "push", "type": "force", "target": {"set": "top"}, "vector": [1, 2, -3]}},
+                {"command": "model.step.create", "params": {"name": "Bend", "procedure": {"type": "static"}, "boundary_conditions": ["clamp"], "loads": ["push"]}},
+            ]))
+            .unwrap();
+            s.execute("solve.static", &json!({"step": "Bend"})).unwrap();
+            let probe = s.execute("solve.probe", &json!({"step": "Bend", "nodes": [2]})).unwrap();
+            let u: Vec<f64> = probe["nodes"][0]["displacement"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+            (s, u)
+        };
+        let (s, got) = tip(general);
+        let (_, want) = tip(json!({"type": "rectangle", "width": 1, "height": 2}));
+        assert!(got.iter().zip(&want).all(|(g, w)| (g - w).abs() <= 1e-12 * w.abs()), "{got:?} {want:?}");
+        let Some(fieldcraft_model::SectionKind::Beam { profile: fieldcraft_model::BeamProfile::General { area, iy, .. }, .. }) =
+            s.model.section("post").map(|x| x.kind.clone())
+        else {
+            panic!("a general profile")
+        };
+        assert!((area / 2e-6 - 1.0).abs() < 1e-12 && (iy / (p.iy * 1e-12) - 1.0).abs() < 1e-12, "stored in SI: {area} {iy}");
+    }
+
     /// A heat balance per load: the convection `Air` carries away what the heater's prescribed
     /// temperature supplies (#362).
     #[test]
@@ -3437,7 +4020,7 @@ pub(crate) mod tests {
         assert!(s.execute("solve.heat", &json!({"step": "Bend"})).is_err(), "not a heat step");
         assert!(s.execute("solve.heat", &json!({"step": "Heat", "max_dofs": 0})).is_err());
         // The results display shows temperatures, undeformed.
-        let view = crate::results::ResultsView::for_result(&s.latest_result("Heat").unwrap().0.clone());
+        let view = crate::results::ResultsView::for_result(&s.latest_result("Heat").unwrap().0.clone(), &s.model);
         assert_eq!((view.contour, view.deformed), (Some(crate::results::Field::Temperature), false));
         let (heat, _) = s.latest_result("Heat").unwrap();
         let fields: Vec<_> = crate::results::Field::available(heat).collect();
@@ -3660,5 +4243,221 @@ pub(crate) mod tests {
         s.execute("interaction.tie", &json!({"name": "back", "main": "pad_bottom", "secondary": "chip_top", "position_tolerance": 0.1})).unwrap();
         let e = s.execute("solve.heat", &json!({"step": "Steady"})).unwrap_err().to_string();
         assert!(e.contains("tie `back`") && e.contains("tie `chip`"), "{e}");
+    }
+
+    /// The solver's frozen cavity (its sides and its k² on `[4, 2, 3]` cells), so that the bound
+    /// below follows a refreeze.
+    mod frozen_cavity {
+        include!("../../../solver/tests/frozen/cavity.rs");
+    }
+
+    /// A 1 × 0.5 × 0.75 box of tetrahedra in air, its walls perfect conductors, and a cavity
+    /// step `Modes` of 3 modes at order 2 (`divisions` cells per axis, elements of `kind`).
+    fn cavity_box(s: &mut Session, kind: &str, divisions: [u32; 3]) {
+        let corners = json!([[0, 0, 0], [1, 0, 0], [1, 0.5, 0], [0, 0.5, 0], [0, 0, 0.75], [1, 0, 0.75], [1, 0.5, 0.75], [0, 0.5, 0.75]]);
+        let faces = json!({"1": "z0", "2": "z1", "3": "y0", "4": "x1", "5": "y1", "6": "x0"});
+        let walls: Vec<Value> = ["x0", "x1", "y0", "y1", "z0", "z1"].iter().map(|f| json!({"body": "Box", "face": f})).collect();
+        for (cmd, params) in [
+            ("mesh.block", json!({"body": "Box", "kind": kind, "corners": corners, "divisions": divisions, "faces": faces})),
+            ("model.set.create", json!({"name": "all", "geometry": [{"body": "Box"}]})),
+            ("model.set.create", json!({"name": "walls", "geometry": walls})),
+            ("model.material.create", json!({"name": "Air", "electromagnetic": {}})),
+            ("model.section.create", json!({"name": "air", "set": "all", "material": "Air", "kind": {"type": "solid"}})),
+            ("model.boundary_condition.create", json!({"name": "pec", "type": "perfect_conductor", "target": {"set": "walls"}})),
+            ("model.step.create", json!({"name": "Modes", "procedure": {"type": "cavity", "modes": 3, "order": 2}, "boundary_conditions": ["pec"]})),
+        ] {
+            s.execute(cmd, &params).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+        }
+    }
+
+    /// A cavity through the commands, as an agent builds one: a block of tetrahedra with its six
+    /// faces named, a material with electromagnetic properties, a perfect conductor on the faces,
+    /// a cavity step, solve.cavity (and solve.run), the field's contours and a probe.
+    #[test]
+    fn a_cavity_is_built_and_solved_through_the_commands() {
+        let mut s = Session::default();
+        cavity_box(&mut s, "tet4", [4, 2, 3]);
+        let reply = s.execute("solve.cavity", &json!({})).unwrap();
+        assert_eq!(reply["modes"].as_array().map(Vec::len), Some(3), "{reply}");
+        assert_eq!(reply["warnings"], json!([]), "{reply}");
+        // TE101 of the box as the model holds it (SI): k² = (π/a)² + (π/d)².
+        let extent = |axis: usize| s.model.nodes().values().map(|n| n.xyz[axis]).fold(0.0, f64::max);
+        let k = (std::f64::consts::PI / extent(0)).hypot(std::f64::consts::PI / extent(2));
+        let exact = k * fieldcraft_solver::cavity::SPEED_OF_LIGHT / (2.0 * std::f64::consts::PI);
+        let first = match s.latest_result("Modes").map(|(r, _)| r.kind()) {
+            Some(crate::results::Kind::Cavity(c)) => c.modes[0].frequency,
+            _ => panic!("a cavity result"),
+        };
+        // The same box, cells and order as the solver's frozen cavity, whose six lowest k² are
+        // within its mesh error of the closed form: TE101's frequency within half of it.
+        let bound = frozen_cavity::mesh_error(2) / 2.0;
+        assert!((first / exact - 1.0).abs() < bound, "{first} against {exact}, bound {bound}");
+        // And it is the solver's result for the model the session holds.
+        let direct = fieldcraft_solver::solve_cavity(&s.model, Some("Modes"), &fieldcraft_solver::Limits::default()).unwrap();
+        assert_eq!(direct.modes.first().map(|m| m.frequency), Some(first));
+        // The field is what the results show, by mode, and what a probe reads.
+        let contour = s.execute("results.contour", &json!({"field": "electric_field_y"})).unwrap();
+        assert!(contour.to_string().contains("electric_field_y"), "{contour}");
+        let probe = s.execute("solve.probe", &json!({"step": "Modes", "mode": 1, "nodes": [1]})).unwrap();
+        assert!(probe.to_string().contains("electric_field"), "{probe}");
+        assert!(s.execute("results.contour", &json!({"field": "von_mises"})).is_err());
+        // Each mode is shown by results.modes, as a field (not a deformation).
+        let second = s.execute("results.modes", &json!({"mode": 2})).unwrap();
+        assert_eq!((second["view"]["mode"].as_u64(), second["view"]["deformed"].as_bool()), (Some(2), Some(false)), "{second}");
+        // A path plot and a saved view keep the mode they show.
+        let path = s
+            .execute("results.path", &json!({"step": "Modes", "field": "electric_field", "points": [[0.1, 0.25, 0.3], [0.9, 0.25, 0.3]], "mode": 2}))
+            .unwrap();
+        assert_eq!(path["mode"], 2, "{path}");
+        s.execute("view.save", &json!({"name": "second"})).unwrap();
+        let views = s.execute("view.list", &json!({})).unwrap();
+        assert!(views.to_string().contains(r#""mode":2"#), "{views}");
+        // solve.run solves it as well.
+        let all = s.execute("solve.run", &json!({})).unwrap();
+        assert_eq!(all["steps"][0]["procedure"], "cavity", "{all}");
+    }
+
+    /// Copper walls through the commands: the reply and the results list each mode's quality
+    /// factor, which grows as √σ (crates/solver/tests/cavity.rs checks it against Pozar's);
+    /// hostile conductors are refused.
+    #[test]
+    fn a_conductor_gives_the_modes_their_quality_factor() {
+        let mut s = Session::default();
+        cavity_box(&mut s, "tet4", [2, 1, 2]);
+        let copper = json!({"name": "pec", "type": "conductor", "target": {"set": "walls"}, "conductivity": 5.8e7});
+        s.execute("model.boundary_condition.edit", &copper).unwrap();
+        let reply = s.execute("solve.cavity", &json!({})).unwrap();
+        let q = reply["modes"][0]["quality"].as_f64().unwrap_or_else(|| panic!("{reply}"));
+        let listed = s.execute("results.modes", &json!({"mode": 1})).unwrap();
+        assert_eq!(listed["modes"][0]["quality"].as_f64(), Some(q), "{listed}");
+        let mut silver = copper.clone();
+        silver["conductivity"] = json!(4.0 * 5.8e7);
+        s.execute("model.boundary_condition.edit", &silver).unwrap();
+        let reply = s.execute("solve.cavity", &json!({})).unwrap();
+        let ratio = reply["modes"][0]["quality"].as_f64().unwrap() / q;
+        assert!((ratio - 2.0).abs() < 1e-9, "{ratio}");
+        for bad in [
+            json!({"name": "c", "type": "conductor", "target": {"set": "walls"}, "conductivity": 0}),
+            json!({"name": "c", "type": "conductor", "target": {"set": "walls"}, "conductivity": -1}),
+            json!({"name": "c", "type": "conductor", "target": {"set": "walls"}, "conductivity": "copper"}),
+            json!({"name": "c", "type": "conductor", "target": {"set": "walls"}, "conductivity": 5.8e7, "permeability": 0}),
+            json!({"name": "c", "type": "conductor", "target": {"set": "walls"}}),
+            json!({"name": "c", "type": "conductor", "target": {"reference_point": "RP"}, "conductivity": 5.8e7}),
+        ] {
+            assert!(s.execute("model.boundary_condition.create", &bad).is_err(), "{bad}");
+        }
+    }
+
+    /// A driven step and its waveguide ports through the commands: defined, checked, refused when
+    /// they are wrong, and not solved yet.
+    #[test]
+    fn a_driven_step_is_defined_through_the_commands() {
+        let mut s = Session::default();
+        cavity_box(&mut s, "tet4", [2, 1, 2]);
+        for (cmd, params) in [
+            ("model.set.create", json!({"name": "in", "geometry": [{"body": "Box", "face": "z0"}]})),
+            ("model.boundary_condition.create", json!({"name": "p1", "type": "waveguide_port", "target": {"set": "in"}, "port": 1})),
+            (
+                "model.step.create",
+                json!({"name": "Sweep", "procedure": {"type": "driven", "start_hz": 2e11, "stop_hz": 3e11, "points": 3}, "boundary_conditions": ["p1"]}),
+            ),
+        ] {
+            s.execute(cmd, &params).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+        }
+        let step = s.model.steps().iter().find(|st| st.name == "Sweep").map(|st| st.procedure.clone());
+        assert_eq!(step, Some(fieldcraft_model::Procedure::Driven { start_hz: 2e11, stop_hz: 3e11, points: 3, order: 2 }));
+        // A port on a set without faces is named as a port, not as a conductor.
+        let first = s.model.elements().keys().next().copied().unwrap();
+        s.execute("model.set.create", &json!({"name": "cell", "elements": [first]})).unwrap();
+        s.execute("model.boundary_condition.create", &json!({"name": "loose", "type": "waveguide_port", "target": {"set": "cell"}, "port": 2}))
+            .unwrap();
+        s.execute("model.step.activate", &json!({"step": "Sweep", "boundary_conditions": ["loose"]})).unwrap();
+        let check = s.execute("model.check", &json!({})).unwrap().to_string();
+        assert!(check.contains("no element faces for the waveguide port"), "{check}");
+        s.execute("model.step.activate", &json!({"step": "Sweep", "boundary_conditions": ["loose"], "active": false})).unwrap();
+        s.execute("model.boundary_condition.delete", &json!({"name": "loose"})).unwrap();
+        // Without a port the check says what is missing.
+        s.execute("model.step.create", &json!({"name": "Bare", "procedure": {"type": "driven", "start_hz": 2e11, "stop_hz": 3e11}})).unwrap();
+        let check = s.execute("model.check", &json!({})).unwrap().to_string();
+        assert!(check.contains("needs a waveguide port"), "{check}");
+        let refused = s.execute("solve.run", &json!({})).unwrap_err().to_string();
+        assert!(refused.contains("waveguide port") || refused.contains("cannot be solved yet"), "{refused}");
+        for bad in [
+            json!({"name": "q", "type": "waveguide_port", "target": {"set": "in"}, "port": 0}),
+            json!({"name": "q", "type": "waveguide_port", "target": {"set": "in"}, "port": 65}),
+            json!({"name": "q", "type": "waveguide_port", "target": {"set": "in"}}),
+            json!({"name": "q", "type": "waveguide_port", "target": {"reference_point": "RP"}, "port": 1}),
+        ] {
+            assert!(s.execute("model.boundary_condition.create", &bad).is_err(), "{bad}");
+        }
+        for bad in [
+            json!({"type": "driven", "start_hz": 0, "stop_hz": 1e9}),
+            json!({"type": "driven", "start_hz": 2e9, "stop_hz": 1e9, "points": 3}),
+            json!({"type": "driven", "start_hz": 1e9, "stop_hz": 2e9, "points": 0}),
+            json!({"type": "driven", "start_hz": 1e9, "stop_hz": 2e9, "points": 3, "order": 3}),
+        ] {
+            assert!(s.execute("model.step.create", &json!({"name": "Bad", "procedure": bad})).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn cavity_hostile_params_never_panic() {
+        let mut s = Session::default();
+        cavity_box(&mut s, "tet4", [2, 1, 2]);
+        // A node no tetrahedron uses.
+        s.execute("mesh.node.add", &json!({"label": 9999, "xyz": [5, 5, 5]})).unwrap();
+        s.execute("solve.cavity", &json!({})).unwrap();
+        let refused = [
+            ("solve.cavity", json!({"max_dofs": 0})),
+            ("solve.cavity", json!({"max_dofs": 3})),
+            ("solve.cavity", json!({"max_factor_entries": 10})),
+            ("solve.cavity", json!({"step": "Nope"})),
+            ("solve.cavity", json!({"step": 7})),
+            ("solve.cavity", json!({"threads": -3})),
+            ("solve.cavity", json!({"threads": 0})),
+            ("solve.cavity", json!({"threads": 1e300})),
+            ("solve.probe", json!({"step": "Modes", "nodes": [9999]})),
+            ("solve.cavity", json!({"threads": "all"})),
+            ("solve.probe", json!({"step": "Modes", "nodes": [1], "mode": 0})),
+            ("solve.probe", json!({"step": "Modes", "nodes": [1], "mode": 99})),
+            ("solve.probe", json!({"step": "Modes", "nodes": [1], "mode": 1e300})),
+            ("solve.probe", json!({"step": "Modes", "elements": [1]})),
+            ("solve.probe", json!({"step": "Modes", "nodes": [0, 99999999, 4294967296u64]})),
+        ];
+        let tolerated = [
+            ("solve.cavity", json!({"max_iterations": 1})),
+            // A frame is ignored, as for a frequency step's modes.
+            ("solve.probe", json!({"step": "Modes", "nodes": [1], "frame": 0})),
+        ];
+        for ((id, p), must) in refused.iter().map(|c| (c, true)).chain(tolerated.iter().map(|c| (c, false))) {
+            let mut t = s.clone();
+            let before = t.model.clone();
+            let results = t.solved_steps().count();
+            match t.execute(id, p) {
+                Err(_) => {
+                    assert_eq!(t.model, before, "{id} {p}");
+                    assert_eq!(t.solved_steps().count(), results, "{id} {p}");
+                }
+                Ok(reply) => assert!(!must, "{id} {p} was accepted: {reply}"),
+            }
+        }
+    }
+
+    /// Tet10 elements are taken with straight edges; their mid-side nodes carry the field too
+    /// (the element's field halfway along the edge), so the result has a value at every node.
+    #[test]
+    fn a_cavity_of_tet10_elements_has_its_field_at_every_node() {
+        let mut s = Session::default();
+        cavity_box(&mut s, "tet10", [2, 1, 2]);
+        s.execute("solve.cavity", &json!({})).unwrap();
+        let Some(crate::results::Kind::Cavity(c)) = s.latest_result("Modes").map(|(r, _)| r.kind()) else { panic!("a cavity result") };
+        let labels: Vec<u32> = s.model.nodes().keys().copied().collect();
+        assert_eq!(c.nodes, labels);
+        let field = &c.modes[0].field;
+        assert_eq!(field.len(), labels.len());
+        assert!(field.iter().flatten().all(|v| v.is_finite()));
+        // The mid-side nodes inside the box have a field: more than the corners alone carry.
+        let nonzero = field.iter().filter(|f| f.iter().any(|v| *v != 0.0)).count();
+        assert!(nonzero > labels.len() / 2, "{nonzero} of {}", labels.len());
     }
 }

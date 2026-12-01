@@ -12,7 +12,7 @@ use solidcraft_ui_kit::app_bar;
 use crate::ModelApp;
 use crate::files::Prefs;
 
-pub const DONATE_URL: &str = "https://ko-fi.com/jyviko";
+pub const DONATE_URL: &str = "https://ko-fi.com/jyviko/tiers";
 pub const DISCORD_URL: &str = "https://discord.gg/FtU4NQNVDH";
 
 /// One link and its pill.
@@ -42,10 +42,6 @@ pub struct Link {
 
 /// Where the kit's bar publishes the pills: each [`Link::region`] starts with it.
 pub const PILL_PREFIX: &str = "app_bar:";
-
-/// The bar's width from which the named pills show their label, as the kit's bar did before it left
-/// the choice to the host.
-pub const PILL_LABEL_MIN: f32 = 1100.0;
 
 /// The links, left to right.
 pub const LINKS: &[Link] = &[

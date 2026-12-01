@@ -93,10 +93,33 @@
 //! | hex20 | C3D20, C3D20R (H) | | | |
 //! | tri3, quad4 | | S3 / S3R, S4 / S4R | | |
 //! | quad8 | | S8R (reduced only) | | |
-//! | beam2, rod2 | | | B31 | T3D2 |
+//! | beam2, rod2 | | | B31, B33 (Euler–Bernoulli) | T3D2 |
 //! | rod3 | | | | T3D3 |
 //!
-//! Trusses in a 2D model are T2D2 and T2D3.
+//! Trusses in a 2D model are T2D2 and T2D3, and beams B21: the planar beam, with degrees of
+//! freedom 1, 2 and 6, whose first section axis Abaqus fixes at (0, 0, −1), out of the plane.
+//! The model's planar beams have their orientation along Z, so the profile is written as it is
+//! and the axis as (0, 0, −1) (the library profiles are doubly symmetric: either way is the same).
+//!
+//! Pipes under a pipe pressure: the beam2 elements of a section whose profile is a pipe with a
+//! bore, when a pipe pressure loads any of them, are `PIPE31` with
+//! `*BEAM SECTION, SECTION=THICK PIPE` (outside radius, wall thickness), whose wall carries
+//! radial and hoop stresses that vary through it, as Lamé's do here. The pressure is `*DLOAD`,
+//! one line per element and kind: `PI` with the internal pressure and the effective inner
+//! diameter 2a, `PE` with the external pressure and the effective outer diameter 2b, both with
+//! Abaqus's closed-end condition, which is the model's. Pressures of several loads on an
+//! element are summed. Other pipe sections stay `B31` with `SECTION=PIPE`.
+//!
+//! A beam section is `*BEAM SECTION` with its profile's shape, or for a general profile (section
+//! properties given directly) `*BEAM GENERAL SECTION` with its properties, the material's
+//! elastic constants and `*TRANSVERSE SHEAR STIFFNESS` from its shear areas
+//! (`Deck::general_beam_section`); its first section axis is (0, 0, −1) in a 2D model, as for the
+//! shapes, and an Euler–Bernoulli section (B33, no transverse shear deformation) takes no shear
+//! stiffness. Abaqus/Standard gives a general section's integration-point
+//! output only at section points (`*SECTION POINTS`), which its properties alone do not place: its
+//! elements get section forces `SF` and section strains `SE` where a step asks for stress and
+//! strain, every other section's elements `S` and `E`, and so do springs and dashpots, whose `S`
+//! and `E` are their force and relative displacement (`Deck::output`).
 //!
 //! Point masses, springs and dashpots are elements numbered after the mesh's, one per resolved
 //! copy, in an element set per definition (`<name>-mass`, `<name>-inertia`, `<name>-spring`, made
@@ -107,17 +130,27 @@
 //! differs by direction and a spring along a skew fixed vector are reported (they need a local
 //! orientation, not written yet).
 //!
-//! | FieldCraft | Plane stress | Plane strain | Axisymmetric |
-//! |---|---|---|---|
-//! | tri3 | CPS3 | CPE3 | CAX3 |
-//! | tri6 | CPS6 | CPE6 | CAX6 |
-//! | quad4 | CPS4, CPS4R, CPS4I | CPE4, CPE4R, CPE4I | CAX4, CAX4R, CAX4I |
-//! | quad8 | CPS8, CPS8R | CPE8, CPE8R | CAX8, CAX8R |
+//! | FieldCraft | Plane stress | Plane strain | Axisymmetric | Axisymmetric with twist |
+//! |---|---|---|---|---|
+//! | tri3 | CPS3 | CPE3 | CAX3 | CGAX3 |
+//! | tri6 | CPS6 | CPE6 | CAX6 | CGAX6 |
+//! | quad4 | CPS4, CPS4R, CPS4I | CPE4, CPE4R, CPE4I | CAX4, CAX4R, CAX4I | CGAX4, CGAX4R |
+//! | quad8 | CPS8, CPS8R | CPE8, CPE8R | CAX8, CAX8R | CGAX8, CGAX8R |
 //!
 //! 2D models: Abaqus's axisymmetric elements, like the model, take r = x and the axis along Y,
 //! and their concentrated loads are totals over the circumference; a 2D section's thickness is
 //! the `*SOLID SECTION` data line. Surfaces of 2D elements are their edges, `S1`… in the edge
 //! order of the model; body forces of axisymmetric elements are `BR`, `BZ`.
+//!
+//! Twist sections (`twist: true`) are written with the twist elements. Their third unknown is
+//! the twist angle, on degree of freedom 5, where the model has the hoop displacement on 3, so
+//! the model's hoop displacement u_θ becomes φ = −u_z / r, the right-handed twist about Y. A hoop force F_z at radius r is the
+//! moment −F_z r on 5 (the moment about Y of a force along Z), and a torque's ring torques are written on 5 as they are. A held hoop
+//! displacement of zero is φ = 0 on 5; a non-zero one is refused, since φ differs by node. A
+//! held radial or axial displacement, and a symmetry about X or Y, are the translation alone:
+//! `XSYMM` and `YSYMM` would hold the twist angle as well, so they are never written for a twist
+//! model. A symmetry about an inclined plane is refused. Incompatible modes have no twist
+//! element and are refused. The reader does not read CGAX elements.
 //!
 //! `H` marks the hybrid variant. A four-node tetrahedron integrates at one point either way, so
 //! reduced integration writes C3D4. Not expressible: reduced integration of ten-node tetrahedra and
@@ -163,8 +196,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use fieldcraft_model::{
-    BeamProfile, BoundaryCondition, ContactSurfaces, CouplingKind, Elastic, Element, ElementKind, Hardening, Hyperelastic, InitialPenetration,
-    Integration, Load, Model, OutputVariable, Plastic, Procedure, Resolved, Section, SectionKind, Step, Target,
+    BeamProfile, BeamTheory, BoundaryCondition, ContactSurfaces, CouplingKind, Elastic, Element, ElementKind, Hardening, Hyperelastic,
+    InitialPenetration, Integration, Load, Material, Model, OutputVariable, Plastic, Procedure, Resolved, Section, SectionKind, Step, Target,
     sections::{MaterialAxis, OrientationRule},
 };
 
@@ -201,7 +234,8 @@ pub fn write(model: &Model, units: Preset) -> Result<String> {
 /// [`write`] for a model already expressed in `units` ([`crate::express`]) and resolved.
 pub fn write_resolved(model: &Model, r: &Resolved, units: Preset) -> Result<String> {
     crate::refuse_fluid(FORMAT, model)?;
-    let by_type = elements_by_type(model, r)?;
+    let pressurised = pressurised_sections(model, r);
+    let by_type = elements_by_type(model, r, &pressurised)?;
     check_expressible(model)?;
     let discrete = discrete_groups(model, r)?;
     let mut d = Deck::default();
@@ -211,13 +245,13 @@ pub fn write_resolved(model: &Model, r: &Resolved, units: Preset) -> Result<Stri
     d.discrete_elements(&discrete);
     d.sets(model, r)?;
     d.materials(model)?;
-    d.sections(model, r)?;
+    d.sections(model, r, &pressurised)?;
     d.discrete_properties(&discrete)?;
-    d.couplings(model, r);
+    d.couplings(model, r)?;
     d.contacts(model, r)?;
     d.ties(model)?;
     d.equations(model, r)?;
-    d.steps(model, r)?;
+    d.steps(model, r, &discrete)?;
     Ok(d.out)
 }
 
@@ -233,9 +267,13 @@ pub fn element_type(kind: ElementKind, section: &Section) -> std::result::Result
     if let Some(prefix) = match section.kind {
         S::PlaneStress { .. } => Some("CPS"),
         S::PlaneStrain { .. } => Some("CPE"),
-        S::Axisymmetric {} => Some("CAX"),
+        S::Axisymmetric { twist: false } => Some("CAX"),
+        S::Axisymmetric { twist: true } => Some("CGAX"),
         _ => None,
     } {
+        if section.kind.twist() && f.incompatible_modes {
+            return Err("incompatible modes of axisymmetric elements with twist (Abaqus has no CGAX4I)".into());
+        }
         let suffix = match (kind, reduced, f.incompatible_modes) {
             (K::Quad4, false, true) => "4I",
             (_, true, true) => return Err("incompatible modes with reduced integration".into()),
@@ -271,12 +309,21 @@ pub fn element_type(kind: ElementKind, section: &Section) -> std::result::Result
         (S::Shell { .. } | S::Composite { .. }, K::Tri6, ..) => {
             return Err("tri6 shells (Abaqus has no general-purpose six-node triangular shell)".into());
         }
-        (S::Beam { .. }, K::Beam2, ..) => "B31",
+        (S::Beam { .. }, K::Beam2, ..) => match f.beam_theory {
+            BeamTheory::Timoshenko => "B31",
+            BeamTheory::EulerBernoulli => "B33",
+        },
         (S::Rod { .. }, K::Rod2, ..) => "T3D2",
         (S::Rod { .. }, K::Rod3, ..) => "T3D3",
         (s, ..) => return Err(format!("{} elements in a {} section", kind.name(), s.name())),
     };
     Ok(if f.hybrid { format!("{plain}H") } else { plain.to_string() })
+}
+
+/// The element type of a truss or beam in a 2D model: the planar counterpart (T2D2, T2D3, B21)
+/// of the type [`element_type`] gives.
+pub(crate) fn planar_line_type(t: String) -> String {
+    t.replacen("T3D", "T2D", 1).replacen("B31", "B21", 1)
 }
 
 /// Whether the model has a nonlinear static step: hyperelastic materials are then written as
@@ -285,8 +332,63 @@ fn has_nonlinear_step(model: &Model) -> bool {
     model.steps().iter().any(|s| matches!(s.procedure, Procedure::NonlinearStatic(_)))
 }
 
-/// Every element, grouped by element type (from its section) and sorted by label.
-fn elements_by_type<'m>(model: &'m Model, r: &Resolved) -> Result<BTreeMap<String, Vec<(u32, &'m Element)>>> {
+/// The sections whose elements are pipes under pressure: beam sections of a pipe profile with a
+/// bore that hold an element of some pipe pressure's set.
+fn pressurised_sections<'m>(model: &'m Model, r: &Resolved) -> BTreeSet<&'m str> {
+    let loaded: BTreeSet<u32> = model
+        .loads()
+        .values()
+        .filter_map(|l| match l {
+            Load::PipePressure { set, .. } => r.sets.get(set),
+            _ => None,
+        })
+        .flat_map(|s| s.elements.iter().copied())
+        .collect();
+    model
+        .sections()
+        .iter()
+        .filter(|(_, s)| matches!(s.kind, SectionKind::Beam { profile, .. } if profile.bore().is_some()))
+        .filter(|(_, s)| r.sets.get(&s.set).is_some_and(|set| set.elements.iter().any(|e| loaded.contains(e))))
+        .map(|(name, _)| name.as_str())
+        .collect()
+}
+
+/// The bore (inner and outer radius) of every element a pipe pressure can load.
+fn element_bores(model: &Model, r: &Resolved) -> BTreeMap<u32, (f64, f64)> {
+    let mut bores = BTreeMap::new();
+    for s in model.sections().values() {
+        let SectionKind::Beam { profile, .. } = s.kind else { continue };
+        let Some(bore) = profile.bore() else { continue };
+        bores.extend(r.sets.get(&s.set).map(|set| set.elements.as_slice()).unwrap_or_default().iter().map(|e| (*e, bore)));
+    }
+    bores
+}
+
+/// Why a general beam section has no material to take E and G from.
+enum GeneralMaterial {
+    /// The section names a material the model does not have.
+    Missing,
+    /// The material is not isotropic elastic: the refusal, naming the section.
+    NotIsotropic(String),
+}
+
+/// The material of a general beam section, which carries its E and G itself: one isotropic
+/// elastic material. [`check_expressible`] refuses the others by name, and the writer reads the
+/// constants through the same test, so the two cannot disagree. Its Young's modulus and Poisson's ratio come with it.
+fn general_section_material<'m>(model: &'m Model, name: &str, section: &Section) -> std::result::Result<(&'m Material, f64, f64), GeneralMaterial> {
+    let m = model.material(&section.material).ok_or(GeneralMaterial::Missing)?;
+    match m.elastic {
+        Some(Elastic::Isotropic { young, poisson }) => Ok((m, young, poisson)),
+        _ => Err(GeneralMaterial::NotIsotropic(format!(
+            "section `{name}`: a general beam profile of material `{}`, which has no isotropic elastic constants (the general beam section takes E and G)",
+            section.material
+        ))),
+    }
+}
+
+/// Every element, grouped by element type (from its section, pipes under pressure as `PIPE31`)
+/// and sorted by label.
+fn elements_by_type<'m>(model: &'m Model, r: &Resolved, pressurised: &BTreeSet<&str>) -> Result<BTreeMap<String, Vec<(u32, &'m Element)>>> {
     let mut by_type: BTreeMap<String, Vec<(u32, &Element)>> = BTreeMap::new();
     let mut bad = BTreeSet::new();
     let mut count = 0;
@@ -298,9 +400,19 @@ fn elements_by_type<'m>(model: &'m Model, r: &Resolved) -> Result<BTreeMap<Strin
             }
         }
         for (kind, elements) in by_kind {
-            // Trusses of a 2D model are the planar ones.
-            let planar = |t: String| if r.is_planar() { t.replacen("T3D", "T2D", 1) } else { t };
-            match element_type(kind, section).map(planar) {
+            // Trusses and beams of a 2D model are the planar ones (the model check refuses an
+            // Euler-Bernoulli beam and a pipe pressure there); a pipe under pressure is PIPE31.
+            let pressurised = pressurised.contains(name.as_str());
+            let line = |t: String| {
+                if r.is_planar() {
+                    planar_line_type(t)
+                } else if t == "B31" && pressurised {
+                    "PIPE31".to_string()
+                } else {
+                    t
+                }
+            };
+            match element_type(kind, section).map(line) {
                 Ok(t) => {
                     count += elements.len();
                     by_type.entry(t).or_default().extend(elements);
@@ -348,6 +460,23 @@ fn check_expressible(model: &Model) -> Result<()> {
                 section.material,
                 section.kind.name()
             ));
+        }
+    }
+    for (name, section) in model.sections() {
+        let SectionKind::Beam { profile: BeamProfile::General { .. }, .. } = section.kind else { continue };
+        match general_section_material(model, name, section) {
+            // A material that does not exist is the model check's to name.
+            Err(GeneralMaterial::Missing) => {}
+            Err(GeneralMaterial::NotIsotropic(why)) => {
+                bad.insert(why);
+            }
+            Ok((m, ..)) if has_nonlinear_step(model) && (m.plastic.is_some() || m.hyperelastic.is_some()) => {
+                bad.insert(format!(
+                    "section `{name}`: a general beam profile of plastic or hyperelastic material `{}` in a deck with nonlinear steps (Abaqus's general beam section is linear elastic)",
+                    section.material
+                ));
+            }
+            Ok(_) => {}
         }
     }
     for step in model.steps().iter().filter(|s| matches!(s.procedure, Procedure::ExplicitDynamic(_))) {
@@ -702,8 +831,31 @@ fn element_loads<'a>(loads: &[ElementLoad<'a>], kind: BodyKind, out: &mut Vec<(E
     out.retain(|(_, _, v)| v.iter().any(|c| *c != 0.0));
 }
 
+/// The pressures inside and around one pipe element, with the radii they act on.
+#[derive(Default, Clone, Copy)]
+struct PipeLoad {
+    internal: f64,
+    external: f64,
+    inner: f64,
+    outer: f64,
+}
+
 /// A centrifugal load: the element set, ω², a point on the axis and its direction.
 type Centrifugal<'a> = (&'a str, f64, [f64; 3], [f64; 3]);
+
+/// The concentrated loads of an axisymmetric model with twist in Abaqus's degrees of freedom.
+/// Its twist elements carry the twist angle φ = −u_z / r, the right-handed twist about Y on 5 where the model has u_z on 3, so a
+/// hoop force F_z at radius r is the moment −F_z r on 5 (the moment about the axis Y of a force along Z, M_y = −x F_z; degree of freedom 5 is the right-handed rotation about the axial direction, Abaqus Analysis User's Guide, axisymmetric solid element library) (none on the axis, where it does no
+/// work), added to the torques already there.
+fn twist_loads(model: &Model, loads: BTreeMap<(u32, u8), f64>) -> BTreeMap<(u32, u8), f64> {
+    let mut out: BTreeMap<(u32, u8), f64> = BTreeMap::new();
+    for ((node, dof), v) in loads {
+        let (dof, v) = if dof == 3 { (5, -v * model.node(node).map_or(0.0, |n| n.xyz[0])) } else { (dof, v) };
+        *out.entry((node, dof)).or_default() += v;
+    }
+    out.retain(|_, v| *v != 0.0);
+    out
+}
 
 /// The loads of one general step, as the deck writes them.
 #[derive(Default)]
@@ -716,6 +868,8 @@ struct StepLoads<'a> {
     faces: BTreeMap<(u32, &'static str), f64>,
     element: Vec<(ElementTarget<'a>, BodyKind, [f64; 3])>,
     centrifugal: Vec<Centrifugal<'a>>,
+    /// Pipe element → its summed pipe pressures.
+    pipe: BTreeMap<u32, PipeLoad>,
     /// Body forces of axisymmetric elements are radial and axial (`BR`, `BZ`).
     axisymmetric: bool,
 }
@@ -730,10 +884,19 @@ struct Written {
 
 impl<'a> StepLoads<'a> {
     /// `everything` is every element and the section sets that hold them (gravity on the whole
-    /// model).
-    fn new(model: &'a Model, r: &'a Resolved, step: &'a Step, everything: &'a (Vec<&'a str>, Vec<u32>)) -> StepLoads<'a> {
+    /// model); `bores` the radii of every pipe element ([`element_bores`]).
+    fn new(
+        model: &'a Model,
+        r: &'a Resolved,
+        step: &'a Step,
+        everything: &'a (Vec<&'a str>, Vec<u32>),
+        bores: &BTreeMap<u32, (f64, f64)>,
+    ) -> StepLoads<'a> {
         let axisymmetric = r.extent() == Some(fieldcraft_model::Extent::Revolved);
         let mut s = StepLoads { concentrated: crate::concentrated_loads(model, r, &step.loads), axisymmetric, ..StepLoads::default() };
+        if r.twist {
+            s.concentrated = twist_loads(model, std::mem::take(&mut s.concentrated));
+        }
         let (mut gravity, mut body) = (Vec::new(), Vec::new());
         for name in &step.loads {
             match model.load(name) {
@@ -758,6 +921,14 @@ impl<'a> StepLoads<'a> {
                         None => s.centrifugal.extend(everything.0.iter().map(|set| (*set, w2, *point, *axis))),
                     }
                 }
+                Some(Load::PipePressure { set, internal, external }) => {
+                    for e in r.sets.get(set).map(|s| s.elements.as_slice()).unwrap_or_default() {
+                        let Some(&(inner, outer)) = bores.get(e) else { continue };
+                        let p = s.pipe.entry(*e).or_insert(PipeLoad { inner, outer, ..PipeLoad::default() });
+                        p.internal += internal;
+                        p.external += external;
+                    }
+                }
                 _ => {}
             }
         }
@@ -772,7 +943,7 @@ impl<'a> StepLoads<'a> {
         Written {
             concentrated: !self.concentrated.is_empty(),
             pressure: !self.pressure.is_empty(),
-            element: !self.element.is_empty() || !self.centrifugal.is_empty() || !self.faces.is_empty(),
+            element: !self.element.is_empty() || !self.centrifugal.is_empty() || !self.faces.is_empty() || !self.pipe.is_empty(),
         }
     }
 }
@@ -1020,7 +1191,8 @@ impl Deck {
         Ok(())
     }
 
-    fn sections(&mut self, model: &Model, r: &Resolved) -> Result<()> {
+    /// `pressurised`: the pipe sections under a pipe pressure ([`pressurised_sections`]).
+    fn sections(&mut self, model: &Model, r: &Resolved, pressurised: &BTreeSet<&str>) -> Result<()> {
         if model.sections().is_empty() {
             return Ok(());
         }
@@ -1052,7 +1224,7 @@ impl Deck {
                         self.out.push('\n');
                     }
                 }
-                SectionKind::Solid {} | SectionKind::Axisymmetric {} => {
+                SectionKind::Solid {} | SectionKind::Axisymmetric { .. } => {
                     self.line(&format!("*SOLID SECTION, ELSET={set}, MATERIAL={material}"));
                     self.line(",");
                 }
@@ -1070,27 +1242,29 @@ impl Deck {
                     push_number(&mut self.out, thickness)?;
                     let _ = writeln!(self.out, ", {points}");
                 }
-                SectionKind::Beam { profile: BeamProfile::General { area, iy, iz, torsion }, orientation } => {
-                    // A, I11, I12, I22, J: local 1 is the profile's width (y), so I11 = ∫ x₂² dA = I_y.
-                    self.line(&format!("*BEAM GENERAL SECTION, ELSET={set}, MATERIAL={material}"));
-                    self.numbers_line("", &[area, iy, 0.0, iz, torsion])?;
-                    self.numbers_line("", &orientation)?;
-                }
                 SectionKind::Beam { profile, orientation } => {
-                    // Abaqus profiles: RECT a, b; CIRC r; PIPE r, t; I l, h, b1, b2, t1, t2, t3
-                    // (l: from the section origin to the bottom; centred here); BOX a, b, t1–t4.
+                    // A planar beam's first section axis is (0, 0, −1) in Abaqus; the model's is
+                    // along Z either way, the same section (its local axes are principal).
+                    let axis = if r.is_planar() { [0.0, 0.0, -1.0] } else { orientation };
+                    // Abaqus profiles: RECT a, b; CIRC r; PIPE and THICK PIPE r, t (the thick
+                    // one for pipes under pressure: its wall stresses vary through it); I l, h,
+                    // b1, b2, t1, t2, t3 (l: from the section origin to the bottom; centred
+                    // here); BOX a, b, t1–t4.
                     let (shape, dims) = match profile {
                         BeamProfile::Rectangle { width, height } => ("RECT", vec![width, height]),
                         BeamProfile::Circle { radius } => ("CIRC", vec![radius]),
+                        BeamProfile::Pipe { radius, thickness } if pressurised.contains(name.as_str()) => ("THICK PIPE", vec![radius, thickness]),
                         BeamProfile::Pipe { radius, thickness } => ("PIPE", vec![radius, thickness]),
                         BeamProfile::I { height, width, web, flange } => ("I", vec![height / 2.0, height, width, width, flange, flange, web]),
                         BeamProfile::Box { width, height, thickness } => ("BOX", vec![width, height, thickness, thickness, thickness, thickness]),
-                        // Written as a general section above.
-                        BeamProfile::General { .. } => continue,
+                        BeamProfile::General { area, iy, iz, torsion, shear_y, shear_z } => {
+                            self.general_beam_section(model, name, s, [area, iy, iz, torsion, shear_y, shear_z], axis)?;
+                            continue;
+                        }
                     };
                     self.line(&format!("*BEAM SECTION, SECTION={shape}, ELSET={set}, MATERIAL={material}"));
                     self.numbers_line("", &dims)?;
-                    self.numbers_line("", &orientation)?;
+                    self.numbers_line("", &axis)?;
                 }
             }
         }
@@ -1156,16 +1330,68 @@ impl Deck {
         Ok(Some(name))
     }
 
-    fn couplings(&mut self, model: &Model, r: &Resolved) {
+    /// A general profile as `*BEAM GENERAL SECTION, SECTION=GENERAL`: A, I11, I12, I22, J (I11 =
+    /// ∫ x₂² dA is the model's I_y, I22 its I_z, the principal axes so I12 = 0), the first section
+    /// axis (`axis`: the orientation, or (0, 0, −1) for a planar beam, as for the shapes), then E
+    /// and G of the section's isotropic material, which the section carries in place of a material
+    /// reference (with its density and Poisson's ratio as parameters). A Timoshenko section's
+    /// shear areas follow as `*TRANSVERSE SHEAR STIFFNESS` K23 = G A_s,z and K13 = G A_s,y (shear
+    /// along local 2 and local 1); without it Abaqus would take G A for both. An Euler–Bernoulli
+    /// section is a B33, which has no transverse shear deformation and so takes none.
+    fn general_beam_section(&mut self, model: &Model, name: &str, s: &Section, values: [f64; 6], axis: [f64; 3]) -> Result<()> {
+        let [area, iy, iz, torsion, shear_y, shear_z] = values;
+        let (m, young, poisson) = general_section_material(model, name, s).map_err(|why| match why {
+            GeneralMaterial::Missing => Error::Model(fieldcraft_model::Error::NotFound(format!("material `{}` of section `{name}`", s.material))),
+            GeneralMaterial::NotIsotropic(what) => Error::Unsupported { format: FORMAT, what },
+        })?;
+        let shear = young / (2.0 * (1.0 + poisson));
+        let density = match m.density {
+            Some(rho) => format!(", DENSITY={}", number(rho)?),
+            None => String::new(),
+        };
+        self.line(&format!("*BEAM GENERAL SECTION, SECTION=GENERAL, ELSET={}{density}, POISSON={}", s.set, number(poisson)?));
+        self.numbers_line("", &[area, iy, 0.0, iz, torsion])?;
+        self.numbers_line("", &axis)?;
+        self.numbers_line("", &[young, shear])?;
+        if s.formulation.beam_theory == BeamTheory::Timoshenko {
+            self.line("*TRANSVERSE SHEAR STIFFNESS");
+            self.numbers_line("", &[shear * shear_z, shear * shear_y])?;
+        }
+        Ok(())
+    }
+
+    /// Abaqus Keywords Reference, `*SURFACE` (TYPE=NODE) and `*DISTRIBUTING`; Analysis User's
+    /// Guide, "Coupling constraints": a node-based surface's second field is the node's weight.
+    /// A distributing coupling on faces writes each node's weight ∫ N dA; a set of nodes only
+    /// keeps every node at weight 1.0.
+    fn couplings(&mut self, model: &Model, r: &Resolved) -> Result<()> {
         if model.couplings().is_empty() {
-            return;
+            return Ok(());
         }
         let surfaces = coupling_surfaces(model, r);
-        self.comment("Couplings: every node of the set weighted equally");
+        self.comment("Couplings");
         for (name, c) in model.couplings() {
             let (Some(surface), Some(node)) = (surfaces.get(name), c.reference_label(&r.reference_point_nodes)) else { continue };
-            self.line(&format!("*SURFACE, TYPE=NODE, NAME={surface}"));
-            self.line(&format!("{}, 1.0", c.set));
+            let weights = crate::coupling_weights(model, r, name, c)?;
+            match &weights {
+                Some(w) => {
+                    self.comment(&format!("coupling `{name}`:"));
+                    for line in crate::NODAL_WEIGHTS {
+                        self.comment(line);
+                    }
+                    self.line(&format!("*SURFACE, TYPE=NODE, NAME={surface}"));
+                    for (n, weight) in w {
+                        self.numbers_line(&n.to_string(), &[*weight])?;
+                    }
+                }
+                None => {
+                    if c.kind == CouplingKind::Distributing {
+                        self.comment(&format!("coupling `{name}`: every node of the set weighted equally"));
+                    }
+                    self.line(&format!("*SURFACE, TYPE=NODE, NAME={surface}"));
+                    self.line(&format!("{}, 1.0", c.set));
+                }
+            }
             self.line(&format!("*COUPLING, CONSTRAINT NAME={name}, REF NODE={node}, SURFACE={surface}"));
             self.line(match c.kind {
                 CouplingKind::Kinematic => "*KINEMATIC",
@@ -1175,6 +1401,7 @@ impl Deck {
                 self.line(&format!("{a}, {b}"));
             }
         }
+        Ok(())
     }
 
     /// One surface interaction (the friction) per contact, then its pair, and every general
@@ -1263,6 +1490,35 @@ impl Deck {
         Ok(())
     }
 
+    /// A boundary condition of an axisymmetric model with twist. Abaqus's twist elements carry
+    /// u_r (1), u_z (2) and the twist angle φ = −u_z / r, the right-handed twist about Y (5); the model has u_z on 3. So u_z = 0
+    /// is φ = 0, a non-zero u_z is a φ that differs by node (not written), and the model's
+    /// rotations, which hold nothing in a 2D model, are left out: a symmetry about X is its
+    /// translation alone, since `XSYMM` would hold φ.
+    fn twist_boundary(&mut self, name: &str, target: &str, bc: &BoundaryCondition) -> Result<()> {
+        let no = |what: &str| Error::Unsupported { format: FORMAT, what: format!("boundary condition `{name}`: {what}") };
+        match bc {
+            BoundaryCondition::Fixed { .. } => self.line(&format!("{target}, ENCASTRE")),
+            // Refused up front (check_expressible).
+            BoundaryCondition::Temperature { .. } => {}
+            BoundaryCondition::Symmetry { plane, .. } if plane.axis().is_none() => {
+                return Err(no("an inclined symmetry plane in an axisymmetric model with twist"));
+            }
+            _ => {
+                for (model_dof, deck_dof) in [(1u8, 1u8), (2, 2), (3, 5)] {
+                    let Some(v) = bc.value(model_dof) else { continue };
+                    if model_dof == 3 && v != 0.0 {
+                        return Err(no(
+                            "a non-zero hoop displacement (Abaqus's twist elements prescribe the twist angle, −u_z / r, which differs by node)",
+                        ));
+                    }
+                    self.numbers_line(&format!("{target}, {deck_dof}, {deck_dof}"), &[v])?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn boundary_lines<'n>(&mut self, model: &Model, r: &Resolved, names: impl IntoIterator<Item = &'n String>) -> Result<()> {
         for name in names {
             let Some(bc) = model.boundary_condition(name) else { continue };
@@ -1274,6 +1530,10 @@ impl Deck {
                 },
             };
             self.comment(&format!("boundary condition {name}"));
+            if r.twist {
+                self.twist_boundary(name, &target, bc)?;
+                continue;
+            }
             match bc {
                 BoundaryCondition::Fixed { .. } => self.line(&format!("{target}, ENCASTRE")),
                 BoundaryCondition::Symmetry { plane, .. } => {
@@ -1287,7 +1547,10 @@ impl Deck {
                     self.line(&format!("{target}, {s}"));
                 }
                 // Refused up front (check_expressible).
-                BoundaryCondition::Temperature { .. } => {}
+                BoundaryCondition::Temperature { .. }
+                | BoundaryCondition::PerfectConductor { .. }
+                | BoundaryCondition::Conductor { .. }
+                | BoundaryCondition::WaveguidePort { .. } => {}
                 BoundaryCondition::Displacement { values, .. } => {
                     for (dof, v) in (1u8..).zip(values) {
                         if let Some(v) = v {
@@ -1425,7 +1688,11 @@ impl Deck {
                 self.numbers_line(&format!("{surface}, P"), &[*p])?;
             }
         }
-        if self.op_new("*DLOAD", !loads.element.is_empty() || !loads.centrifugal.is_empty() || !loads.faces.is_empty(), before.element) {
+        if self.op_new(
+            "*DLOAD",
+            !loads.element.is_empty() || !loads.centrifugal.is_empty() || !loads.faces.is_empty() || !loads.pipe.is_empty(),
+            before.element,
+        ) {
             for ((element, label), p) in &loads.faces {
                 self.numbers_line(&format!("{element}, {label}"), &[*p])?;
             }
@@ -1453,11 +1720,28 @@ impl Deck {
                 // CENTRIF: ω², a point on the axis and the axis direction.
                 self.numbers_line(&format!("{set}, CENTRIF"), &[*w2, point[0], point[1], point[2], axis[0], axis[1], axis[2]])?;
             }
+            for (element, p) in &loads.pipe {
+                // PI and PE (closed ends): the pressure, then the effective inner or outer
+                // diameter it acts on.
+                if p.internal != 0.0 {
+                    self.numbers_line(&format!("{element}, PI"), &[p.internal, 2.0 * p.inner])?;
+                }
+                if p.external != 0.0 {
+                    self.numbers_line(&format!("{element}, PE"), &[p.external, 2.0 * p.outer])?;
+                }
+            }
         }
         Ok(())
     }
 
-    fn output(&mut self, step: &Step) {
+    /// A step's field output. Stress and strain are `S` and `E` for the whole model, or per
+    /// section set once a general beam section is among them: Abaqus/Standard writes its
+    /// integration-point output only at section points, which a general section's properties do
+    /// not place, so its set gets section forces `SF` and section strains `SE` instead. Spring and
+    /// dashpot sets then get `S` and `E` of their own, which for these elements are the force and
+    /// the relative displacement across them (`S11`, `E11`, Abaqus Analysis User's Guide, Spring
+    /// and Dashpot element libraries); masses and rotary inertias have neither.
+    fn output(&mut self, model: &Model, discrete: &[DiscreteGroup], step: &Step) {
         if matches!(step.procedure, Procedure::Static {} | Procedure::NonlinearStatic(_)) {
             // The whole model's strain energy and external work, for the energy balance.
             self.line("*OUTPUT, HISTORY, OP=NEW");
@@ -1469,6 +1753,7 @@ impl Deck {
         };
         let node = pick([(OutputVariable::Displacement, "U"), (OutputVariable::ReactionForce, "RF")]);
         let element = pick([(OutputVariable::Stress, "S"), (OutputVariable::Strain, "E")]);
+        let general = |s: &Section| matches!(s.kind, SectionKind::Beam { profile: BeamProfile::General { .. }, .. });
         if node.is_empty() && element.is_empty() {
             self.line("*OUTPUT, FIELD, OP=NEW, FREQUENCY=0");
             return;
@@ -1478,13 +1763,27 @@ impl Deck {
             self.line("*NODE OUTPUT");
             self.line(&node.join(", "));
         }
-        if !element.is_empty() {
+        if element.is_empty() {
+            return;
+        }
+        if !model.sections().values().any(general) {
             self.line("*ELEMENT OUTPUT");
+            self.line(&element.join(", "));
+            return;
+        }
+        let resultants = pick([(OutputVariable::Stress, "SF"), (OutputVariable::Strain, "SE")]);
+        for s in model.sections().values() {
+            self.line(&format!("*ELEMENT OUTPUT, ELSET={}", s.set));
+            let names = if general(s) { &resultants } else { &element };
+            self.line(&names.join(", "));
+        }
+        for g in discrete.iter().filter(|g| matches!(g.property, DiscreteProperty::Spring { .. })) {
+            self.line(&format!("*ELEMENT OUTPUT, ELSET={}", g.elset));
             self.line(&element.join(", "));
         }
     }
 
-    fn steps(&mut self, model: &Model, r: &Resolved) -> Result<()> {
+    fn steps(&mut self, model: &Model, r: &Resolved, discrete: &[DiscreteGroup]) -> Result<()> {
         let steps = model.steps();
         // The initial state: zero-valued boundary conditions active in every step.
         let initial: BTreeSet<String> = if steps.is_empty() {
@@ -1506,6 +1805,7 @@ impl Deck {
         } else {
             Default::default()
         };
+        let bores = element_bores(model, r);
         let mut base_bcs = initial;
         let mut base_loads: BTreeSet<String> = BTreeSet::new();
         let mut written = Written::default();
@@ -1561,7 +1861,7 @@ impl Deck {
                     if step.loads == base_loads {
                         self.comment("loads: as in the previous general step");
                     } else {
-                        let loads = StepLoads::new(model, r, step, &everything);
+                        let loads = StepLoads::new(model, r, step, &everything, &bores);
                         self.step_loads(&loads, written)?;
                         written = loads.written();
                     }
@@ -1592,7 +1892,7 @@ impl Deck {
                     self.line("*BUCKLE, EIGENSOLVER=LANCZOS");
                     self.line(&format!("{modes}"));
                     self.step_boundaries(model, r, &base_bcs, &step.boundary_conditions)?;
-                    let loads = StepLoads::new(model, r, step, &everything);
+                    let loads = StepLoads::new(model, r, step, &everything, &bores);
                     self.step_loads(&loads, written)?;
                     written = loads.written();
                 }
@@ -1614,11 +1914,15 @@ impl Deck {
                         self.comment("loads have no effect on natural frequencies and are not written");
                     }
                 }
-                Procedure::ExplicitDynamic(_) | Procedure::HeatTransfer { .. } | Procedure::CoupledTemperatureDisplacement {} => {
+                Procedure::ExplicitDynamic(_)
+                | Procedure::HeatTransfer { .. }
+                | Procedure::CoupledTemperatureDisplacement {}
+                | Procedure::Cavity { .. }
+                | Procedure::Driven { .. } => {
                     return Err(Error::Unsupported { format: FORMAT, what: format!("step `{}`: {} steps", step.name, step.procedure.name()) });
                 }
             }
-            self.output(step);
+            self.output(model, discrete, step);
             self.line("*END STEP");
         }
         Ok(())

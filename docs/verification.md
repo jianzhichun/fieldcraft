@@ -113,6 +113,50 @@ the heavy test `corpus_matches_its_fixtures` (CI's heavy job) fail when a part m
 fixture or a mesh breaks an invariant; `cargo xtask corpus --bless <part>` rewrites a fixture.
 docs/meshing/corpus.md gives the bands and the rules for blessing.
 
+## TRT velocity inlet against published closures (#820)
+
+FieldCraft's TRT velocity inlet (`crates/lbm/src/inlet.rs`; literature C3.3e) against the
+published closures, each implemented from its paper behind the same inlet path, on the same three
+cases; all TRT with Λ = 3/16, no turbulence model, measured on CPU (2026-11-13). The comparison
+harness swapped the closure in place and is not committed; the committed tests cover the adopted
+inlet.
+
+- **Slip box**: the #820 16³ box, slip sides, uniform inlet 0.05 (Mach 0.087), convective pressure
+  outlet, a 1e-6 checkerboard or broadband seed; steps survived of 30 000 (the run stops or the
+  density departs by more than 0.1). Survival is checked in 50-step chunks; a solver error reports
+  the last fully completed chunk.
+- **Duct**: walled 48 × 16 × 16, uniform inlet 0.05, convective outlet, τ⁺ = 0.52, 60 000 steps
+  in 1000-step chunks (a solver error reports the last fully completed chunk);
+  over the last 10 000 the total-mass drift per step, the inlet's mass flux against `ρ_b U A`
+  (the prescribed velocity), and inlet against outlet plane.
+- **Poiseuille**: the parabolic-inlet channel of `regularized.rs`, τ⁺ = 0.6, H = 8, 16, 32 cells;
+  the largest profile error over `u_max` at mid-length (order from 16 to 32) and in the first
+  cell inside the inlet, at H = 32.
+
+| Closure | Slip box, checkerboard, τ⁺ 0.505 / 0.507 / 0.51 / 0.52 | Slip box, broadband | Duct: steps; mass drift/step; flux vs `ρ_b U A`; in vs out | Poiseuille: mid error, order; next to inlet |
+|---|---|---|---|---|
+| FieldCraft (Zou–He + trace extrapolation + Shapiro high-pass) | all 30 000 (final ρ′ ≤ 8e-9) | all 30 000 (final ρ′ ≤ 3e-8) | 60 000; 1e-20; 8e-16; 7.9e-5 | 7.7e-5, 1.99; 5.6e-6 |
+| Zou & He 1997 / Hecht & Harting 2010 (`develop`) | 2 800 / 12 200 / 30 000 / 30 000 | 400 / 450 / 600 / 5 700 | fails at 11 000 | 7.7e-5, 2.00; 6.8e-6 |
+| Guo, Zheng & Shi 2002 extrapolation | 300 / 350 / 500 / 23 950 | 300 / 350 / 500 / 27 050 | fails before 1 000 | 3.1e-4, 1.98; 2.7e-4 |
+| Latt et al. 2008 regularised | 400 / 550 / 950 / 30 000 | 450 / 550 / 1 000 / 30 000 | 60 000; 4e-20; 4e-16; 8.0e-5 | 7.7e-5, 2.00; 5.1e-5 |
+| LODI (Izquierdo & Fueyo 2008; Heubes et al. 2014), bounce-back | 1 200 / 1 750 / 6 650 / 20 400 | 1 150 / 1 700 / 6 850 / 22 000 | 60 000; 0; −3.7e-4; 7.7e-5 | 7.6e-5, 1.97; 9.2e-5 |
+| LODI, regularised populations | 300 / 400 / 550 / 11 250 | 300 / 350 / 500 / 11 500 | fails before 1 000 | 9.3e-5, 2.08; 1.5e-4 |
+
+The in-versus-out mismatch of about 8e-5 is the same for every closure that survives: it is the
+outlet plane's, not the inlet's (the inlet plane and the first interior plane agree to 1e-15). The
+LODI inlets use the outgoing amplitude from one-sided interior differences with no pressure
+relaxation; with bounce-back the boundary density is not the cell's, and the inlet's mass flux
+falls 3.7e-4 short of `ρ_b U A`. A sponge or PML layer (Xu & Sagaut 2013; Najafi-Yazdi & Mongeau 2012)
+was not built. Below τ⁺ = 0.505, reachable only with a turbulence model, none of these holds at
+this Mach number (literature C3.3c, C1.5).
+
+## Fluid capabilities at a glance
+
+The fluid capabilities verified against theory, benchmarks or experiment, with their numbers and proposed
+showcase examples, are listed in [What works](manual/fluid/what-works.md). Large-eddy simulation is not among
+them: its measured errors, what blocks published accuracy and the options are in
+[RFC 0003](rfc/0003-lbm-les-roadmap.md) (the LBM-LES work is parked as of 2026-11-26).
+
 ## Long studies
 
 Some studies take hours and run in no CI job; the heavy job (`cargo xtask test --heavy`, 60
@@ -177,7 +221,98 @@ What it does not establish yet:
   average (about 1 % at 12 cells per δ, from the two platforms above); no confidence interval is
   stated.
 
-### Wall-modelled LES: Malaspinas & Sagaut reproduced at Re_τ 950
+### Spalart–Allmaras: wall-resolved channel against its 1-D solution and Moser, Kim & Mansour
+
+The Spalart–Allmaras model (no wall law) in a channel at Re_τ 178.12, one cell along x and z (the
+flow is fully developed), halfway walls, the body force u_τ²/δ, the lattice viscosity fixed at
+0.002 (τ⁺ 0.506) so that Δt ∝ Δx² (`crates/lbm/tests/sa_channel.rs`).
+
+- **Theory (asserted).** The steady 1-D SA solution with the same constants, solved in the test by
+  second-order finite volumes and pseudo-transient Newton, Richardson-extrapolated from 1728 and
+  3456 cells (U_b⁺ 15.850273, U_c⁺ 18.447753, largest correction 7.9e-6 u_τ). The lattice u⁺
+  profile must converge to it at second order: the observed order on the finest pair in [1.8, 2.2],
+  `sa_mms.rs`'s band (heavy test). The trunk test checks the reference's own order and that the
+  coarsest lattice run settles on the turbulent branch.
+- **Benchmark (reported, not asserted).** R. D. Moser, J. Kim, N. N. Mansour, Phys. Fluids
+  11:943–945, 1999, `chan180.means`: U_b⁺ 15.68, U_c⁺ 18.301, C_f 8.135 × 10⁻³. No published
+  SA-against-DNS comparison at this Re_τ gives a tolerance, so the gap is reported as the model's
+  error: the converged 1-D SA solution is +1.09 % in U_b, +0.80 % in U_c and −2.1 % in C_f.
+
+| cells across 2δ | first cell y⁺ | L2 / L∞ of u⁺ against 1-D | U_b⁺ | U_c⁺ | C_f | U_b, U_c, C_f against MKM |
+|---|---|---|---|---|---|---|
+| 96 | 1.86 | 0.130 / 0.138 | 15.726 | 18.310 | 8.087e-3 | +0.30 %, +0.05 %, −0.59 % |
+| 144 | 1.24 | 0.0592 / 0.0628 | 15.794 | 18.385 | 8.018e-3 | +0.73 %, +0.46 %, −1.43 % |
+| 216 | 0.82 | 0.0265 / 0.0280 | 15.825 | 18.420 | 7.986e-3 | +0.92 %, +0.65 %, −1.82 % |
+| 1-D (converged) | — | — | 15.850 | 18.448 | 7.961e-3 | +1.09 %, +0.80 %, −2.1 % |
+
+Observed orders (L2, L∞): 1.937, 1.941 (96→144) and 1.982, 1.996 (144→216). The coarse grids sit
+closer to MKM only because their discretisation error has the opposite sign to the model's.
+The heavy study took 245 s.
+
+### Spalart–Allmaras: its wall law in the channel against the wall-resolved 1-D solution and Lee & Moser
+
+The Spalart–Allmaras model with its own wall law (`wall_model: "spalart_allmaras_bounce"`) in a column
+1 × (2N + 1) × 1, δ = N cells, periodic in x and z, on-node walls, the body force u_τ²/δ, the regularized
+collision (TRT keeps the 0.505 floor with this law and cannot run these grids, #1063), lattice bulk speed 0.1
+(`crates/lbm/tests/sa_wall_channel.rs`). Re_τ 182.088 at N 3 and N 6, and Re_τ 1000.512 at N 10, 16 and 32, each
+run to 1e-6 u_τ. The 1-D solutions are Richardson-extrapolated from the reference grid (1728 or 3200 cells) and
+its double (the Re_τ 1000.512 solve starts from the Re_τ 182.088 solution scaled in wall units near the wall and
+in outer units above, χ = min(κ y⁺, χ₁₈₂ Re_τ/182.088)), and the wall-modelled 1-D solution starts at y₁ = Re_τ / N with the law's stress share.
+
+- **Theory (asserted).** (1) The 1-D solutions are turbulent and converge at second order at shared faces, wall-resolved
+  and wall-modelled (trunk test, and heavy test for Re_τ 1000.512). (2) The momentum balance: the walls' force equals
+  a × the fluid mass, within the run's last change Δ, since per δ/u_τ the momentum moves at most M Δ u_τ. (3) The
+  walls' friction velocity is √(a (N − ½)), within Δ: the boundary nodes take no force, so each wall carries the
+  share 1 − 1/(2N) (#1101). (4) The first node: U₁ = u_τ u⁺(u_τ y₁ / ν) and ν̃₁ = κ u_τ · 1 cell, exactly. (5) The
+  trapezoid identity u_{j+1} − u_j = ½ (g_j + g_{j+1}), g_j = a (N − j) / (ν + ν_t,j), on every link, within Δ u_τ²/(ν + ν_t,1)
+  (derived in the test's module docs). Each bar uses the run's own Δ.
+- **Benchmark (reported, not asserted).** Lee & Moser, J. Fluid Mech. 774:395–415, 2015: U_b⁺ 1/0.0637309 = 15.69 (Re_τ 182.088),
+  U_b⁺ 1/0.0500256 = 19.99 and U_c⁺ 22.593 (Re_τ 1000.512).
+
+| Re_τ | N per δ | y₁⁺ | U_b⁺ | U_c⁺ | C_f | against wall-resolved 1-D: U_b, U_c, C_f | of which the law alone: U_b, C_f | lattice − law (as run), L∞ (u_τ) | against Lee & Moser: U_b, U_c, C_f |
+|---|---|---|---|---|---|---|---|---|---|
+| 182.088 | 3 | 60.7 | 13.390 | 15.458 | 1.1155e-2 | −15.79 %, −16.38 %, +41.0 % | −6.49 %, +14.4 % | 6.5e-2 | −14.66 %, —, +37.3 % |
+| 182.088 | 6 | 30.3 | 14.567 | 17.006 | 9.4253e-3 | −8.38 %, −8.01 %, +19.1 % | −4.13 %, +8.8 % | 4.2e-2 | −7.16 %, —, +16.0 % |
+| 1000.512 | 10 | 100.1 | 19.163 | 21.410 | 5.4463e-3 | −3.45 %, −3.21 %, +7.3 % | −1.06 %, +2.2 % | 2.2e-2 | −4.14 %, −5.24 %, +8.8 % |
+| 1000.512 | 16 | 62.5 | 19.478 | 21.741 | 5.2718e-3 | −1.87 %, −1.71 %, +3.9 % | −0.61 %, +1.2 % | 5.7e-2 | −2.56 %, −3.77 %, +5.3 % |
+| 1000.512 | 32 | 31.3 | 19.773 | 22.050 | 5.1155e-3 | −0.38 %, −0.32 %, +0.8 % | −0.28 %, +0.6 % | 1.3e-1 | −1.09 %, −2.41 %, +2.2 % |
+
+The 1-D wall-resolved solutions: Re_τ 182.088 U_b⁺ 15.899968, U_c⁺ 18.485491 (correction 8.3e-6); Re_τ 1000.512
+U_b⁺ 19.848774, U_c⁺ 22.119259 (correction 8.6e-5). Each lattice run settled after 108 to 147 δ/u_τ with
+Δ ≈ 1e-7 u_τ and 1e-6 u_τ left.
+
+The column "lattice − law (as run)" compares the run with the continuum wall-modelled solution at the same
+stress. It is reported, not asserted, and it grows with N: in lattice units the log profile is ln(y/Δx) whatever N,
+and the trapezoid sum of 1/(κ j) over the rows exceeds ln j/κ by (γ − ½)/κ = 0.19 u_τ as j grows (γ is Euler's
+constant), so the more rows lie in the log layer, the closer the offset comes to that value (2.2e-2, 5.7e-2 and
+1.3e-1 u_τ at N 10, 16 and 32). SA's own discrete ν̃ in the first rows moves it by a few hundredths.
+
+- The walls carry a(δ − Δx/2) (#1101), not aδ: the law gets 1 − 1/(2N) of the stress. That half cell is most of
+  the gap between the law alone and the run (at Re_τ 1000.512, C_f +1.2 % and +2.2 % for the law alone against
+  +3.9 % and +7.3 % as run, first node at y⁺ 62 and 100).
+- The law's own error is negative and large in these cases: in the wall-resolved solution ν̃ falls below κ u_τ y
+  faster than the stress, so the law under-predicts U_b (−1.06 % at Re_τ 1000.512, N 10, the first node at y⁺ 100).
+- **Limitation: the law assumes a log layer of constant stress.** At Re_τ 182.088 the first node at y⁺ 30 or 61 is at
+  y/δ 1/6 or 1/3, where the stress has fallen by that share and there is no constant-stress layer: C_f is +19 % and
+  +41 % against the wall-resolved model (the law alone +8.8 % and +14.4 %). The law is for first nodes well inside a
+  log layer, y₁/δ small; at Re_τ 1000.512 with y₁/δ 1/32 to 1/10 the error is +0.8 % to +7.3 %.
+- y⁺ 100 at Re_τ 182.088 is not run: it needs fewer than 2 cells per δ. Re_τ 2000 is not run in this study: its
+  1-D reference was not solved (from the plain start the Newton iteration does not converge within its cap; the
+  start scaled from the Re_τ 182.088 solution, which the Re_τ 1000.512 reference uses, was not tried there).
+- **The first rows carry the stress.** Wall-modelled LES loses the stress of the first rows (the resolved part is
+  missing there, so the law must be read three or more cells up; Kawai & Larsson 2012). In RANS the model's own
+  ν_t carries it: the modelled share (1 − ω_j/2)(−Π_xy)/(ρ a (N − j)) of rows 1 to 3, ω_j with the cell's eddy
+  viscosity, is 1.000000 in every case, as the link identity makes it. Reading the law higher would add error here,
+  since the law's own error grows with y₁/δ. (The finite-difference readings (ν + ν_t) dU/dy of 0.73 to 1.22 are the
+  difference quotient's error at one to three cells, not the stress.)
+- Setup warns that τ⁺ 0.5001 to 0.5006 is below 0.508 (the regularized collision's stability note); the bars hold.
+
+### Wall-modelled LES: Malaspinas & Sagaut at Re_τ 950 (void)
+
+**Void (#1057).** The MRT collision is linearly unstable at rest below a lattice viscosity of 1.1801 × 10⁻³
+(τ⁺ 0.50354; [Collision operators](manual/fluid/collision.md#the-stability-bound),
+`crates/lbm/tests/mrt_stability.rs`). These runs were at 5.4 × 10⁻⁵, 1.08 × 10⁻⁴ and 1.62 × 10⁻⁴ (N 10, 20, 30):
+22, 11 and 7 times below it. `solve.fluid` now refuses them. The table is kept as the record of what was run.
 
 Malaspinas & Sagaut's channel run exactly as their paper sets it up (Re_τ 950, Re_m 37 042, N 10,
 20 and 30, Smagorinsky C 0.08, MRT, their forcing), against the paper's own measures and Hoyas &
@@ -192,8 +327,7 @@ u_τ within its 4.22 % of Dean.
 | 20 | 0.99 (1.07) | +0.8 % | −13.7 % |
 | 30 | 0.87 (0.83) | +3.5 % | −14.1 % |
 
-**Passes** on the paper's measures. The drag the flow carries is 14–17 % low on every grid, a
-property of the published method that its C_f (from the model's u_τ) does not show.
+Recorded as passing on the paper's measures at the time; void, as above. The 14–17 % low carried drag is not established as a property of the method.
 
 ### Requested, applied and carried wall stress
 
@@ -216,7 +350,7 @@ momentum fluxes and are outside this diagnostic's scope.
 Carried drag is compared independently with DNS at 5%; requested/carried stress
 has a proposed 1% agreement gate. The original Re_τ 950 N10 audit fails both:
 requested/carried ≈1.245, carried C_f 0.0043803 versus DNS 0.00509 (−16.75% versus
-Dean, reported separately). The fast frozen-data regression
+Dean, reported separately). That audit's run used MRT below its stability bound (above), so the two numbers are frozen data of that run, not a measurement of the wall model; the test checks the classification of frozen data only. The fast frozen-data regression
 `measured_n10_discrepancy_remains_a_failed_validation` asserts both failures and
 fails if either starts passing; a changed validator must not silently accept
 this known discrepancy.
@@ -266,24 +400,408 @@ fixtures. The synthetic unit tests reject alternating, lag-2, drifting and pair-
 
 Han, Ooka & Kikumoto's channel (Fluid Dyn. Res. 53:045506, 2021) at A20 (Re_τ 640), with their
 wall-function bounce (eq. 14, on-node) and with plain bounce-back, on the paper's MRT collision
-at C_s 0.1 and on the hybrid recursive regularised collision. Gate fixed before the runs: ε_u⁺
+at C_s 0.1 (void: below the collision's stability bound) and on the hybrid recursive regularised collision. Gate fixed before the runs: ε_u⁺
 over the whole channel and the log-law intercept b within 15 % of their Tables 2 and 3. Recorded
-on Linux aarch64 (NVIDIA GB10), GPU, f32. Set-up, the flow's diagnosis (the MRT pile-up band,
-what was ruled out, the Taylor–Green control), the odd–even mode of the wall rows, figures and
+on Linux aarch64 (NVIDIA GB10), GPU, f32. Set-up, the flow's diagnosis (the MRT collision's instability at this viscosity),
+the odd–even mode of the wall rows, figures and
 how to rerun: [Large-eddy simulation](manual/fluid/les.md).
 
 | A20, wall-function bounce | U_b⁺ | C_f vs Dean | ε whole (paper) | b (paper) |
 |---|---|---|---|---|
-| MRT, Smagorinsky C_s 0.1, Van Driest (the paper's) | 14.44 | +53 % | 0.248 (0.057) | 1.92 (6.4) |
+| MRT, Smagorinsky C_s 0.1, Van Driest (the paper's): **void**, lattice viscosity 5.0 × 10⁻⁵, 24 times below the bound | 14.44 | +53 % | 0.248 (0.057) | 1.92 (6.4) |
 | hybrid σ 0.99, Vreman C_s 0.18 | 28.77 | −54 % | 0.535 (0.057) | 15.23 (6.4) |
 | hybrid σ 0.99, Smagorinsky C_s 0.1, Van Driest | 27.94 | −52 % | 0.491 (0.057) | 14.30 (6.4) |
 | hybrid, dynamic σ, Vreman C_s 0.18 | 28.94 | −55 % | 0.607 (0.057) | 9.04 (6.4) |
 
-**Not reproduced**, on either collision. MRT at C_s 0.1 piles energy up at the grid scale and
-carries too much drag, the documented failure of this MRT in under-resolved channels (Nathen et
-al. 2018); the hybrid collision carries about half the right drag. A40 was not run.
+**Not reproduced** on the hybrid collision, which carries about half the right drag: the first rows above the
+wall cannot carry the stress (the log-layer mismatch). **The MRT row is void**: at A20's lattice viscosity the
+MRT collision is linearly unstable at rest, without walls (growth 7.9 × 10⁻³ per step), and the channel's
+u′ ≈ v′ ≈ w′ ≈ 5 u_τ is that instability's saturated state, which a periodic box at rest reaches too
+(4.4–4.8 u_τ). The earlier reading, "driven at the walls" and "the documented failure in under-resolved
+channels", is withdrawn. The paper states neither its MRT rates nor its damping constant, so its result is not
+reproducible from what is published. A40 was not run.
+
+### Bluff-body LES (#785)
+
+> Probe runs of 2026-11-23/24 on develop 655d92fe (NVIDIA GB10, f32; hybrid collision σ 0.99, Smagorinsky C 0.1, no
+> wall model; box 24 D long, body 6 D from a uniform inlet, convective outlet, slip sides, periodic span; averaged
+> over 100–240 D/U in 8 blocks, except the 1.113 row, which averages 100–200 D/U as the 1.437 run below does). They are not acceptance runs: no grid is converged and the intervals are block
+> intervals of one realisation. References: circular cylinder at Re 3900, C_d 0.99 ± 0.05 (experiment) and 1.04
+> (LES), A. G. Kravchenko, P. Moin, Phys. Fluids 12:403–417, 2000, doi:10.1063/1.870318; square cylinder, C_d 2.1 at
+> Re 21 400, D. A. Lyn, S. Einav, W. Rodi, J.-H. Park, J. Fluid Mech. 304:285–319, 1995,
+> doi:10.1017/S0022112095004435, and 2.18 (DNS at Re 22 000), F. X. Trias, A. Gorobets, A. Oliva, Comput. Fluids
+> 123:87–98, 2015, doi:10.1016/j.compfluid.2015.09.013.
+
+| case | start | obstacle walls | C_d | against the reference |
+|---|---|---|---|---|
+| cylinder Re 3900, 16 cells per D, blockage 8.3 % | free stream everywhere | halfway | 1.310 ± 0.043 | +32 % |
+| same | at rest on the body | halfway | 1.260 ± 0.012 | +27 % |
+| same | at rest on the body, 1 % cross-flow seed (exp(−r²/4) envelope), no ramp | interpolated | 1.113 ± 0.012 | +12 % |
+| same, blockage 4.2 % | at rest on the body | interpolated | 1.098 ± 0.018 | +11 % |
+| same, 24 cells per D, blockage 8.3 % | at rest on the body | interpolated | 1.067 ± 0.019 | +8 % |
+| square Re 22 000, 16 cells per D, blockage 7.1 % | at rest on the body | halfway (faces on cell faces) | 1.81 ± 0.07 | −14 % (Lyn), −17 % (Trias) |
+| same, blockage 3.6 % | at rest on the body | halfway | 1.73 ± 0.03 | −18 %, −21 % |
+
+> What the earlier records of these cases (#787: 1.32–1.35; #789: 4.11) contained besides resolution:
+> - **A single-step force.** Near τ⁺ = ½ a halfway wall's force alternates step by step. On the square cylinder the
+>   odd steps alone read 4.09 and the even steps alone −0.48; their mean, 1.81, is the pressure integrated over the
+>   body's faces (1.79). #789's 4.11 was one of the two.
+> - **The start.** With the free stream filling the box, body included, the body appears impulsively and the
+>   pressure wave it sends stays between the reflecting inlet and outlet: on the cylinder the force's rms is 3.7
+>   against 0.41 with a start at rest on the body, and the mean is 4 % higher; the square case went unstable at
+>   161 D/U.
+> - **The staircase**, 13 % on the cylinder (rows 2 and 3).
+>
+> The remaining error is resolution, qualified by the start: 16–24 cells per diameter leave the separating shear layers on one or two cells, and the drag is start-sensitive (#1153).
+> Density stays within 0.84–1.18 (square) and 0.93–1.08 (cylinder) of the reference, local Mach numbers up to 0.28.
+
+### Re 3900 cylinder rows rerun after the two-step force (#788, #1109)
+
+> Probe runs of 2026-11-25 on develop d2b829be (NVIDIA GB10, f32, `solve.fluid` `backend: gpu`, in-place streaming).
+> One setup for the three rows, so they compare with each other: D = U = ρ = 1 m, ν = 1/3900, the box 24 D × 12 D
+> × 3.1667 D at Δx = D/12, convective outlet, slip sides, periodic span, free stream everywhere (no wake perturbation), HRR
+> σ 0.99 (dynamic for its row), Smagorinsky C 0.1, lattice speed 0.05, 200 D/U, the 3D cylinder imported as a
+> 1024-segment prism (`geometry.import.mesh`). C_d = 2F_x/(ρU²DS), averaged over 100–200 D/U in 8 blocks, Student-t
+> 95 % half-width from the block means (df 7). The last column is #788's old statistic on its own setup; the two differ in setup (below).
+>
+> Start: free stream everywhere, no cross-flow seed, no inlet ramp. The Re 3900 cylinder's C_d is start-sensitive (#1153): on 16 cells per D the probe's 1 % cross-flow wave gives 1.113 ± 0.012, and the same setup without it 1.437 ± 0.009. These rows are unseeded and on 12 cells per D. Their absolute values are not comparable with the seeded 1.113 or with #788's perturbed-start rows; they compare only with each other.
+>
+> Reproduce: one `fieldcraft-cli run` of a JSON command script per row, all with the same model: `model.units` (m-kg-s-N-Pa); `model.material.create` (Fluid, density 1, newtonian viscosity 2.5641025641e-4); `geometry.import.mesh` (the cylinder: an analytic binary STL, radius 0.5 m about (6, 6) m, 1024 segments, z from −0.5 to 3.6667 m); `model.fluid_domain.create` (Flow, min [0, 0, 0], max [24, 12, 3.1666666666666665], spacing 0.08333333333333333, x_min velocity [1, 0, 0], x_max convective pressure 0, y slip, z periodic, obstacle `cylinder`, initial_velocity [1, 0, 0]); `model.step.create` (Run: fluid, end_time 200, time_step 0.0041666667, frames 1, collision hrr, turbulence smagorinsky constant 0.1 prandtl 0.9, sigma 0.99); `solve.fluid` (backend gpu); `solve.probe` (step Run, forces `cylinder/face0`). The Musker row adds `"wall_model": "musker"` to the turbulence; the dynamic row sets sigma to `dynamic`.
+
+| row | C_d ± 95 % (this setup, 2026-11-25) | block lag-1 | half-window drift | #788 old (develop cb976117, perturbed start) |
+|---|---|---|---|---|
+| baseline (HRR σ 0.99) | 1.799 ± 0.018 | −0.115 | +0.016 | 1.354 ± 0.040 |
+| Musker wall model | −0.026 ± 0.064 | 0.565 | +0.114 | 2.441 ± 0.171 |
+| dynamic σ | 1.620 ± 0.043 | −0.127 | +0.045 | 1.649 ± 0.022 |
+
+Musker's row is not converged: its block means drift (+0.11 between the window's halves) and correlate (lag-1
+0.57), so its interval is not a block interval of a stationary mean. The manual (`les.md`) records the Musker wall
+model as failing on the regularised and hybrid collisions at Re_τ 1000; this row is a second instance, not a fix.
+
+Why the absolute values move: the setups differ. The old driver seeded a wake perturbation (v and w with ζ = 2πz/S),
+which excites the spanwise mode; this run starts from free stream everywhere, with no seed. The two-step force also changed every recorded force
+near τ⁺ = ½ (here τ⁺ = 0.50046), so the old numbers are not a valid baseline for the new force either. Neither
+effect was separated: a run of the old setup on the new force would be needed.
+
+### Bluff-body LES reruns with HRR + Vreman on the GB10 (#1106, #785 step 7)
+
+> Measurement only, 2026-11-25, on develop d2b829be, NVIDIA GB10 (f32) through `crates/lbm-gpu/tests/bluff_body_les.rs`
+> (`FIELDCRAFT_BLUFF_CASE`, `#[ignore]`d: heavy). Hybrid recursive regularised collision, Vreman C_s 0.18 (Jacob,
+> Malaspinas & Sagaut 2018), interpolated walls, box 24 D long, body 6 D from the inlet, convective outlet, slip sides,
+> periodic span 3.125 D, 16 cells per D, averaging window 100–240 D/U in 8 blocks for the ramped rows (not results); the 1.113 and 1.437 pair averages 100–200 D/U. Not converged, one realisation.
+>
+> The ramped runs of this section (the two unstable rows and the two dynamic-σ rows) used an inconsistent start (box at U,
+> inlet ramp from 0): they are not results and are tracked in #1153.
+>
+> **The start sets the cylinder's drag (#1106 follow-up, GB10, 2026-11-26).** The earlier 1.113 was run with the probe's
+> start, which adds a 1 % cross-flow wave under a Gaussian envelope exp(−r²/4), with r the distance in D from the point
+> 1 D behind the body centre (v and w, varying across the span as 1 + cos ζ and sin ζ). Without it, the same configuration
+> (Smagorinsky C 0.1, σ 0.99, interpolated, no ramp, averaging window 100–200 D/U) gives C_d 1.437 ± 0.009, St 0.250,
+> L_r/D 0.60; with the seed, C_d 1.113 ± 0.012 (recorded 1.113 ± 0.012), St 0.220, L_r/D 2.1
+> (recorded bubble 2.0–2.2 D). The Vreman, no-ramp run without the perturbation gives 1.422. No develop commit moved the
+> number: the difference is the start, and the 1.113 record stands as a start-sensitive result.
+
+### Wall-modelled channel at Re_τ 1000 on the regularised collision (#785)
+
+> Probe runs of 2026-11-23/24 on develop 655d92fe: 2πδ × 2δ × πδ, constant force u_τ²/δ, Smagorinsky C 0.1, the
+> regularised collision unless stated; 15–20 δ/u_τ discarded and 15–20 averaged, shorter than the studies'
+> protocol, so every row is inconclusive by the statistical acceptance. Reference: M. Lee, R. D. Moser, J. Fluid
+> Mech. 774:395–415, 2015 (U_b⁺ 19.99 at Re_τ 1000.5).
+
+| wall treatment | cells per δ | U_b⁺ | C_f against Lee & Moser |
+|---|---|---|---|
+| none (halfway bounce-back) | 16 | 10.5–12.1 | +173 to +261 % |
+| Malaspinas & Sagaut (`musker`) | 16 | 28.6–33.1, still rising | −51 to −63 % |
+| same | 32 | 35.5, still rising | −68 % |
+| same, hybrid collision σ 0.99 | 32 | 38.9, still rising | −74 % |
+| Han, Ooka & Kikumoto (`spalding_bounce`), Van Driest 26 | 16 / 32 | 27.3 / 28.1 | −46 / −49 % |
+| Han's wall, the law sampled at the 2nd row (probe) | 16 | 21.5 | −13.9 % |
+| sampled at the 3rd row, h/δ 0.19 (probe) | 16 | 19.4 | +5.8 % |
+| sampled at the 4th row, h/δ 0.17 (probe) | 24 | 19.5 | +5.4 % |
+| sampled at the 6th row, h/δ 0.19 (probe) | 32 | 19.5 | +5.1 % |
+
+> Both published forms read the law of the wall in the first cells, where the grid resolves none of the stress
+> (resolved stress 0 to 0.5 of the total in rows 1–2), so the wall takes too little and the flow speeds up. Reading
+> it three or more cells up (S. Kawai, J. Larsson, Phys. Fluids 24:015105, 2012) brings the carried friction to
+> about +5 %; the probe changed only where the law is sampled.
+
+### Matched on-node wall at Re_τ 1000 against Lee & Moser (#1105, #785)
+
+`wall_model: "spalding_bounce_matched"`: Han, Ooka & Kikumoto's on-node wall with Spalding's law read four cells from
+the wall and Malaspinas & Sagaut's eq. 57 mixing-length eddy viscosity on the rows below. The channel is 2πδ × (2δ + Δx) ×
+πδ, driven by u_τ²/δ (u_τ = δ = 1), regularised collision, Smagorinsky C 0.1, lattice bulk speed 0.1, started from a perturbed
+blunt profile; 20 δ/u_τ of start-up discarded and at least 50 averaged, stopped when
+[`statistics::Blocks`](#statistical-acceptance-of-study-windows) accepts the bulk speed (one block per δ/u_τ), a cap of 400 δ/u_τ
+being inconclusive. Reference: M. Lee, R. D. Moser, J. Fluid Mech. 774:395–415, 2015 (Re_τ 1000.5, U_b⁺ 19.99; the profile at
+16 points). Bar, fixed before the runs: C_f, (U_b⁺_LM / U_b⁺)² − 1, within 5 %, and U⁺ within 5 % on every row from the sample
+row (the rows at least 4 cells from the nearer wall) to the centreline. U_b⁺ is the trapezoid rule over the full 2δ, the walls'
+zero at y = 0 and 2δ included, as Lee & Moser's U_b covers 2δ.
+
+The sample height is a fixed 4 cells, our choice, not the paper's number for this method. Kawai & Larsson (Phys. Fluids
+24:015105, 2012) state two conditions: sample away from the cells next to the wall, which the LES resolves poorly (§III), and
+h_wm fixed in outer units, about 0.1δ, inside the inner layer (§III.B); their h_wm ≈ 4Δy_w is for their sixth-order compact
+scheme (Δy_w = 0.011δ). Four cells address the first. The second holds only when 4Δx ≤ 0.1δ, about 40 cells per δ or more;
+four cells are 0.25δ, 0.167δ and 0.125δ at 16, 24 and 32 cells per δ, and coarser grids carry the error this study measures.
+The study prints h_wm/δ for its grid and marks it above 0.1. The model carries no channel half-height, so setup does not warn. In the laminar limit the
+law read at 4Δx gives a slip of a(4Δx)²/(2ν) and a bulk high by 96/(M(M+1)) with M = 2N wall-to-wall cells: 35 %, 9.1 % and
+2.3 % at 8, 16 and 32 cells per δ (`the_matched_wall_slips_by_the_law_at_four_cells_in_a_laminar_channel`, 35.3 % measured at 8).
+
+```
+FIELDCRAFT_MATCHED_CHANNEL=16 cargo test --release -p fieldcraft-lbm --test turbulence -- --ignored --nocapture matched_wall_channel
+```
+
+The heavy job runs a bounded regression of it (`a_coarse_matched_wall_channel_at_re_tau_1000_stays_stable_over_a_short_run`,
+about four minutes on the build server): 8 cells per δ, 2 δ/u_τ discarded and 2 averaged, the study's code. It asserts a
+stable run (largest local Mach below 0.3), finite positive row means and U_b⁺ within 30 % of Lee & Moser's; it is not the
+accuracy bar. The study's table (grids 16, 24, 32) is not recorded yet: the runs take hours.
+
+
+### Matched on-node wall on the GPU against Lee & Moser at Re_τ 1000, 2000 and 5200 (#1108)
+
+The CPU study above, run on the device (`crates/lbm-gpu/tests/matched_channel.rs`). The grid and Re_τ come from the environment, and
+the study is ignored unless the grid is set:
+
+```
+FIELDCRAFT_MATCHED_CHANNEL_GPU=16 FIELDCRAFT_MATCHED_RE_TAU=1000 cargo test --release -p fieldcraft-lbm-gpu --test matched_channel -- --ignored --nocapture matched_wall_channel_on_the_gpu
+```
+
+`FIELDCRAFT_MATCHED_RE_TAU` must be 1000, 2000 or 5200 (1000 when unset); any other value is refused.
+
+- **Device and precision.** NVIDIA GB10 (a borrowed box, reached through `gpurun`), single-precision populations (`Streaming::InPlace`).
+  The GPU backend's stated tolerances (`crates/lbm-gpu/tests/verification.rs`) apply: the fields are f32, so a row's U⁺ carries
+  f32 round-off on top of the discretisation error. The study is not checked against the CPU at these grids, except for the bounded
+  regression below.
+- **Protocol.** The CPU study's: the same box, walls, driving, regularised collision, Smagorinsky C 0.1 with `spalding_bounce_matched`,
+  the start-up field with `libm` sin, cos and pow as the CPU uses, 20 δ/u_τ discarded, at least 50 averaged, a cap of 400 δ/u_τ
+  (inconclusive, never a pass), and the `Blocks` stop on the bulk speed. The pass bars are the CPU study's, unchanged: C_f and
+  (U_b⁺_LM / U_b⁺)² − 1 within 5 %, and U⁺ within 5 % on every row at least 4 cells from a wall.
+- **Read-back and the block.** The flow is read back every `block / 32` steps, so a block has 32 samples; the block statistic is the
+  mean of its samples and the stop is checked at each block's end. At 16 cells per δ and Re_τ 1000 the block is 32 read-backs of 99
+  steps, 3168 of the 3198 steps, so a block spans 0.99 δ/u_τ (the span is printed with each run). Sub-sampling a correlated series
+  inside a block leaves the block mean an unbiased estimate of the same quantity, so the stop keeps its meaning. The CPU study samples
+  every step. The largest local Mach number is taken over the read-backs, not over every step.
+- **Reference.** M. Lee and R. D. Moser, *Direct numerical simulation of turbulent channel flow up to Re_τ = 5200*, J. Fluid Mech.
+  774:395–415, 2015, doi:10.1017/jfm.2015.268. Mean profiles `LM_Channel_{1000,2000,5200}_mean_prof.dat` from the public data at
+  turbulence.oden.utexas.edu (channel2015/data). The 16 points are linearly interpolated in y between the file's rows, and clamped to
+  the last row (the files end at y/δ 0.997 to 0.999, and the centreline takes that row). The 1000 table is the CPU study's, shared in
+  `crates/lbm/tests/common/lee_moser.rs`. The bulk is U_b⁺ = 1/u_τ = 19.990, 21.796 and 24.102 for u_τ 0.0500256, 0.0458794 and
+  0.0414872. The data files are not committed.
+- **Bounded regression.** `a_coarse_matched_wall_channel_on_the_gpu_stays_stable_over_a_short_run` (heavy job): 8 cells per δ at Re_τ
+  1000 with the CPU bounded regression's protocol, on the GB10. U_b⁺ 19.792 against the CPU's 19.792 (`a_coarse_matched_wall_channel_at_re_tau_1000_stays_stable_over_a_short_run`,
+  same printed value), largest Mach 0.245 on both. The GPU stops at 6370 steps, the CPU at 6397: the GPU's cap is a whole number of
+  read-backs. The test asserts stability, finite rows and U_b⁺ within 30 % of Lee & Moser; it is not the accuracy bar.
+- **Set-up refusal.** `the_setup_refuses_re_tau_5200_at_16_cells_per_delta_and_accepts_re_tau_1000` (fast, in the trunk gate) checks
+  the refusal at 16 cells per δ and that Re_τ 1000 at the same grid is accepted.
+
+Wall time is the test's own clock on the GB10 (one job per grid, one at a time on the box). Verdicts: every run that set up hit the
+400 δ/u_τ cap without an accepted block mean, so each is **inconclusive (time cap): not passed**.
+
+| Re_τ | cells per δ | U_b⁺ (LM) | C_f error | worst row error (≥ 4 cells from a wall) | h_wm/δ | stop | steps | wall | verdict |
+|---|---|---|---|---|---|---|---|---|---|
+| 1000 | 16 | 20.281 (19.990) | −2.85 % | 6.04 % | 0.250 (above 0.1) | time cap | 1 279 278 | 287 s | inconclusive (time cap): not passed |
+| 1000 | 24 | 20.698 (19.990) | −6.73 % | 6.87 % | 0.167 (above 0.1) | time cap | 1 918 971 | 1 153 s | inconclusive (time cap): not passed |
+| 1000 | 32 | 20.922 (19.990) | −8.71 % | 7.11 % | 0.125 (above 0.1) | time cap | 2 558 543 | 3 464 s | inconclusive (time cap): not passed |
+| 2000 | 16 | 21.999 (21.796) | −1.83 % | 5.58 % | 0.250 (above 0.1) | time cap | 1 394 928 | 338 s | inconclusive (time cap): not passed |
+| 2000 | 24 | 22.467 (21.796) | −5.88 % | 6.41 % | 0.167 (above 0.1) | time cap | 2 092 431 | 1 291 s | inconclusive (time cap): not passed |
+| 2000 | 32 | 22.783 (21.796) | −8.47 % | 6.93 % | 0.125 (above 0.1) | time cap | 2 789 752 | 3 732 s | inconclusive (time cap): not passed |
+| 5200 | 16, 24, 32 | not run | | | | | | | not run: set-up refused (τ below the stability bound) |
+
+Every grid's h_wm/δ is above 0.1, so every grid lies outside Kawai & Larsson's second condition (4Δx ≤ 0.1δ, about 40 cells per δ).
+The row errors are the time-averaged profile at the cap, reported as they are. Nothing was tuned: the wall-model constants and the
+bars are the CPU study's. The per-row tables below recompute each printed reference from the table above (the printed references
+of the first runs came from an earlier sampler and differ by at most 0.001 U⁺, which moves no verdict).
+
+**Re_τ 5200 is not runnable on these grids.** The set-up refuses the lattice viscosity at 16, 24 and 32 cells per δ: the relaxation time
+is τ = 0.50004, 0.50006 and 0.50008, below the solver's stability bound 0.5001. From the lattice viscosity ν_lat = (1/Re_τ)·0.1/(U_b⁺Δx),
+τ − 1/2 = 3 ν_lat = 0.3 n / (Re_τ U_b⁺), so the bound τ ≥ 0.5001 needs n ≥ 0.0001 · Re_τ · U_b⁺ / 0.3 = 41.8, that is **n ≥ 42**
+cells per δ at Re_τ 5200. No grid at 42 or finer was run.
+
+**Re_τ 1000 series.** C_f error grows with resolution (−2.85 %, −6.73 %, −8.71 % at 16, 24, 32 cells per δ) instead of falling, and the
+row errors stay near 6 % to 7 % from the sample row to the centreline. Re_τ 2000 shows the same trend.
+
+Per-row results, wall to centreline (the mirror half agrees within 0.2 %):
+
+Re_τ 1000, 16 cells per δ (wall to centreline; the mirror half agrees within 0.2 %; worst row error at ≥ 4 cells from a wall: 6.04 %):
+
+| y/δ | U⁺ (GPU) | Lee & Moser | error | within 5 %? |
+|---|---|---|---|---|
+| 0.0625 | 14.518 | 15.360 | -5.48 % | not in the bar (wall rows) |
+| 0.1250 | 16.284 | 17.003 | -4.23 % | not in the bar (wall rows) |
+| 0.1875 | 17.013 | 18.032 | -5.65 % | not in the bar (wall rows) |
+| 0.2500 | 18.826 | 18.816 | +0.05 % | yes |
+| 0.3125 | 20.521 | 19.440 | +5.56 % | no |
+| 0.3750 | 21.115 | 19.978 | +5.69 % | no |
+| 0.4375 | 21.673 | 20.445 | +6.01 % | no |
+| 0.5000 | 22.020 | 20.858 | +5.57 % | no |
+| 0.5625 | 22.371 | 21.230 | +5.37 % | no |
+| 0.6250 | 22.630 | 21.560 | +4.96 % | yes |
+| 0.6875 | 22.874 | 21.853 | +4.67 % | yes |
+| 0.7500 | 23.052 | 22.097 | +4.32 % | yes |
+| 0.8125 | 23.204 | 22.303 | +4.04 % | yes |
+| 0.8750 | 23.305 | 22.452 | +3.80 % | yes |
+| 0.9375 | 23.373 | 22.542 | +3.69 % | yes |
+| 1.0000 | 23.392 | 22.593 | +3.54 % | yes |
+
+Re_τ 1000, 24 cells per δ (wall to centreline; the mirror half agrees within 0.2 %; worst row error at ≥ 4 cells from a wall: 6.87 %):
+
+| y/δ | U⁺ (GPU) | Lee & Moser | error | within 5 %? |
+|---|---|---|---|---|
+| 0.0417 | 13.252 | 14.347 | -7.63 % | not in the bar (wall rows) |
+| 0.0833 | 15.272 | 16.030 | -4.73 % | not in the bar (wall rows) |
+| 0.1250 | 16.030 | 17.003 | -5.72 % | not in the bar (wall rows) |
+| 0.1667 | 17.777 | 17.725 | +0.29 % | yes |
+| 0.2083 | 19.397 | 18.312 | +5.92 % | no |
+| 0.2500 | 19.981 | 18.816 | +6.19 % | no |
+| 0.2917 | 20.556 | 19.243 | +6.83 % | no |
+| 0.3333 | 20.942 | 19.630 | +6.68 % | no |
+| 0.3750 | 21.333 | 19.978 | +6.78 % | no |
+| 0.4167 | 21.637 | 20.294 | +6.62 % | no |
+| 0.4583 | 21.930 | 20.589 | +6.51 % | no |
+| 0.5000 | 22.173 | 20.858 | +6.30 % | no |
+| 0.5417 | 22.403 | 21.111 | +6.12 % | no |
+| 0.5833 | 22.604 | 21.345 | +5.90 % | no |
+| 0.6250 | 22.790 | 21.560 | +5.71 % | no |
+| 0.6667 | 22.954 | 21.759 | +5.49 % | no |
+| 0.7083 | 23.103 | 21.941 | +5.30 % | no |
+| 0.7500 | 23.233 | 22.097 | +5.14 % | no |
+| 0.7917 | 23.348 | 22.244 | +4.96 % | yes |
+| 0.8333 | 23.444 | 22.354 | +4.88 % | yes |
+| 0.8750 | 23.521 | 22.452 | +4.76 % | yes |
+| 0.9167 | 23.577 | 22.524 | +4.68 % | yes |
+| 0.9583 | 23.611 | 22.559 | +4.66 % | yes |
+| 1.0000 | 23.623 | 22.593 | +4.56 % | yes |
+
+Re_τ 1000, 32 cells per δ (wall to centreline; the mirror half agrees within 0.2 %; worst row error at ≥ 4 cells from a wall: 7.11 %):
+
+| y/δ | U⁺ (GPU) | Lee & Moser | error | within 5 %? |
+|---|---|---|---|---|
+| 0.0312 | 12.254 | 13.561 | -9.64 % | not in the bar (wall rows) |
+| 0.0625 | 14.553 | 15.360 | -5.25 % | not in the bar (wall rows) |
+| 0.0938 | 15.349 | 16.307 | -5.87 % | not in the bar (wall rows) |
+| 0.1250 | 17.031 | 17.003 | +0.16 % | yes |
+| 0.1562 | 18.601 | 17.556 | +5.95 % | no |
+| 0.1875 | 19.179 | 18.032 | +6.36 % | no |
+| 0.2188 | 19.739 | 18.448 | +7.00 % | no |
+| 0.2500 | 20.121 | 18.816 | +6.93 % | no |
+| 0.2812 | 20.503 | 19.141 | +7.11 % | no |
+| 0.3125 | 20.805 | 19.440 | +7.02 % | no |
+| 0.3438 | 21.099 | 19.722 | +6.98 % | no |
+| 0.3750 | 21.349 | 19.978 | +6.86 % | no |
+| 0.4062 | 21.588 | 20.216 | +6.79 % | no |
+| 0.4375 | 21.804 | 20.445 | +6.65 % | no |
+| 0.4688 | 22.010 | 20.659 | +6.54 % | no |
+| 0.5000 | 22.201 | 20.858 | +6.44 % | no |
+| 0.5312 | 22.383 | 21.049 | +6.34 % | no |
+| 0.5625 | 22.555 | 21.230 | +6.24 % | no |
+| 0.5938 | 22.718 | 21.401 | +6.15 % | no |
+| 0.6250 | 22.872 | 21.560 | +6.09 % | no |
+| 0.6562 | 23.017 | 21.710 | +6.02 % | no |
+| 0.6875 | 23.153 | 21.853 | +5.95 % | no |
+| 0.7188 | 23.280 | 21.981 | +5.91 % | no |
+| 0.7500 | 23.396 | 22.097 | +5.88 % | no |
+| 0.7812 | 23.503 | 22.207 | +5.83 % | no |
+| 0.8125 | 23.597 | 22.303 | +5.80 % | no |
+| 0.8438 | 23.679 | 22.379 | +5.81 % | no |
+| 0.8750 | 23.747 | 22.452 | +5.77 % | no |
+| 0.9062 | 23.801 | 22.514 | +5.71 % | no |
+| 0.9375 | 23.840 | 22.542 | +5.76 % | no |
+| 0.9688 | 23.864 | 22.568 | +5.74 % | no |
+| 1.0000 | 23.872 | 22.593 | +5.66 % | no |
+
+Re_τ 2000, 16 cells per δ (wall to centreline; the mirror half agrees within 0.2 %; worst row error at ≥ 4 cells from a wall: 5.58 %):
+
+| y/δ | U⁺ (GPU) | Lee & Moser | error | within 5 %? |
+|---|---|---|---|---|
+| 0.0625 | 16.263 | 16.955 | -4.08 % | not in the bar (wall rows) |
+| 0.1250 | 17.956 | 18.716 | -4.06 % | not in the bar (wall rows) |
+| 0.1875 | 18.698 | 19.801 | -5.57 % | not in the bar (wall rows) |
+| 0.2500 | 20.571 | 20.606 | -0.17 % | yes |
+| 0.3125 | 22.298 | 21.242 | +4.97 % | yes |
+| 0.3750 | 22.910 | 21.780 | +5.19 % | no |
+| 0.4375 | 23.488 | 22.247 | +5.58 % | no |
+| 0.5000 | 23.834 | 22.659 | +5.19 % | no |
+| 0.5625 | 24.188 | 23.032 | +5.02 % | no |
+| 0.6250 | 24.434 | 23.364 | +4.58 % | yes |
+| 0.6875 | 24.674 | 23.660 | +4.29 % | yes |
+| 0.7500 | 24.847 | 23.905 | +3.94 % | yes |
+| 0.8125 | 24.998 | 24.112 | +3.68 % | yes |
+| 0.8750 | 25.095 | 24.259 | +3.45 % | yes |
+| 0.9375 | 25.163 | 24.346 | +3.35 % | yes |
+| 1.0000 | 25.181 | 24.396 | +3.22 % | yes |
+
+Re_τ 2000, 24 cells per δ (wall to centreline; the mirror half agrees within 0.2 %; worst row error at ≥ 4 cells from a wall: 6.41 %):
+
+| y/δ | U⁺ (GPU) | Lee & Moser | error | within 5 %? |
+|---|---|---|---|---|
+| 0.0417 | 15.219 | 15.996 | -4.86 % | not in the bar (wall rows) |
+| 0.0833 | 16.962 | 17.667 | -3.99 % | not in the bar (wall rows) |
+| 0.1250 | 17.718 | 18.716 | -5.33 % | not in the bar (wall rows) |
+| 0.1667 | 19.549 | 19.482 | +0.35 % | yes |
+| 0.2083 | 21.199 | 20.091 | +5.52 % | no |
+| 0.2500 | 21.791 | 20.606 | +5.75 % | no |
+| 0.2917 | 22.390 | 21.042 | +6.41 % | no |
+| 0.3333 | 22.773 | 21.432 | +6.26 % | no |
+| 0.3750 | 23.170 | 21.780 | +6.38 % | no |
+| 0.4167 | 23.465 | 22.097 | +6.19 % | no |
+| 0.4583 | 23.759 | 22.391 | +6.11 % | no |
+| 0.5000 | 23.996 | 22.659 | +5.90 % | no |
+| 0.5417 | 24.226 | 22.913 | +5.73 % | no |
+| 0.5833 | 24.421 | 23.148 | +5.50 % | no |
+| 0.6250 | 24.607 | 23.364 | +5.32 % | no |
+| 0.6667 | 24.769 | 23.565 | +5.11 % | no |
+| 0.7083 | 24.920 | 23.748 | +4.93 % | yes |
+| 0.7500 | 25.051 | 23.905 | +4.80 % | yes |
+| 0.7917 | 25.167 | 24.052 | +4.63 % | yes |
+| 0.8333 | 25.261 | 24.162 | +4.55 % | yes |
+| 0.8750 | 25.336 | 24.259 | +4.44 % | yes |
+| 0.9167 | 25.391 | 24.329 | +4.36 % | yes |
+| 0.9583 | 25.426 | 24.363 | +4.36 % | yes |
+| 1.0000 | 25.437 | 24.396 | +4.27 % | yes |
+
+Re_τ 2000, 32 cells per δ (wall to centreline; the mirror half agrees within 0.2 %; worst row error at ≥ 4 cells from a wall: 6.93 %):
+
+| y/δ | U⁺ (GPU) | Lee & Moser | error | within 5 %? |
+|---|---|---|---|---|
+| 0.0312 | 14.447 | 15.324 | -5.72 % | not in the bar (wall rows) |
+| 0.0625 | 16.270 | 16.955 | -4.04 % | not in the bar (wall rows) |
+| 0.0938 | 17.030 | 17.967 | -5.22 % | not in the bar (wall rows) |
+| 0.1250 | 18.817 | 18.716 | +0.54 % | yes |
+| 0.1562 | 20.427 | 19.305 | +5.81 % | no |
+| 0.1875 | 21.011 | 19.801 | +6.11 % | no |
+| 0.2188 | 21.605 | 20.230 | +6.80 % | no |
+| 0.2500 | 21.991 | 20.606 | +6.72 % | no |
+| 0.2812 | 22.389 | 20.938 | +6.93 % | no |
+| 0.3125 | 22.691 | 21.242 | +6.82 % | no |
+| 0.3438 | 22.992 | 21.524 | +6.82 % | no |
+| 0.3750 | 23.242 | 21.780 | +6.71 % | no |
+| 0.4062 | 23.487 | 22.018 | +6.67 % | no |
+| 0.4375 | 23.701 | 22.247 | +6.53 % | no |
+| 0.4688 | 23.910 | 22.460 | +6.45 % | no |
+| 0.5000 | 24.102 | 22.659 | +6.37 % | no |
+| 0.5312 | 24.288 | 22.851 | +6.29 % | no |
+| 0.5625 | 24.462 | 23.032 | +6.21 % | no |
+| 0.5938 | 24.628 | 23.204 | +6.14 % | no |
+| 0.6250 | 24.784 | 23.364 | +6.08 % | no |
+| 0.6562 | 24.932 | 23.515 | +6.02 % | no |
+| 0.6875 | 25.070 | 23.660 | +5.96 % | no |
+| 0.7188 | 25.197 | 23.788 | +5.92 % | no |
+| 0.7500 | 25.315 | 23.905 | +5.90 % | no |
+| 0.7812 | 25.421 | 24.016 | +5.85 % | no |
+| 0.8125 | 25.515 | 24.112 | +5.82 % | no |
+| 0.8438 | 25.597 | 24.187 | +5.83 % | no |
+| 0.8750 | 25.665 | 24.259 | +5.80 % | no |
+| 0.9062 | 25.719 | 24.320 | +5.75 % | no |
+| 0.9375 | 25.759 | 24.346 | +5.80 % | no |
+| 0.9688 | 25.782 | 24.372 | +5.79 % | no |
+| 1.0000 | 25.790 | 24.396 | +5.71 % | no |
 
 ### Wall-modelled LES: Malaspinas & Sagaut against Lee & Moser and Dean (#664, #749)
+
+**Void (#1057).** Every run of this section used the MRT collision below its stability bound (lattice viscosity
+1.1801 × 10⁻³): Re_τ 1000 at 5.1 × 10⁻⁵, 1.02 × 10⁻⁴ and 1.53 × 10⁻⁴ (10, 20, 30 cells per δ); Re_τ 2000 at
+4.6 × 10⁻⁵ and 6.9 × 10⁻⁵ (20, 30); Re_τ 550 at 1.0 × 10⁻⁴ to 1.8 × 10⁻⁴. They are 7 to 26 times below it. The
+tables are kept as the record of what was run; none of the numbers, the Re_τ 2000, 30-cell agreement included,
+is a result, and the Kawai & Larsson reading of the 9–15 % is not established.
 
 Malaspinas & Sagaut's wall model with Musker's profile and the multiple-relaxation-time collision
 ([Large-eddy simulation](manual/fluid/les.md)), on the GPU in f32. Periodic channel, half-height δ, with the flow rate
@@ -298,6 +816,9 @@ the runs: C_f and the log layer's mean velocity within 5 % of Lee & Moser.
 FIELDCRAFT_PAPER_CHANNEL=1 cargo test --release -p fieldcraft-lbm-gpu --test verification \
   -- --ignored study_malaspinas_and_sagaut_s_channel_against_lee_and_moser --nocapture
 ```
+
+This study uses the MRT collision at the paper's relaxation times, which `solve.fluid` now refuses (below its
+[stability bound](manual/fluid/collision.md#the-stability-bound)); the command records how the void runs were made.
 
 Two minutes to an hour per grid. Recorded on Linux aarch64 (NVIDIA GB10), PR #749. C_f by the
 force balance is the drag the flow carries, which equals the body force at steady state and is
