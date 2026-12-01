@@ -950,10 +950,20 @@ fn a_rolled_thick_plate_has_a_cylinder_midsurface_between_its_flats() {
     assert_eq!(bends.len(), 1);
     assert!((bends[0].radius - 62.3).abs() < 1e-6 && bends[0].axis[0].abs() > 0.999_999, "{:?}", bends[0]);
     let mut plates = plates;
+    // A front structure: a 10 thick plate whose midplane (z = −7.3) crosses the flange just under
+    // the bend, its edge at the flange's outer skin: the flange's top (within the plate's reach) must
+    // stay on the bend's tangent line, not come down onto the plate's midplane.
+    let front = crate::shell::midsurface::MidPlate {
+        outline: outline("Front", vec![vec![[0.0, -150.0, -7.3], [200.0, -150.0, -7.3], [200.0, -ro, -7.3], [0.0, -ro, -7.3]]]),
+        thickness: 10.0,
+        faces: [0, 0],
+    };
+    plates.push(front);
     join_midplates(&mut plates, 0.75);
+    plates.pop();
     let outlines: Vec<Outline> = plates.iter().map(|m| m.outline.clone()).collect();
     let c = complex(&outlines);
-    assert_eq!(c.curves.iter().filter(|k| k.plates.len() == 2).count(), 2, "the bend shares both tangent lines");
+    assert_eq!(c.curves.iter().filter(|k| k.plates.len() == 2).count(), 2, "the bend shares both tangent lines: {outlines:?}");
     let m = mesh_plates(&c, &UniformSize(10.0), &ShellOptions::default()).unwrap();
     check_planes(&c, &m);
     assert!(edge_uses(&m).values().all(|&u| u <= 2));

@@ -223,6 +223,18 @@ fn join_pass(plates: &mut [MidPlate], reach: f64) {
                 // The planes the point already lies on (it keeps to them), and the candidates.
                 let mut held: Vec<P> = Vec::new();
                 let mut candidates: Vec<(f64, usize)> = Vec::new();
+                // A point on a bend's cylinder (a flat's edge along its tangent line) keeps to it:
+                // it moves along the bend's axis only.
+                let on_bend: Option<P> = originals.iter().enumerate().find_map(|(b, other)| {
+                    let c = other.outline.cylinder?;
+                    if b == a {
+                        return None;
+                    }
+                    let ax = scale(c.axis, 1.0 / norm(c.axis).max(f64::MIN_POSITIVE));
+                    let d = sub(*v, c.origin);
+                    let off = (norm(sub(d, scale(ax, dot(d, ax)))) - c.radius).abs();
+                    (off <= ON_PLANE * other.thickness && near_outline(&other.outline, *v, other.thickness)).then_some(ax)
+                });
                 for (b, other) in originals.iter().enumerate() {
                     if b == a || !one_side(a, b) {
                         continue;
@@ -256,8 +268,8 @@ fn join_pass(plates: &mut [MidPlate], reach: f64) {
                 // Along the plate's own plane, or along its line with the one plane it already
                 // lies on; on two, the point stays.
                 let along = |nb: P| -> Option<P> {
-                    if let Some(ax) = axial {
-                        return held.is_empty().then_some(ax);
+                    if let Some(ax) = axial.or(on_bend) {
+                        return (held.iter().all(|h| dot(*h, ax).abs() < 0.1) && dot(nb, ax).abs() > 0.1).then_some(ax);
                     }
                     match held.as_slice() {
                         [] => {
