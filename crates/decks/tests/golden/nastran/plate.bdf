@@ -38,10 +38,12 @@ GRID*                  8                              5.             10.
 GRID*                  9                             10.             10.
 *                     0.
 $ materials
+$HMNAME MAT                    1"Aluminium"
 $ material Aluminium: MAT1 1
 MAT1*                  1          70000.                            0.33
 *                 2.7E-9
 $ properties
+$HMNAME PROP                   1"skin"
 $ section skin: PSHELL 1
 PSHELL*                1               1              2.               1
 *                                      1

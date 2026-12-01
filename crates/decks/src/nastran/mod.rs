@@ -879,6 +879,29 @@ impl<'m> Deck<'m> {
         let _ = writeln!(out, "$ units: {}", units.label());
         let _ = writeln!(out, "$ in one consistent unit system: {}; masses are masses (WTMASS 1.0)", crate::units_in_words(units));
         let _ = writeln!(out, "SOL {}\nCEND\nTITLE = model\nECHO = NONE", self.sol);
+        // The model's own sets of nodes that nothing uses: named sets (HyperMesh's `$HMSET`).
+        let named =
+            self.model.sets().iter().filter(|(n, s)| {
+                !s.component && s.elements.is_empty() && s.faces.is_empty() && s.edges.is_empty() && self.model.set_users(n).is_empty()
+            });
+        for (id, (name, _)) in (1u32..).zip(named) {
+            let nodes = self.r.sets.get(name).map(|s| s.nodes.as_slice()).unwrap_or_default();
+            if nodes.is_empty() {
+                continue;
+            }
+            let _ = writeln!(out, "$HMSET  {id:>8} {:>8} \"{name}\" 18", 1);
+            let _ = writeln!(out, "$HMSETTYPE{id:>8} \"regular\" 18");
+            let mut line = format!("SET {id} =");
+            for (k, n) in nodes.iter().enumerate() {
+                let item = format!(" {n}{}", if k + 1 < nodes.len() { "," } else { "" });
+                if line.len() + item.len() > 72 {
+                    let _ = writeln!(out, "{line}");
+                    line = "   ".to_string();
+                }
+                line.push_str(&item);
+            }
+            let _ = writeln!(out, "{line}");
+        }
         for (i, sub) in self.subcases.iter().enumerate() {
             let _ = writeln!(out, "SUBCASE {}", i + 1);
             for key in ["SUBTITLE", "LABEL"] {
@@ -973,9 +996,11 @@ impl<'m> Deck<'m> {
             if let (Some(Elastic::EngineeringConstants { young: [e1, e2, _], poisson: [nu12, ..], shear: [g12, g13, g23] }), Some(mid)) =
                 (m.elastic, ids.shell)
             {
+                hm_name(out, "MAT", mid, name);
                 write_named(out, &format!("material {name}"), mid, Card::new("MAT8").int(mid).reals([e1, e2, nu12, g12, g13, g23]).opt(rho))?;
             }
             if let (Some(card), Some(mid)) = (card, ids.isotropic) {
+                hm_name(out, "MAT", mid, name);
                 write_named(out, &format!("material {name}"), mid, card)?;
                 if let (Some(plastic), Some(Elastic::Isotropic { young, .. })) = (&m.plastic, m.elastic) {
                     plasticity(out, name, mid, young, plastic, ids.table)?;
@@ -1003,12 +1028,45 @@ impl<'m> Deck<'m> {
                         card.int(*mid).real(*t).real(*angle).blank()
                     }),
             };
+            hm_name(out, "PROP", pid, section);
             write_named(out, &format!("section {section}"), pid, card)?;
         }
 
         comment(out, "elements");
-        for (label, el) in self.model.elements() {
+        // Component sets (HyperMesh components) head their elements, in the order of their
+        // first element; elements of no component follow.
+        let mut groups: Vec<(u32, &str, Vec<u32>)> = Vec::new();
+        let mut placed: BTreeSet<u32> = BTreeSet::new();
+        let mut components: Vec<(&str, &[u32])> = self
+            .model
+            .sets()
+            .iter()
+            .filter(|(_, s)| s.component)
+            .map(|(n, _)| (n.as_str(), self.r.sets.get(n).map(|s| s.elements.as_slice()).unwrap_or_default()))
+            .collect();
+        components.sort_by_key(|(_, e)| e.first().copied());
+        for (name, elements) in components {
+            let own: Vec<u32> = elements.iter().copied().filter(|e| placed.insert(*e)).collect();
+            if !own.is_empty() {
+                groups.push((u32::try_from(groups.len() + 1).unwrap_or(u32::MAX), name, own));
+            }
+        }
+        let rest: Vec<u32> = self.model.elements().keys().copied().filter(|e| !placed.contains(e)).collect();
+        let mut order: Vec<(Option<(u32, &str)>, u32)> =
+            groups.iter().flat_map(|(id, name, els)| els.iter().map(move |e| (Some((*id, *name)), *e))).collect();
+        order.extend(rest.into_iter().map(|e| (None, e)));
+        let mut heading = None;
+        for (group, label) in &order {
+            let Some(el) = self.model.element(*label) else { continue };
             let Some(pid) = self.element_pid.get(label).copied() else { continue };
+            if let Some((id, name)) = group
+                && heading != Some(*id)
+            {
+                heading = Some(*id);
+                hm_name(out, "COMP", *id, name);
+                // HyperMesh: the component, its property and a colour
+                let _ = writeln!(out, "{:<10}{:>22}{:>8}{:>8}", "$HMCOMP ID", id, pid, 1 + id % 60);
+            }
             let Some((_, property)) = usize::try_from(pid).ok().and_then(|p| self.properties.get(p - 1)) else { continue };
             let name = match property {
                 Property::Beam { shear_rigid: Some(_), .. } => "CBAR",
@@ -1327,6 +1385,12 @@ fn labels(nodes: &BTreeSet<u32>) -> String {
 }
 
 /// A comment line, at most 80 columns.
+/// A HyperMesh name comment (`$HMNAME COMP`, `PROP`, `MAT`): the entity's id and name, as its
+/// exports write them, so HyperMesh shows the model's names.
+fn hm_name(out: &mut String, kind: &str, id: u32, name: &str) {
+    let _ = writeln!(out, "{:<12}{id:>20}\"{name}\"", format!("$HMNAME {kind}"));
+}
+
 fn comment(out: &mut String, text: &str) {
     out.extend(format!("$ {text}").chars().take(80));
     out.push('\n');

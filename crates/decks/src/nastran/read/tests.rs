@@ -82,13 +82,13 @@ MAT1,7,70000.,,.3,2.7-9
 }
 
 /// A small laminated door on a beam, tied by a rigid element and an equation, in two subcases.
-const RUN: &str = "\
-$ handwritten test run
+const RUN: &str = r#"$ handwritten test run
 SOL 101
 CEND
 TITLE = test run
 ECHO = NONE
 DISPLACEMENT = ALL
+$HMSET        9        1 "Corners" 18
 SET 9 = 1, 2,
     3, 4
 SUBCASE 1
@@ -112,18 +112,23 @@ GRID,5,,0.,200.,0.
 GRID,6,,200.,0.,0.
 GRID,7,,0.,0.,-50.
 $ the door: a sandwich of two skins on a core, symmetric
+$HMNAME COMP                   7"DOOR_PANEL"
+$HMCOMP ID                     7       5       4
 CQUAD4,1,5,1,2,3,4,0.
 CTRIA3,2,5,2,6,3,30.
+$HMNAME PROP                   5"Laminate_5" 4
 PCOMP*                 5           -5.25
 *
 *                      8              .5              0.             YES
 *                      9             10.              0.             YES
 PCOMP,15,,,,,,,SYM
 ,8,.5,45.,,9,5.
+$HMNAME MAT                    8"Skin" "MAT8"
 MAT8*                  8          18000.          18000.            .088
 *                  3380.           1650.           1650.           3.2-9
 MAT8,9,.2,.2,.5,.1,30.,20.,5.-11
 $ two beams: a bar and a general section
+$HMNAME COMP                   8"LINKS"
 CBEAM,101,201,4,5,1.,0.,0.
 CBEAM,102,202,1,7,0.,1.,0.
 PBEAML,201,7,,BAR,,,,,
@@ -144,7 +149,7 @@ LOAD,20,1.,3.,30
 FORCE,40,3,,1.,0.,0.,5.
 CONM2,500,3,,1.
 ENDDATA
-";
+"#;
 
 #[test]
 fn a_run_reads_with_its_subcases() {
@@ -157,7 +162,7 @@ fn a_run_reads_with_its_subcases() {
     assert_eq!(r.unknown[0].keyword, "CONM2");
 
     // The laminate: Z0 = -T/2, so on the mid-surface; plies bottom to top; the triangle's own angle.
-    let pcomp = &m.sections()["PCOMP_5"];
+    let pcomp = &m.sections()["Laminate_5"];
     let SectionKind::Composite { plies, offset, orientation } = &pcomp.kind else { panic!("{pcomp:?}") };
     assert_eq!(plies.len(), 2);
     assert!((plies[1].thickness - 0.010).abs() < 1e-15 && plies[1].material == "MAT8_9");
@@ -167,8 +172,12 @@ fn a_run_reads_with_its_subcases() {
     let turned = orientation.elements[&2];
     // element 2's first edge is +X; turned 30° about +Z
     assert!((turned[0] - 30f64.to_radians().cos()).abs() < 1e-12 && (turned[1] - 30f64.to_radians().sin()).abs() < 1e-12, "{turned:?}");
-    assert_eq!(m.sets()["PCOMP_5"].elements, vec![1, 2]);
-    let lamina = &m.materials()["MAT8_8"];
+    assert_eq!(m.sets()["Laminate_5"].elements, vec![1, 2]);
+    // HyperMesh's names: components, the property's and material's, the case control's set of grids
+    assert!(m.sets()["DOOR_PANEL"].component && m.sets()["DOOR_PANEL"].elements == vec![1, 2]);
+    assert!(m.sets()["LINKS"].component && m.sets()["LINKS"].elements == vec![101, 102]);
+    assert_eq!(m.sets()["Corners"].nodes, vec![1, 2, 3, 4]);
+    let lamina = &m.materials()["Skin"];
     assert_eq!(
         lamina.elastic,
         Some(Elastic::EngineeringConstants { young: [18e9, 18e9, 18e9], poisson: [0.088, 0.0, 0.0], shear: [3.38e9, 1.65e9, 1.65e9] })
@@ -309,4 +318,14 @@ fn written_and_read_back_alike() {
         assert!(pa.values().zip(pb.values()).all(|(x, y)| (x - y).abs() < 1e-6), "{step}");
     }
     assert_eq!(second.couplings().len(), 1);
+    // the names HyperMesh shows come back
+    for name in ["DOOR_PANEL", "LINKS"] {
+        assert_eq!(first.sets()[name], second.sets()[name], "{name}");
+    }
+    assert_eq!(second.sets()["Corners"].nodes, vec![1, 2, 3, 4]);
+    assert!(
+        second.sections().contains_key("Laminate_5") && second.materials().contains_key("Skin"),
+        "{:?}",
+        second.sections().keys().collect::<Vec<_>>()
+    );
 }

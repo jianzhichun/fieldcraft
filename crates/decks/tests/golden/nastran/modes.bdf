@@ -62,10 +62,12 @@ $ reference point RP: GRID 99999999
 GRID*           99999999                              1.            0.75
 *                     2.
 $ materials
+$HMNAME MAT                    1"Steel"
 $ material Steel: MAT1 1
 MAT1*                  1         210000.                             0.3
 *                7.85E-9
 $ properties
+$HMNAME PROP                   1"s"
 $ section s: PSOLID 1
 PSOLID         1       1           THREE            FULL
 $ elements

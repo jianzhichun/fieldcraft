@@ -79,6 +79,31 @@ struct Entry {
     name: String,
     fields: Vec<String>,
     line: usize,
+    /// The HyperMesh component the entry follows (`$HMNAME COMP` / `$HMCOMP ID`), for elements.
+    component: Option<u32>,
+}
+
+/// Names a HyperMesh export gives in its comments: components, properties, materials and the
+/// case control's sets (`$HMSET`, with the entity type: 18 for grids).
+#[derive(Debug, Default)]
+struct HyperMesh {
+    components: BTreeMap<u32, String>,
+    properties: BTreeMap<u32, String>,
+    materials: BTreeMap<u32, String>,
+    sets: BTreeMap<u32, (String, Option<u32>)>,
+}
+
+/// A HyperMesh name comment's id and quoted name (`      12"name" …`, after its keyword), and
+/// the last number on the line.
+fn hm_named(rest: &str) -> Option<(u32, String, Option<u32>)> {
+    let rest = rest.trim_start();
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    let id = digits.parse().ok()?;
+    let after = &rest[digits.len()..];
+    let open = after.find('"')?;
+    let close = after[open + 1..].find('"')? + open + 1;
+    let last = after[close + 1..].split_whitespace().last().and_then(|w| w.parse().ok());
+    Some((id, after[open + 1..close].to_string(), last))
 }
 
 struct Lexed {
@@ -88,6 +113,7 @@ struct Lexed {
     bulk: Vec<Entry>,
     /// Whether the file had `BEGIN BULK` (a run with case control) or was bulk data alone.
     run: bool,
+    hypermesh: HyperMesh,
 }
 
 fn uncommented(s: &str) -> &str {
@@ -168,6 +194,8 @@ fn lex(text: &str) -> Result<Lexed> {
     let (mut executive, mut case, mut bulk): (Vec<(usize, String)>, Vec<(usize, String)>, Vec<Entry>) = (Vec::new(), Vec::new(), Vec::new());
     // A control statement ending in a comma continues on the next line.
     let mut pending: Option<(usize, String)> = None;
+    let mut hm = HyperMesh::default();
+    let mut component: Option<u32> = None;
     for (i, raw) in text.lines().enumerate() {
         check_work(i)?;
         let n = i + 1;
@@ -177,6 +205,11 @@ fn lex(text: &str) -> Result<Lexed> {
         }
         match part {
             Part::Executive | Part::Case => {
+                if let Some(rest) = raw.strip_prefix("$HMSET ")
+                    && let Some((id, name, kind)) = hm_named(rest)
+                {
+                    hm.sets.insert(id, (name, kind));
+                }
                 if part == Part::Executive && cend(raw) {
                     part = Part::Case;
                     continue;
@@ -209,6 +242,26 @@ fn lex(text: &str) -> Result<Lexed> {
                 }
             }
             Part::Bulk => {
+                if let Some(rest) = raw.strip_prefix("$HMNAME ") {
+                    let (kind, rest) = rest.split_at(rest.find(' ').unwrap_or(rest.len()));
+                    if let Some((id, name, _)) = hm_named(rest) {
+                        match kind {
+                            "COMP" => {
+                                hm.components.insert(id, name);
+                                component = Some(id);
+                            }
+                            "PROP" => {
+                                hm.properties.insert(id, name);
+                            }
+                            "MAT" => {
+                                hm.materials.insert(id, name);
+                            }
+                            _ => {}
+                        }
+                    }
+                } else if let Some(rest) = raw.strip_prefix("$HMCOMP ID") {
+                    component = rest.split_whitespace().next().and_then(|w| w.parse().ok()).or(component);
+                }
                 let stripped = uncommented(raw);
                 if stripped.trim().is_empty() {
                     continue;
@@ -224,7 +277,7 @@ fn lex(text: &str) -> Result<Lexed> {
                     if name == "BEGIN" {
                         return Err(error(n, "a second BEGIN (superelement or auxiliary model bulk data) is not read"));
                     }
-                    bulk.push(Entry { name, fields, line: n });
+                    bulk.push(Entry { name, fields, line: n, component });
                 } else {
                     let entry = bulk.last_mut().ok_or_else(|| error(n, "a continuation line with no entry before it"))?;
                     if entry.fields.len() + fields.len() > MAX_FIELDS {
@@ -238,7 +291,7 @@ fn lex(text: &str) -> Result<Lexed> {
     if let Some(p) = pending {
         case.push(p);
     }
-    Ok(Lexed { executive, case, bulk, run })
+    Ok(Lexed { executive, case, bulk, run, hypermesh: hm })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -390,8 +443,31 @@ struct Subcase {
 
 struct Control {
     subcases: Vec<Subcase>,
+    /// The case control's `SET`s of ids (by id: the ids and the statement's line).
+    sets: BTreeMap<u32, (Vec<u32>, usize)>,
     unknown: Vec<Unknown>,
     warnings: Vec<String>,
+}
+
+/// A case control `SET n = …` of ids and `a THRU b` ranges; `None` for other sets (ALL, reals).
+fn case_set(statement: &str, budget: &mut usize) -> Option<(u32, Vec<u32>)> {
+    let (head, list) = statement.split_once('=')?;
+    let id = head.trim()[3..].trim().parse().ok()?;
+    let mut out: Vec<u32> = Vec::new();
+    let words: Vec<String> = list.split(|c: char| c == ',' || c.is_whitespace()).filter(|w| !w.is_empty()).map(str::to_ascii_uppercase).collect();
+    let mut i = 0;
+    while i < words.len() {
+        if words[i] == "THRU" {
+            let (a, b): (u32, u32) = (*out.last()?, words.get(i + 1)?.parse().ok()?);
+            *budget = budget.checked_sub(b.checked_sub(a)? as usize)?;
+            out.extend(a + 1..=b);
+            i += 2;
+            continue;
+        }
+        out.push(words[i].parse().ok()?);
+        i += 1;
+    }
+    Some((id, out))
 }
 
 fn case_error(line: usize, message: impl Into<String>) -> Error {
@@ -423,6 +499,8 @@ fn control(lexed: &Lexed) -> Result<Control> {
     }
     let mut global = Subcase::default();
     let mut subcases: Vec<Subcase> = Vec::new();
+    let mut sets = BTreeMap::new();
+    let mut budget = MAX_FIELDS * 8;
     let int_value = |line: usize, key: &str, value: &str| -> Result<u32> {
         value.trim().parse::<u32>().map_err(|_| case_error(line, format!("{key} = {value}: give a set id")))
     };
@@ -458,6 +536,11 @@ fn control(lexed: &Lexed) -> Result<Control> {
             "LABEL" => target.label = Some(value.to_string()),
             "ANALYSIS" if value.eq_ignore_ascii_case("STATICS") => {}
             "ANALYSIS" => return Err(case_error(line, format!("ANALYSIS = {value} is not read: this reader takes statics"))),
+            k if k.starts_with("SET ") => {
+                if let Some((id, ids)) = case_set(s, &mut budget) {
+                    sets.insert(id, (ids, line));
+                }
+            }
             k if OUTPUT.iter().any(|o| k.starts_with(o)) => {}
             k if k.starts_with("PARAM") => {}
             _ => unknown.push(Unknown { keyword: key.clone(), line }),
@@ -466,7 +549,7 @@ fn control(lexed: &Lexed) -> Result<Control> {
     if subcases.is_empty() && lexed.run {
         subcases.push(Subcase { id: 1, line: 1, ..global });
     }
-    Ok(Control { subcases, unknown, warnings })
+    Ok(Control { subcases, sets, unknown, warnings })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -504,6 +587,7 @@ struct ElementRecord {
     nodes: Vec<u32>,
     data: ElementData,
     line: usize,
+    component: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -609,7 +693,7 @@ fn bulk(entries: &[Entry], limits: Limits) -> Result<Bulk> {
                     return Err(Error::Limit(format!("more than {} elements", limits.elements)));
                 }
                 let data = ElementData::Shell(ShellElement { pid, theta, zoffs });
-                insert_once(&mut b.elements, eid, ElementRecord { kind, nodes, data, line: e.line }, e, "element")?;
+                insert_once(&mut b.elements, eid, ElementRecord { kind, nodes, data, line: e.line, component: e.component }, e, "element")?;
             }
             "CBEAM" => {
                 let eid = e.id(0, "element id")?;
@@ -637,7 +721,13 @@ fn bulk(entries: &[Entry], limits: Limits) -> Result<Bulk> {
                     return Err(Error::Limit(format!("more than {} elements", limits.elements)));
                 }
                 let data = ElementData::Beam(BeamElement { pid, v });
-                insert_once(&mut b.elements, eid, ElementRecord { kind: ElementKind::Beam2, nodes, data, line: e.line }, e, "element")?;
+                insert_once(
+                    &mut b.elements,
+                    eid,
+                    ElementRecord { kind: ElementKind::Beam2, nodes, data, line: e.line, component: e.component },
+                    e,
+                    "element",
+                )?;
             }
             "PSHELL" => {
                 let pid = e.id(0, "PID")?;
@@ -1118,7 +1208,7 @@ pub fn read_limited(text: &str, preset: Preset, limits: Limits) -> Result<Read> 
             Some(r) => Some(out.si(Quantity::Density, r * b.wtmass, m.line)?),
             None => None,
         };
-        let name = out.name(material_name(mid, m));
+        let name = out.name(lexed.hypermesh.materials.get(&mid).cloned().unwrap_or_else(|| material_name(mid, m)));
         out.model.add_material(&name, material).map_err(|e| error(m.line, e.to_string()))?;
         materials.insert(mid, (name, m.lamina));
     }
@@ -1170,7 +1260,9 @@ pub fn read_limited(text: &str, preset: Preset, limits: Limits) -> Result<Read> 
             (Property::Beam { .. }, Group::Beam { .. }) => "PBEAM",
             _ => return Err(error(line, format!("element {first}: property {pid} (line {}) is not for this kind of element", property.line()))),
         };
-        let set = out.add_set(format!("{card} {base}"), Set { elements: labels.clone(), ..Set::default() }, line)?;
+        // a HyperMesh export's property name, else the card and its id
+        let named = lexed.hypermesh.properties.get(&pid).cloned().unwrap_or_else(|| format!("{card} {base}"));
+        let set = out.add_set(named, Set { elements: labels.clone(), ..Set::default() }, line)?;
         let formulation = Formulation::default();
         let (material, kind, formulation) = match property {
             Property::Beam { mid, profile, theory, line } => {
@@ -1232,6 +1324,34 @@ pub fn read_limited(text: &str, preset: Preset, limits: Limits) -> Result<Read> 
         };
         // sections, couplings and boundary conditions are named as their sets (each kind its own namespace)
         out.model.add_section(&set.clone(), Section { set, material, kind, formulation }).map_err(|e| error(line, e.to_string()))?;
+    }
+
+    // HyperMesh components: the elements each comment heads, as component sets.
+    let mut components: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for (&eid, rec) in &b.elements {
+        if let Some(c) = rec.component {
+            components.entry(c).or_default().push(eid);
+        }
+    }
+    for (id, elements) in components {
+        let name = lexed.hypermesh.components.get(&id).cloned().unwrap_or_else(|| format!("component {id}"));
+        let line = b.elements[&elements[0]].line;
+        out.add_set(name, Set { elements, component: true, ..Set::default() }, line)?;
+    }
+    // The case control's named sets of grids (`$HMSET` type 18).
+    for (id, (name, kind)) in &lexed.hypermesh.sets {
+        let Some((ids, line)) = control.sets.get(id) else { continue };
+        if *kind != Some(18) {
+            out.warnings.push(format!("SET {id} (`{name}`, line {line}) is not a set of grids: not read"));
+            continue;
+        }
+        let nodes: Vec<u32> = ids.iter().copied().filter(|g| b.grids.contains_key(g)).collect();
+        if nodes.len() != ids.len() {
+            out.warnings.push(format!("SET {id} (`{name}`, line {line}): {} of its grids are not defined", ids.len() - nodes.len()));
+        }
+        if !nodes.is_empty() {
+            out.add_set(name.clone(), Set { nodes, ..Set::default() }, *line)?;
+        }
     }
 
     // Rigid elements.
