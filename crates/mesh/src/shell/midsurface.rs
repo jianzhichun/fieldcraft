@@ -175,7 +175,145 @@ pub fn join_midplates(plates: &mut [MidPlate], reach: f64) {
             break;
         }
     }
+    if plates.iter().any(|m| m.outline.cylinder.is_some()) {
+        snap_onto_bend_ends(plates);
+    }
 }
+
+/// A bend's frame round its axis: the axis's point and direction, the radius, the directions of
+/// angle 0 and a quarter turn, the angles its outline spans and the axial span.
+struct BendSpan {
+    origin: P,
+    axis: P,
+    radius: f64,
+    e1: P,
+    e2: P,
+    turn: (f64, f64),
+    along: (f64, f64),
+}
+
+fn bend_span(c: Cylinder, o: &Outline) -> Option<BendSpan> {
+    let l = norm(c.axis);
+    let outer = o.loops.first()?;
+    if !(l > 0.0) || outer.len() < 3 {
+        return None;
+    }
+    let axis = scale(c.axis, 1.0 / l);
+    let radial = |p: P| {
+        let d = sub(p, c.origin);
+        let r = sub(d, scale(axis, dot(d, axis)));
+        let n = norm(r);
+        (n > 0.0).then(|| scale(r, 1.0 / n))
+    };
+    let mean = outer.iter().filter_map(|&p| radial(p)).fold([0.0; 3], add);
+    let m = norm(mean);
+    if !(m > 0.0) {
+        return None;
+    }
+    let e1 = scale(mean, 1.0 / m);
+    let e2 = cross(axis, e1);
+    let (mut t0, mut t1, mut a0, mut a1) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+    for &p in outer {
+        let d = sub(p, c.origin);
+        let t = libm::atan2(dot(d, e2), dot(d, e1));
+        let a = dot(d, axis);
+        t0 = t0.min(t);
+        t1 = t1.max(t);
+        a0 = a0.min(a);
+        a1 = a1.max(a);
+    }
+    Some(BendSpan { origin: c.origin, axis, radius: c.radius, e1, e2, turn: (t0, t1), along: (a0, a1) })
+}
+
+/// Angles this close to a bend's turn count as within it (its tangent lines).
+const TURN_SLACK: f64 = 1e-6; // unit-factors: radians
+
+/// A panel's points gone round onto a bend's end (an arc of the panel's outline on the bend's
+/// cylinder, in the plane of one of its ends) are replaced by the bend's own points there, so the
+/// two share the arc's vertices and join.
+fn snap_onto_bend_ends(plates: &mut [MidPlate]) {
+    let bends: Vec<(usize, BendSpan, f64)> =
+        plates.iter().enumerate().filter_map(|(i, m)| Some((i, bend_span(m.outline.cylinder?, &m.outline)?, m.thickness))).collect();
+    for (b, sp, t) in &bends {
+        let tol = SNAP_TOLERANCE * t;
+        let Some(bend) = plates.get(*b).map(|m| m.outline.loops.first().cloned().unwrap_or_default()) else { continue };
+        let angle = |p: P| {
+            let d = sub(p, sp.origin);
+            libm::atan2(dot(d, sp.e2), dot(d, sp.e1))
+        };
+        let on_cyl = |p: P| {
+            let d = sub(p, sp.origin);
+            (norm(sub(d, scale(sp.axis, dot(d, sp.axis)))) - sp.radius).abs() <= tol
+        };
+        for (a, plate) in plates.iter_mut().enumerate() {
+            if a == *b || plate.outline.cylinder.is_some() {
+                continue;
+            }
+            let Some((pa, na)) = plane(&plate.outline) else { continue };
+            if dot(na, sp.axis).abs() < ACROSS_AXIS {
+                continue;
+            }
+            // The bend's points in this plate's plane: one of its ends.
+            let end: Vec<P> = bend.iter().copied().filter(|&p| dot(sub(p, pa), na).abs() <= tol).collect();
+            if end.len() < 2 {
+                continue;
+            }
+            for lp in plate.outline.loops.iter_mut() {
+                let n = lp.len();
+                let on: Vec<bool> = lp.iter().map(|&p| on_cyl(p) && dot(sub(p, pa), na).abs() <= tol).collect();
+                if on.iter().all(|&x| x) || !on.iter().any(|&x| x) {
+                    continue;
+                }
+                // Each run of points on the cylinder (cyclically), from a point off it.
+                let Some(start) = (0..n).find(|&i| !on[i]) else { continue };
+                let mut out: Vec<P> = Vec::with_capacity(n);
+                let mut k = 0;
+                while k < n {
+                    let i = (start + k) % n;
+                    if !on[i] {
+                        out.push(lp[i]);
+                        k += 1;
+                        continue;
+                    }
+                    let mut run = Vec::new();
+                    while k < n && on[(start + k) % n] {
+                        run.push(lp[(start + k) % n]);
+                        k += 1;
+                    }
+                    let (Some(&first), Some(&last)) = (run.first(), run.last()) else { continue };
+                    let (ta, tb) = (angle(first), angle(last));
+                    let (lo, hi) = (ta.min(tb), ta.max(tb));
+                    let mut mine: Vec<P> = end
+                        .iter()
+                        .copied()
+                        .filter(|&p| {
+                            let t = angle(p);
+                            t >= lo - TURN_SLACK && t <= hi + TURN_SLACK
+                        })
+                        .collect();
+                    mine.sort_by(|x, y| angle(*x).total_cmp(&angle(*y)));
+                    if ta > tb {
+                        mine.reverse();
+                    }
+                    if run.len() >= 2 && mine.len() >= 2 {
+                        // The run's own ends stay (they are the panel's corners), the bend's points
+                        // between them replace the rest.
+                        out.push(first);
+                        out.extend(mine.into_iter().filter(|&p| crate::vec3::dist(p, first) > tol && crate::vec3::dist(p, last) > tol));
+                        out.push(last);
+                    } else {
+                        out.extend(run);
+                    }
+                }
+                *lp = out;
+            }
+        }
+    }
+}
+
+/// Points within this fraction of a bend's thickness of its cylinder (and of the plane of one of its
+/// ends) count as gone round onto it there.
+const SNAP_TOLERANCE: f64 = 1e-3; // unit-factors: relative to the thickness
 
 /// The most joining passes: a point meets at most three planes at a corner.
 const JOIN_PASSES: usize = 3;
@@ -187,6 +325,8 @@ fn join_pass(plates: &mut [MidPlate], reach: f64) {
     let originals: Vec<MidPlate> = plates.to_vec();
     let bent: std::collections::BTreeSet<String> =
         originals.iter().filter(|m| m.outline.cylinder.is_some()).map(|m| base(&m.outline.name).to_string()).collect();
+    // Each bend's frame round its axis and its reach: the angles and the axial span of its outline.
+    let spans: Vec<Option<BendSpan>> = originals.iter().map(|m| m.outline.cylinder.and_then(|c| bend_span(c, &m.outline))).collect();
     // Whether plate `a` lies on one side of plate `b`'s plane (beyond the reach on neither side
     // but one): a plate that runs through another's plane (a floor under a wall) does not reach it.
     let one_side = |a: usize, b: usize| -> bool {
@@ -238,8 +378,41 @@ fn join_pass(plates: &mut [MidPlate], reach: f64) {
                     let off = (norm(sub(d, scale(ax, dot(d, ax)))) - c.radius).abs();
                     (off <= ON_PLANE * other.thickness && near_outline(&other.outline, *v, other.thickness)).then_some(ax)
                 });
+                // A point of a panel across a bend's axis, within the bend's turn (between its tangent
+                // lines) and its reach: it goes round onto the bend (radially, in its own plane), not
+                // onto the bend's flats beyond their tangent lines.
+                let round: Option<(usize, f64, P)> = if axial.is_some() {
+                    None
+                } else {
+                    spans.iter().enumerate().find_map(|(b, sp)| {
+                        let sp = sp.as_ref()?;
+                        let other = originals.get(b)?;
+                        if b == a || dot(na, sp.axis).abs() < ACROSS_AXIS {
+                            return None;
+                        }
+                        let d = sub(*v, sp.origin);
+                        let along_axis = dot(d, sp.axis);
+                        let radial = sub(d, scale(sp.axis, along_axis));
+                        let rn = norm(radial);
+                        let pad = other.thickness + plate_thickness_of(&originals, a);
+                        let t = libm::atan2(dot(radial, sp.e2), dot(radial, sp.e1));
+                        let s = rn - sp.radius;
+                        let r = if base(&other.outline.name) == own { BEND_REACH.max(reach) } else { reach };
+                        (rn > 0.0
+                            && t >= sp.turn.0 - TURN_SLACK
+                            && t <= sp.turn.1 + TURN_SLACK
+                            && along_axis >= sp.along.0 - pad
+                            && along_axis <= sp.along.1 + pad
+                            && s.abs() <= r * other.thickness)
+                            .then(|| (b, s.abs(), add(add(sp.origin, scale(sp.axis, along_axis)), scale(radial, sp.radius / rn))))
+                    })
+                };
+                let shadowed = round.and_then(|(b, _, _)| originals.get(b)).map(|m| base(&m.outline.name).to_string());
                 for (b, other) in originals.iter().enumerate() {
                     if b == a || !one_side(a, b) {
+                        continue;
+                    }
+                    if shadowed.as_deref().is_some_and(|x| base(&other.outline.name) == x) {
                         continue;
                     }
                     let Some(Some((pb, nb))) = planes.get(b).copied() else { continue };
@@ -300,6 +473,11 @@ fn join_pass(plates: &mut [MidPlate], reach: f64) {
                     if near_outline(&other.outline, moved, other.thickness + plate_thickness_of(&originals, a)) {
                         reach.push((b, moved));
                     }
+                }
+                if let Some((b, dist_b, q)) = round {
+                    // Into the reach list by distance (the planes' distances in candidate order).
+                    let at = candidates.iter().filter(|c| reach.iter().any(|x| x.0 == c.1)).take_while(|c| c.0 <= dist_b).count();
+                    reach.insert(at.min(reach.len()), (b, q));
                 }
                 moves.push(reach.first().copied());
                 options.push(reach);
