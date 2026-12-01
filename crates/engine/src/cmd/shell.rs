@@ -350,12 +350,7 @@ fn midsurfaces(
                     .ok_or_else(|| EngineError::Params("`surfaces` must be \"all\" or a list of imported surface indices".into()))?
             };
             for i in indices {
-                let (name, _) = super::hex::surface(s, &json!({"surface": i}))?;
-                let mut one = super::hex::inputs(s, &json!({"surface": i}))?;
-                if let Some(mut input) = one.pop() {
-                    input.name = name;
-                    inputs.push(input);
-                }
+                inputs.push(imported_surface(s, i)?);
             }
         }
         _ => return Err(EngineError::Params("`midsurface` takes `bodies` or `surfaces`, not both".into())),
@@ -577,6 +572,36 @@ fn write(s: &mut Session, body: &str, complex: &PlateComplex, m: &ShellMesh, sou
         }
     }
     Ok(cleared.report(s, reply))
+}
+
+
+/// Imported surface `index` as a midsurface input: its triangles and name (`Surface<index>` when
+/// it has none), faces named by index. A midsurface needs only the mesh, not a B-rep, so this
+/// takes the surfaces the volume meshers refuse.
+fn imported_surface(s: &Session, index: usize) -> Result<super::hex::Input> {
+    let n = s.surfaces.len();
+    let t = s
+        .surfaces
+        .get(index)
+        .ok_or_else(|| EngineError::Params(format!("`surfaces` must be \"all\" or a list of imported surface indices (there are {n})")))?;
+    let name = if t.name.trim().is_empty() { format!("Surface{index}") } else { t.name.clone() };
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for q in &t.mesh.positions {
+        for k in 0..3 {
+            lo[k] = lo[k].min(q[k]);
+            hi[k] = hi[k].max(q[k]);
+        }
+    }
+    let diagonal = if lo[0].is_finite() { ((0..3).map(|k| (hi[k] - lo[k]).powi(2)).sum::<f64>()).sqrt() } else { 0.0 };
+    Ok(super::hex::Input {
+        name,
+        mesh: t.mesh.clone(),
+        surfaces: Vec::new(),
+        face_names: (0..t.faces).map(|f| f.to_string()).collect(),
+        diagonal,
+        seeds: Vec::new(),
+        pieces: Vec::new(),
+    })
 }
 
 #[cfg(test)]
