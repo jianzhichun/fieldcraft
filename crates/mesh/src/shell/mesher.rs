@@ -98,6 +98,9 @@ pub struct ShellOptions {
     /// At least this many divisions on each plate's short sides (no longer than one and a half times
     /// its width), so a narrow plate has that many elements across; 0 asks nothing.
     pub min_across: usize,
+    /// Nodes closer than this that no element shares are merged after meshing (the equivalence an
+    /// analyst runs on joined parts): across plates, and across a plate's own slits; 0 merges none.
+    pub equivalence: f64,
 }
 
 impl Default for ShellOptions {
@@ -113,6 +116,7 @@ impl Default for ShellOptions {
             improve: None,
             skip_failed: false,
             min_across: 0,
+            equivalence: 0.0,
         }
     }
 }
@@ -158,6 +162,8 @@ pub struct ShellMesh {
     pub plates: Vec<PlateReport>,
     /// With `skip_failed`: the plates left out, and why.
     pub failed: Vec<(usize, Error)>,
+    /// Nodes merged by the equivalence.
+    pub merged: usize,
 }
 
 pub(super) fn scheme_name(s: Scheme) -> &'static str {
@@ -549,7 +555,11 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
         }
     }
     let vertex_nodes = vertex_node.iter().map(|(&v, &n)| (n, v)).collect();
-    let mut mesh = ShellMesh { kind: opts.kind, nodes, elements, plate_of, edges, vertex_nodes, point_nodes, divisions, plates: reports, failed };
+    let mut mesh =
+        ShellMesh { kind: opts.kind, nodes, elements, plate_of, edges, vertex_nodes, point_nodes, divisions, plates: reports, failed, merged: 0 };
+    if opts.equivalence > 0.0 {
+        mesh.merged = equivalence(&mut mesh, opts.equivalence, gate.as_ref());
+    }
     compact(&mut mesh);
     if mesh.elements.iter().flatten().any(|&n| n as usize >= mesh.nodes.len()) {
         return Err(Error::Failed("a node index is out of range after compaction".into()));
@@ -842,6 +852,168 @@ fn segment_distance(p: Q, a: Q, b: Q) -> f64 {
     let t = if l2 > 0.0 { (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l2).clamp(0.0, 1.0) } else { 0.0 };
     libm::hypot(p[0] - a[0] - t * dx, p[1] - a[1] - t * dy)
 }
+
+/// Merge nodes closer than `tol` that no element shares (pairs taken closest first; a grid of cells
+/// `tol` wide): the later node takes the earlier one's place in every element. A pair merges when
+/// its nodes have no plate in common (a seam between plates), or when both lie on the mesh's
+/// boundary (a slit of one plate narrower than `tol`); never when the move is more than a quarter
+/// of the shortest element edge at either node. With a `gate`, each plate's `failing_after` is
+/// counted again over the elements that moved. Returns the merges made.
+fn equivalence(m: &mut ShellMesh, tol: f64, gate: Option<&PlateGate>) -> usize {
+    let n = m.nodes.len();
+    let at = |nodes: &[P], k: u32| nodes.get(k as usize).copied().unwrap_or_default();
+    let mut plates_of: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut elems_of: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut shortest = vec![f64::INFINITY; n];
+    let mut sides: BTreeMap<(u32, u32), usize> = BTreeMap::new();
+    for (e, (list, &p)) in m.elements.iter().zip(&m.plate_of).enumerate() {
+        for (i, &v) in list.iter().enumerate() {
+            if let Some(ps) = plates_of.get_mut(v as usize)
+                && !ps.contains(&p)
+            {
+                ps.push(p);
+            }
+            if let Some(es) = elems_of.get_mut(v as usize) {
+                es.push(e);
+            }
+            let w = list.get((i + 1) % list.len()).copied().unwrap_or(v);
+            let l = crate::vec3::dist(at(&m.nodes, v), at(&m.nodes, w));
+            for k in [v, w] {
+                if let Some(s) = shortest.get_mut(k as usize) {
+                    *s = s.min(l);
+                }
+            }
+            *sides.entry((v.min(w), v.max(w))).or_default() += 1;
+        }
+    }
+    let mut boundary = vec![false; n];
+    for (&(a, b), &k) in &sides {
+        if k == 1 {
+            for v in [a, b] {
+                if let Some(x) = boundary.get_mut(v as usize) {
+                    *x = true;
+                }
+            }
+        }
+    }
+    let used = |i: usize| elems_of.get(i).is_some_and(|e| !e.is_empty());
+    let cell = |p: P| p.map(|x| (x / tol).floor() as i64);
+    let mut grid: BTreeMap<[i64; 3], Vec<u32>> = BTreeMap::new();
+    for (i, &p) in m.nodes.iter().enumerate() {
+        if used(i) {
+            grid.entry(cell(p)).or_default().push(i as u32);
+        }
+    }
+    let mut pairs: Vec<(f64, u32, u32)> = Vec::new();
+    for (i, &p) in m.nodes.iter().enumerate() {
+        if !used(i) {
+            continue;
+        }
+        let c = cell(p);
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    for &j in grid.get(&[c[0] + dx, c[1] + dy, c[2] + dz]).map(Vec::as_slice).unwrap_or(&[]) {
+                        if j as usize <= i {
+                            continue;
+                        }
+                        let d = crate::vec3::dist(p, at(&m.nodes, j));
+                        let local = shortest.get(i).copied().unwrap_or(0.0).min(shortest.get(j as usize).copied().unwrap_or(0.0));
+                        if d <= tol && d <= MERGE_MOVE * local {
+                            pairs.push((d, i as u32, j));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    // `to[v]`: the node v went to (a chain ending at a node that stayed).
+    let mut to: Vec<u32> = (0..n as u32).collect();
+    let find = |to: &Vec<u32>, mut v: u32| {
+        while let Some(&w) = to.get(v as usize) {
+            if w == v {
+                break;
+            }
+            v = w;
+        }
+        v
+    };
+    let mut merged = 0;
+    let mut moved: Vec<usize> = Vec::new();
+    for (_, a, b) in pairs {
+        let (ra, rb) = (find(&to, a), find(&to, b));
+        if ra == rb {
+            continue;
+        }
+        let pa = plates_of.get(ra as usize).cloned().unwrap_or_default();
+        let pb = plates_of.get(rb as usize).cloned().unwrap_or_default();
+        let on_boundary = boundary.get(ra as usize).copied().unwrap_or(false) && boundary.get(rb as usize).copied().unwrap_or(false);
+        if pa.iter().any(|p| pb.contains(p)) && !on_boundary {
+            continue;
+        }
+        let ea = elems_of.get(ra as usize).cloned().unwrap_or_default();
+        let eb = elems_of.get(rb as usize).cloned().unwrap_or_default();
+        if ea.iter().any(|e| eb.contains(e)) {
+            continue;
+        }
+        let (keep, gone) = (ra.min(rb), ra.max(rb));
+        if let Some(slot) = to.get_mut(gone as usize) {
+            *slot = keep;
+        }
+        let gone_e = elems_of.get(gone as usize).cloned().unwrap_or_default();
+        moved.extend(gone_e.iter().copied());
+        if let Some(es) = elems_of.get_mut(keep as usize) {
+            es.extend(gone_e);
+        }
+        for p in pb.iter().chain(&pa) {
+            if let Some(ps) = plates_of.get_mut(keep as usize)
+                && !ps.contains(p)
+            {
+                ps.push(*p);
+            }
+        }
+        merged += 1;
+    }
+    if merged == 0 {
+        return 0;
+    }
+    moved.sort_unstable();
+    moved.dedup();
+    let fails = |nodes: &[P], list: &[u32]| -> bool {
+        let Some(g) = gate else { return false };
+        match list {
+            [a, b, c, d] => g.quad(&[at(nodes, *a), at(nodes, *b), at(nodes, *c), at(nodes, *d)]).violation > 0.0,
+            [a, b, c] => g.tri(&[at(nodes, *a), at(nodes, *b), at(nodes, *c)]).violation > 0.0,
+            _ => false,
+        }
+    };
+    let before: Vec<bool> = moved.iter().map(|&e| m.elements.get(e).is_some_and(|l| fails(&m.nodes, l))).collect();
+    for list in m.elements.iter_mut() {
+        for v in list.iter_mut() {
+            *v = find(&to, *v);
+        }
+    }
+    for (v, _) in m.vertex_nodes.iter_mut() {
+        *v = find(&to, *v);
+    }
+    for (v, _) in m.point_nodes.iter_mut() {
+        *v = find(&to, *v);
+    }
+    for (&e, was) in moved.iter().zip(before) {
+        let now = m.elements.get(e).is_some_and(|l| fails(&m.nodes, l));
+        let Some(r) = m.plate_of.get(e).and_then(|&p| m.plates.get_mut(p)) else { continue };
+        match (was, now) {
+            (false, true) => r.failing_after += 1,
+            (true, false) => r.failing_after = r.failing_after.saturating_sub(1),
+            _ => {}
+        }
+    }
+    merged
+}
+
+/// A merge moves a node at most this fraction of the shortest element edge at either node.
+const MERGE_MOVE: f64 = 0.25;
 
 /// Drop the nodes no element uses (a standalone plate's curves are divided in its own layout, so
 /// the complex's division of them leaves nodes nothing uses).
