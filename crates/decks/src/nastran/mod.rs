@@ -58,6 +58,7 @@
 //! The same model always gives the same bytes.
 
 mod card;
+pub mod read;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;

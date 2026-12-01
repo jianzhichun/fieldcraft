@@ -40,6 +40,9 @@ pub enum Error {
     /// Invalid or unsupported input data, at its original one-based physical line.
     #[error("Abaqus input line {line}: {message}")]
     Parse { line: usize, message: String },
+    /// Invalid or unsupported Nastran input, at its original one-based physical line.
+    #[error("Nastran input line {line}: {message}")]
+    Nastran { line: usize, message: String },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
