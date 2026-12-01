@@ -62,7 +62,7 @@ A native open runs on the same background job as opening a SolidCraft design.
 
 `solidcraft-*` come from https://github.com/tangency-labs/solidcraft (formerly
 bherbruck/solidcraft, which redirects there), pinned in the workspace `Cargo.toml` by
-`tag = "v0.51.0"` (SolidCraft's release, which contains the relicence 615a4adc1f) on every SolidCraft git line: the `solidcraft-*` and `solidcore-*` crates
+`tag = "v0.53.0"` (SolidCraft's release, after the relicence 615a4adc1f; this fork repinned it ahead of upstream FieldCraft, whose v0.9.1 pins v0.51.0) on every SolidCraft git line: the `solidcraft-*` and `solidcore-*` crates
 and the patches. They must all name the same commit, so they resolve to one; `Cargo.lock` records
 it. A bare commit needs an explicit owner exception, recorded beside the
 pin. The pin lines and the comments there name the tag, so a repin changes them together
@@ -86,8 +86,8 @@ than the pin reads (`fieldcraft_geometry::DESIGN_FORMAT`) fails with "this desig
 newer SolidCraft (format N); this FieldCraft reads up to M. Update FieldCraft to open it" (#605:
 FieldCraft 0.7.0 read up to format 21, SolidCraft 0.16.2 saves 27; #655: a FieldCraft on 0.16.2
 reads up to 27, SolidCraft 0.17 and 0.18 save 28; the pin after 0.40.1 reads up to 55, which
-SolidCraft 0.41.0 saves, and 0.42.0 saves 57; SolidCraft 0.50.0 saves 69, and the post-0.50.0 pin
-reads up to 70 and dropped `.solvecraft` from `solidcraft_io::DESIGN_EXTS`).
+SolidCraft 0.41.0 saves, and 0.42.0 saves 57; SolidCraft 0.50.0 saves 69, 0.53.0 saves 76, and the v0.53.0 pin
+reads up to 76 and dropped `.solvecraft` from `solidcraft_io::DESIGN_EXTS`).
 
 A newer pin can also name the same geometry otherwise: SolidCraft 0.16 names the pieces of a
 split face from their history (`F9:face:4` became `F9:section`), so a model saved before names
