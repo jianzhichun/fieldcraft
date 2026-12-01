@@ -921,9 +921,11 @@ impl<'m> Deck<'m> {
             let _ = writeln!(out, "{line}");
         }
         for (i, sub) in self.subcases.iter().enumerate() {
+            let title = sub.step.label.as_deref().unwrap_or(&sub.step.name);
+            hm_name(&mut out, "LOADSTEP", u32::try_from(i + 1).unwrap_or(u32::MAX), title);
             let _ = writeln!(out, "SUBCASE {}", i + 1);
             for key in ["SUBTITLE", "LABEL"] {
-                let line: String = format!("  {key} = {}", sub.step.name).chars().take(72).collect();
+                let line: String = format!("  {key} = {title}").chars().take(72).collect();
                 let _ = writeln!(out, "{line}");
             }
             for (key, sid) in [("SPC", sub.spc), ("MPC", sub.mpc), ("LOAD", sub.load), ("METHOD", sub.method)] {
@@ -1435,7 +1437,10 @@ fn split_base(name: &str) -> &str {
 /// A HyperMesh name comment (`$HMNAME COMP`, `PROP`, `MAT`): the entity's id and name, as its
 /// exports write them, so HyperMesh shows the model's names.
 fn hm_name(out: &mut String, kind: &str, id: u32, name: &str) {
-    let _ = writeln!(out, "{:<12}{id:>20}\"{name}\"", format!("$HMNAME {kind}"));
+    // the id ends in column 32
+    let head = format!("$HMNAME {kind}");
+    let width = 32usize.saturating_sub(head.len()).max(1);
+    let _ = writeln!(out, "{head}{id:>width$}\"{name}\"");
 }
 
 fn comment(out: &mut String, text: &str) {

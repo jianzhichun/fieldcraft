@@ -97,7 +97,7 @@ SUBCASE 1
   MPC = 4
   LOAD = 10
 SUBCASE 2
-  LABEL = UP
+  LABEL = UP 3.7g
   SPC = 1
   MPC = 4
   LOAD = 20
@@ -212,7 +212,8 @@ fn a_run_reads_with_its_subcases() {
 
     // Two steps, each with the SPC set's two conditions and its own loads.
     let steps = m.steps();
-    assert_eq!(steps.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), vec!["FWD", "UP"]);
+    assert_eq!(steps.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), vec!["FWD", "UP_3_7g"]);
+    assert_eq!((steps[0].label.as_deref(), steps[1].label.as_deref()), (None, Some("UP 3.7g")));
     assert_eq!(steps[0].boundary_conditions, steps[1].boundary_conditions);
     assert_eq!(m.sets()["SPC_1_123"].nodes, vec![6, 7]);
     assert!(matches!(
@@ -314,13 +315,16 @@ fn written_and_read_back_alike() {
         }
         (g, p)
     };
-    for step in ["FWD", "UP"] {
+    for step in ["FWD", "UP_3_7g"] {
         let ((ga, pa), (gb, pb)) = (step_loads(&first, step), step_loads(second, step));
         assert!(ga.iter().zip(gb).all(|(x, y)| (x - y).abs() < 1e-9), "{step}: {ga:?} {gb:?}");
         assert_eq!(pa.keys().collect::<Vec<_>>(), pb.keys().collect::<Vec<_>>());
         assert!(pa.values().zip(pb.values()).all(|(x, y)| (x - y).abs() < 1e-6), "{step}");
     }
     assert_eq!(second.couplings().len(), 1);
+    // the subcase's own title, written as its LABEL and HyperMesh load step, comes back
+    assert!(deck.contains("$HMNAME LOADSTEP               2\"UP 3.7g\"") && deck.contains("  LABEL = UP 3.7g"), "{deck}");
+    assert_eq!(second.steps()[1].label.as_deref(), Some("UP 3.7g"));
     assert_eq!(second.couplings().values().next().unwrap().component.as_deref(), Some("HINGE_RIGID"));
     // the names HyperMesh shows come back
     for name in ["DOOR_PANEL", "LINKS"] {

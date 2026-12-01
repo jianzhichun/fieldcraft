@@ -5,6 +5,7 @@ SOL 103
 CEND
 TITLE = model
 ECHO = NONE
+$HMNAME LOADSTEP               1"Modes"
 SUBCASE 1
   SUBTITLE = Modes
   LABEL = Modes

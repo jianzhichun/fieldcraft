@@ -91,6 +91,8 @@ struct HyperMesh {
     properties: BTreeMap<u32, String>,
     materials: BTreeMap<u32, String>,
     sets: BTreeMap<u32, (String, Option<u32>)>,
+    /// Subcase titles (`$HMNAME LOADSTEP`), by subcase id.
+    loadsteps: BTreeMap<u32, String>,
 }
 
 /// A HyperMesh name comment's id and quoted name (`      12"name" …`, after its keyword), and
@@ -209,6 +211,11 @@ fn lex(text: &str) -> Result<Lexed> {
                     && let Some((id, name, kind)) = hm_named(rest)
                 {
                     hm.sets.insert(id, (name, kind));
+                }
+                if let Some(rest) = raw.strip_prefix("$HMNAME LOADSTEP")
+                    && let Some((id, name, _)) = hm_named(rest)
+                {
+                    hm.loadsteps.insert(id, name);
                 }
                 if part == Part::Executive && cend(raw) {
                     part = Part::Case;
@@ -1543,14 +1550,14 @@ pub fn read_limited(text: &str, preset: Preset, limits: Limits) -> Result<Read> 
     // Steps, one per subcase.
     let mut step_names = BTreeSet::new();
     for case in &control.subcases {
-        let label = case.label.clone().filter(|l| !l.is_empty());
+        // the subcase's LABEL, else its HyperMesh load step's name: the step's label, and its name
+        // as near as a name may be
+        let label = case.label.clone().filter(|l| !l.is_empty()).or_else(|| lexed.hypermesh.loadsteps.get(&case.id).cloned());
         let base = label.as_deref().and_then(fieldcraft_model::suggest_name).unwrap_or_else(|| format!("SUBCASE_{}", case.id));
         let name = if step_names.contains(&base) { format!("{base}_SUBCASE_{}", case.id) } else { base };
-        if let Some(label) = label.filter(|l| *l != name) {
-            out.warnings.push(format!("SUBCASE {} (LABEL `{label}`) is the step `{name}`", case.id));
-        }
         step_names.insert(name.clone());
-        let mut step = Step::new(name, Procedure::Static {});
+        let mut step = Step::new(name.clone(), Procedure::Static {});
+        step.label = label.filter(|l| *l != name).map(|l| l.chars().filter(|c| !c.is_control()).take(fieldcraft_model::MAX_STEP_LABEL).collect());
         step.boundary_conditions.extend(permanent.iter().cloned());
         if let Some(sid) = case.spc {
             step.boundary_conditions.extend(spc_bcs(&mut out, sid, case.line)?);
