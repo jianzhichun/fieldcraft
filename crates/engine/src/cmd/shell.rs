@@ -116,7 +116,7 @@ fn outlines(v: &Value) -> Result<Vec<Outline>> {
             Some(v) if v.as_array().is_some_and(Vec::is_empty) => Vec::new(),
             Some(v) => points3_any(v, "points")?,
         };
-        out.push(Outline { name, loops, points });
+        out.push(Outline { name, loops, points, cylinder: None });
     }
     Ok(out)
 }

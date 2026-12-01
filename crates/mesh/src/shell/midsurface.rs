@@ -90,7 +90,11 @@ pub fn midplate(surface: &BoundarySurface, surfaces: &[Option<Surface>], name: &
         }
     }
     let tag = |f: &crate::hex::brep::Face| f.id;
-    Ok(Ok(MidPlate { outline: Outline { name: name.to_string(), loops, points: Vec::new() }, thickness: d, faces: [tag(fi), tag(fj)] }))
+    Ok(Ok(MidPlate {
+        outline: Outline { name: name.to_string(), loops, points: Vec::new(), cylinder: None },
+        thickness: d,
+        faces: [tag(fi), tag(fj)],
+    }))
 }
 
 /// Twice the signed area of a loop about `n` (positive counterclockwise seen from `n`'s side).
@@ -542,7 +546,7 @@ pub fn midplate_lenient(
             lp.reverse();
         }
     }
-    Ok(Ok(MidPlate { outline: Outline { name: name.to_string(), loops, points: Vec::new() }, thickness: d, faces: [ti, tj] }))
+    Ok(Ok(MidPlate { outline: Outline { name: name.to_string(), loops, points: Vec::new(), cylinder: None }, thickness: d, faces: [ti, tj] }))
 }
 
 /// The midplates of a folded sheet (a channel, an angle, a box of bent flanges): its sheet
@@ -629,7 +633,11 @@ pub fn sheet_midplates(surface: &BoundarySurface, surfaces: &[Option<Surface>], 
         if let Some(u) = used.get_mut(small) {
             *u = true;
         }
-        out.push(MidPlate { outline: Outline { name: String::new(), loops, points: Vec::new() }, thickness: d, faces: [fb.id, fs.id] });
+        out.push(MidPlate {
+            outline: Outline { name: String::new(), loops, points: Vec::new(), cylinder: None },
+            thickness: d,
+            faces: [fb.id, fs.id],
+        });
     }
     let many = out.len() > 1;
     for (k, m) in out.iter_mut().enumerate() {
@@ -731,7 +739,7 @@ pub fn split_islands(m: MidPlate) -> Vec<MidPlate> {
                 }
             }
             MidPlate {
-                outline: Outline { name: format!("{}#{k}", m.outline.name), loops: ls, points: Vec::new() },
+                outline: Outline { name: format!("{}#{k}", m.outline.name), loops: ls, points: Vec::new(), cylinder: m.outline.cylinder },
                 thickness: m.thickness,
                 faces: m.faces,
             }

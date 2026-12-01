@@ -9,7 +9,7 @@ use crate::size::UniformSize;
 use crate::vec3::{add, cross, dot, norm, scale, sub};
 
 fn outline(name: &str, loops: Vec<Vec<[f64; 3]>>) -> Outline {
-    Outline { name: name.into(), loops, points: Vec::new() }
+    Outline { name: name.into(), loops, points: Vec::new(), cylinder: None }
 }
 
 /// An open-top box `[0, a] × [0, b] × [0, c]`: the floor and four walls, normals outwards.
@@ -70,13 +70,15 @@ fn check_planes(c: &PlateComplex, m: &ShellMesh) {
         let pts: Vec<[f64; 3]> = e.iter().map(|&n| node(m, n)).collect();
         for (&n, q) in e.iter().zip(&pts) {
             used[n as usize] = true;
-            assert!(dot(sub(*q, plate.point), plate.normal).abs() < 1e-9, "node {n} off plate {}", plate.name);
+            assert!(plate.off_surface(*q) < 1e-9, "node {n} off plate {}", plate.name);
         }
         let mut area = [0.0; 3];
         for k in 0..pts.len() {
             area = add(area, cross(pts[k], pts[(k + 1) % pts.len()]));
         }
-        assert!(dot(area, plate.normal) > 0.0, "element on {} runs clockwise", plate.name);
+        let centre = pts.iter().fold([0.0; 3], |s, &x| add(s, x));
+        let normal = plate.normal_at(plate.coords(centre));
+        assert!(dot(area, normal) > 0.0, "element on {} runs clockwise", plate.name);
         // Every corner turns left about the normal (convex, valid).
         for k in 0..pts.len() {
             let (a, b, d) = (pts[k], pts[(k + 1) % pts.len()], pts[(k + 2) % pts.len()]);
@@ -794,6 +796,93 @@ fn a_loop_folded_back_along_itself_loses_its_spike() {
     let mut r = vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 5.0, 0.0], [0.0, 5.0, 0.0]];
     crate::shell::midsurface::remove_spikes(&mut r, 1e-9);
     assert_eq!(r.len(), 4);
+}
+
+/// The bend of the cylinder test: an arc at `x` from angle `a0` to `a1` (degrees) on the radius-`r`
+/// cylinder about the x axis, `n` + 1 points.
+fn arc(x: f64, r: f64, a0: f64, a1: f64, n: usize) -> Vec<[f64; 3]> {
+    (0..=n)
+        .map(|i| {
+            let t = (a0 + (a1 - a0) * i as f64 / n as f64).to_radians();
+            [x, r * t.cos(), r * t.sin()]
+        })
+        .collect()
+}
+
+#[test]
+fn a_quarter_cylinder_plate_meshes_on_its_cylinder() {
+    let r = 62.3;
+    let cyl = crate::shell::Cylinder { origin: [0.0; 3], axis: [1.0, 0.0, 0.0], radius: r };
+    // Arc at x = 0 from 0° to 90°, along to x = 200, back along the arc, home.
+    let mut lp = arc(0.0, r, 0.0, 90.0, 24);
+    lp.extend(arc(200.0, r, 90.0, 0.0, 24));
+    let o = Outline { cylinder: Some(cyl), ..outline("Bend", vec![lp]) };
+    let c = complex(&[o]);
+    assert!(c.plates[0].curved());
+    let m = mesh_plates(&c, &UniformSize(10.0), &ShellOptions::default()).unwrap();
+    check_planes(&c, &m);
+    assert_eq!(m.plates[0].schemes, vec!["mapped"], "{:?}", m.plates[0]);
+    // Every node on the cylinder; the chords' area a little under the arc's.
+    let want = r * std::f64::consts::FRAC_PI_2 * 200.0;
+    assert!(area(&m) < want && area(&m) > 0.995 * want, "{} vs {want}", area(&m));
+    // Mapped along the axis and round: every quadrilateral is planar (two generators).
+    for e in &m.elements {
+        let p: Vec<[f64; 3]> = e.iter().map(|&n| node(&m, n)).collect();
+        let n = cross(sub(p[2], p[0]), sub(p[3], p[1]));
+        assert!(dot(sub(p[1], p[0]), n).abs() < 1e-6 * norm(n), "warped: {p:?}");
+    }
+    // Outward normals: the loop runs counterclockwise seen from outside.
+    let e = &m.elements[0];
+    let p: Vec<[f64; 3]> = e.iter().map(|&n| node(&m, n)).collect();
+    let mid = p.iter().fold([0.0; 3], |s, &x| add(s, x));
+    let mut a = [0.0; 3];
+    for k in 0..p.len() {
+        a = add(a, cross(p[k], p[(k + 1) % p.len()]));
+    }
+    assert!(dot(a, [0.0, mid[1], mid[2]]) > 0.0);
+}
+
+#[test]
+fn a_panel_bent_round_a_cylinder_into_a_flange_conforms() {
+    // A top at z = r (y from 0 to 100), bent round the x axis through a quarter turn (90° to 180°)
+    // into a flange at y = −r going 20 down: the joints are the two tangent lines.
+    let r = 62.3;
+    let cyl = crate::shell::Cylinder { origin: [0.0; 3], axis: [1.0, 0.0, 0.0], radius: r };
+    let top = outline("Top", vec![vec![[0.0, 0.0, r], [200.0, 0.0, r], [200.0, 100.0, r], [0.0, 100.0, r]]]);
+    // Counterclockwise seen from outside (its edge on the top run back along −x, as a neighbour's).
+    let mut lp = arc(0.0, r, 90.0, 180.0, 24);
+    lp.extend(arc(200.0, r, 180.0, 90.0, 24));
+    let bend = Outline { cylinder: Some(cyl), ..outline("Bend", vec![lp]) };
+    let flange = outline("Flange", vec![vec![[0.0, -r, 0.0], [0.0, -r, -20.0], [200.0, -r, -20.0], [200.0, -r, 0.0]]]);
+    let c = complex(&[top, bend, flange]);
+    assert_eq!(c.curves.iter().filter(|k| k.plates.len() == 2).count(), 2, "both tangent lines shared");
+    let m = mesh_plates(&c, &UniformSize(10.0), &ShellOptions::default()).unwrap();
+    check_planes(&c, &m);
+    assert!(edge_uses(&m).values().all(|&u| u <= 2));
+    assert!(m.plates.iter().all(|p| p.schemes == vec!["mapped"]), "{:?}", m.plates);
+    let want = 200.0 * (100.0 + r * std::f64::consts::FRAC_PI_2 + 20.0);
+    assert!((area(&m) - want).abs() < 0.002 * want, "{} vs {want}", area(&m));
+    // Normals continue across the bend: the top's +z, the flange's −y, radial between.
+    let normal_of = |p: usize| {
+        let e = m.elements.iter().zip(&m.plate_of).find(|(_, q)| **q == p).map(|(e, _)| e.clone()).unwrap();
+        let pts: Vec<[f64; 3]> = e.iter().map(|&n| node(&m, n)).collect();
+        let mut a = [0.0; 3];
+        for k in 0..pts.len() {
+            a = add(a, cross(pts[k], pts[(k + 1) % pts.len()]));
+        }
+        (a, pts.iter().fold([0.0; 3], |s, &x| add(s, x)))
+    };
+    assert!(normal_of(0).0[2] > 0.0);
+    assert!(normal_of(2).0[1] < 0.0);
+    let (a, mid) = normal_of(1);
+    assert!(dot(a, [0.0, mid[1], mid[2]]) > 0.0, "the bend faces outward like the top and the flange");
+    // Every node of the bend on the cylinder (the joints' nodes too).
+    let bend_nodes: std::collections::BTreeSet<u32> =
+        m.elements.iter().zip(&m.plate_of).filter(|(_, p)| **p == 1).flat_map(|(e, _)| e.clone()).collect();
+    for n in bend_nodes {
+        let q = node(&m, n);
+        assert!((libm::hypot(q[1], q[2]) - r).abs() < 1e-9, "{q:?}");
+    }
 }
 
 #[test]

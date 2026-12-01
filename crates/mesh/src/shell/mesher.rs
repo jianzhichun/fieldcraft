@@ -8,7 +8,6 @@ use fieldcraft_model::ElementKind;
 use super::PlateComplex;
 use super::optimize::{Gate, OptimizeOptions, PlaneMesh, ShapeGate, optimize};
 use crate::hex::interval::Intervals;
-use crate::hex::layered::PlaneField;
 use crate::hex::region::{self, Scheme};
 use crate::quad::{QuadOptions, free_tri_mesh};
 use crate::seeds::EdgeSeed;
@@ -248,6 +247,27 @@ pub(super) fn outer_width(complex: &PlateComplex, plate: &super::Plate) -> f64 {
     if perimeter > 0.0 { 2.0 * area / perimeter } else { 0.0 }
 }
 
+/// A curve of a cylinder plate is a polyline of chords; its division's inner nodes go onto the
+/// cylinder (radially), unless that would take one off another plate of the curve (a plane cutting
+/// the cylinder obliquely), so the arc's nodes lie on it exactly.
+fn snap_onto_cylinders(complex: &PlateComplex, curve: &super::ShellCurve, pts: &mut [P]) {
+    let plates: Vec<&super::Plate> = curve.plates.iter().filter_map(|&p| complex.plates.get(p)).collect();
+    let Some(cyl) = plates.iter().find(|p| p.curved()) else { return };
+    let length: f64 = curve.points.windows(2).map(|w| crate::vec3::dist(w[0], w[1])).sum();
+    let tol = SNAP_SLACK * length;
+    let n = pts.len();
+    for p in pts.iter_mut().take(n.saturating_sub(1)).skip(1) {
+        let q = cyl.onto(*p);
+        if plates.iter().all(|other| other.off_surface(q) <= other.off_surface(*p) + tol) {
+            *p = q;
+        }
+    }
+}
+
+/// How much farther off another plate a node may go when it is put on a cylinder, relative to the
+/// curve's length (rounding only).
+const SNAP_SLACK: f64 = 1e-9; // unit-factors: relative to the curve's length
+
 /// Count the elements failing `gate` (the plate is left as it is).
 pub(super) fn count_failing(data: &mut PlateData, plate: &super::Plate, gate: &PlateGate) {
     let at = |k: u32| plate.point_at(data.nodes.get(k as usize).copied().unwrap_or_default());
@@ -396,10 +416,11 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
     for (c, curve) in complex.curves.iter().enumerate() {
         let n = counts.get(c).copied().ok_or_else(|| Error::Failed("a curve has no division count".into()))?;
         let seed = own.get(c).copied().flatten().or(carried.get(c).copied().flatten()).and_then(|(s, rev)| Some((opts.seeds.get(s)?, rev)));
-        let pts = match seed {
+        let mut pts = match seed {
             Some((s, rev)) => crate::seeds::place(&curve.points, &s.fractions(n, rev))?,
             None => divide_polyline(field, &curve.points, n)?,
         };
+        snap_onto_cylinders(complex, curve, &mut pts);
         let (Some(&first), Some(&last)) = (pts.first(), pts.last()) else {
             return Err(Error::Failed("an empty curve division".into()));
         };
@@ -601,7 +622,7 @@ fn whole_plate(
         loops2.push(ring2);
         starts.push(st);
     }
-    let plane = PlaneField { field, frame: plate.frame, h: 0.0 };
+    let plane = super::ChartField { field, plate };
     if quads && !plate.points.is_empty() {
         return patched_plate(plate, &loops2, &starts, &owner, &plane, quad);
     }
@@ -653,7 +674,7 @@ fn ringed_plate(
     loops2: &[Vec<Q>],
     starts: &[Vec<usize>],
     owner: &[u32],
-    plane: &PlaneField,
+    plane: &super::ChartField,
     quad: &QuadOptions,
 ) -> Result<Option<PlateData>> {
     // Rings only round a hole that is a single closed curve.
@@ -762,7 +783,7 @@ fn patched_plate(
     loops2: &[Vec<Q>],
     starts: &[Vec<usize>],
     owner: &[u32],
-    plane: &PlaneField,
+    plane: &super::ChartField,
     quad: &QuadOptions,
 ) -> Result<PlateData> {
     let segments: Vec<(Q, Q)> =
