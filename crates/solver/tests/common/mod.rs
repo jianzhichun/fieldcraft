@@ -219,7 +219,10 @@ impl Grid {
         self.model.add_reference_point(name, ReferencePoint { xyz, label: 0 }).unwrap();
         let dofs = Dofs::try_from(dofs.to_vec()).unwrap();
         self.model
-            .add_coupling(&format!("{name}_coupling"), Coupling { reference_node: None, reference_point: name.into(), set, kind, dofs })
+            .add_coupling(
+                &format!("{name}_coupling"),
+                Coupling { reference_node: None, reference_point: name.into(), set, kind, dofs, component: None },
+            )
             .unwrap();
     }
 
@@ -230,7 +233,10 @@ impl Grid {
         self.model.add_reference_point(name, ReferencePoint { xyz, label: 0 }).unwrap();
         let dofs = Dofs::try_from(dofs.to_vec()).unwrap();
         self.model
-            .add_coupling(&format!("{name}_coupling"), Coupling { reference_point: name.into(), reference_node: None, set, kind, dofs })
+            .add_coupling(
+                &format!("{name}_coupling"),
+                Coupling { reference_point: name.into(), reference_node: None, set, kind, dofs, component: None },
+            )
             .unwrap();
     }
 

@@ -303,6 +303,9 @@ struct Deck<'m> {
     mpc_unions: Vec<(u32, Vec<u32>)>,
     /// A layered shell element's material angle (degrees from its G1–G2 edge, about its normal).
     element_theta: BTreeMap<u32, f64>,
+    /// A beam element's section orientation: beam sections that differ only in it share a property
+    /// (Nastran's orientation is each element's).
+    beam_orientation: BTreeMap<u32, [f64; 3]>,
     /// Load name → load set id.
     load_sids: BTreeMap<&'m str, u32>,
     /// Combinations: (id, load set ids).
@@ -359,6 +362,7 @@ impl<'m> Deck<'m> {
             equations: None,
             mpc_unions: Vec::new(),
             element_theta: BTreeMap::new(),
+            beam_orientation: BTreeMap::new(),
             load_sids: BTreeMap::new(),
             combinations: Vec::new(),
         }
@@ -551,7 +555,21 @@ impl<'m> Deck<'m> {
                             }
                         },
                     };
-                    self.add_property(sname, Property::Beam { mid, profile, orientation, shear_rigid }, elements.iter().copied())?;
+                    // A section split by orientation from another (`name_2`, `name_3`, … beside
+                    // `name`, as the Nastran reader names them) with the same profile is the same
+                    // property: Nastran keeps the orientation on each element.
+                    let base = split_base(sname);
+                    let same = self.properties.iter().position(|(n, p)| {
+                        split_base(n) == base
+                            && matches!(p, Property::Beam { mid: m, profile: pr, shear_rigid: sr, .. } if *m == mid && *pr == profile && *sr == shear_rigid)
+                    });
+                    match same.and_then(|i| u32::try_from(i + 1).ok()) {
+                        Some(pid) => elements.iter().for_each(|e| {
+                            self.element_pid.insert(*e, pid);
+                        }),
+                        None => self.add_property(sname, Property::Beam { mid, profile, orientation, shear_rigid }, elements.iter().copied())?,
+                    }
+                    self.beam_orientation.extend(elements.iter().map(|e| (*e, orientation)));
                 }
                 SectionKind::Rod { area } => {
                     if elements.iter().any(|e| kind_of(*e) == Some(ElementKind::Rod3)) {
@@ -1074,7 +1092,9 @@ impl<'m> Deck<'m> {
             };
             let card = Card::new(name).int(*label).int(pid).ints(grids(el.kind, &el.nodes));
             let card = match property {
-                Property::Beam { orientation, .. } => card.reals(self.beam_vector(&el.nodes, *orientation)),
+                Property::Beam { orientation, .. } => {
+                    card.reals(self.beam_vector(&el.nodes, self.beam_orientation.get(label).copied().unwrap_or(*orientation)))
+                }
                 // CQUAD8 has four corner thicknesses before the material axes and the offset.
                 Property::Shell { offset, mcid, .. } if el.kind == ElementKind::Quad8 => card.blank().blank().blank().blank().opt(*mcid).opt(*offset),
                 Property::Shell { offset, mcid, .. } => card.opt(*mcid).opt(*offset),
@@ -1092,7 +1112,26 @@ impl<'m> Deck<'m> {
         if !self.rigid.is_empty() {
             comment(out, "couplings");
         }
-        for (eid, name, c) in &self.rigid {
+        // Rigid elements of a component together under it (an element component's id when the
+        // names agree), then the rest.
+        let mut component_ids: BTreeMap<&str, u32> = groups.iter().map(|(id, name, _)| (*name, *id)).collect();
+        let mut next_component = u32::try_from(groups.len()).unwrap_or(u32::MAX - 1) + 1;
+        let mut rigid: Vec<&(u32, &str, &Coupling)> = self.rigid.iter().collect();
+        rigid.sort_by_key(|(eid, _, c)| (c.component.is_none(), c.component.clone(), *eid));
+        let mut rigid_heading = None;
+        for (eid, name, c) in rigid {
+            if let Some(component) = c.component.as_deref() {
+                let id = *component_ids.entry(component).or_insert_with(|| {
+                    next_component += 1;
+                    next_component - 1
+                });
+                if rigid_heading != Some(id) {
+                    rigid_heading = Some(id);
+                    hm_name(out, "COMP", id, component);
+                    // a component of rigid elements: its id alone, as HyperMesh writes it
+                    let _ = writeln!(out, "{:<10}{:>22}", "$HMCOMP ID", id);
+                }
+            }
             let rp = c.reference_label(&self.r.reference_point_nodes).unwrap_or_default();
             let nodes = self.r.sets.get(&c.set).map(|s| s.nodes.as_slice()).unwrap_or_default();
             // RBE3 (Quick Reference Guide): after REFC, groups of WTi, Ci, Gi,j; a real opens a group.
@@ -1385,6 +1424,14 @@ fn labels(nodes: &BTreeSet<u32>) -> String {
 }
 
 /// A comment line, at most 80 columns.
+/// A section's name without the `_<n>` a split from another adds.
+fn split_base(name: &str) -> &str {
+    match name.rsplit_once('_') {
+        Some((base, n)) if !base.is_empty() && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => base,
+        _ => name,
+    }
+}
+
 /// A HyperMesh name comment (`$HMNAME COMP`, `PROP`, `MAT`): the entity's id and name, as its
 /// exports write them, so HyperMesh shows the model's names.
 fn hm_name(out: &mut String, kind: &str, id: u32, name: &str) {

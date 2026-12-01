@@ -550,6 +550,7 @@ fn two_dimensional_results_are_deterministic_and_errors_name_the_problem() {
                 set: "bottom".into(),
                 kind: fieldcraft_model::CouplingKind::Kinematic,
                 dofs: fieldcraft_model::Dofs::all(),
+                component: None,
             },
         )
         .unwrap();

@@ -258,7 +258,14 @@ fn modes() -> Model {
     m.add_reference_point("RP", ReferencePoint { xyz: [1.0, 0.75, 2.0], label: 0 }).unwrap();
     m.add_coupling(
         "lid",
-        Coupling { reference_node: None, reference_point: "RP".into(), set: "top".into(), kind: CouplingKind::Kinematic, dofs: Dofs::all() },
+        Coupling {
+            reference_node: None,
+            reference_point: "RP".into(),
+            set: "top".into(),
+            kind: CouplingKind::Kinematic,
+            dofs: Dofs::all(),
+            component: None,
+        },
     )
     .unwrap();
     m.remove_step("Load").unwrap();
@@ -607,7 +614,14 @@ fn beams_rods_orthotropy_couplings_and_prescribed_motion() {
     m.add_reference_point("Hub", ReferencePoint { xyz: [3.0, 0.5, 0.5], label: 0 }).unwrap();
     m.add_coupling(
         "spider",
-        Coupling { reference_node: None, reference_point: "Hub".into(), set: "end".into(), kind: CouplingKind::Distributing, dofs: Dofs::all() },
+        Coupling {
+            reference_node: None,
+            reference_point: "Hub".into(),
+            set: "end".into(),
+            kind: CouplingKind::Distributing,
+            dofs: Dofs::all(),
+            component: None,
+        },
     )
     .unwrap();
     m.add_load("twist", Load::Moment { target: Target::ReferencePoint("Hub".into()), vector: [1000.0, 0.0, 0.0], distribution: Distribution::Total })
@@ -793,7 +807,14 @@ fn what_nastran_cannot_express_is_named() {
     m.add_reference_point("RP", ReferencePoint { xyz: [3.0, 0.5, 0.5], label: 0 }).unwrap();
     m.add_coupling(
         "grip",
-        Coupling { reference_node: None, reference_point: "RP".into(), set: "root".into(), kind: CouplingKind::Kinematic, dofs: Dofs::all() },
+        Coupling {
+            reference_node: None,
+            reference_point: "RP".into(),
+            set: "root".into(),
+            kind: CouplingKind::Kinematic,
+            dofs: Dofs::all(),
+            component: None,
+        },
     )
     .unwrap();
     m.replace_step(static_step("Bend", &["clamp"], &["tip", "heavy", "partial"])).unwrap();
@@ -863,7 +884,14 @@ fn conflicting_values_and_ids_at_the_top_of_the_range() {
     m.add_reference_point("RP", ReferencePoint { xyz: [3.0, 0.5, 0.5], label: 1000 }).unwrap();
     m.add_coupling(
         "pad",
-        Coupling { reference_node: None, reference_point: "RP".into(), set: "end".into(), kind: CouplingKind::Kinematic, dofs: Dofs::all() },
+        Coupling {
+            reference_node: None,
+            reference_point: "RP".into(),
+            set: "end".into(),
+            kind: CouplingKind::Kinematic,
+            dofs: Dofs::all(),
+            component: None,
+        },
     )
     .unwrap();
     assert!(matches!(nastran::write(&m), Err(Error::Limit(_))));

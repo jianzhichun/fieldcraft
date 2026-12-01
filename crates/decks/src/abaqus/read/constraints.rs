@@ -319,7 +319,7 @@ pub(super) fn apply(
             }
         };
         let dofs = Dofs::try_from(record.dofs.iter().copied().collect::<Vec<u8>>()).map_err(at)?;
-        let coupling = Coupling { reference_point: String::new(), reference_node: Some(reference), set, kind, dofs };
+        let coupling = Coupling { reference_point: String::new(), reference_node: Some(reference), set, kind, dofs, component: None };
         model.add_coupling(&record.name, coupling).map_err(at)?;
         added.couplings += 1;
     }
@@ -350,8 +350,14 @@ pub(super) fn apply(
             let at = |e: fieldcraft_model::Error| error(record.line, e.to_string());
             model.add_set(&name, Set { nodes, ..Set::default() }).map_err(at)?;
             let dofs = Dofs::try_from(dofs).map_err(at)?;
-            let coupling =
-                Coupling { reference_point: String::new(), reference_node: Some(reference), set: name.clone(), kind: CouplingKind::Kinematic, dofs };
+            let coupling = Coupling {
+                reference_point: String::new(),
+                reference_node: Some(reference),
+                set: name.clone(),
+                kind: CouplingKind::Kinematic,
+                dofs,
+                component: None,
+            };
             model.add_coupling(&name, coupling).map_err(at)?;
         }
         added.kinematic += 1;

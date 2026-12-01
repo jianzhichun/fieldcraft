@@ -628,7 +628,7 @@ struct Bulk {
     elements: BTreeMap<u32, ElementRecord>,
     properties: BTreeMap<u32, Property>,
     materials: BTreeMap<u32, MaterialRecord>,
-    rbe2: Vec<(u32, u32, Vec<u8>, Vec<u32>, usize)>,
+    rbe2: Vec<(u32, u32, Vec<u8>, Vec<u32>, usize, Option<u32>)>,
     mpc: BTreeMap<u32, Vec<(Vec<(u32, u8, f64)>, usize)>>,
     mpcadd: BTreeMap<u32, (Vec<u32>, usize)>,
     spc1: BTreeMap<u32, BTreeMap<Vec<u8>, BTreeSet<u32>>>,
@@ -954,7 +954,7 @@ fn bulk(entries: &[Entry], limits: Limits) -> Result<Bulk> {
                 if gms.is_empty() {
                     return Err(e.fail(format!("RBE2 {eid} has no dependent grids")));
                 }
-                b.rbe2.push((eid, gn, cm, gms, e.line));
+                b.rbe2.push((eid, gn, cm, gms, e.line, e.component));
             }
             "MPC" => {
                 let sid = e.id(0, "SID")?;
@@ -1247,6 +1247,23 @@ pub fn read_limited(text: &str, preset: Preset, limits: Limits) -> Result<Read> 
         out.model.set_element(eid, rec.kind, rec.nodes.clone()).map_err(|e| error(rec.line, e.to_string()))?;
     }
 
+    // HyperMesh components: the elements each comment heads, as component sets.
+    let mut components: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for (&eid, rec) in &b.elements {
+        if let Some(c) = rec.component {
+            components.entry(c).or_default().push(eid);
+        }
+    }
+    // component set name by its elements, so a section of the same elements shares it
+    let mut component_sets: BTreeMap<Vec<u32>, String> = BTreeMap::new();
+    for (id, elements) in components {
+        let name = lexed.hypermesh.components.get(&id).cloned().unwrap_or_else(|| format!("component {id}"));
+        let line = b.elements[&elements[0]].line;
+        let set = out.add_set(name, Set { elements: elements.clone(), component: true, ..Set::default() }, line)?;
+        component_sets.insert(elements, set);
+    }
+
+    let mut section_names: BTreeSet<String> = BTreeSet::new();
     for (group, labels) in groups {
         let first = labels[0];
         let line = b.elements[&first].line;
@@ -1262,7 +1279,15 @@ pub fn read_limited(text: &str, preset: Preset, limits: Limits) -> Result<Read> 
         };
         // a HyperMesh export's property name, else the card and its id
         let named = lexed.hypermesh.properties.get(&pid).cloned().unwrap_or_else(|| format!("{card} {base}"));
-        let set = out.add_set(named, Set { elements: labels.clone(), ..Set::default() }, line)?;
+        // the section: the property's name (unique among sections); its set: a component of the
+        // same elements, else one of its own
+        let base = fieldcraft_model::suggest_name(&named).unwrap_or_else(|| "N".into());
+        let section = (1..).map(|k| if k == 1 { base.clone() } else { format!("{base}_{k}") }).find(|n| !section_names.contains(n)).unwrap_or(base);
+        section_names.insert(section.clone());
+        let set = match component_sets.get(&labels) {
+            Some(set) => set.clone(),
+            None => out.add_set(section.clone(), Set { elements: labels.clone(), ..Set::default() }, line)?,
+        };
         let formulation = Formulation::default();
         let (material, kind, formulation) = match property {
             Property::Beam { mid, profile, theory, line } => {
@@ -1323,21 +1348,9 @@ pub fn read_limited(text: &str, preset: Preset, limits: Limits) -> Result<Read> 
             }
         };
         // sections, couplings and boundary conditions are named as their sets (each kind its own namespace)
-        out.model.add_section(&set.clone(), Section { set, material, kind, formulation }).map_err(|e| error(line, e.to_string()))?;
+        out.model.add_section(&section, Section { set, material, kind, formulation }).map_err(|e| error(line, e.to_string()))?;
     }
 
-    // HyperMesh components: the elements each comment heads, as component sets.
-    let mut components: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-    for (&eid, rec) in &b.elements {
-        if let Some(c) = rec.component {
-            components.entry(c).or_default().push(eid);
-        }
-    }
-    for (id, elements) in components {
-        let name = lexed.hypermesh.components.get(&id).cloned().unwrap_or_else(|| format!("component {id}"));
-        let line = b.elements[&elements[0]].line;
-        out.add_set(name, Set { elements, component: true, ..Set::default() }, line)?;
-    }
     // The case control's named sets of grids (`$HMSET` type 18).
     for (id, (name, kind)) in &lexed.hypermesh.sets {
         let Some((ids, line)) = control.sets.get(id) else { continue };
@@ -1355,7 +1368,7 @@ pub fn read_limited(text: &str, preset: Preset, limits: Limits) -> Result<Read> 
     }
 
     // Rigid elements.
-    for (eid, gn, cm, gms, line) in &b.rbe2 {
+    for (eid, gn, cm, gms, line, component) in &b.rbe2 {
         let mut nodes = gms.clone();
         nodes.sort_unstable();
         nodes.dedup();
@@ -1367,7 +1380,9 @@ pub fn read_limited(text: &str, preset: Preset, limits: Limits) -> Result<Read> 
         }
         let set = out.add_set(format!("RBE2 {eid}"), Set { nodes, ..Set::default() }, *line)?;
         let dofs = Dofs::try_from(cm.clone()).map_err(|e| error(*line, e.to_string()))?;
-        let coupling = Coupling { reference_point: String::new(), reference_node: Some(*gn), set: set.clone(), kind: CouplingKind::Kinematic, dofs };
+        let component = component.and_then(|c| lexed.hypermesh.components.get(&c)).and_then(|n| fieldcraft_model::suggest_name(n));
+        let coupling =
+            Coupling { reference_point: String::new(), reference_node: Some(*gn), set: set.clone(), kind: CouplingKind::Kinematic, dofs, component };
         out.model.add_coupling(&set, coupling).map_err(|e| error(*line, e.to_string()))?;
     }
 

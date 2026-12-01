@@ -135,6 +135,7 @@ PBEAML,201,7,,BAR,,,,,
 ,10.,5.,0.
 PBEAM,202,7,13.6,14.8,14.8,0.,29.6001,0.
 MAT1,7,200000.,,.3,7.85-9
+$HMNAME COMP                   9"HINGE_RIGID"
 RBE2,301,7,123456,1,2
 MPC*                   2               4               3              1.
 *                      5               3             -1.
@@ -172,7 +173,8 @@ fn a_run_reads_with_its_subcases() {
     let turned = orientation.elements[&2];
     // element 2's first edge is +X; turned 30° about +Z
     assert!((turned[0] - 30f64.to_radians().cos()).abs() < 1e-12 && (turned[1] - 30f64.to_radians().sin()).abs() < 1e-12, "{turned:?}");
-    assert_eq!(m.sets()["Laminate_5"].elements, vec![1, 2]);
+    // the section keeps the property's name and shares the component of the same elements
+    assert_eq!(m.sections()["Laminate_5"].set, "DOOR_PANEL");
     // HyperMesh's names: components, the property's and material's, the case control's set of grids
     assert!(m.sets()["DOOR_PANEL"].component && m.sets()["DOOR_PANEL"].elements == vec![1, 2]);
     assert!(m.sets()["LINKS"].component && m.sets()["LINKS"].elements == vec![101, 102]);
@@ -202,6 +204,7 @@ fn a_run_reads_with_its_subcases() {
 
     // The rigid element and the equation (a rotation's coefficient is a length: mm to m).
     let rbe2 = &m.couplings()["RBE2_301"];
+    assert_eq!(rbe2.component.as_deref(), Some("HINGE_RIGID"));
     assert_eq!((rbe2.reference_node, rbe2.kind, &m.sets()[&rbe2.set].nodes), (Some(7), CouplingKind::Kinematic, &vec![1, 2]));
     let eq = m.equations().values().next().unwrap();
     assert_eq!(eq.terms.iter().map(|t| (t.node.unwrap(), t.dof)).collect::<Vec<_>>(), vec![(4, 3), (5, 3), (5, 4)]);
@@ -318,6 +321,7 @@ fn written_and_read_back_alike() {
         assert!(pa.values().zip(pb.values()).all(|(x, y)| (x - y).abs() < 1e-6), "{step}");
     }
     assert_eq!(second.couplings().len(), 1);
+    assert_eq!(second.couplings().values().next().unwrap().component.as_deref(), Some("HINGE_RIGID"));
     // the names HyperMesh shows come back
     for name in ["DOOR_PANEL", "LINKS"] {
         assert_eq!(first.sets()[name], second.sets()[name], "{name}");

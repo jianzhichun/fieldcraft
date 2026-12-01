@@ -321,7 +321,14 @@ mod tests {
         m.add_reference_point("rp", ReferencePoint { xyz: [0.0; 3], label: 0 }).unwrap();
         m.add_coupling(
             "c",
-            Coupling { reference_node: None, reference_point: "rp".into(), set: "s".into(), kind: CouplingKind::Kinematic, dofs: Dofs::all() },
+            Coupling {
+                reference_node: None,
+                reference_point: "rp".into(),
+                set: "s".into(),
+                kind: CouplingKind::Kinematic,
+                dofs: Dofs::all(),
+                component: None,
+            },
         )
         .unwrap();
         m.add_tie("tie", Tie::new("s", "t")).unwrap();
