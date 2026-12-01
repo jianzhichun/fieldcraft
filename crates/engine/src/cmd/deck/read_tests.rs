@@ -521,10 +521,10 @@ fn a_written_deck_with_layers_equations_and_pressure_fields_solves_the_same() {
     same(&got, &want);
 }
 
-/// Element output skips general beam sections, which have no section points (Abaqus warns per
-/// element when stress is asked of them).
+/// Element output asks section forces of general beam sections, which have no section points
+/// (Abaqus warns per element when stress is asked of them).
 #[test]
-fn element_output_skips_general_beam_sections() {
+fn element_output_asks_section_forces_of_general_beam_sections() {
     let deck = concat!(
         "*NODE\n1, 0., 0., 0.\n2, 100., 0., 0.\n3, 200., 0., 0.\n",
         "*ELEMENT, TYPE=B31, ELSET=BAR\n1, 1, 2\n*ELEMENT, TYPE=B31, ELSET=ROD\n2, 2, 3\n",
@@ -557,6 +557,8 @@ fn element_output_skips_general_beam_sections() {
         .unwrap()
         .set
         .clone();
-    assert!(text.contains(&format!("*ELEMENT OUTPUT, ELSET={rod}\n")), "{text}");
-    assert!(!text.contains(&format!("*ELEMENT OUTPUT, ELSET={bar}\n")) && !text.contains("*ELEMENT OUTPUT\n"), "{text}");
+    // Stress and strain where there are section points; section forces and strains on the
+    // general section, which has none.
+    assert!(text.contains(&format!("*ELEMENT OUTPUT, ELSET={rod}\nS, E\n")), "{text}");
+    assert!(text.contains(&format!("*ELEMENT OUTPUT, ELSET={bar}\nSF, SE\n")) && !text.contains("*ELEMENT OUTPUT\n"), "{text}");
 }

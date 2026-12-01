@@ -497,9 +497,6 @@ impl<'m> Deck<'m> {
                     let offset = (offset != 0.0).then_some(-offset * thickness);
                     self.add_property(sname, Property::Shell { mid, thickness, offset, mcid }, elements.iter().copied())?;
                 }
-                SectionKind::Beam { profile: BeamProfile::General { .. }, .. } => {
-                    self.problems.insert(format!("section `{sname}`: a general beam section (this writer does not write PBEAM properties yet)"));
-                }
                 SectionKind::Beam { profile, orientation } => {
                     let Some(mid) = ids.isotropic else { continue };
                     let shear_rigid = match sec.formulation.beam_theory {

@@ -306,7 +306,9 @@ pub fn element_type(kind: ElementKind, section: &Section) -> std::result::Result
         (S::Shell { .. } | S::Composite { .. }, K::Quad8, false, _) => {
             return Err("full integration of quad8 shells (Abaqus's eight-node shell, S8R, uses reduced integration)".into());
         }
-        (S::Shell { .. } | S::Composite { .. }, K::Tri6, ..) => return Err("tri6 shells (Abaqus has no general-purpose six-node triangular shell)".into()),
+        (S::Shell { .. } | S::Composite { .. }, K::Tri6, ..) => {
+            return Err("tri6 shells (Abaqus has no general-purpose six-node triangular shell)".into());
+        }
         (S::Beam { .. }, K::Beam2, ..) => match f.beam_theory {
             BeamTheory::Timoshenko => "B31",
             BeamTheory::EulerBernoulli => "B33",
@@ -1686,7 +1688,11 @@ impl Deck {
                 self.numbers_line(&format!("{surface}, P"), &[*p])?;
             }
         }
-        if self.op_new("*DLOAD", !loads.element.is_empty() || !loads.centrifugal.is_empty() || !loads.faces.is_empty() || !loads.pipe.is_empty(), before.element) {
+        if self.op_new(
+            "*DLOAD",
+            !loads.element.is_empty() || !loads.centrifugal.is_empty() || !loads.faces.is_empty() || !loads.pipe.is_empty(),
+            before.element,
+        ) {
             for ((element, label), p) in &loads.faces {
                 self.numbers_line(&format!("{element}, {label}"), &[*p])?;
             }

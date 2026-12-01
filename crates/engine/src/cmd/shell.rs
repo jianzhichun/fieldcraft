@@ -574,7 +574,6 @@ fn write(s: &mut Session, body: &str, complex: &PlateComplex, m: &ShellMesh, sou
     Ok(cleared.report(s, reply))
 }
 
-
 /// Imported surface `index` as a midsurface input: its triangles and name (`Surface<index>` when
 /// it has none), faces named by index. A midsurface needs only the mesh, not a B-rep, so this
 /// takes the surfaces the volume meshers refuse.

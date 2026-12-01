@@ -660,6 +660,7 @@ fn axisymmetric_sections_with_twist_take_hoop_loads_and_torques() {
     // Twist and no twist in one model.
     let mut m = plate(twist.clone(), 0.0);
     m.add_set("one", Set { elements: vec![1], ..Set::default() }).unwrap();
-    m.add_section("other", Section { set: "one".into(), material: "Steel".into(), kind: plain.clone(), formulation: Formulation::default() }).unwrap();
+    m.add_section("other", Section { set: "one".into(), material: "Steel".into(), kind: plain.clone(), formulation: Formulation::default() })
+        .unwrap();
     assert!(errors(&m).iter().any(|e| e.contains("with and without twist")), "{:#?}", errors(&m));
 }

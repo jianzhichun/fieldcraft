@@ -657,7 +657,7 @@ four: equilibrium does not depend on the formulation.
 | Shell membrane and bending patch tests (MITC4, MITC3, irregular patch in a tilted plane) | theory | < 10⁻⁹ (moments < 10⁻⁸) | exact | `shell_membrane_patch_test`, `shell_bending_patch_test` |
 | Simply supported square plate, deflection and first frequency (Navier) | theory | < 1 % at 16 × 16 cells, quad4 and tri3 | 1 % | `simply_supported_plate_deflection_and_frequency` |
 | NAFEMS LE2, LE3, LE6 (MITC4) | benchmark | −0.107 % / −0.161 %, −0.446 %, +2.21 % against the thin-plate target (known failure; −0.037 % against the converged thin-solid value) | 1–2 % | `nafems-le2`, `nafems-le3`, `nafems-le6` |
-| Scordelis–Lo roof, pinched cylinder, pinched hemisphere with an 18° hole (MITC4) | benchmark | 1.12 %, 1.15 %, 1.86 % | 2 % | `scordelis-lo-roof-shell`, `pinched-cylinder`, `pinched-hemisphere` |
+| Scordelis–Lo roof, pinched cylinder, pinched hemisphere with an 18° hole (MITC4) | benchmark | 0.25 %, 1.06 %, 1.64 % | 2 % | `scordelis-lo-roof-shell`, `pinched-cylinder`, `pinched-hemisphere` |
 | Sandwich strip, simply supported, central line load: shear 78 % and 3 % of the deflection (Allen) | theory | 0.032 %, 0.011 % | 0.5 % | `composite-sandwich-strip-shear`, `composite-sandwich-strip-bending` |
 | Cross-ply [0/90/90/0] strip, and the same laminate by a turned material axis (lamination theory, Whitney shear) | theory | 0.010 %, identical | 0.5 % | `composite-crossply-strip` |
 | One-material stack equals the homogeneous section; sandwich shear tends to G_c d²/c; orientation turns the material; rigid motions | theory | < 10⁻¹² ; < 1 % | as stated | `shell::tests` |
