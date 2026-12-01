@@ -258,15 +258,6 @@ fn start_reporting() -> Vec<crash::Summary> {
     crashed
 }
 
-/// egui-wgpu is about to start a step of getting the graphics device and the window's surface
-/// up: the crash journal keeps it, and the adapter once it is picked (#299).
-fn startup_step(step: &'static str, detail: &str) {
-    if step == eframe::egui_wgpu::STEP_ADAPTER_CHOSEN {
-        crash::set_environment(&format!("Renderer: {detail}"));
-    }
-    crash::phase(step);
-}
-
 /// Command-line options.
 #[derive(Debug, Default, PartialEq)]
 struct Args {
@@ -339,7 +330,9 @@ fn main() -> eframe::Result {
     // module on Windows, and on every system the startup step the app was in.
     #[cfg(windows)]
     native_crash::install();
-    eframe::egui_wgpu::set_startup_hook(startup_step);
+    // Getting the graphics device and the window's surface up is the window phase: SolidCraft
+    // 0.53's egui-wgpu no longer reports its steps (its own app has its own runner), so the
+    // renderer is named once the device is up (#299).
     crash::phase("window");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -393,10 +386,13 @@ fn main() -> eframe::Result {
             app.integrated_titlebar = cfg!(target_os = "macos");
             if let Some(rs) = &cc.wgpu_render_state {
                 let info = rs.adapter.get_info();
-                log::info!("graphics {:?} {} ({}), MSAA {}x (requested {MSAA}x)", info.backend, info.name, info.driver, rs.msaa_samples);
-                crash::set_environment(&format!("Renderer: {:?} {} ({}), MSAA {}x", info.backend, info.name, info.driver, rs.msaa_samples));
+                // egui-wgpu draws the window at the sample count asked for (`multisampling`):
+                // the viewport's pipelines draw into its pass, so they use it too.
+                let samples = u32::from(MSAA);
+                log::info!("graphics {:?} {} ({}), MSAA {samples}x", info.backend, info.name, info.driver);
+                crash::set_environment(&format!("Renderer: {:?} {} ({}), MSAA {samples}x", info.backend, info.name, info.driver));
                 crash::phase("viewport pipelines (shader compile)");
-                app.set_wgpu(rs, DEPTH_BITS, rs.msaa_samples, &cc.egui_ctx);
+                app.set_wgpu(rs, DEPTH_BITS, samples, &cc.egui_ctx);
                 // The graphics driver is loaded now; it may have put its own exception filter
                 // in front of ours.
                 #[cfg(windows)]
