@@ -52,8 +52,11 @@ fn extrude(sketch: u64, distance: &str, operation: Operation) -> FeatureKind {
             start_offset: None,
             symmetric_offset: false,
             through_all: false,
+            through_all_to_corner: false,
+            through_all_by_direction: false,
             second_follows_first: false,
             taper: None,
+            taper2: None,
             corner: None,
             to: None,
             to_offset: None,
@@ -62,12 +65,14 @@ fn extrude(sketch: u64, distance: &str, operation: Operation) -> FeatureKind {
             to2: None,
             to_offset2: None,
             from_level: false,
+            from_curved_level: false,
             to_body_apart: false,
             // Picks no object to end at or start from, so no other component's placement.
             picked_placements: Vec::new(),
             one_sided_direction: None,
             to_ref: None,
             from_ref: None,
+            extend_to_face: false,
         },
         operation,
         targets: vec![],
@@ -102,9 +107,9 @@ pub fn plate_design(p: &Plate) -> Result<Vec<u8>> {
     for c in [Coincident { p: p0, q: 0 }, Horizontal { l: l0 }, Horizontal { l: l2 }, Vertical { l: l1 }, Vertical { l: l3 }] {
         sk.add_constraint(c, None).map_err(failed)?;
     }
-    let width = doc.new_model_param("width", "mm");
+    let width = doc.new_model_param("width", "mm").map_err(failed)?;
     sk.add_constraint(ConstraintKind::Length { l: l0, value: p.width }, Some(width)).map_err(failed)?;
-    let depth = doc.new_model_param(&format!("{} mm", p.depth), "mm");
+    let depth = doc.new_model_param(&format!("{} mm", p.depth), "mm").map_err(failed)?;
     sk.add_constraint(ConstraintKind::Length { l: l1, value: p.depth }, Some(depth)).map_err(failed)?;
     let outline = sketch_on_xy(&mut doc, sk, "Outline")?;
     doc.add_feature(extrude(outline, "thickness", Operation::NewBody), Some("Plate")).map_err(failed)?;
