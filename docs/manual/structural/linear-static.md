@@ -56,11 +56,12 @@ of threads.
 | `fixed` | `target` | every degree of freedom of the target held at zero |
 | `displacement` | `target`, `values` [u1, u2, u3, ur1, ur2, ur3] (`null` free) | prescribed values; rotations of solid nodes do not exist and are ignored |
 | `symmetry` | `target`, `plane` `x`, `y`, `z` or `{"normal"}` | an axis plane holds global degrees of freedom; an inclined plane is the linear constraint n · u = 0 (and the rotations about its in-plane axes at nodes with rotations) |
-| `force`, `moment` | `target`, `vector`, `distribution` `total` (default) or `per_node` | `total`: split by the faces' consistent nodal weights (area-weighted) over a set with faces, equally over a set of nodes; a reference point takes it whole. A moment needs rotations: shell or beam nodes, or a coupled reference point |
+| `force`, `moment` | `target`, `vector`, `distribution` `total` (default) or `per_node` | `total`: split by the faces' consistent nodal weights (area-weighted) over a set with faces, equally over a set of nodes; a reference point takes it whole. A moment needs rotations: shell or beam nodes, or a coupled reference point; in a 2D model a moment is `[0, 0, M]` on beam nodes |
 | `traction` | `set`, `vector` | force per area on the set's faces, consistent nodal forces |
 | `pressure` | `set`, `magnitude` | uniform, positive pushing in, consistent nodal forces on the faces (2D models: on element edges) |
 | `gravity` | `acceleration`, `set` (optional) | ρ a on the set's elements (or the whole model, point masses included) |
 | `body_force` | `set`, `vector` | force per volume |
+| `pipe_pressure` | `set`, `internal`, `external` | uniform pressures inside and around the set's pipes (beams with a pipe profile that has a bore): Lamé's wall stresses, and the axial force pair (1 − 2ν) A A_w per element of the closed-end force and the wall's Poisson strain ([Element library](elements.md#pipes-under-pressure)) |
 | `centrifugal` | `angular_velocity`, `point`, `axis`, `set` (optional) | ρ ω² r away from the axis; solid and 2D elements only |
 | `temperature` | `target`, `value` | thermal strain α (T − T_ref) of the target's nodes ([Heat transfer](heat-transfer.md)) |
 
@@ -276,7 +277,8 @@ probe at the foot's end lies within 0.13 % of the fine tet10 solution.
 | Scordelis–Lo roof with solids | benchmark | 0.33 % | 2 % | `scordelis-lo-roof-solid` |
 | Tie patch test, non-matching meshes | theory | < 10⁻⁴ % | 10⁻⁹ rel. | `tie-patch` |
 | Tube torsion through a kinematic coupling | theory | rotation 0.0006 %, shear stress 0.29 % | 0.5 %, 1 % | `tube-torsion-coupling` |
-| Pure bending through a distributing coupling | theory | stress < 10⁻⁴ %; rotation +1.18 % (known failure: equal weights at corner and mid-side nodes of hex20) | 0.5 %, 1 % | `pure-bending-coupling` |
+| Pure bending through a distributing coupling | theory | stress < 10⁻⁴ %; rotation < 10⁻⁴ % (the coupling is the L2 fit over the end face's element faces, Zienkiewicz, Taylor & Zhu 2013, §6.6) | 0.5 %, 1 % | `pure-bending-coupling` |
+| Uniform tension through a distributing coupling on the end face | theory | displacement and stress < 10⁻⁴ % | 10⁻⁸ rel. | `tension-coupling` |
 | Inclined symmetry plane against the axis-aligned image and the whole part | theory (frame indifference) | displacements < 10⁻⁹, stresses < 10⁻⁸; balance < 10⁻⁸ | as stated | `crates/solver/tests/inclined_symmetry.rs` |
 | Filleted bracket, peak fillet stress (mesh-converged reference) | theory (convergence study) | within 3 % (fine), 5 % (coarse); reaction exact | 3 %, 5 % | `filleted-bracket-fillet-stress`, `-coarse` |
 | A buckling preload equals the static solution, 1 and 3 threads | determinism | bit for bit | exact | `buckling_preloads_match_static_with_loads_motion_and_temperature` |
@@ -295,7 +297,7 @@ probe at the foot's end lies within 0.13 % of the fine tet10 solution.
   shells, beams and point masses are refused.
 - Dashpots are ignored with a warning.
 - A rotation boundary condition on a solid node has no effect (solid nodes have no rotations).
-- Couplings are refused in 2D models.
+- Couplings and shells are refused in 2D models.
 - Initial fields: mapped from static, heat transfer and coupled steps only, onto and from solid
   elements only (an initial stress in 2D or hybrid elements is refused, shells, beams and
   trusses leave it out with a warning); they are keyed by node label, so a remeshed part needs

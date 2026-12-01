@@ -479,6 +479,9 @@ pub fn with_units(form: &[Field], params: &Value, input: &DisplaySystem) -> Valu
 /// list (of lists) of them. Replies are converted from the command's frame into the display
 /// system by these, and get a `units` object naming the unit of each quantity they hold.
 pub const REPLIES: &[(&str, &[(&str, Dim)])] = &[
+    ("deck.openfoam", &[("/location", Dim::Length)]),
+    ("view.section", &[("/origin", Dim::Length)]),
+    ("results.openfoam", &[("/spacing", Dim::Length), ("/end_time", Dim::Time), ("/max_speed", Dim::Velocity)]),
     ("model.initial_field.map", &[("/max_distance", Dim::Length), ("/tolerance", Dim::Length)]),
     (
         "model.material.specific_volume",
@@ -536,6 +539,7 @@ pub const REPLIES: &[(&str, &[(&str, Dim)])] = &[
             ("/heat_flows/imbalance", Dim::Power),
         ],
     ),
+    ("solve.cavity", &[("/modes/*/frequency", Dim::Hertz)]),
     (
         "solve.frequency",
         &[
@@ -597,6 +601,13 @@ pub const REPLIES: &[(&str, &[(&str, Dim)])] = &[
             ("/zones/*/pressure_rise/*", Dim::Stress),
             ("/zones/*/measured_pressure_rise/*", Dim::Stress),
             ("/zones/*/pressure_drop/*", Dim::Stress),
+            ("/whole_model/forces/*/final", Dim::Force),
+            ("/whole_model/forces/*/mean", Dim::Force),
+            ("/whole_model/heat/*/final", Dim::Power),
+            ("/whole_model/heat/*/mean", Dim::Power),
+            ("/whole_model/solids/*/power", Dim::Power),
+            ("/whole_model/solids/*/heat_to_fluid/*", Dim::Power),
+            ("/whole_model/zones/*/flow/*", Dim::VolumeFlow),
             ("/stop/time", Dim::Time),
             ("/stop/window", Dim::Time),
             ("/stop/history/*/time", Dim::Time),
@@ -733,6 +744,7 @@ const GEOMETRY_REPLIES: &[(&str, Numbers)] = &[
         ],
     ),
     ("geometry.centre", &[("/point", Dim::Length)]),
+    ("geometry.import.mesh", &[("/size", Dim::Length)]),
     (
         "geometry.check",
         &[("/size", Dim::Length), ("/findings/*/value", Dim::Finding), ("/findings/*/limit", Dim::Finding), ("/findings/*/at", Dim::Length)],

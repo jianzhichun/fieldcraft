@@ -62,11 +62,16 @@ fn uniform_outlet_acceptance_sweep() {
     let mut failures = Vec::new();
     for collision in [Collision::Trt, Collision::Mrt, Collision::Regularized, Collision::Hrr] {
         for tau in [0.5001, 0.505, 0.518, 0.55] {
+            // The MRT collision is refused below its own stability bound (`mrt::MIN_VISCOSITY`).
+            if collision == Collision::Mrt && (tau - 0.5) / 3.0 < fieldcraft_lbm::mrt::MIN_VISCOSITY {
+                continue;
+            }
             for size in [[4, 1, 1], [16, 8, 2]] {
                 for axis in 0..3 {
                     for sign in [-1.0, 1.0] {
-                        let result = uniform(collision, tau, size, axis, sign, "uniform", 30_000);
-                        let label = format!("{collision:?} tau={tau} size={size:?} axis={axis} sign={sign}");
+                        let outlet = "uniform";
+                        let result = uniform(collision, tau, size, axis, sign, outlet, 30_000);
+                        let label = format!("{collision:?} tau={tau} size={size:?} axis={axis} sign={sign} outlet={outlet}");
                         println!("{label}: {result:?}");
                         if !matches!(result, Ok(worst) if worst <= 1e-12) {
                             failures.push((label, result));

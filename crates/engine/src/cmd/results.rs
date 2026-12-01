@@ -6,7 +6,7 @@ use crate::schema::ProblemKind;
 use serde_json::{Value, json};
 
 use super::{opt, xyz};
-use crate::flow::{Axis, FlowView, MAX_STREAMLINE_STEPS, MAX_STREAMLINES, SliceView};
+use crate::flow::{Axis, FlowView, MAX_STREAMLINE_STEPS, MAX_STREAMLINES, SliceView, symmetry_position};
 use crate::requirement::Requirement;
 use crate::results::{Field, Kind, MAX_BANDS, MIN_BANDS, ResultsView};
 use crate::{CommandKind, CommandSpec, EngineError, Result, Session};
@@ -17,7 +17,7 @@ pub const DEFORMED: CommandSpec = CommandSpec {
     params: r#"{"step": "Load", "show": true, "scale": "auto"} — shows a solved step's deformed shape (`show: false` the undeformed mesh); `scale` is a factor (0 draws the undeformed shape, so a sequence from 0 swings it out) or "auto" (the largest displacement drawn a tenth of the model's size); `step` defaults to the step shown or the first solved one"#,
     form: Some(super::forms::DEFORMED),
     kind: CommandKind::Session,
-    requires: &[Requirement::Result],
+    requires: &[Requirement::Result, Requirement::DisplacementResult],
     run: deformed,
 };
 
@@ -37,7 +37,7 @@ pub const MODES: CommandSpec = CommandSpec {
     params: r#"{"step": "Modes", "mode": 1} — shows a mode shape of a solved frequency step (from 1) and lists every mode's frequency"#,
     form: Some(super::forms::MODES),
     kind: CommandKind::Session,
-    requires: &[Requirement::Result],
+    requires: &[Requirement::Result, Requirement::ModalResult],
     run: modes,
 };
 
@@ -67,7 +67,7 @@ pub const REACTIONS: CommandSpec = CommandSpec {
     params: r#"{"step": "Load", "sets": ["root"], "about": [0, 0, 0], "frame": 3} — reaction force and moment (about the point) summed over each node set, and over the whole model; the moments include the reaction moments of shell and beam nodes, and the total includes the reference points' reactions (each listed under `reference_points`) — a frame keeps the nodes' reaction forces only; `sets` (none or empty) defaults to the sets the step's boundary conditions hold; `frame` (nonlinear static steps, from 0 as in results.frame; default the final state) reads the reactions of that converged increment and adds its `load_factor` (solve.history gives every frame's sums at once)"#,
     form: Some(super::forms::REACTIONS),
     kind: CommandKind::Session,
-    requires: &[Requirement::Result],
+    requires: &[Requirement::Result, Requirement::StressResult],
     run: reactions,
 };
 
@@ -94,10 +94,10 @@ pub const EXPORT_CSV: CommandSpec = CommandSpec {
 pub const SLICE: CommandSpec = CommandSpec {
     id: "results.slice",
     label: "Flow Slice",
-    params: r#"{"step": "Flow", "field": "velocity" | "pressure" | "temperature", "axis": "x" | "y" | "z" | "none", "position": 20 | "auto", "frame": 10} — shows a fluid step's field (velocity magnitude, gauge pressure or temperature when its frames carry heat, banded with the legend as results.contour sets it) on a slice through the domain normal to `axis`, at `position` along it (inside the domain; "auto" or left out with a new axis: the domain's middle); "none" hides the slice; `frame` from 0 (left out: the one shown, at first the last); what is left out stays as shown. A fluid step is first shown with velocity on a slice through the middle, normal to the horizontal axis across the flow. The reply's `contour.range` (and the legend's Max/Min) is the max over interior fluid cells; the open-boundary layers are excluded, convective outlets too, because a wake reaching a uniform pressure outlet distorts the last layer"#,
+    params: r#"{"step": "Flow", "field": "velocity" | "pressure" | "temperature", "axis": "x" | "y" | "z" | "none", "position": 20 | "auto", "frame": 10} — shows a fluid step's field (velocity magnitude, gauge pressure or temperature when its frames carry heat, banded with the legend as results.contour sets it) on a slice through the domain normal to `axis`, at `position` along it (inside the domain; "auto" or left out with a new axis: the symmetry plane along `axis` (its first cell layer, the low one when both faces are symmetry), else the domain's middle); "none" hides the slice; `frame` from 0 (left out: the one shown, at first the last); what is left out stays as shown. A fluid step is first shown with velocity on a slice normal to the horizontal axis across the flow, on its symmetry plane when the domain has one along that axis, else through the middle. The reply's `contour.range` (and the legend's Max/Min) is the max over interior fluid cells; the open-boundary layers are excluded, convective outlets too, because a wake reaching a uniform pressure outlet distorts the last layer"#,
     form: Some(super::forms::SLICE),
     kind: CommandKind::Session,
-    requires: &[Requirement::Result],
+    requires: &[Requirement::Result, Requirement::FluidResult],
     run: slice,
 };
 
@@ -107,7 +107,7 @@ pub const SURFACE: CommandSpec = CommandSpec {
     params: r#"{"step": "Flow", "show": true, "field"?: "velocity" | "pressure" | "temperature" | "wall_heat_flux", "frame"?: 10} — colours a fluid step's obstacles (the part drawn) by the field shown, read in the fluid cells beside them; `wall_heat_flux` is signed power received by each obstacle face divided by its complete tessellated area, in model power/area units (positive into the wall); histories interpolate at the shown frame without extrapolation; recorded adiabatic faces are zero, missing histories remain uncoloured; no slice is drawn for this surface-only field. `show: false` draws the part in its own colours"#,
     form: Some(super::forms::FLOW_SURFACE),
     kind: CommandKind::Session,
-    requires: &[Requirement::Result],
+    requires: &[Requirement::Result, Requirement::FluidResult],
     run: surface,
 };
 
@@ -117,7 +117,7 @@ pub const STREAMLINES: CommandSpec = CommandSpec {
     params: r#"{"step": "Flow", "show": true, "field"?: "velocity" | "pressure" | "temperature", "count": 64, "max_steps": 4000, "seeds": [[x, y, z], …], "line": {"from": [x, y, z], "to": [x, y, z]}, "frame": 10} — streamlines of a fluid step, traced downstream through its velocity field (trilinear between the cells, midpoint rule, half-cell steps) and coloured by speed or temperature when that field is selected (plain for pressure): from `seeds` (at most 2000 points), from `count` points evenly along `line`, or else from `count` seeds (1 to 2000, default 64) on the inlet face upstream of the obstacles; each at most `max_steps` steps (1 to 100000, default 4000), 2 000 000 points in all; `show: false` hides them; `frame` as for results.slice. Replies with the view and `traced`: the streamlines, their points, the seeds and how many started none (outside the fluid)"#,
     form: Some(super::forms::STREAMLINES),
     kind: CommandKind::Session,
-    requires: &[Requirement::Result],
+    requires: &[Requirement::Result, Requirement::FluidResult],
     run: streamlines,
 };
 
@@ -145,7 +145,8 @@ fn solved_list(s: &Session) -> String {
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Want {
     Any,
-    Frequency,
+    /// Steps with modes: frequency, buckling and cavity.
+    Modes,
     /// Steps with frames: explicit dynamics, fluid and nonlinear static (one per converged
     /// increment).
     Frames,
@@ -155,16 +156,17 @@ pub(super) enum Want {
 impl Want {
     fn fits(self, s: &Session, step: &str) -> bool {
         s.latest_result(step).is_some_and(|(r, _)| match (self, r.kind()) {
-            (Want::Any, _) | (Want::Frequency, Kind::Frequency(_)) | (Want::Frames | Want::Fluid, Kind::Fluid(_)) => true,
+            (Want::Any, _) | (Want::Frames | Want::Fluid, Kind::Fluid(_)) => true,
+            (Want::Modes, Kind::Frequency(_) | Kind::Buckling(_) | Kind::Cavity(_)) => true,
             (Want::Frames, Kind::Explicit(_)) => true,
             (Want::Frames, Kind::Static(r)) => r.nonlinear.is_some(),
-            (Want::Frequency | Want::Frames | Want::Fluid, _) => false,
+            (Want::Modes | Want::Frames | Want::Fluid, _) => false,
         })
     }
     fn name(self) -> &'static str {
         match self {
             Want::Any => "solved",
-            Want::Frequency => "frequency",
+            Want::Modes => "frequency, buckling or cavity",
             Want::Frames => "explicit, fluid or nonlinear static",
             Want::Fluid => "fluid",
         }
@@ -200,7 +202,7 @@ pub(super) fn step_for(s: &Session, p: &Value, want: Want) -> Result<String> {
 /// when another step (or none) is shown.
 fn view_of<'a>(s: &'a mut Session, step: &str) -> Result<&'a mut ResultsView> {
     if s.results_view.as_ref().is_none_or(|v| v.step != step) {
-        let fresh = s.latest_result(step).map(|(r, _)| ResultsView::for_result(r)).ok_or_else(|| EngineError::Params(solved_list(s)))?;
+        let fresh = s.latest_result(step).map(|(r, _)| ResultsView::for_result(r, &s.model)).ok_or_else(|| EngineError::Params(solved_list(s)))?;
         s.results_view = Some(fresh);
     }
     s.results_view.as_mut().ok_or_else(|| EngineError::Params("no results are shown".into()))
@@ -322,11 +324,10 @@ fn legend_range(r: &Value, value: &dyn Fn(&str, &Value) -> Option<Result<f64>>) 
 }
 
 fn modes(s: &mut Session, p: &Value) -> Result<Value> {
-    let step = step_for(s, p, Want::Frequency)?;
-    let count = match s.latest_result(&step).map(|(r, _)| r.kind()) {
-        Some(Kind::Frequency(f)) => f.modes.len(),
-        _ => 0,
-    };
+    let step = step_for(s, p, Want::Modes)?;
+    let count = s.latest_result(&step).and_then(|(r, _)| r.kind().modes()).unwrap_or(0);
+    // A mode shape is a deformation; a cavity mode is a field.
+    let shape = s.latest_result(&step).is_some_and(|(r, _)| r.kind().modal().is_some());
     let mode = match p.get("mode") {
         None => s.results_view.as_ref().filter(|v| v.step == step).map_or(1, |v| v.mode),
         Some(m) => m
@@ -337,7 +338,7 @@ fn modes(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let v = view_of(s, &step)?;
     v.mode = mode;
-    v.deformed = true;
+    v.deformed = shape;
     Ok(s.results_report())
 }
 
@@ -444,25 +445,32 @@ fn slice(s: &mut Session, p: &Value) -> Result<Value> {
         Some("none") => Some(None),
         Some(a) => Some(Some(Axis::parse(a).ok_or_else(|| EngineError::invalid("axis", "must be x, y, z or none"))?)),
     };
-    // Some(None): the domain's middle.
+    // Some(None): the symmetry plane along the axis, else the domain's middle.
     let position = match p.get("position").filter(|v| !v.is_null()) {
         None => None,
         Some(Value::String(a)) if a == "auto" => Some(None),
         Some(v) => Some(Some(v.as_f64().filter(|x| x.is_finite()).ok_or_else(|| EngineError::param("position", ProblemKind::NotANumber))?)),
     };
     let frame = fluid_frame(f, p)?;
-    let first = FlowView::for_result(f);
+    let symmetry = crate::flow::symmetry_faces(&s.model, f);
+    let first = FlowView::for_result(f, symmetry);
     let shown = s.results_view.as_ref().filter(|v| v.step == step).and_then(|v| v.flow.clone()).unwrap_or_else(|| first.clone());
+    // Not given: the shown position; "auto": the symmetry plane along the axis, else the middle.
+    let at = |axis: Axis, kept: Option<f64>| match position {
+        None => kept,
+        Some(None) => symmetry_position(f, axis, symmetry),
+        Some(Some(x)) => Some(x),
+    };
     let slice = match axis {
         Some(None) => None,
         Some(Some(a)) => {
-            // A new axis starts at the middle; the same one keeps its position.
-            let kept = shown.slice.as_ref().filter(|s| s.axis == a).and_then(|s| s.position);
-            Some(SliceView { axis: a, position: position.unwrap_or(kept) })
+            // A new axis starts on its symmetry plane; the same one keeps its position.
+            let kept = shown.slice.as_ref().filter(|s| s.axis == a).map(|s| s.position);
+            Some(SliceView { axis: a, position: at(a, kept.unwrap_or_else(|| symmetry_position(f, a, symmetry))) })
         }
         None => {
             let current = shown.slice.clone().or(first.slice);
-            current.map(|s| SliceView { position: position.unwrap_or(s.position), ..s })
+            current.map(|s| SliceView { position: at(s.axis, s.position), ..s })
         }
     };
     if let Some(sv) = &slice
@@ -799,24 +807,28 @@ fn export_vtu(s: &mut Session, p: &Value) -> Result<Value> {
         let last = n.checked_sub(1).ok_or_else(|| EngineError::Params(format!("step `{step}` has no {what}")))?;
         Ok(if series && !last_only { (0..n).map(State::Frame).collect() } else { vec![State::Frame(last)] })
     };
-    if mode.is_some() && !matches!(r.kind(), Kind::Frequency(_)) {
+    if mode.is_some() && r.kind().modal().is_none() {
         return Err(EngineError::invalid("mode", "is for frequency and buckling steps"));
     }
     let states: Vec<State> = match r.kind() {
         Kind::Fluid(_) => return Err(EngineError::Params("fluid results are per cell; not supported yet".into())),
+        Kind::Cavity(_) => return Err(EngineError::Params("cavity results are not written to VTU files yet".into())),
         Kind::Static(st) => match &st.nonlinear {
             Some(h) if !h.frames.is_empty() => frames(h.frames.len(), "frames")?,
             _ => vec![State::Final],
         },
-        Kind::Frequency(f) => match mode {
-            Some(m) if m == 0 || m > f.modes.len() => {
-                return Err(EngineError::invalid("mode", format!("step `{step}` has modes 1 to {}", f.modes.len())));
+        Kind::Frequency(_) | Kind::Buckling(_) => {
+            let count = r.kind().modes().unwrap_or(0);
+            match mode {
+                Some(m) if m == 0 || m > count => {
+                    return Err(EngineError::invalid("mode", format!("step `{step}` has modes 1 to {count}")));
+                }
+                Some(m) => vec![State::Mode(m)],
+                None if series && !last_only => (1..=count).map(State::Mode).collect(),
+                None if count == 0 => return Err(EngineError::Params(format!("step `{step}` has no modes"))),
+                None => vec![State::Mode(1)],
             }
-            Some(m) => vec![State::Mode(m)],
-            None if series && !last_only => (1..=f.modes.len()).map(State::Mode).collect(),
-            None if f.modes.is_empty() => return Err(EngineError::Params(format!("step `{step}` has no modes"))),
-            None => vec![State::Mode(1)],
-        },
+        }
         Kind::Explicit(e) => frames(e.frames.len(), "field frames")?,
         Kind::Heat(h) => frames(h.frames.len(), "temperatures")?,
     };
@@ -998,14 +1010,22 @@ fn vtu_fields(
             }
             time
         }
-        (Kind::Frequency(f), State::Mode(m)) => {
-            if let Some(mode) = m.checked_sub(1).and_then(|k| f.modes.get(k)) {
-                add("mode_shape", point, 3, spread(nodes, &f.nodes, &mode.shape), false);
-                data.extend([
-                    ("mode", m as f64),
-                    ("frequency", crate::results::shown(Q::Frequency, mode.frequency, display)),
-                    ("eigenvalue", crate::results::shown(Q::Eigenvalue, mode.eigenvalue, display)),
-                ]);
+        (kind @ (Kind::Frequency(_) | Kind::Buckling(_)), State::Mode(m)) => {
+            if let Some(modal) = kind.modal()
+                && let Some(mode) = m.checked_sub(1).and_then(|k| modal.modes.get(k))
+            {
+                add("mode_shape", point, 3, spread(nodes, modal.nodes, &mode.shape), false);
+                data.push(("mode", m as f64));
+                if modal.buckling {
+                    // The eigenvalue of a buckling mode is the dimensionless load factor λ: no unit,
+                    // and no frequency (zero for a buckling mode).
+                    data.push(("load_factor", mode.eigenvalue));
+                } else {
+                    data.extend([
+                        ("frequency", crate::results::shown(Q::Frequency, mode.frequency, display)),
+                        ("eigenvalue", crate::results::shown(Q::Eigenvalue, mode.eigenvalue, display)),
+                    ]);
+                }
             }
             m as f64
         }
@@ -1340,6 +1360,32 @@ mod tests {
         let e = s.execute("results.export.vtu", &json!({"step": "Load", "path": none})).unwrap_err().to_string();
         assert!(e.contains("the model changed since step `Load` was solved"), "{e}");
         assert!(!dir.join("none.vtu").exists() && !dir.join("x.vtk").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A buckling mode's eigenvalue is the dimensionless load factor: written as `load_factor`
+    /// as it is, with no unit and no frequency; a frequency mode keeps `frequency` and `eigenvalue`.
+    #[test]
+    fn export_vtu_writes_a_buckling_mode_with_its_load_factor() {
+        let dir = scratch("buckling");
+        let out = dir.join("buckle.vtu").to_string_lossy().into_owned();
+        let mut s = Session::default();
+        cantilever(&mut s);
+        s.run_script(&json!([
+            {"command": "model.section.edit", "params": {"name": "bar", "set": "all", "material": "Mat", "kind": {"type": "solid"}, "formulation": {}}},
+            {"command": "model.load.create", "params": {"name": "compress", "type": "force", "target": {"set": "tip"}, "vector": [-1, 0, 0]}},
+            {"command": "model.step.create", "params": {"name": "Buckle", "procedure": {"type": "buckle", "modes": 2}, "boundary_conditions": ["clamp"], "loads": ["compress"]}},
+        ]))
+        .unwrap();
+        let reply = s.execute("solve.buckle", &json!({"step": "Buckle"})).unwrap();
+        let lambda = reply["modes"][0]["load_factor"].as_f64().unwrap();
+        s.execute("results.export.vtu", &json!({"step": "Buckle", "path": out})).unwrap();
+        let xml = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(vtu_array(&xml, "mode"), [1.0]);
+        assert_eq!(vtu_array(&xml, "load_factor"), [lambda], "the load factor as the solve found it, in no unit");
+        assert!(!xml.contains("eigenvalue") && !xml.contains("Name=\"frequency\""), "{}", &xml[..300]);
+        let units = xml.lines().find(|l| l.contains("<!-- units:")).unwrap_or_default();
+        assert!(!units.contains("load_factor"), "{units}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -23,15 +23,20 @@
 //!   and the same with small strain for inelastic materials;
 //! - [`plane`]: 2D elements (plane stress, plane strain, axisymmetric) on tri3, tri6, quad4 and
 //!   quad8, with two displacement components per node;
+//! - [`twist`]: axisymmetric elements with twist (the hoop displacement as a third unknown per node, torsion of
+//!   bodies of revolution);
 //! - [`shell`]: flat MITC4 quadrilateral and MITC3 triangle shells with a drilling rotation, six
 //!   degrees of freedom per node;
 //! - [`beam`]: two-node Timoshenko beams with profile section properties;
+//! - [`pipe`]: pressure inside and around a pipe: Lamé's wall stresses and the loads on its beam;
 //! - [`frame`]: local axes of shells and beams and the rotation of their matrices;
 //! - [`face`]: consistent nodal forces of pressure on element faces;
 //! - [`contact`]: contact geometry: the closest point of an element face to a point and the
 //!   bucket grid of the global search;
 //! - [`mortar`]: mortar segmentation of a secondary face against a main face and the integration
 //!   points on the overlap, over [`dual`]'s automatic differentiation for the exact tangent;
+//! - [`nedelec`]: Nédélec edge elements on tetrahedra (orders 1 and 2) for the electric field,
+//!   their curl–curl and mass matrices (docs/rfc/0001-electromagnetics.md);
 //! - [`heat`]: heat conduction (conductivity, capacity, sources, surface flux and convection,
 //!   heat flux); thermal strain loads and stresses are in [`element`];
 //! - [`uniform`]: uniform-strain (one-point) hexahedron and tetrahedron kinematics, hourglass
@@ -76,6 +81,8 @@ pub mod jet;
 pub mod locate;
 pub mod material;
 pub mod mortar;
+pub mod nedelec;
+pub mod pipe;
 pub mod plane;
 pub mod plasticity;
 pub mod quadrature;
@@ -84,6 +91,7 @@ pub mod shape;
 pub mod shell;
 pub mod transfer;
 pub mod truss;
+pub mod twist;
 pub mod uniform;
 
 pub use basis::Basis;

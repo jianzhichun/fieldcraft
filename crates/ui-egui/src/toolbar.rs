@@ -475,6 +475,8 @@ fn menu_style(ctx: &egui::Context) -> ribbon::MenuStyle<'static> {
         focus: egui::Id::unique("fc_dropdown_row"),
         entry: &["dropdown:"],
         pin: "dropdown_pin:",
+        more: "",
+        more_tip: "",
         hot: "dropdown_hot:",
         reveal: "ribbon:reveal",
     }

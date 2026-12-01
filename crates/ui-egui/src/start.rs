@@ -141,8 +141,8 @@ pub fn page(app: &mut ModelApp, ui: &mut egui::Ui) -> bool {
             app.place(region, r);
         }
     }
-    // Esc chooses Back. The kit's page binds Esc itself (`Back::escape`) but knows nothing of what
-    // the window draws over it, so it is off and the host chooses. It runs after the kit has
+    // Esc chooses Back. A stop-gap until the kit's start page binds Esc itself
+    // (solidcraft#17391); delete it then, or it takes the key first. It runs after the kit has
     // drawn, so the kit's open rail menu (a narrow window) takes Esc first, and only when nothing
     // of the window's (a prompt, a menu, the command search, Settings) was over the page as the
     // last frame ended: a menu drawn before the page this frame has already closed on this Esc.
@@ -195,7 +195,6 @@ fn contents<'a>(app: &'a ModelApp, ctx: &egui::Context, interactive: bool) -> Pa
             document: app.model_name().into(),
             shortcut: "Esc".into(),
             chosen: Action::Back,
-            // Esc is the host's: it closes what is over the page first (below).
             escape: false,
         }),
         rail,
@@ -220,7 +219,14 @@ fn start<'a>(app: &'a ModelApp, ctx: &egui::Context) -> Start<'a, Action> {
     let actions = vec![
         tile("start:tile:new", "new", "New model", "Empty: add geometry, a mesh and the setup".into(), true, Action::New),
         tile("start:tile:open", "open", "Open…", format!("A model, a design or a mesh ({open_key})"), false, Action::Open(None)),
-        tile("start:tile:design", "open", "Open design…", "A SolidCraft design, to mesh and set up".into(), false, Action::Open(Some(Kind::Design))),
+        tile(
+            "start:tile:design",
+            "open",
+            "Open design…",
+            "SolidCraft, STEP or IGES geometry to mesh and set up".into(),
+            false,
+            Action::Open(Some(Kind::Design)),
+        ),
         tile("start:tile:mesh", "import", "Import mesh…", "A face-tagged 3MF surface mesh".into(), false, Action::Open(Some(Kind::Mesh))),
         tile("start:tile:deck", "import", "Read deck…", "An Abaqus, Nastran or LS-DYNA input deck".into(), false, Action::ReadDeck),
     ];
@@ -231,7 +237,7 @@ fn start<'a>(app: &'a ModelApp, ctx: &egui::Context) -> Start<'a, Action> {
             title: s.label.into(),
             description: s.about.into(),
             icon: Icon::Kit(crate::samples::ICON),
-            thumbnail: crate::samples::thumbnail(ctx, s.name).map(|t| (t.id(), t.size_vec2())),
+            thumbnail: crate::samples::thumbnail(ctx, s.name),
             chosen: Action::Sample(s.name),
         })
         .collect();
@@ -252,7 +258,7 @@ fn recent_row(path: &str) -> Recent<'static, Action> {
     let folder = std::path::Path::new(path).parent().map(|p| p.display().to_string()).unwrap_or_default();
     let kind = match Kind::of(path) {
         Some(Kind::Model) => "Model",
-        Some(Kind::Design) => "SolidCraft design",
+        Some(Kind::Design) => "CAD geometry",
         Some(Kind::Mesh) => "Tagged mesh",
         Some(Kind::Orphan) => "Orphan mesh",
         None => "",

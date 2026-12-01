@@ -103,18 +103,22 @@ whose forces are read back (a submission's last). The temperature lattice is two
 | Collisions `trt`, `regularized`, `mrt` | yes |
 | Collision `hrr` (hybrid recursive regularised), fixed and dynamic σ | yes |
 | Vreman's subgrid model (`turbulence: {"type": "vreman"}`), with every collision | yes |
-| Walls, moving walls, slip, periodic faces, obstacles, momentum exchange | yes |
+| Walls, moving walls, slip, symmetry planes, periodic faces, obstacles, momentum exchange | yes |
 | Velocity inlets, uniform and convective pressure outlets, edges of open faces | yes |
 | Body acceleration, and changing it between steps | yes |
 | Heat: the D3Q7 lattice, held temperatures, fluxes, buoyancy | yes |
 | Conducting solids, thermal contacts, solid power | yes |
 | Interpolated obstacle walls (`walls: "interpolated"`), moving walls included | yes (within 1.3e-5 of the CPU in the skin force, 6.5e-6 of the peak velocity) |
+| Quadratic interpolated walls (`walls: "interpolated_quadratic"`), at rest (a moving wall keeps the linear form) | yes (within 4.8e-6 of the CPU in the skin force, 6.4e-6 of the peak velocity, on an Apple M4 Max) |
 | Thin walls (`baffles`) | no: refused before a device is opened |
+| The characteristic outflow (`outflow: "characteristic"`) | no: refused before a device is opened |
 | Smagorinsky's model, the wall model (`wall_model: "musker"`), Van Driest damping (`van_driest`) | yes |
 | Steady-state rule and averaging | yes (decided on the host from read-back fields) |
 | Fans and porous zones (curves, Darcy–Forchheimer, loss coefficients), with every collision and wall treatment | yes |
 | The halfway wall-function bounce (`wall_model: "spalding_bounce_halfway"`) | yes |
 | Han et al.'s on-node wall-function bounce (`wall_model: "spalding_bounce"`, their eq. 14) | yes |
+| The Spalart–Allmaras model's own wall law on the on-node wall (`wall_model: "spalart_allmaras_bounce"`) | yes |
+| Han et al.'s matched on-node wall (`wall_model: "spalding_bounce_matched"`: the law four cells from the wall, the mixing-length layer), with Smagorinsky's or Vreman's model and TRT, regularised, hybrid or MRT | yes (on an NVIDIA GB10 against the CPU in the coarse channel: peak velocity within 2.0e-6, density 1.3e-7, wall drag 9.6e-7, sampled stress 8.0e-7) |
 
 ## Algorithm
 
@@ -296,7 +300,7 @@ density 10⁻⁵, the largest ν_t/ν 10⁻³ of itself, wall drag 10⁻³. Meas
 |---|---|---|---|
 | `hrr` σ 0.9 | 7.9e-7 | 1.2e-7 | — |
 | `hrr` σ 0.9 + Smagorinsky 0.1 | 4.4e-6 | 1.4e-7 | 1.1e-4 |
-| Vreman 0.18 with `trt` / `regularized` / `mrt` / `hrr` | 3.0e-6 / 6.9e-6 / 3.8e-7 / 4.4e-6 | 6.3e-7 / 3.4e-7 / 7.4e-8 / 1.4e-7 | 3.1e-5 / 6.0e-6 / 3.3e-5 / 5.2e-6 |
+| Vreman 0.18 with `trt` / `regularized` / `hrr` | 3.0e-6 / 6.9e-6 / 4.4e-6 | 6.3e-7 / 3.4e-7 / 1.4e-7 | 3.1e-5 / 6.0e-6 / 5.2e-6 |
 | dynamic σ, Vreman 0.18 / Smagorinsky 0.1 | 5.4e-6 / 5.7e-6 | 1.1e-7 / 9.5e-8 | 1.6e-7 / 2.3e-6 |
 | `hrr` σ 0.9 + Smagorinsky with Van Driest / the wall-function bounce (channel) | 4.4e-6 / 2.2e-6 | 1.5e-7 / 1.2e-7 | 6.3e-6 / 1.6e-6 (drag 4.0e-6 / 2.5e-7) |
 
@@ -315,14 +319,33 @@ step, before the collision, `bounce_sample` takes each node's stress ρ u_τ² f
 (κ 0.41, B 5.5) at its interior node one cell into the fluid (distance 1, the velocity with the
 half force); after the collision `node_bounce` runs eq. 14 on each node in place of a collision,
 reading and writing only the node's own populations (with the in-place layout's addressing of a
-collision), and records the momentum the node took from the fluid. `wall_forces` adds that to one
+collision), hands the fluid the stress less its half cell's body force, ½ ρ a, with ρ the interior node's
+density (`bounce_sample` samples it into row 2's w), and records the momentum the node took from the
+fluid plus ½ ρ a. `wall_forces` adds that to one
 of the node's links from outside the box (an open placeholder that exchanges nothing itself), so
 the node's box face receives it; the weights' share, −n/3 per node, is added on the host. Each of
 the six face orientations has its assignments written out (no loop over the lattice directions that
 tests c_q, which the GB10's driver miscompiles). `node_bounce` binds two storage buffers (the
 populations and the wall rows).
 
-Against the CPU from step 0, both layouts, regularised, `hrr` σ 0.99, `mrt` and `trt`, each with
+With the Spalart–Allmaras model's own wall law (`wall_model: "spalart_allmaras_bounce"`) `bounce_sample` takes
+u_τ from the model's constant-stress law in closed form (`crates/lbm/src/sa_law.rs`) instead of Spalding's, and
+keeps it in the node's row. The law's eight factor constants reach the shader as pipeline constants from the CPU's
+`factors()`. After ν̃'s sub-steps `sa_impose` sets ν̃ = κ u_τ d at each interior node and its ν_t for the
+collision, and ν̃'s transport sees a boundary node as a wall one cell away, as on the CPU. In single precision the
+logarithm ln(1 + s) below κy⁺ = 1 is the series 2 atanh(s/(2 + s)) to its fourth term (the terms left out are
+below 2⁻²⁴ of it), and the inversion takes Newton steps inside its bracket, a bisection when one leaves it, at
+most 24.
+
+The law has its own bars, apart from the Spalding ones below (`crates/lbm-gpu/tests/verification/sa.rs`:
+`the_wall_law_follows_the_cpu_in_a_box`, `..._in_its_column`, `..._where_two_nodes_share_an_interior_node`,
+`the_wall_law_at_rest_gives_no_stress_on_the_gpu`). u_τ 5.18e-4 relative to the CPU's, about 5.1e-4 of it
+WGSL's allowance for `atan2`; the node's stress 1.04e-3; ν̃ at the interior nodes against κ u_τ d 2.38e-7;
+velocity and density at the suite's LES tolerances (`check_les`). Measured on the GB10: coarse channel at
+Re_τ 180, regularised, u_τ 5.73e-7, stress 1.15e-6, ν̃ 5.62e-8; the column at Re_τ 1000, regularised, u_τ
+1.45e-7, and with `hrr`, 6.12e-8.
+
+Against the CPU from step 0 with Spalding's law on the nodes, both layouts, regularised, `hrr` σ 0.99 and `trt`, each with
 Smagorinsky 0.1 + Van Driest 26 and with Vreman 0.18
 (`the_on_node_wall_function_bounce_follows_the_cpu`: the CPU's perturbed coarse channel, 13 cells
 across, 150 steps; `the_on_node_wall_function_bounce_follows_the_cpu_in_han_s_a20_channel`, heavy:

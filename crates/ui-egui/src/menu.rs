@@ -581,15 +581,21 @@ mod tests {
         });
         out.textures_delta.clear();
         let nodes = out.platform_output.accesskit_update.iter().flat_map(|u| u.nodes.iter().map(|(_, n)| n));
-        let (mut hovers, mut labels) = (Vec::new(), Vec::new());
+        let (mut hovers, mut interactive, mut passive) = (Vec::new(), Vec::new(), Vec::new());
         for node in nodes {
             hovers.extend(node.description().map(str::to_string));
             if let (Some(label), Some(b)) = (node.label().or(node.value()), node.bounds()) {
                 let ppp = f64::from(ctx.pixels_per_point());
-                labels.push((label.to_string(), egui::pos2(((b.x0 + b.x1) / 2.0 / ppp) as f32, ((b.y0 + b.y1) / 2.0 / ppp) as f32)));
+                let entry = (label.to_string(), egui::pos2(((b.x0 + b.x1) / 2.0 / ppp) as f32, ((b.y0 + b.y1) / 2.0 / ppp) as f32));
+                if node.role() == egui::accesskit::Role::Label {
+                    passive.push(entry);
+                } else {
+                    interactive.push(entry);
+                }
             }
         }
-        (hovers, labels)
+        interactive.extend(passive);
+        (hovers, interactive)
     }
 
     /// A click with `button` at `at`: the press, then the release a frame later.
@@ -712,6 +718,10 @@ mod tests {
 
         let named: Vec<(&str, &String)> = hovers.iter().flat_map(|t| ids.iter().filter(|id| t.contains(**id)).map(move |id| (*id, t))).collect();
         assert!(named.is_empty(), "{named:?}");
+        // TODO(#1152 follow-up): the saved-views row's hover is not drawn by this scene, because the
+        // kit's combo no longer exposes a non-shown row to accessibility here. Its source string is
+        // checked for command ids instead, until the scene can open the list again.
+        assert!(!ids.iter().any(|id| crate::results_panel::SAVED_VIEW_HOVER.contains(*id)), "{}", crate::results_panel::SAVED_VIEW_HOVER);
         // Nor is one a bare message id (a kit message the catalogue lacks reads as its id).
         let id_like = |t: &str| t.contains('.') && t.split('.').all(|w| !w.is_empty() && w.chars().all(|c| c.is_ascii_lowercase() || c == '_'));
         let bare: Vec<&String> = hovers.iter().filter(|t| id_like(t)).collect();
@@ -720,7 +730,6 @@ mod tests {
         for reached in [
             "Write the reaction sums to a CSV file",
             "Write the node's results to a CSV file",
-            "Show this view",
             "Ask GitHub Releases whether a newer FieldCraft is published",
             "Rename this boundary condition: every definition that refers to it follows",
             "Write the series to a CSV file",

@@ -257,8 +257,14 @@ use Tab::*;
 /// Every capability in toolbar order: grouped by tab (in [`Tab::ALL`] order), then by panel.
 pub static CATALOGUE: &[Capability] = &[
     // ---- Geometry ----
-    ready("geometry.open", "Open Design", Geometry, "Import", "Open a SolidCraft design: its bodies with persistent face names"),
-    ready("geometry.import.mesh", "Tagged Mesh", Geometry, "Import", "Read a face-tagged surface mesh (3MF)"),
+    ready(
+        "geometry.open",
+        "Open Design",
+        Geometry,
+        "Import",
+        "Open a SolidCraft design or CAD file (STEP, IGES, FreeCAD, Rhino) with named faces and placed bodies",
+    ),
+    ready("geometry.import.mesh", "Triangle Mesh", Geometry, "Import", "Read a triangle surface (3MF, STL, OBJ, PLY, glTF)"),
     ready_more(
         "geometry.bodies",
         "Bodies",
@@ -537,6 +543,16 @@ pub static CATALOGUE: &[Capability] = &[
         "model.material.create",
         r#"{"thermal": {}}"#,
     ),
+    variant(
+        "model.material.electromagnetic",
+        "Electromagnetic",
+        Properties,
+        "Materials",
+        "A material's relative permittivity and permeability, for cavity steps",
+        "model.material.create",
+        // No elastic constants: a cavity's materials need none.
+        r#"{"elastic": null, "electromagnetic": {}}"#,
+    ),
     soon(
         "model.material.eos",
         "Equation of State",
@@ -603,6 +619,15 @@ pub static CATALOGUE: &[Capability] = &[
         r#"{"procedure": {"type": "explicit_dynamic"}}"#,
     ),
     variant(
+        "model.step.cavity",
+        "Cavity",
+        Steps,
+        "Procedures",
+        "The resonant modes of an electromagnetic cavity inside its conductors, with each mode's quality factor when a conductor has finite conductivity",
+        "model.step.create",
+        r#"{"procedure": {"type": "cavity"}}"#,
+    ),
+    variant(
         "model.step.heat",
         "Heat Transfer",
         Steps,
@@ -649,8 +674,8 @@ pub static CATALOGUE: &[Capability] = &[
         "Inlet & Outlet",
         Loads,
         "Flow",
-        "Velocity inlets, pressure outlets, walls, moving and slip walls, periodic faces; held temperatures, heat fluxes and adiabatic faces; conducting solids' temperature limits",
-        &["model.fluid_domain.thermal_boundary", "model.fluid_domain.limit"],
+        "Velocity inlets, pressure outlets, walls, moving and slip walls, symmetry planes, periodic faces; held temperatures, heat fluxes and adiabatic faces; conducting solids' temperature limits",
+        &["model.fluid_domain.thermal_boundary", "model.fluid_domain.limit", "model.fluid_domain.absorbing_layer"],
     ),
     // ---- Interactions ----
     ready_more(
@@ -742,6 +767,13 @@ pub static CATALOGUE: &[Capability] = &[
     deck("deck.write.nastran", "Nastran Deck", "nastran", "Write Nastran bulk data (SOL 101, 103)"),
     deck("deck.write.lsdyna", "LS-DYNA Deck", "lsdyna", "Write an LS-DYNA keyword file"),
     ready(
+        "deck.openfoam",
+        "OpenFOAM Case",
+        Solve,
+        "Decks",
+        "Write a fluid step as an OpenFOAM case directory, for running it in OpenFOAM (snappyHexMesh, pimpleFoam or, for a gas, rhoCentralFoam, an Allrun script)",
+    ),
+    ready(
         "deck.read",
         "Read Deck",
         Solve,
@@ -757,6 +789,7 @@ pub static CATALOGUE: &[Capability] = &[
         &["solve.nonlinear", "solve.buckle", "solve.heat"],
     ),
     ready("solve.frequency", "Frequency", Solve, "Implicit", "Natural frequencies and mode shapes of a frequency step"),
+    ready("solve.cavity", "Cavity", Solve, "Implicit", "Resonant modes of an electromagnetic cavity step on Nédélec edge elements"),
     ready(
         "solve.explicit",
         "Explicit",
@@ -771,7 +804,7 @@ pub static CATALOGUE: &[Capability] = &[
         Solve,
         "Fluids",
         "Lattice Boltzmann flow of a fluid step on the CPU or a GPU, with wall forces, and the heat it carries",
-        &["solve.settings"],
+        &["solve.settings", "solve.outlet_reflection"],
     ),
     soon("solve.fsi", "Fluid–Structure", Solve, "Fluids", "M13", "Coupled fluid and structure solve"),
     // ---- Results ----
@@ -824,6 +857,13 @@ pub static CATALOGUE: &[Capability] = &[
         "Write a solved step as VTK unstructured grids for ParaView",
         &["results.export.animation", "results.render.save", "results.render.delete"],
     ),
+    ready(
+        "results.openfoam",
+        "OpenFOAM Results",
+        Results,
+        "Files",
+        "Read the results of an OpenFOAM case written from a fluid step, as the step's results for viewing",
+    ),
     soon("results.read", "Read Results", Results, "Files", "M9", "Read results in public formats"),
     soon("results.convergence", "Convergence", Results, "Files", "M9", "Mesh convergence studies"),
     // ---- Tools ----
@@ -855,6 +895,14 @@ pub static CATALOGUE: &[Capability] = &[
             &["view.hide", "view.show", "view.isolate"],
         )
     },
+    ready_more(
+        "view.section",
+        "Section View",
+        Tools,
+        "View",
+        "Cut the model by a plane and close the cut: the mesh sliced with its field on the plane, the design's bodies capped in their colours",
+        &["view.style"],
+    ),
     ready("edit.undo", "Undo", Tools, "History", "Undo the last command that changed the model"),
     ready("edit.redo", "Redo", Tools, "History", "Redo the command undone last"),
     ready_more(
@@ -1074,6 +1122,8 @@ mod tests {
             ("model.material.hyperelastic", "model.material.create", "hyperelastic", serde_json::json!({"elastic": elastic})),
             // The thermal group starts empty: one property is typed in it.
             ("model.material.thermal", "model.material.create", "thermal", serde_json::json!({"elastic": elastic, "thermal": {"conductivity": 50}})),
+            // The electromagnetic group starts at εᵣ = μᵣ = 1, with no elastic constants.
+            ("model.material.electromagnetic", "model.material.create", "electromagnetic", serde_json::json!({})),
             ("model.step.nonlinear", "model.step.create", "procedure", serde_json::json!({})),
             // An explicit step's end time is typed.
             ("model.step.explicit", "model.step.create", "procedure", serde_json::json!({"procedure": {"end_time": 0.001}})),

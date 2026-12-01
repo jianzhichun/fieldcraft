@@ -9,14 +9,14 @@
 //!   ([`elements`]); `*HOURGLASS` where a reduced-integration formulation needs it;
 //! - beams as Belytschko–Schwer resultant beams (ELFORM 2) whose `*SECTION_BEAM` gives the
 //!   profile's area, second moments, Saint-Venant torsion constant and shear area, the numbers
-//!   FieldCraft's own beam uses ([`fieldcraft_model::BeamProfile::properties`]), so the deck has
-//!   the same axial, bending, torsional and shear stiffness. The local axes match the model's:
-//!   r runs from node 1 to node 2, s is the section's orientation vector (written per element on
-//!   `*ELEMENT_BEAM_ORIENTATION`, no orientation node) made normal to r, the profile's local 1
-//!   (its width), and t = r × s its local 2 (its height); so ISS = ∫ t² dA is the model's I_y
-//!   and ITT = ∫ s² dA its I_z. Resultant beams take one shear area: an I or box profile whose
-//!   shear areas differ by direction is reported, as are beams of plastic or orthotropic
-//!   materials;
+//!   FieldCraft's own beam uses ([`fieldcraft_model::BeamProfile::properties`]; a `general`
+//!   profile's are its own), so the deck has the same axial, bending, torsional and shear
+//!   stiffness. The local axes match the model's: r runs from node 1 to node 2, s is the
+//!   section's orientation vector (written per element on `*ELEMENT_BEAM_ORIENTATION`, no
+//!   orientation node) made normal to r, the profile's local 1 (its width), and t = r × s its
+//!   local 2 (its height); so ISS = ∫ t² dA is the model's I_y and ITT = ∫ s² dA its I_z.
+//!   Resultant beams take one shear area: an I, box or general profile whose shear areas differ
+//!   by direction is reported, as are beams of plastic or orthotropic materials;
 //! - `*MAT_ELASTIC` for isotropic and `*MAT_ORTHOTROPIC_ELASTIC` (global material axes) for
 //!   orthotropic materials; von Mises plasticity as `*MAT_PLASTIC_KINEMATIC` (bilinear: the
 //!   tangent modulus E·H/(E + H) of the uniaxial curve, β = 1 isotropic or 0 kinematic, the
@@ -32,7 +32,8 @@
 //!   use (with the set's name as title);
 //! - couplings: kinematic as `*CONSTRAINED_NODAL_RIGID_BODY` (the reference point first in its
 //!   node set), distributing as `*CONSTRAINED_INTERPOLATION` (the reference point dependent on
-//!   the set's translations, equal weights);
+//!   the set's translations, each node weighted by ∫ N dA over the set's faces; a set of nodes
+//!   only: equal weights);
 //! - contact: a pair as `*CONTACT_AUTOMATIC_SURFACE_TO_SURFACE` between segment sets (the
 //!   secondary surface first; a tie as `*CONTACT_TIED_SURFACE_TO_SURFACE` likewise), general
 //!   contact as `*CONTACT_AUTOMATIC_SINGLE_SURFACE` on a segment
@@ -74,10 +75,12 @@
 //! 2D models (plane stress and plane strain in the XY plane) are `*SECTION_SHELL` parts with
 //! ELFORM 12 and 13 ([`elements`]); plane strain is per unit thickness in LS-DYNA, so only a
 //! thickness of 1 is written; pressures on 2D element edges are the consistent nodal forces
-//! (`*LOAD_NODE_POINT`).
+//! (`*LOAD_NODE_POINT`). Trusses and beams in a 2D model are refused by name: LS-DYNA's 2D
+//! analyses take its 2D element forms only.
 //!
 //! What LS-DYNA cannot take is an [`Error::Unsupported`] naming the item: beam profiles whose
-//! shear areas differ by direction and beams of plastic or orthotropic materials, body forces per
+//! shear areas differ by direction, beams of plastic or orthotropic materials and Euler–Bernoulli
+//! beam sections (the resultant beam always takes a shear area), body forces per
 //! volume, kinematic couplings of some degrees of freedom only, boundary
 //! conditions on a coupled reference point, gravity on different sets, hybrid formulations other
 //! than on tet4, reduced integration of quadratic elements, materials without a density, more
@@ -396,6 +399,11 @@ fn plan<'a>(model: &'a Model, r: &Resolved) -> Result<Plan<'a>> {
                 Load::BodyForce { .. } => {
                     refused.insert(format!("load `{l}`: a body force per unit volume (LS-DYNA's body loads are accelerations; use gravity)"));
                 }
+                Load::PipePressure { .. } => {
+                    refused.insert(format!(
+                        "load `{l}`: a pipe pressure (the resultant beam this writer writes, ELFORM 2, takes no pressure inside or around it)"
+                    ));
+                }
                 // In thermal_items.
                 Load::SurfaceFlux { .. } | Load::Convection { .. } | Load::Radiation { .. } | Load::HeatSource { .. } | Load::Temperature { .. } => {}
             }
@@ -410,8 +418,13 @@ fn plan<'a>(model: &'a Model, r: &Resolved) -> Result<Plan<'a>> {
         }
     };
     if r.is_planar() {
-        for name in model.sections().iter().filter(|(_, s)| matches!(s.kind, SectionKind::Rod { .. })).map(|(n, _)| n) {
-            refused.insert(format!("section `{name}`: trusses in a 2D model (LS-DYNA's 2D elements take no truss)"));
+        for (name, s) in model.sections() {
+            let (many, one) = match s.kind {
+                SectionKind::Rod { .. } => ("trusses", "truss"),
+                SectionKind::Beam { .. } => ("beams", "beam"),
+                _ => continue,
+            };
+            refused.insert(format!("section `{name}`: {many} in a 2D model (LS-DYNA's 2D elements take no {one})"));
         }
     }
     for m in &r.masses {
@@ -652,7 +665,9 @@ fn parts(d: &mut Deck, plan: &Plan) -> Result<()> {
                 d.header(&["t1", "t2", "t3", "t4"]);
                 d.card([Field::from(thickness), Field::from(thickness), Field::from(thickness), Field::from(thickness)]);
             }
-            SectionKind::Axisymmetric {} => return Err(broken(format!("section `{}`: axisymmetric sections have no LS-DYNA formulation", p.name))),
+            SectionKind::Axisymmetric { .. } => {
+                return Err(broken(format!("section `{}`: axisymmetric sections have no LS-DYNA formulation", p.name)));
+            }
         }
     }
     for (h, hgid) in &plan.hourglasses {
@@ -781,23 +796,34 @@ fn couplings(d: &mut Deck, model: &Model, r: &Resolved, plan: &Plan) -> Result<(
                 next_part = next_part.checked_add(1).ok_or_else(|| Error::Limit("too many parts".into()))?;
             }
             CouplingKind::Distributing => {
-                let sid = plan.sets.get(c.set.as_str()).copied().ok_or_else(|| broken(format!("coupling `{name}`: set `{}`", c.set)))?;
+                // Keyword User's Manual Vol. I, *CONSTRAINED_INTERPOLATION: one independent node card
+                // per node with its weight TWGHTX, or one card naming the node set.
+                let weights = crate::coupling_weights(model, r, name, c)?;
                 let ddof: i64 = c.dofs.list().iter().fold(0, |acc, d| acc * 10 + i64::from(*d));
                 d.comment(&format!("coupling `{name}`"));
+                if weights.is_some() {
+                    for line in crate::NODAL_WEIGHTS {
+                        d.comment(line);
+                    }
+                }
                 d.line("*CONSTRAINED_INTERPOLATION");
                 d.header(&["icid", "dnid", "ddof", "cidd", "ityp", "idnsw", "fgm"]);
-                // FGM = 1: the dependent node is not part of the mesh.
-                d.card([
-                    Field::from(next_interpolation),
-                    Field::from(rp),
-                    Field::Int(ddof),
-                    Field::Blank,
-                    Field::from(1),
-                    Field::Blank,
-                    Field::from(1),
-                ]);
-                d.header(&["inid", "idof"]);
-                d.card([Field::from(sid), Field::from(123)]);
+                // ITYP: blank, card 2 names a node; 1, a node set. FGM = 1: the dependent node is not part of the mesh.
+                let ityp = if weights.is_some() { Field::Blank } else { Field::from(1) };
+                d.card([Field::from(next_interpolation), Field::from(rp), Field::Int(ddof), Field::Blank, ityp, Field::Blank, Field::from(1)]);
+                match weights {
+                    Some(w) => {
+                        d.header(&["inid", "idof", "twghtx"]);
+                        for (node, weight) in w {
+                            d.card([Field::from(node), Field::from(123), Field::from(weight)]);
+                        }
+                    }
+                    None => {
+                        let sid = plan.sets.get(c.set.as_str()).copied().ok_or_else(|| broken(format!("coupling `{name}`: set `{}`", c.set)))?;
+                        d.header(&["inid", "idof"]);
+                        d.card([Field::from(sid), Field::from(123)]);
+                    }
+                }
                 next_interpolation += 1;
             }
         }
@@ -1028,7 +1054,12 @@ fn write_step(d: &mut Deck, model: &Model, r: &Resolved, plan: &Plan, step: &Ste
                 d.card([Field::Blank, Field::Blank, Field::Blank, Field::Blank, Field::from(1)]);
             }
         }
-        Procedure::ExplicitDynamic(_) | Procedure::HeatTransfer { .. } | Procedure::CoupledTemperatureDisplacement {} | Procedure::Buckle { .. } => {
+        Procedure::ExplicitDynamic(_)
+        | Procedure::HeatTransfer { .. }
+        | Procedure::CoupledTemperatureDisplacement {}
+        | Procedure::Buckle { .. }
+        | Procedure::Cavity { .. }
+        | Procedure::Driven { .. } => {
             return Err(Error::Unsupported { format: FORMAT, what: format!("step `{}`: {} steps", step.name, step.procedure.name()) });
         }
     }
@@ -1089,6 +1120,7 @@ fn write_step(d: &mut Deck, model: &Model, r: &Resolved, plan: &Plan, step: &Ste
                 }
                 Load::BodyForce { .. } => return Err(broken(format!("load `{name}`: a body force"))),
                 Load::Centrifugal { .. } => return Err(broken(format!("load `{name}`: a centrifugal load"))),
+                Load::PipePressure { .. } => return Err(broken(format!("load `{name}`: a pipe pressure"))),
                 Load::SurfaceFlux { .. } | Load::Convection { .. } | Load::Radiation { .. } | Load::HeatSource { .. } | Load::Temperature { .. } => {
                     return Err(broken(format!("load `{name}`: a {} load", load.kind())));
                 }

@@ -42,17 +42,26 @@ fn pick(result: &StepResult, field: Field, p: &Value) -> Result<Pick> {
     let pick = Pick { frame, mode: mode.unwrap_or(1) };
     let displacement = matches!(field, Field::Displacement | Field::DisplacementX | Field::DisplacementY | Field::DisplacementZ);
     match result.kind() {
-        Kind::Frequency(f) => {
+        Kind::Frequency(_) | Kind::Buckling(_) => {
+            let modes = result.kind().modes().unwrap_or(0);
             if frame.is_some() {
                 return Err(EngineError::invalid("frame", "frequency results have modes, not frames"));
             }
-            if pick.mode == 0 || pick.mode > f.modes.len() {
-                return Err(EngineError::invalid("mode", format!("must be from 1 to {}", f.modes.len())));
+            if pick.mode == 0 || pick.mode > modes {
+                return Err(EngineError::invalid("mode", format!("must be from 1 to {modes}")));
+            }
+        }
+        Kind::Cavity(c) => {
+            if frame.is_some() {
+                return Err(EngineError::invalid("frame", "cavity results have modes, not frames"));
+            }
+            if pick.mode == 0 || pick.mode > c.modes.len() {
+                return Err(EngineError::invalid("mode", format!("must be from 1 to {}", c.modes.len())));
             }
         }
         Kind::Static(s) => {
             if mode.is_some() {
-                return Err(EngineError::invalid("mode", "only frequency results have modes"));
+                return Err(EngineError::invalid("mode", "only frequency and cavity results have modes"));
             }
             if let Some(k) = frame {
                 let history = s.nonlinear.as_ref().ok_or_else(|| {
@@ -396,6 +405,7 @@ mod tests {
             reaction_total: 0.0,
             stats: Default::default(),
             warnings: vec![],
+            table_ranges: vec![],
         };
         s.store_result(StepResult::Implicit(fieldcraft_solver::StepResult::Heat(heat)));
         p["frame"] = json!(0);

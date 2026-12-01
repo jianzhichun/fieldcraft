@@ -33,11 +33,12 @@ macro_rules! existing {
 pub const SET_DELETE: &[Field] = existing!("Set", C::Set);
 pub const MATERIAL_DELETE: &[Field] = existing!("Material", C::Material);
 pub const MATERIAL_LIBRARY_LIST: &[Field] =
-    &[choice("family", "Family", fieldcraft_model::library::FAMILIES).help("Optional family filter; empty lists all nine cited entries.")];
+    &[choice("family", "Family", fieldcraft_model::library::FAMILIES).help("Optional family filter; empty lists every cited entry.")];
 pub const MATERIAL_LIBRARY: &[Field] = &[
-    choice("entry", "Library entry", fieldcraft_model::library::CHOICES).req().help("Cited constant isotropic properties, with product/temper/temperature limits in the report. Missing data stays absent; strengths never enable plasticity or damage."),
+    choice("entry", "Library entry", fieldcraft_model::library::CHOICES).req().help("Cited isotropic properties and temperature curves, with product/temper/temperature limits in the report. Missing data stays absent; strengths never enable plasticity or damage."),
     text("name", "Material name").hint("entry id").help("Optional unique name; empty uses the stable library entry id."),
     num("reference_temperature", "Stress-free temperature", D::Temperature).hint("20 degC").help("Your modelling choice: temperature of zero thermal strain. Defaults to 20 degrees Celsius, regardless of display units."),
+    num("temperature", "Property temperature", D::Temperature).hint("20 degC").help("Where temperature-dependent properties give their constants (the material keeps the whole curves: heat transfer follows them). Defaults to 20 degrees Celsius, regardless of display units."),
 ];
 pub const SECTION_DELETE: &[Field] = existing!("Section", C::Section);
 pub const REFERENCE_POINT_DELETE: &[Field] = existing!("Reference point", C::ReferencePoint);
@@ -225,6 +226,15 @@ const THERMAL: Field = group(
     ],
 )
 .help("Heat conduction, specific heat and thermal expansion, for heat-transfer and thermal-stress steps.");
+const ELECTROMAGNETIC: Field = group(
+    "electromagnetic",
+    "Electromagnetic",
+    &[
+        positive("permittivity", "Relative permittivity", D::None).help("1 in vacuum and nearly so in air; PTFE ≈ 2.1, FR-4 ≈ 4.4.").hint("1"),
+        positive("permeability", "Relative permeability", D::None).help("1 for almost every material but a magnetic one.").hint("1"),
+    ],
+)
+.help("How the material acts on electric and magnetic fields, for cavity steps.");
 
 /// One domain's coefficients of the Tait equation (melt or solid).
 const TAIT_DOMAIN: &[Field] = &[
@@ -278,6 +288,7 @@ pub const MATERIAL: &[Field] = &[
     DAMAGE,
     EROSION,
     THERMAL,
+    ELECTROMAGNETIC,
     PVT,
     PHASE_CHANGE,
     variants(
@@ -403,15 +414,21 @@ const PROFILE: Field = variants(
             "general",
             "General",
             &[
-                above_zero("area", "Area", D::Area).help("Cross-section area (also the shear area: shear factor 1).").req(),
-                above_zero("iy", "I_y", D::Of(Quantity::SecondMomentOfArea)).help("∫ z² dA: bending along the section's second axis.").req(),
-                above_zero("iz", "I_z", D::Of(Quantity::SecondMomentOfArea)).help("∫ y² dA: bending along the section's first axis.").req(),
-                above_zero("torsion", "J", D::Of(Quantity::SecondMomentOfArea)).help("Saint-Venant torsion constant.").req(),
+                above_zero("area", "Area", D::Area).help("Cross-sectional area.").req(),
+                above_zero("iy", "I_y", D::Of(Quantity::SecondMomentOfArea))
+                    .help("Second moment of area about the section's first axis (∫ z² dA: bending across the height).")
+                    .req(),
+                above_zero("iz", "I_z", D::Of(Quantity::SecondMomentOfArea))
+                    .help("Second moment of area about the section's second axis (∫ y² dA: bending across the width).")
+                    .req(),
+                above_zero("torsion", "J", D::Of(Quantity::SecondMomentOfArea)).help("Saint-Venant torsion constant (at most I_y + I_z).").req(),
+                above_zero("shear_y", "Shear area y", D::Area).help("Shear area for shear along the section's first axis (at most the area).").req(),
+                above_zero("shear_z", "Shear area z", D::Area).help("Shear area for shear along the section's second axis (at most the area).").req(),
             ],
         ),
     ],
 )
-.help("The beam's cross-section shape.")
+.help("The beam's cross-section: a shape, or its section properties (general).")
 .req()
 .def(r#"{"type": "rectangle"}"#);
 
@@ -523,7 +540,13 @@ pub const SECTION: &[Field] = &[
                     .help("Out-of-plane thickness of the plane-strain slice; results are per this length.")
                     .hint("1 mm")],
             ),
-            variant("axisymmetric", "Axisymmetric", &[]),
+            variant(
+                "axisymmetric",
+                "Axisymmetric",
+                &[flag("twist", "Twist")
+                    .help("A third unknown per node, the hoop displacement, so the body can be twisted about its axis (torque loads).")
+                    .def("false")],
+            ),
         ],
     )
     .help("What the elements are: solids, shells, beams, rods or 2D elements.")
@@ -540,9 +563,12 @@ pub const SECTION: &[Field] = &[
                 .help("Extra bending modes for linear hexahedra, so a coarse hex8 mesh bends without locking.")
                 .def("false"),
             flag("hybrid", "Hybrid").help("Pressure as an extra unknown, for nearly incompressible materials such as rubber.").def("false"),
+            choice("beam_theory", "Beam theory", &[("timoshenko", "Timoshenko"), ("euler_bernoulli", "Euler–Bernoulli")])
+                .help("Beam sections only. Timoshenko: with shear deformation and rotary inertia. Euler–Bernoulli: shear-rigid, for slender members.")
+                .def("\"timoshenko\""),
         ],
     )
-    .help("How the solid elements are integrated; the defaults suit most models."),
+    .help("How the elements are formulated; the defaults suit most models."),
 ];
 
 pub const REFERENCE_POINT: &[Field] = &[
@@ -680,9 +706,35 @@ pub const BOUNDARY_CONDITION: &[Field] = &[
                 ],
             ),
             variant("temperature", "Temperature", &[TARGET, num("value", "Temperature", D::Temperature).help("The prescribed temperature.").req()]),
+            variant(
+                "perfect_conductor",
+                "Perfect conductor",
+                &[target("target", "Faces").help("A set of element faces: the tangential electric field vanishes on them (cavity steps).").req()],
+            ),
+            variant(
+                "conductor",
+                "Conductor",
+                &[
+                    target("target", "Faces")
+                        .help("A set of element faces on a metal wall, which is not meshed: it absorbs power through its surface resistance (cavity steps: each mode's quality factor).")
+                        .req(),
+                    positive("conductivity", "Conductivity", D::None).help("Electrical conductivity in S/m: copper ≈ 5.8e7, aluminium ≈ 3.8e7, brass ≈ 1.6e7.").req().hint("S/m"),
+                    positive("permeability", "Relative permeability", D::None).help("The metal's relative permeability: 1 for copper, aluminium, silver and gold.").hint("1"),
+                ],
+            ),
+            variant(
+                "waveguide_port",
+                "Waveguide port",
+                &[
+                    target("target", "Faces")
+                        .help("A set of element faces across a waveguide, in one coordinate plane and filling a rectangle: its TE₁₀ mode enters and leaves there (driven steps).")
+                        .req(),
+                    int("port", "Port", 1, 64).help("The port's number in the S-matrix.").req().def("1"),
+                ],
+            ),
         ],
     )
-    .help("What is held: everything fixed, given displacements, a symmetry plane or a temperature.")
+    .help("What is held: everything fixed, given displacements, a symmetry plane, a temperature, a perfect conductor, a conductor or a waveguide port.")
     .req()
     .def("\"fixed\""),
 ];
@@ -747,6 +799,17 @@ pub const LOAD: &[Field] = &[
                 &[LOAD_SET, xyz("vector", "Force per volume", D::ForcePerVolume).help("A body force per unit volume, X, Y and Z components.").req()],
             ),
             variant(
+                "pipe_pressure",
+                "Pipe pressure",
+                &[
+                    reference("set", "Region", C::Set).help("The pipes: beam elements whose profile is a pipe with a bore.").req(),
+                    num("internal", "Internal pressure", D::Stress)
+                        .help("Pressure of what the pipe carries. It stresses the wall and pulls on the pipe's closed ends and bends.")
+                        .def("0"),
+                    num("external", "External pressure", D::Stress).help("Pressure around the pipe.").def("0"),
+                ],
+            ),
+            variant(
                 "centrifugal",
                 "Centrifugal",
                 &[
@@ -806,6 +869,7 @@ const FACE_CONDITION: &[Variant] = &[
     variant("wall", "Wall", &[]),
     variant("moving_wall", "Moving wall", &[xyz("velocity", "Velocity", D::Velocity).help("The velocity of the moving wall.").req()]),
     variant("slip", "Slip", &[]),
+    variant("symmetry", "Symmetry plane", &[]),
     variant(
         "velocity",
         "Velocity inlet",
@@ -821,11 +885,14 @@ const FACE_CONDITION: &[Variant] = &[
         "Pressure outlet",
         &[
             num("pressure", "Pressure", D::Stress).help("Pressure at the outlet, relative to the domain's reference.").req().def("0"),
-            choice("outflow", "Outflow", &[("uniform", "Uniform"), ("convective", "Convective")])
+            choice("outflow", "Outflow", &[("uniform", "Uniform"), ("convective", "Convective"), ("characteristic", "Characteristic")])
                 .help(
-                    "Uniform: the flow crosses the outlet normally. Convective: the flow leaves as it arrives, for outlets a wake or vortices reach.",
+                    "Uniform: the flow crosses the outlet normally. Convective: the flow leaves as it arrives, for outlets a wake or vortices reach. Characteristic: as uniform, but outgoing pressure waves leave instead of reflecting (CPU only, no checkpoints).",
                 )
                 .def("\"uniform\""),
+            above("sigma", "Relaxation σ", D::None, 0.0, 1.0)
+                .help("A characteristic outflow only: how fast its pressure relaxes to the outlet's (above 0, at most 1). Smaller reflects less of the slow waves but lets the mean pressure drift further.")
+                .hint("0.25"),
         ],
     ),
     variant("periodic", "Periodic", &[]),
@@ -1082,6 +1149,17 @@ pub const FLUID_DOMAIN: &[Field] = &[
         ],
     )
     .help("Zero-thickness no-slip sheets across the whole box; with heat they conduct through their thickness and each side's temperature and heat flux are reported. For now: closed boxes, clear of obstacles, laminar, no phase change or free surface, CPU only."),
+    rows(
+        "layers",
+        "Absorbing layers",
+        &[
+            choice("face", "Face", BOX_FACES).help("The box face the layer sits next to: a velocity or pressure face.").req(),
+            above_zero("width", "Width", D::Length).help("How far the layer reaches into the box from the face: a whole number of cell sizes.").req(),
+            above("reflection", "Reflection", D::None, 0.0, 1.0).help("The fraction of a wave's size the layer may send back, above 0 and below 1.").req(),
+            xyz("reference_velocity", "Reference velocity", D::Velocity).help("Pressure face only: the far-field velocity the layer pulls the flow toward."),
+        ],
+    )
+    .help("Absorbing layers next to open faces, kept on edit. The fluid solve refuses them for now (not supported yet)."),
     FREE_SURFACE,
 ];
 
@@ -1101,6 +1179,18 @@ pub const FLUID_THERMAL_BOUNDARY: &[Field] = &[
         .req()
         .def("\"x_min\""),
     variants("condition", "Condition", THERMAL_CONDITION).help("The thermal condition on that boundary.").req().def(r#"{"type": "temperature"}"#),
+];
+
+pub const FLUID_ABSORBING_LAYER: &[Field] = &[
+    reference("domain", "Domain", C::FluidDomain).help("The fluid domain whose face gets the layer.").req(),
+    choice("face", "Face", BOX_FACES).help("The box face the layer sits next to: a velocity or pressure face.").req(),
+    above_zero("width", "Width", D::Length).help("How far the layer reaches into the box from the face: a whole number of cell sizes.").req(),
+    above("reflection", "Reflection", D::None, 0.0, 1.0)
+        .help("The fraction of a wave's size the layer may send back, above 0 and below 1. Smaller reflects less and needs a wider layer.")
+        .req(),
+    xyz("reference_velocity", "Reference velocity", D::Velocity)
+        .help("Pressure face only: the far-field velocity the layer pulls the flow toward. Leave empty at a velocity face."),
+    flag("remove", "Remove").help("Clear this face's absorbing layer; the other fields are then left out."),
 ];
 
 pub const FLUID_COMPONENT_LIMIT: &[Field] = &[
@@ -1287,6 +1377,30 @@ const PROCEDURE: Field = variants(
         ),
         variant("coupled_temperature_displacement", "Coupled temperature–displacement", &[]),
         variant(
+            "cavity",
+            "Electromagnetic cavity",
+            &[
+                int("modes", "Modes", 1, 10_000).help("How many resonant modes to find.").req().def("10"),
+                positive("min_hz", "Min frequency", D::Hertz).help("Lowest frequency of interest."),
+                positive("max_hz", "Max frequency", D::Hertz).help("Highest frequency of interest."),
+                int("order", "Element order", 1, 2)
+                    .help("The Nédélec edge elements' order: 1 (6 unknowns per tetrahedron) or 2 (20), far more accurate on the same mesh.")
+                    .def("2"),
+            ],
+        ),
+        variant(
+            "driven",
+            "Electromagnetic driven (S-parameters)",
+            &[
+                positive("start_hz", "Start frequency", D::Hertz).help("The sweep's first frequency.").req(),
+                positive("stop_hz", "Stop frequency", D::Hertz).help("The sweep's last frequency.").req(),
+                int("points", "Points", 1, 10_000).help("Frequencies, spaced evenly from start to stop; each is one factorization.").def("1"),
+                int("order", "Element order", 1, 2)
+                    .help("The Nédélec edge elements' order: 1 (6 unknowns per tetrahedron) or 2 (20), far more accurate on the same mesh.")
+                    .def("2"),
+            ],
+        ),
+        variant(
             "fluid",
             "Fluid (lattice Boltzmann)",
             &[
@@ -1300,13 +1414,19 @@ const PROCEDURE: Field = variants(
                 choice("collision", "Collision", &[("trt", "Two relaxation times"), ("regularized", "Regularized"), ("hrr", "Hybrid regularized")])
                     .help("The lattice Boltzmann collision. Regularized stays stable with τ close to ½ (fast flows on coarse grids, sharp corners), at a little more cost per step. Hybrid regularized blends in the strain rate of finite differences (σ), which damps the shortest waves.")
                     .def("\"trt\""),
-                choice("walls", "Obstacle walls", &[("halfway", "Halfway"), ("interpolated", "Interpolated")])
-                    .help("Where the links into obstacles bounce back. Halfway puts every wall halfway between cells, a staircase on curved walls. Interpolated puts it where the surface crosses each link (Bouzidi et al. 2001): curved walls second order, best with τ ≤ 1; not mass conservative; on the CPU and the GPU.")
+                choice("walls", "Obstacle walls", &[("halfway", "Halfway"), ("interpolated", "Interpolated"), ("interpolated_quadratic", "Interpolated, quadratic")])
+                    .help("Where the links into obstacles bounce back. Halfway puts every wall halfway between cells, a staircase on curved walls. Interpolated puts it where the surface crosses each link (Bouzidi et al. 2001): curved walls second order, best with τ ≤ 1; not mass conservative; on the CPU and the GPU. Interpolated, quadratic reads three nodes in line (CPU and GPU), closer to the exact flow rate on walls off the grid; walls at rest only. With a turbulence model, curved or inclined obstacles on halfway walls are warned about.")
                     .def("\"halfway\""),
                 positive("magic", "TRT Λ", D::None).help("The two-relaxation-time magic parameter; 0.1875 is usual.").hint("0.1875"),
                 range("sigma", "HRR σ", D::None, 0.0, 1.0)
                     .help("The hybrid collision's share of the populations' own stress, above 0 and at most 1 (1 is Regularized); the rest comes from finite differences of the velocity.")
                     .hint("0.99"),
+                flag("trace_bulk_one", "Trace relaxation")
+                    .help("Hybrid collision only: relaxes the non-equilibrium density (trace) mode at the bulk rate 1 in every cell, which sets the bulk viscosity to 1/9 lattice units and damps density waves. For steady and low-Mach flows; keep it off for aeroacoustics and compressible transients (see the manual, Collision).")
+                    .def("false"),
+                positive("inlet_ramp", "Inlet ramp", D::Time)
+                    .help("The time over which every velocity face rises from the initial field to its velocity. Without it a start from rest sends a pressure wave of 2/Mach dynamic pressures through the box; a ramp of m × 4 L / c_s, L the inlet-to-outlet length, leaves a residual pressure coefficient of about (4/π)(2/Mach) |cos πm| / |4m² − 1| (see the manual).")
+                    .hint("none"),
                 group(
                     "steady",
                     "Stop at steady state",
@@ -1606,7 +1726,6 @@ const FEATURE_ANGLE: Field = range("feature_angle", "Feature angle", D::Degree, 
 
 pub const TET: &[Field] = &[
     BODY,
-    SURFACE,
     positive("size", "Element size", D::Length)
         .help("Target element edge length. Several elements through the thinnest wall are needed for accurate stresses.")
         .hint("1/20 of the diagonal"),
@@ -1635,7 +1754,6 @@ const HEX_ORDER: Field =
 
 pub const HEX_GENERATE: &[Field] = &[
     BODY,
-    SURFACE,
     HEX_SIZE,
     HEX_ORDER,
     choice(
@@ -1667,7 +1785,6 @@ const HEX_METHOD_NOTES: &[(&str, &str)] = &[
 
 pub const HEX_SWEEP: &[Field] = &[
     BODY,
-    SURFACE,
     HEX_SIZE,
     HEX_ORDER,
     choice("method", "Method", &[("swept", "Any sweep"), ("extrude", "Extrude"), ("sweep", "Sweep"), ("revolve", "Revolve")])
@@ -1680,7 +1797,7 @@ pub const HEX_SWEEP: &[Field] = &[
     FEATURE_ANGLE,
 ];
 
-pub const HEX_MAPPED: &[Field] = &[BODY, SURFACE, HEX_SIZE, HEX_ORDER, TOLERANCE, WELD, WELD_DISTANCE, FEATURE_ANGLE];
+pub const HEX_MAPPED: &[Field] = &[BODY, HEX_SIZE, HEX_ORDER, TOLERANCE, WELD, WELD_DISTANCE, FEATURE_ANGLE];
 
 pub const HEX_BLOCKS: &[Field] = &[
     references("bodies", "Cells", C::Body)
@@ -1923,7 +2040,6 @@ pub const SYMMETRY: &[Field] = &[
 
 pub const HEX_OCTREE: &[Field] = &[
     BODY,
-    SURFACE,
     HEX_SIZE,
     TOLERANCE,
     int("max_depth", "Refinement levels", 0, 5)
@@ -2390,7 +2506,7 @@ pub const TAG: &[Field] = &[
 // ---- Geometry and files ----
 
 pub const OPEN_DESIGN: &[Field] = &[
-    path("path", "Design", false).help("The SolidCraft design file to open.").req(),
+    path("path", "Design", false).help("The SolidCraft, STEP or IGES file to open.").req(),
     choice("model", "Model", &[("keep", "Keep the current model"), ("new", "Start a new model")])
         .help("Keep the current model with the new geometry, or start a new one.")
         .def("\"keep\""),
@@ -2603,6 +2719,19 @@ const CAMERA: &[Field] = &[
         .help("The vertical field of view; 0 is orthographic.")
         .hint("the camera's"),
 ];
+pub const VIEW_SECTION: &[Field] = &[
+    choice("plane", "Plane", &[("x", "Normal to X"), ("y", "Normal to Y"), ("z", "Normal to Z")])
+        .help("The plane normal to an axis; the side the axis points to is taken away (flip for the other)."),
+    num("at", "At", D::Length).help("Where the plane crosses the axis.").hint("the middle of the mesh"),
+    flag("flip", "Flip").help("Take away the other side."),
+    xyz("origin", "Origin", D::Length).help("A point on a plane of any direction (with Normal, instead of Plane)."),
+    vector("normal", "Normal", D::None, &["X", "Y", "Z"]).help("The direction of the side taken away."),
+    flag("off", "Off").help("Draw the model whole again."),
+];
+pub const VIEW_STYLE: &[Field] =
+    &[choice("style", "Style", &[("shaded_edges", "Shaded with edges"), ("shaded", "Shaded"), ("wireframe", "Wireframe")])
+        .help("How pictures draw the model.")
+        .req()];
 pub const VIEW_SAVE: &[Field] = &[
     text("name", "Name").help("The view's name; a view of that name is replaced.").req(),
     group("camera", "Camera", CAMERA).help("The camera kept: where it looks from and at.").hint("the camera last aimed"),
@@ -2779,7 +2908,12 @@ pub const GEOMETRY_CHECK: &[Field] = &[
     flag("mark", "Mark findings").help("Mark what is found in the viewport until the design changes.").def("true"),
 ];
 pub const TESSELLATE: &[Field] = &[reference("body", "Body", C::Body).help("The body to tessellate.").req(), TOLERANCE];
-pub const IMPORT_MESH: &[Field] = &[path("path", "3MF file", false).help("A 3MF surface mesh with named faces.").req()];
+pub const IMPORT_MESH: &[Field] = &[
+    path("path", "Triangle file", false).help("A 3MF, STL, OBJ, PLY or glTF surface mesh: shown, and usable as a fluid obstacle.").req(),
+    choice("unit", "Unit", &[("µm", "Micrometres"), ("mm", "Millimetres"), ("cm", "Centimetres"), ("m", "Metres"), ("in", "Inches"), ("ft", "Feet")])
+        .help("The length unit of a file that states none (STL, OBJ, PLY, a 3MF without one). A 3MF that states its unit, and glTF (metres), are read in their own.")
+        .hint("millimetres"),
+];
 pub const IMPORT_ORPHAN: &[Field] = &[
     path("path", "MSH file", false)
         .help("ASCII Gmsh MSH 4.1. Unitless coordinates use the current length unit. Replaces the mesh; remove existing mesh selections first, or import into a new model.")
@@ -2902,6 +3036,63 @@ pub const DECK_READ: &[Field] = &[
     .hint("current display preset"),
 ];
 
+pub const DECK_OPENFOAM: &[Field] = &[
+    path("path", "Case directory", true).help("Where to write the OpenFOAM case, for running it in OpenFOAM (sh Allrun).").req(),
+    STEP,
+    int("cell_factor", "Cell factor", 1, 8)
+        .help("Background cells of the spacing times this (1, 2, 4, 8); snappyHexMesh refines the obstacles back to the spacing.")
+        .hint("1"),
+    int("processes", "Processes", 1, fieldcraft_decks::openfoam::MAX_PROCESSES as i64).help("The ranks decomposeParDict and Allrun use.").hint("1"),
+    positive("max_courant", "Max Courant", D::None).help("The Courant number the time step adapts to (at most 1; compressible: 0.2 by default, at most 0.5).").hint("1"),
+    group(
+        "compressible",
+        "Compressible",
+        &[
+            positive("ambient", "Ambient pressure", D::Stress).help("The absolute pressure the model's gauge pressures count from.").req(),
+            num("temperature", "Temperature", D::Temperature).help("The initial, inflow and reservoir temperature.").req(),
+            positive("gas_constant", "Gas constant", D::SpecificHeat).help("The specific gas constant R/M of the gas.").req(),
+            positive("far_field", "Far-field length", D::Length)
+                .help("The far-field relaxation length of the non-reflecting outlets (OpenFOAM's waveTransmissive lInf): the distance over which an outlet's pressure relaxes towards the ambient.")
+                .req(),
+            rows_up_to(
+                "initial_pressure",
+                "Initial pressure",
+                &[
+                    xyz("min", "Min", D::Length).help("A corner of the box.").req(),
+                    xyz("max", "Max", D::Length).help("The opposite corner.").req(),
+                    num("pressure", "Pressure", D::Stress).help("The gauge pressure the box starts at.").req(),
+                ],
+                fieldcraft_decks::openfoam::gas::MAX_PRESSURE_BOXES,
+            )
+            .help("Boxes of the fluid that start at their own pressure (setFields)."),
+        ],
+    )
+    .help("Write a compressible case (rhoCentralFoam, a laminar ideal gas) instead of an incompressible one."),
+    rows_up_to(
+        "refine_boxes",
+        "Refine boxes",
+        &[
+            xyz("min", "Min", D::Length).help("A corner of the box.").req(),
+            xyz("max", "Max", D::Length).help("The opposite corner.").req(),
+            positive("spacing", "Spacing", D::Length).help("The cell size in the box.").hint("the domain's"),
+        ],
+        fieldcraft_decks::openfoam::MAX_REFINE_BOXES,
+    )
+    .help("Boxes refined to their own spacing (rounded to the background cell over a power of two)."),
+    xyz("location", "Location", D::Length).help("A point in the fluid, the side snappyHexMesh keeps.").hint("found"),
+];
+
+pub const RESULTS_OPENFOAM: &[Field] = &[
+    path("path", "Case directory", false)
+        .help("An OpenFOAM case written from a fluid step and run in OpenFOAM: reconstructed, or its processor directories.")
+        .req(),
+    positive("spacing", "Spacing", D::Length).help("The lattice the results are sampled on.").hint("the domain's"),
+    int("max_cells", "Max cells", 1, fieldcraft_lbm::Limits::MAX_ADDRESSABLE_CELLS as i64).help("Cap on the lattice cells.").hint("16000000"),
+    int("every", "Every", 1, i64::MAX).help("Every n-th written time, always with the last.").hint("1"),
+    num("from", "From", D::Time).help("The first written time read (inclusive).").hint("the first"),
+    num("to", "To", D::Time).help("The last written time read (inclusive).").hint("the last"),
+];
+
 pub const EXPORT_STL: &[Field] = &[
     path("path", "File", true).help("Where to write the STL file.").req(),
     reference("set", "Set", C::Set).help("Write only this set's element faces; the whole outer surface when empty.").hint("the outer surface"),
@@ -2937,6 +3128,8 @@ pub const SOLVE_FREQUENCY: &[Field] = &[
     int("max_iterations", "Max Lanczos vectors", 1, 3000).help("Cap on the Lanczos vectors.").hint("3000"),
     THREADS,
 ];
+pub const SOLVE_CAVITY: &[Field] =
+    &[STEP, MAX_DOFS, MAX_FACTOR, int("max_iterations", "Max Lanczos vectors", 1, 3000).help("Cap on the Lanczos vectors.").hint("3000"), THREADS];
 pub const SOLVE_BUCKLE: &[Field] =
     &[STEP, MAX_DOFS, MAX_FACTOR, int("max_iterations", "Max Lanczos vectors", 1, 3000).help("Cap on the Lanczos vectors.").hint("3000"), THREADS];
 pub const SOLVE_EXPLICIT: &[Field] = &[
@@ -2953,6 +3146,15 @@ pub const SOLVE_HISTORY: &[Field] = &[
     references("sets", "Sets", C::Set)
         .help("Nonlinear static steps: the sets whose mean displacement and reaction sum to give per frame; the boundary-condition sets when none."),
     int("node", "Node", 1, 4_294_967_295).help("Nonlinear static steps: a node whose displacement to give per frame."),
+];
+const OMEGA: Field = above("", "Angular frequency", D::None, 0.0, std::f64::consts::PI).help("Radians per lattice step, above 0 and at most π.");
+pub const OUTLET_REFLECTION: &[Field] = &[
+    above("sigma", "Relaxation σ", D::None, 0.0, 1.0)
+        .help("The characteristic outlet's relaxation, above 0 and at most 1 (0.25 is the outflow's default).")
+        .req(),
+    list("omegas", "Angular frequencies", &OMEGA, fieldcraft_lbm::reflection::MAX_FREQUENCIES)
+        .help("At most 16 angular frequencies, above 0 and at most π radians per lattice step; defaults to [0.01, 0.02, 0.04].")
+        .hint("[0.01, 0.02, 0.04]"),
 ];
 pub const SOLVE_FLUID: &[Field] = &[
     STEP,
@@ -3080,6 +3282,10 @@ const CONTOUR_FIELDS: &[(&str, &str)] = &[
     ("contact_status", "Contact status"),
     ("contact_shear", "Contact shear"),
     ("contact_slip", "Contact slip"),
+    ("electric_field", "Electric field magnitude"),
+    ("electric_field_x", "Electric field X"),
+    ("electric_field_y", "Electric field Y"),
+    ("electric_field_z", "Electric field Z"),
     ("none", "None"),
 ];
 /// The nodal fields, without "none": what a path plot or an XY series reads.

@@ -85,6 +85,30 @@ impl MemoryFs {
         Ok(())
     }
 
+    /// Whether any file lies under `dir`, at any depth. Paths order by component, so everything
+    /// under `dir` follows it at once (a file at `dir` itself is not under it).
+    pub fn holds_any(&self, dir: &Path) -> bool {
+        use std::ops::Bound::{Excluded, Unbounded};
+        self.files.range::<Path, _>((Excluded(dir), Unbounded)).next().is_some_and(|(p, _)| p.starts_with(dir))
+    }
+
+    /// The folders directly in `dir`, in path order: implied by the paths of the files under them.
+    pub fn dirs(&self, dir: &Path) -> Vec<PathBuf> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let mut out: Vec<PathBuf> = Vec::new();
+        for (p, _) in self.files.range::<Path, _>((Excluded(dir), Unbounded)) {
+            let Ok(rest) = p.strip_prefix(dir) else { break };
+            let mut parts = rest.components();
+            if let (Some(first), Some(_)) = (parts.next(), parts.next()) {
+                let child = dir.join(first);
+                if out.last() != Some(&child) {
+                    out.push(child);
+                }
+            }
+        }
+        out
+    }
+
     /// The files directly in `dir`, in path order.
     pub fn list(&self, dir: &Path) -> Vec<PathBuf> {
         // Paths order by component, so everything under `dir` follows it.
@@ -130,6 +154,24 @@ mod tests {
         m.remove(a).unwrap();
         assert!(m.take_writes().is_empty(), "a removed file is not handed out");
         assert!(!m.is_file(a) && m.remove(a).is_err() && m.read(a, 100).is_err());
+    }
+
+    #[test]
+    fn a_folder_holds_what_lies_under_it_at_any_depth() {
+        let mut m = MemoryFs::default();
+        m.insert(Path::new("/case2/x"), vec![]).unwrap();
+        assert!(!m.holds_any(Path::new("/case")), "a sibling folder's file is not under it");
+        m.insert(Path::new("/case/system/controlDict"), vec![]).unwrap();
+        assert!(m.holds_any(Path::new("/case")), "a file in a subfolder");
+        assert!(!m.holds_any(Path::new("/case/constant")));
+        m.insert(Path::new("/b"), vec![]).unwrap();
+        m.insert(Path::new("/b/c"), vec![]).unwrap();
+        assert!(m.holds_any(Path::new("/b")), "a file at the folder's own path does not hide what is under it");
+        m.insert(Path::new("/case/0.5/U"), vec![]).unwrap();
+        m.insert(Path::new("/case/0.5/p"), vec![]).unwrap();
+        m.insert(Path::new("/case/case.foam"), vec![]).unwrap();
+        let dirs = m.dirs(Path::new("/case"));
+        assert_eq!(dirs, vec![PathBuf::from("/case/0.5"), PathBuf::from("/case/system")], "each folder once, not the files");
     }
 
     #[test]

@@ -160,11 +160,11 @@ fn legend_layout(plot: &Plot, painter: &egui::Painter, view: Rect, rect: Rect, b
         step.push_str(&frame_text(increments, k, n, at, unit_of(Quantity::Time, &plot.units).as_deref()));
     }
     if let Some(a) = plot.amplitude {
-        let what = if matches!(plot.result.kind(), Kind::Frequency(_)) { "Mode amplitude" } else { "Proportional load" };
+        let what = if plot.result.kind().modal().is_some() { "Mode amplitude" } else { "Proportional load" };
         lines.push((format!("{what} × {} (display interpolation)", number(a)), t.text_dim));
     }
     lines.push((step, t.overlay_text));
-    if !plot.is_fluid() {
+    if !plot.is_fluid() && !matches!(plot.result.kind(), Kind::Cavity(_)) {
         lines.push((deformation(plot), t.text_dim));
     }
     if plot.unavailable {
@@ -381,6 +381,18 @@ fn probe(app: &ModelApp, plot: &Plot, painter: &egui::Painter, rect: Rect, legen
     label_beside(painter, at, p.lines.join("\n"), rect, legend, placed, t);
 }
 
+/// Results panel body inside the hosted card: vertical scroll area with shared card padding.
+pub(crate) fn body(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
+    let Some(plot) = app.plot() else { return };
+    let k = solidcraft_theme::Tokens::get();
+    egui::ScrollArea::vertical().id_salt("fc_results_scroll").min_scrolled_height(0.0).auto_shrink([false, false]).show(ui, |ui| {
+        egui::Frame::NONE.inner_margin(crate::context::panel_body_margin(&k)).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = k.form_gap_y;
+            controls(app, &plot, ui, t);
+        });
+    });
+}
+
 /// The results controls (the Results card): step, contour field,
 /// deformation, modes, animation, what the viewport marks, reaction sums and the probed node.
 /// Every control runs a command or a view setting.
@@ -440,7 +452,8 @@ fn rows(app: &mut ModelApp, plot: &Plot, ui: &mut egui::Ui, t: &Tokens) {
     }
     if plot.is_fluid() {
         flow_rows(plot, ui, &mut run);
-    } else {
+    } else if !matches!(plot.result.kind(), Kind::Cavity(_)) {
+        // A cavity mode is a field, not a deformation.
         deformation_rows(plot, ui, &mut run);
     }
     kit::row(ui, "Show", |ui| {
@@ -497,26 +510,19 @@ fn rows(app: &mut ModelApp, plot: &Plot, ui: &mut egui::Ui, t: &Tokens) {
             }
         });
         kit::status_line(ui, &format!("load factor {}", number(factor)), kit::StatusTone::Dim);
-    } else if let Kind::Frequency(f) = plot.result.kind() {
-        kit::divider(ui, "fc_results_modes");
-        kit::text(ui, "Modes", kit::Text::Heading("fc_results_modes"));
-        egui::ScrollArea::vertical().id_salt("fc_results_modes").max_height(kit::row_height() * 5.0).show(ui, |ui| {
-            // Justified: the selected mode highlights across the panel, not only behind its text.
-            ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
-                for (i, m) in f.modes.iter().enumerate() {
-                    let mode = i + 1;
-                    if ui
-                        .selectable_label(
-                            plot.view.mode == mode,
-                            format!("{mode}   {}", crate::results::mode_value(f.buckling.is_some(), m.eigenvalue, m.frequency, &plot.units)),
-                        )
-                        .clicked()
-                    {
-                        run.push(("results.modes", json!({"mode": mode})));
-                    }
-                }
-            });
+    } else if let Some(modal) = plot.result.kind().modal() {
+        let labels = modal.modes.iter().map(|m| crate::results::mode_value(modal.buckling, m.eigenvalue, m.frequency, &plot.units));
+        modes(ui, plot, labels, &mut run);
+    } else if let Kind::Cavity(c) = plot.result.kind() {
+        // With conductors, each mode's quality factor beside its frequency.
+        let labels = c.modes.iter().map(|m| {
+            let f = crate::results::mode_value(false, 0.0, m.frequency, &plot.units);
+            match m.quality {
+                Some(q) => format!("{f} · Q {}", number(q)),
+                None => f,
+            }
         });
+        modes(ui, plot, labels, &mut run);
     } else if let Kind::Heat(h) = plot.result.kind() {
         kit::divider(ui, "fc_results_heat");
         heat_flows(ui, &fieldcraft_engine::results::heat_flows(h, &plot.units), &plot.units);
@@ -572,6 +578,9 @@ fn rows(app: &mut ModelApp, plot: &Plot, ui: &mut egui::Ui, t: &Tokens) {
     }
 }
 
+/// The hover text of a saved view's row in the Views list.
+pub(crate) const SAVED_VIEW_HOVER: &str = "Show this view: its camera and results display";
+
 /// The saved views: a list that shows one (`view.restore`) and Save View… (`view.save`'s
 /// form, the viewport's camera filled in); whether Save View… was clicked.
 fn views_row(app: &ModelApp, ui: &mut egui::Ui, run: &mut Vec<(&'static str, Value)>) -> bool {
@@ -582,11 +591,7 @@ fn views_row(app: &ModelApp, ui: &mut egui::Ui, run: &mut Vec<(&'static str, Val
         ui.add_enabled_ui(!views.is_empty(), |ui| {
             kit::bounded_dropdown_menu(ui, "fc_results_views", shown, ui.available_width(), |ui| {
                 for v in views {
-                    if ui
-                        .selectable_label(current == Some(v.name.as_str()), &v.name)
-                        .backing_on_hover_text("Show this view: its camera and results display")
-                        .clicked()
-                    {
+                    if ui.selectable_label(current == Some(v.name.as_str()), &v.name).backing_on_hover_text(SAVED_VIEW_HOVER).clicked() {
                         run.push(("view.restore", json!({"name": v.name})));
                     }
                 }
@@ -603,6 +608,24 @@ fn views_row(app: &ModelApp, ui: &mut egui::Ui, run: &mut Vec<(&'static str, Val
 fn column_number_field(ui: &mut egui::Ui, value: &mut f64, range: std::ops::RangeInclusive<f64>, speed: f64, suffix: &str) -> egui::Response {
     ui.spacing_mut().interact_size.x = ui.available_width();
     kit::number_field(ui, value, range, speed, suffix)
+}
+
+/// The Modes list of a frequency, buckling or cavity result: each mode and its `labels` entry
+/// (frequency or load factor); a click shows it.
+fn modes(ui: &mut egui::Ui, plot: &Plot, labels: impl Iterator<Item = String>, run: &mut Vec<(&'static str, Value)>) {
+    kit::divider(ui, "fc_results_modes");
+    kit::text(ui, "Modes", kit::Text::Heading("fc_results_modes"));
+    egui::ScrollArea::vertical().id_salt("fc_results_modes").max_height(kit::row_height() * 5.0).show(ui, |ui| {
+        // Justified: the selected mode highlights across the panel, not only behind its text.
+        ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
+            for (i, label) in labels.enumerate() {
+                let mode = i + 1;
+                if ui.selectable_label(plot.view.mode == mode, format!("{mode}   {label}")).clicked() {
+                    run.push(("results.modes", json!({"mode": mode})));
+                }
+            }
+        });
+    });
 }
 
 /// The deformation rows of the results grid: Deformed (with its scale) and Animate.
@@ -733,7 +756,7 @@ fn probed(app: &ModelApp, plot: &Plot, ui: &mut egui::Ui) -> Option<Value> {
     }
     kit::button(ui, "Export CSV…", kit::Button::Normal).backing_on_hover_text("Write the node's results to a CSV file").clicked().then(|| {
         let mut params = json!({"what": "probe", "step": p.step, "nodes": [p.node]});
-        if matches!(plot.result.kind(), Kind::Frequency(_)) {
+        if plot.result.kind().modes().is_some() {
             params["mode"] = json!(p.mode);
         }
         if let Some(f) = p.frame {
@@ -910,8 +933,8 @@ fn line_plot(ui: &mut egui::Ui, lines: &[Line], x_name: &str, x_unit: Option<&st
 pub fn xy_options(s: &fieldcraft_engine::Session, r: &fieldcraft_engine::StepResult) -> Vec<(String, Value, Option<Value>)> {
     use fieldcraft_engine::cmd::xy;
     let mut out = Vec::new();
-    if let Kind::Frequency(f) = r.kind() {
-        out.push(if f.buckling.is_some() {
+    if let Some(modal) = r.kind().modal() {
+        out.push(if modal.buckling {
             ("Buckling load factor".to_string(), json!("load_factor"), None)
         } else {
             ("Frequency".to_string(), json!("frequency"), None)

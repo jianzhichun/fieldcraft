@@ -16,13 +16,13 @@ from the published literature, and the deck writers map each element to each sol
 | **Commands** | `model.section.create`, `model.section.edit`; `model.mass.create`, `model.spring.create` (discrete elements) |
 | **Step procedure** | every structural procedure; which elements each accepts is in [Availability by procedure](#availability-by-procedure) |
 | **Solver** | `crates/fem` kernels, assembled by `crates/solver` (implicit, CPU, f64) and `crates/explicit` |
-| **Method** | isoparametric displacement elements (Zienkiewicz, Taylor & Zhu 2013; Hughes 2000), incompatible modes (Wilson et al. 1973; Taylor, Beresford & Wilson 1976), mixed u–p (Hughes 2000 §4.3–4.5), MITC shells (Dvorkin & Bathe 1984; Lee & Bathe 2004), interdependent Timoshenko beam (Friedman & Kosmatka 1993) |
-| **Verified by** | patch tests of every element and formulation, `patch-*`, `mh-solid-patch`, `cantilever-*`, `lame-cylinder*`, `kirsch-plate*`, `mh-thick-cylinder`, NAFEMS LE1–LE7, `scordelis-lo-roof-*`, `pinched-cylinder`; `crates/solver/tests/{verification,plane,structural,hybrid,one_d}.rs`, `crates/fem/src/basis.rs` tests |
+| **Method** | isoparametric displacement elements (Zienkiewicz, Taylor & Zhu 2013; Hughes 2000), incompatible modes (Wilson et al. 1973; Taylor, Beresford & Wilson 1976), mixed u–p (Hughes 2000 §4.3–4.5), MITC shells (Dvorkin & Bathe 1984; Lee & Bathe 2004), interdependent Timoshenko beam (Friedman & Kosmatka 1993), pipes under pressure (Lamé in Timoshenko & Goodier 1970; Sparks 1984) |
+| **Verified by** | patch tests of every element and formulation, `patch-*`, `mh-solid-patch`, `cantilever-*`, `lame-cylinder*`, `kirsch-plate*`, `mh-thick-cylinder`, NAFEMS LE1–LE7, `scordelis-lo-roof-*`, `pinched-cylinder`, `pinched-hemisphere`, `pipe-closed-pressure`, `pipe-pressure-loop`; `crates/solver/tests/{verification,plane,structural,hybrid,one_d}.rs` (including `euler_bernoulli_cantilever_deflection_is_exact`, `euler_bernoulli_portal_frame_matches_the_slope_deflection_solution`, `euler_bernoulli_cantilever_frequencies`), `crates/fem/src/basis.rs` tests |
 
 ## Synopsis
 
-A solid section with incompatible-mode hexahedra, a hybrid section for rubber, a shell and a
-beam:
+A solid section with incompatible-mode hexahedra, a hybrid section for rubber, a shell, a
+Timoshenko beam and an Euler–Bernoulli beam:
 
 ```json
 {"command": "model.section.create", "params": {"name": "body", "set": "all", "material": "Steel",
@@ -34,6 +34,10 @@ beam:
 {"command": "model.section.create", "params": {"name": "frame", "set": "members", "material": "Steel",
   "kind": {"type": "beam", "profile": {"type": "i", "height": 100, "width": 50, "web": 5, "flange": 8},
            "orientation": [0, 0, 1]}}}
+{"command": "model.section.create", "params": {"name": "post", "set": "posts", "material": "Steel",
+  "kind": {"type": "beam", "profile": {"type": "rectangle", "width": 20, "height": 20},
+           "orientation": [0, 1, 0]},
+  "formulation": {"beam_theory": "euler_bernoulli"}}}
 ```
 
 ## Parameters
@@ -46,6 +50,7 @@ beam:
 | `type` | `plane_stress` | — | 2D continuum, σzz = 0; `thickness` required |
 | `type` | `plane_strain` | — | 2D continuum, εzz = 0; `thickness` 1 mm by default |
 | `type` | `axisymmetric` | — | 2D continuum in the half plane x ≥ 0, revolved about Y; forces, reactions and masses are totals over 2π |
+| `twist` | `true`, `false` | `false` | axisymmetric sections: a third unknown per node, the hoop displacement u_θ (degree of freedom 3), for torsion |
 | `type` | `shell` | — | flat MITC shells (tri3, quad4) |
 | `thickness` | > 0 | — | shell or plane stress/strain thickness |
 | `offset` | −0.5 to 0.5 | 0 | shell reference surface offset from the mid-surface, as a fraction of the thickness (0.5: on the side the normal points to) |
@@ -53,14 +58,15 @@ beam:
 | `type` | `composite` | — | layered MITC shells (tri3, quad4); no section `material` |
 | `plies` | `[{material, thickness, angle, points}]`, bottom to top | — | each ply's material (isotropic, or orthotropic in the ply's axes), thickness, angle in degrees about the normal from the section's material 1-axis (default 0) and integration points (default 3) |
 | `orientation` | `{rule, axis, rotation}` | `{"rule": "vector", "axis": [1, 0, 0]}` | where the material 1-axis lies on each element: `vector` projects `axis` onto it (global Z, then X, when `axis` is within 0.1° of the normal), `first_edge` takes the element's first edge (node 1 to 2, Nastran's default); `rotation` turns it about the normal, in degrees. Per-element directions come from `model.section.orientation` (a CSV file) or an Abaqus element distribution |
-| `type` | `beam` | — | two-node Timoshenko beam (beam2) |
-| `profile` | `rectangle {width, height}`, `circle {radius}`, `pipe {radius, thickness}`, `i {height, width, web, flange}`, `box {width, height, thickness}` | — | the cross-section; `width` along local y, `height` along local z |
-| `orientation` | `[x, y, z]`, nonzero, not along the beam | — | the profile's local y direction, projected normal to each beam's axis |
+| `type` | `beam` | — | two-node beam (beam2): Timoshenko, or Euler–Bernoulli by the formulation |
+| `profile` | `rectangle {width, height}`, `circle {radius}`, `pipe {radius, thickness}`, `i {height, width, web, flange}`, `box {width, height, thickness}`, `general {area, iy, iz, torsion, shear_y, shear_z}` | — | the cross-section; `width` along local y, `height` along local z; a general profile gives the section properties directly in the principal local axes (iy = ∫ z² dA, iz = ∫ y² dA), refused when no section could have them: a shear area above the area, a torsion constant above iy + iz, or iy + iz below A²/2π (a disc's) |
+| `orientation` | `[x, y, z]`, nonzero, not along the beam | — | the profile's local y direction, projected normal to each beam's axis; in a 2D model along Z (`[0, 0, 1]`): the width out of the plane, the height in it |
 | `type` | `rod` | — | truss (rod2, rod3) |
 | `area` | > 0 | — | truss cross-sectional area |
 
 A 2D model is 2D as a whole: its elements lie in the XY plane, and 2D and solid sections are not
-mixed in one model (trusses may join either).
+mixed in one model. Trusses and beams join a plane stress or plane strain model: a truss node carries
+Ux and Uy, a beam node Ux, Uy and Rz. A model of trusses or beams alone is a 3D model.
 
 ### Formulation (`formulation`)
 
@@ -69,6 +75,7 @@ mixed in one model (trusses may join either).
 | `integration` | `full`, `reduced` | `full` | `reduced` exists for hex20 (2 × 2 × 2) and quad8 (2 × 2), and for hex8 in explicit dynamics (one point with hourglass control); elsewhere it is refused |
 | `incompatible_modes` | `true`, `false` | `false` | enhanced bending modes: hex8 (solid sections) and quad4 (2D sections) only; needs full integration |
 | `hybrid` | `true`, `false` | `false` | mixed displacement–pressure: solid, plane strain and axisymmetric sections only; isotropic materials only |
+| `beam_theory` | `timoshenko`, `euler_bernoulli` | `timoshenko` | beam sections only; Euler–Bernoulli is the shear-rigid Hermite cubic element without rotary inertia in bending |
 
 ### Discrete elements
 
@@ -89,14 +96,16 @@ Every unknown is a pair (node, `DofKind`):
 | `Rx`, `Ry`, `Rz` | rotations about X, Y, Z | 4, 5, 6 |
 | `P` | pressure (mixed u–p elements) | 8 |
 | `T` | temperature | 11 |
+| `E1`, `E2` | the field unknowns of an edge element's edges and faces (`fieldcraft_fem::nedelec`) | none |
 
-The enum order (Ux, Uy, Uz, Rx, Ry, Rz, T, P) is the numbering order within a node.
-`DofKind::from_number` / `number` convert to the 1-based numbers boundary conditions use;
+The enum order (Ux, Uy, Uz, Rx, Ry, Rz, T, P, E1, E2) is the numbering order within a slot.
+`DofKind::from_number` / `number` convert to the 1-based numbers boundary conditions use
+(`number` is `None` for E1 and E2);
 `from_direction` / `direction` to the structural directions 0–5.
 
 An element declares its unknowns as `ElementDofs { node: DofSet, internal: Internal }`: the
 kinds every node of the element carries (`DofSet::TRANSLATIONS` for solids, `PLANE` for 2D
-elements, `STRUCTURAL` for shells and beams, `TEMPERATURE` for heat conduction, translations plus
+elements, `PLANE_FRAME` (Ux, Uy, Rz) for the beams of a 2D model, `STRUCTURAL` for shells and beams, `TEMPERATURE` for heat conduction, translations plus
 `PRESSURE` for continuous-pressure mixed elements), and the internal unknowns it condenses out
 itself (`incompatible_modes`, discontinuous `pressure`), which never reach the global system.
 Element matrices are ordered node by node, the node's kinds in `DofKind` order (a shell's
@@ -106,12 +115,16 @@ Element matrices are ordered node by node, the node's kinds in `DofKind` order (
 
 **Numbering** (`DofLayout`). `DofLayout::builder()` collects what every node needs
 (`element(labels, dofs)`; `node(label, kinds)` for constraints and boundary conditions that need
-a kind no element gives; `point(label, kinds)` for reference points), then `build()`. A node
-carries the union of what was asked for. Unknowns are numbered mesh nodes in label order, each
-node's kinds in `DofKind` order, then the points in the order added; a slot's unknowns are
-contiguous, so a node pair is one dense block in the assembled matrix, and the same model always
-gives the same numbering. Lookups: `node(label)` / `slot(label)` (mesh nodes `0..nodes()`,
-points `point_slot(k)`), `dof(slot, kind)`, `range(slot)`, `kinds(slot)`,
+a kind no element gives; `edge([a, b], kinds)` and `face([a, b, c], kinds)` for the unknowns of
+mesh edges and faces, which edge elements declare; `point(label, kinds)` for reference points),
+then `build()`. A node, edge or face carries the union of what was asked for. Unknowns are
+numbered mesh nodes in label order, then the edges and the faces that carry unknowns, each in the
+order of their sorted labels, then the points in the order added; within a slot its kinds are in
+`DofKind` order and its unknowns are contiguous, so a node pair is one dense block in the
+assembled matrix, and the same model always gives the same numbering. Lookups: `node(label)` /
+`slot(label)` (mesh nodes `0..nodes()`), `edge([a, b])` and `face([a, b, c])` (either order;
+`None` for one without unknowns or with a repeated node), `point_slot(k)`, `dof(slot, kind)`,
+`range(slot)`, `kinds(slot)`,
 `locate(dof) -> (slot, kind)`, `element_dofs(slots, kinds)`, `describe(dof)`, `stride()`
 (uniform layouts).
 
@@ -261,10 +274,27 @@ axisymmetric B-bar): K = ∫ Bᵀ D_dev B dV + κ g gᵀ / V with g = ∫ Bᵀ m
 hoop strain included in the volumetric part. The linear triangle locks and is refused; plane
 stress has no volume constraint and is refused.
 
+**Axisymmetric with twist** (`crate::twist`): with `"twist": true` each node carries a third
+unknown, the hoop displacement u_θ on the model's Z (degree of freedom 3). The element strains are
+γ_rθ = ∂u_θ/∂r − u_θ/r and γ_zθ = ∂u_θ/∂z, reported as the components xz and yz, and the twist
+stiffness is K_θ = ∫ Bᵀ C B 2πr dA at the element's stiffness points, with C = (G₁₃, G₂₃). It is
+uncoupled from the meridian unknowns, whose formulations (reduced, incompatible modes, hybrid) are
+unchanged, and u_θ is held at zero on the axis. Loads: hoop forces and tractions may have a Z
+component; a moment `[0, T, 0]` on a set is a torque about the axis, spread over the element edges
+as Mᵢ = T qᵢ rᵢ / Σⱼ qⱼ rⱼ, with qᵢ = ∫ Nᵢ r 2πr ds (about rᵢ² ds: the weights of τ ∝ r, the forces a rigid rotation of the surface works against) so that Σ = T on any mesh. The sense is right-handed about +Y, as in 3D: the hoop direction is Z, a rotation about +Y carries +X toward −Z, so a torque T gives a z displacement of −κ r z (the hoop displacement of a right-handed twist about +Y) and hoop forces −Mᵢ/rᵢ. A torque on a node on the axis is refused.
+Results: u_θ is `displacement[2]`; the Z totals are sums of hoop forces, which balance as torques.
+Uniform torsion is reproduced exactly on rectangular quad4 and straight-sided quad8, and to the
+integration rule's accuracy on tri6 and reduced quad8; tri3 is second order. Measured on the solid
+shaft (r ≤ 2, 2 × 4 → 4 × 8 cells, notes §4): quad4 and quad8 to 10⁻¹⁴ or better, quad8 reduced
+1.1·10⁻³ → 2.7·10⁻⁴, tri6 2.0·10⁻⁴ → 5.1·10⁻⁵, tri3 1.6·10⁻¹ → 4.8·10⁻². Sources: Zienkiewicz,
+Taylor & Zhu, *The Finite Element Method*, 7th ed., 2013, §6.6; Timoshenko & Goodier 1970, ch. 10.
+Twist is for linear static and frequency steps; hoop body forces, nonlinear and buckling steps are
+refused.
+
 ### Shells
 
 Flat MITC4 quadrilaterals and MITC3 triangles (`crate::shell`) with six unknowns per node. Each
-element is projected onto its mean plane, where membrane, Reissner–Mindlin plate and drilling
+element is built on its mean plane, where membrane, Reissner–Mindlin plate and drilling
 stiffness are superposed in local axes and rotated to the global ones (the facet approach;
 Zienkiewicz, Taylor & Fox 2014, ch. 9–10). Quadrilaterals on a cylinder whose edges follow the
 generators and the circumference are exactly flat.
@@ -298,7 +328,12 @@ generators and the circumference are exactly flat.
   in-plane rotation of a parallelogram is linear, which θ_z interpolates exactly, so the penalty
   does not lock; scaled with G t, it ties each node's normal rotation to the membrane as the mesh
   is refined. The Scordelis–Lo and pinched-cylinder results change by less than 0.5 % for γ from
-  G/1000 to G.
+  G/1000 to G. On twisted surfaces the penalty adds (t τ)² / (6 (1 − ν) γ/G) to the plate-bending
+  compliance at any mesh (τ the twist rate), so a thick twisted shell is soft by that amount.
+- **Warped quadrilaterals.** The four nodes lie h, −h, h, −h off the mean plane; each corner of the
+  flat element is rigidly tied to its node (u − h θ_y, v + h θ_x), so rigid motions strain nothing
+  (MacNeal 1978; Belytschko, Wong & Chiang 1992). Elements warped by more than a tenth of their
+  size are refused.
 - **Mass.** Consistent: ρ t on the translations, ρ (t³/12 + t e²) on the rotations, ρ t e
   coupling translations and bending rotations when the reference surface is offset; the drilling
   rotation takes the bending rotary inertia, which keeps the mass matrix positive definite.
@@ -323,6 +358,13 @@ z = x × y (its `height` direction).
   K = ∫ (EI θ′ᵀ θ′ + G A_s (w′ − θ)ᵀ (w′ − θ)) dx and consistent mass
   M = ∫ (ρA N_wᵀ N_w + ρI N_θᵀ N_θ) dx are integrated exactly with four Gauss points; Φ → 0 is
   the Euler–Bernoulli (Hermite) element. The rotation about y is −dw/dx in the x–z plane.
+- Euler–Bernoulli (`beam_theory: euler_bernoulli`): the shear-rigid limit Φ = 0 is evaluated exactly,
+  with no penalty on the shear term, giving K = EI/L³ [[12, 6L, −12, 6L], [6L, 4L², −6L, 2L²],
+  [−12, −6L, 12, −6L], [6L, 2L², −6L, 4L²]] per bending plane (Przemieniecki 1968, §5.6; Cook,
+  Malkus, Plesha & Witt 2002, §2.3). The consistent mass is ρAL/420 times [[156, 22L, 54, −13L],
+  [22L, 4L², 13L, −3L²], [54, 13L, 156, −22L], [−13L, −3L², −22L, 4L²]] (Przemieniecki 1968, §11;
+  Cook et al. 2002, §11.3), with no bending rotary inertia ρI. The lumped mass keeps its rule, so the
+  bending rotary diagonal at each node is ρAL³/78.
 - Lumped mass: half the mass on each node's translations, half the polar inertia on the twist,
   the consistent bending rotary diagonal scaled like the translations.
 - End forces are K u minus the consistent loads of the element's body force: N, V_y, V_z, T,
@@ -335,8 +377,58 @@ z = x × y (its `height` direction).
   box (thin-walled): J = Σ b t³/3 (open I) and Bredt's 4 A_m² t / p (closed box); shear areas the
   walls parallel to the shear (the web for shear along z, 5/6 of the flanges along y) (Pilkey
   2002, ch. 6).
+- **2D models.** A beam in the XY plane of a 2D model keeps the rows and columns Ux, Uy, Rz of these matrices: the
+  plane frame element (Przemieniecki 1968, §5.6), axial EA/L and bending with I_y and the shear area along z, the
+  profile's `height` in the plane. The orientation is along Z, so Z is a principal axis of the profile and the block
+  is uncoupled from Uz, Rx, Ry; any other orientation is refused. Its nodes may be nodes of 2D elements and trusses.
+  The planar beam is a Timoshenko beam: an Euler–Bernoulli section and a pipe pressure in a 2D model are refused.
+  A moment is about Z; end forces are N, V_z and M_y (V_y, T, M_z zero).
 
 ![Beam local axes from the orientation vector](../../media/manual/elements-3.svg)
+
+### Pipes under pressure
+
+A pipe is a beam2 whose profile is `pipe` with a bore: outer radius b, wall thickness t, inner radius
+a = b − t > 0 (`BeamProfile::bore`). A `pipe_pressure` load acts on a set of such beams:
+
+    {"command": "model.load.create", "params": {"name": "steam", "type": "pipe_pressure", "set": "run", "internal": 10}}
+
+`internal` and `external` are the pressures inside and outside the wall, positive when pressing on it.
+Each is uniform along the set's pipes. The load acts in linear static steps only
+([Availability by procedure](#availability-by-procedure)).
+
+The wall stresses are Lamé's (Timoshenko & Goodier 1970, §28): σ_r = A − B/r² and σ_θ = A + B/r², with
+A = (p_i a² − p_o b²)/(b² − a²) and B = (p_i − p_o) a² b²/(b² − a²). For an internal pressure p alone the bore
+hoop stress is p (a² + b²)/(b² − a²). The thin-wall membrane formula p r_m/t, with mean radius r_m, is the
+limit of this value, with relative error (t/2r_m)².
+
+Two axial effects act on a closed pipe. First, the wall's Poisson strain: σ_r + σ_θ = 2A at every radius, so
+the pressure is a uniform axial strain ε₀ = −2νA/E, applied as an initial strain with the pair −2νA A_w, where
+A_w = π (b² − a²). Second, the closed-end force: each end of an element is pulled outwards by
+F = p_i A_i − p_o A_o = A A_w, with A_i = π a² and A_o = π b². Between elements in line these forces cancel; at
+a closed end the remaining one is the load on the cap; at a bend they add to the resultant of the pressure on
+the bend's wall (Sparks 1984 gives the effective-force view). The element's total axial load is therefore
+(1 − 2ν) A A_w.
+
+The three cases that follow from this:
+
+- A closed pipe free to stretch stretches by (1 − 2ν) A L/E, with wall force A A_w.
+- A pipe held at both ends has no stretch, wall force 2νA A_w, and an effective force of −(1 − 2ν) A A_w,
+  which the anchor reacts along the axis.
+- A free planar frame of closed pipes of one profile and one material stretches every member by the same
+  strain: the frame is similar to its unpressurised self, with no bending. Anchors or mixed profiles make it bend
+  (the pipe-pressure-loop case).
+
+The beam's end force N is the wall force, the force on the wall's cut; the closed-end pair is an external load
+and is not part of N. The effective force is N − F. The `pipe` result of `solve.probe` gives the radial and
+hoop stresses at the bore and at the outside, and the axial stress N/A_w at the two ends
+([Output](#output)). Bending, shear and torsion are unchanged: the stiffening of a pressurised pipe against
+bending is second order and is not included. The Bourdon effect and the ovalisation of a bend belong to the
+elbow, which is not implemented.
+
+Sources: S. P. Timoshenko, J. N. Goodier, *Theory of Elasticity*, 3rd ed., 1970, §28; C. P. Sparks, *The
+influence of tension, pressure and weight on pipe and riser deformations and stresses*, J. Energy Resources
+Technology 106(1):46–54, 1984.
 
 ### Trusses
 
@@ -386,10 +478,13 @@ beams warns that only solid, 2D and truss elements are strained ([Heat transfer]
 | hybrid hex8, hex20, tet10 | yes | yes | yes (as the displacement element) | yes (needs the neo-Hookean option or another hyperelastic or plastic model with a volumetric split) | refused |
 | plane stress tri3, tri6, quad4, quad8 | yes | yes | refused | refused | refused |
 | plane strain, axisymmetric tri3, tri6, quad4, quad8 (and hybrid quad4, quad8, tri6) | yes | yes | refused | yes | refused |
+| axisymmetric with twist tri3, tri6, quad4, quad8 | yes | refused | refused | refused | refused |
 | shell tri3, quad4 | yes | refused | refused | refused | refused |
-| beam2 | yes | refused | refused | refused | refused |
+| beam2 (also in plane stress and plane strain models) | yes | refused | refused | refused | refused |
 | rod2, rod3 | yes | refused | refused | refused | rod2; rod3 with `nonlinear_geometry: false` only; elastic only |
 | point mass, spring, dashpot | yes (dashpots ignored) | yes (dashpots ignored) | — | springs, along their fixed directions | translational ones; rotary inertia and torsional springs refused |
+
+A pipe pressure acts in linear static steps; frequency steps ignore loads, and explicit dynamics refuses it (it has no beams).
 
 Explicit dynamics uses its own kernels for the one-point hexahedron (uniform strain with
 Flanagan–Belytschko hourglass control) and the nodal-pressure tetrahedron
@@ -404,12 +499,26 @@ ELEMENT_MASS (per-direction masses: Nastran only); rotary inertia to ROTARYI, CO
 ELEMENT_INERTIA; springs to SPRING1/2/A, CELAS2 and ELEMENT_DISCRETE (skew fixed directions:
 LS-DYNA only); dashpots to DASHPOT1/2/A, CDAMP2 and ELEMENT_DISCRETE; rod2 to T3D2 / T2D2, CROD
 and an LS-DYNA truss beam (3D models); rod3 to T3D3 / T2D3 (no Nastran or LS-DYNA counterpart);
-beam2 to B31 with the profile's BEAM SECTION, CBEAM with its PBEAML, and an LS-DYNA
+beam2 to B31 with the profile's BEAM SECTION (B21 in a 2D model, its first section axis (0, 0, −1)),
+CBEAM with its PBEAML (in a 2D model the same cards, the beam grids holding 3, 4, 5), and an LS-DYNA
 Belytschko–Schwer resultant beam (ELEMENT_BEAM_ORIENTATION) given the profile's area, second
 moments, torsion constant and shear area, the numbers this element uses (isotropic elastic
-materials only; I and box profiles whose shear areas differ by direction have no LS-DYNA
-counterpart, its resultant beams taking one shear area);
-pyramid5 to C3D5, CPYRAM and an LS-DYNA degenerate solid.
+materials only; I, box and general profiles whose shear areas differ by direction have no LS-DYNA
+counterpart, its resultant beams taking one shear area); beams in a 2D model have no LS-DYNA counterpart;
+a general profile (its section properties given directly) to B31 with a BEAM GENERAL SECTION and its
+TRANSVERSE SHEAR STIFFNESS (B21 in a 2D model, its first section axis (0, 0, −1)), CBEAM with a uniform
+PBEAM, and the same resultant beam (its stress and strain output in Abaqus are the section forces SF and
+section strains SE, a general section having no section points to give S and E at);
+pyramid5 to C3D5, CPYRAM and an LS-DYNA degenerate solid. The Euler–Bernoulli beam (`beam_theory`
+euler_bernoulli) has no shear flexibility: B33 with the same BEAM SECTION as B31 (with a general
+profile its BEAM GENERAL SECTION without TRANSVERSE SHEAR STIFFNESS); CBAR with a PBAR
+of A, I1, I2 and J and blank shear factors K1 and K2 (Nastran; PBEAML and PBARL compute shear factors
+from the shape, so neither can express it; a general profile's PBAR takes its own properties); no LS-DYNA counterpart is written, its resultant beam
+always taking a shear area, so that deck is refused by name. Pipes under a pipe pressure go to Abaqus as PIPE31
+with a THICK PIPE beam section and `*DLOAD` PI / PE lines (the pressure and the effective inner or outer
+diameter, closed ends); the Nastran and LS-DYNA decks refuse the load by name, since their beams as written here
+take no pressure.
+A planar beam is B21, a Timoshenko beam (the model check refuses an Euler–Bernoulli beam and a pipe pressure in a 2D model).
 
 ## Algorithm
 
@@ -437,7 +546,7 @@ element (`fieldcraft_model::admissible_jacobian`, the same criterion the meshers
 Per element, at the integration points: position, strain and stress (`PointStress`); extrapolated
 to the element's nodes (`ElementStress::nodal`); shells: section forces (N, M, Q per length in
 the element's axes) and bottom, middle and top stresses; beams: end forces (N, V_y, V_z, T, M_y,
-M_z in the element's axes); trusses: the uniaxial stress tensor. `solve.probe` with `elements`
+M_z in the element's axes) (a pipe under a pipe pressure also its wall stresses: radial and hoop at the bore and the outside, axial at the two ends); trusses: the uniaxial stress tensor. `solve.probe` with `elements`
 returns them; [Linear static](linear-static.md#output) describes the nodal averages.
 
 ## Worked example
@@ -548,14 +657,26 @@ four: equilibrium does not depend on the formulation.
 | Shell membrane and bending patch tests (MITC4, MITC3, irregular patch in a tilted plane) | theory | < 10⁻⁹ (moments < 10⁻⁸) | exact | `shell_membrane_patch_test`, `shell_bending_patch_test` |
 | Simply supported square plate, deflection and first frequency (Navier) | theory | < 1 % at 16 × 16 cells, quad4 and tri3 | 1 % | `simply_supported_plate_deflection_and_frequency` |
 | NAFEMS LE2, LE3, LE6 (MITC4) | benchmark | −0.107 % / −0.161 %, −0.446 %, +2.21 % against the thin-plate target (known failure; −0.037 % against the converged thin-solid value) | 1–2 % | `nafems-le2`, `nafems-le3`, `nafems-le6` |
-| Scordelis–Lo roof, pinched cylinder (MITC4) | benchmark | 1.12 %, 1.15 % | 2 % | `scordelis-lo-roof-shell`, `pinched-cylinder` |
+| Scordelis–Lo roof, pinched cylinder, pinched hemisphere with an 18° hole (MITC4) | benchmark | 1.12 %, 1.15 %, 1.86 % | 2 % | `scordelis-lo-roof-shell`, `pinched-cylinder`, `pinched-hemisphere` |
 | Sandwich strip, simply supported, central line load: shear 78 % and 3 % of the deflection (Allen) | theory | 0.032 %, 0.011 % | 0.5 % | `composite-sandwich-strip-shear`, `composite-sandwich-strip-bending` |
 | Cross-ply [0/90/90/0] strip, and the same laminate by a turned material axis (lamination theory, Whitney shear) | theory | 0.010 %, identical | 0.5 % | `composite-crossply-strip` |
 | One-material stack equals the homogeneous section; sandwich shear tends to G_c d²/c; orientation turns the material; rigid motions | theory | < 10⁻¹² ; < 1 % | as stated | `shell::tests` |
 | Timoshenko cantilever beam, deflection and end forces | theory | < 10⁻⁹ | exact | `cantilever_beam_deflection_is_exact` |
 | Portal frame (slope-deflection with Timoshenko members) | theory | sway and base moment < 5·10⁻⁴, joint rotation < 3·10⁻³ | as stated | `portal_frame_matches_the_slope_deflection_solution` |
+| Euler–Bernoulli cantilever, deflection in both bending planes, 1 and 4 elements | theory | < 6·10⁻¹⁴ (measured); the omitted shear term would be 14 % | 10⁻⁹ | `euler_bernoulli_cantilever_deflection_is_exact` |
+| Euler–Bernoulli portal frame, sway, rotation, lift and base moment, 1 and 3 elements per member (columns' axial flexibility in closed form) | theory | < 7·10⁻¹² (measured) | 10⁻⁹ | `euler_bernoulli_portal_frame_matches_the_slope_deflection_solution` |
+| Euler–Bernoulli cantilever frequencies, consistent mass (4th order) and lumped mass (2nd order) | theory | consistent: 0 < error < 1.1 × (β_k L/n)⁴/1440 and order 3.9–4.1 (n = 10 → 20); lumped: order 1.9–2.1 (20 → 40), |error| < 5·10⁻³ | as stated | `euler_bernoulli_cantilever_frequencies` |
+| Closed pipe under internal and external pressure, free and held (Lamé; closed-end force) | theory | < 10⁻⁹ | exact | `a_closed_pipe_under_pressure_follows_lame`, `pipe-closed-pressure` |
+| Pressurised pipe loop between two anchors (thrust, displacements, wall force) | theory (Castigliano at the elastic centre, Timoshenko members) | < 10⁻⁸ | exact | `a_pressurised_pipe_loop_between_two_anchors`, `pipe-pressure-loop` |
+| Planar beams in a 2D model: cantilever (tip shear, tension, moment), one and four elements | theory | < 10⁻⁹; nothing out of plane | exact | `planar_cantilever_beam_is_exact` |
+| Planar portal frame on a held plate (slope-deflection); beams stiffening a plane stress plate | theory | sway 1.3·10⁻⁴, joint rotation 1.4·10⁻³, base moment 7·10⁻⁵; 10⁻¹² | as the 3D frame; exact | `planar_portal_frame_matches_the_slope_deflection_solution`, `plane_beams_stiffen_a_plane_stress_plate` |
+| NAFEMS FV2 pin-ended double cross, 16 in-plane frequencies, four elements per arm | benchmark; mode 1 also theory (pinned–pinned Timoshenko beam) | −0.51 % to +0.04 % (the targets leave out shear and rotary inertia); mode 1 +3·10⁻⁴ of theory | 1 %; 10⁻³ | `pin_ended_double_cross_in_plane_frequencies`, `nafems-fv2` |
 | Trusses by the method of joints (Pratt, tripod), three-bar truss, rod3 patch, hanging bar | theory | < 10⁻¹⁰ | exact | `crates/solver/tests/one_d.rs` |
 | Kirsch plate, Lamé cylinder, rotating disc and cylinder in 2D | theory | see [Linear static](linear-static.md#verification) | | `crates/solver/tests/plane.rs` |
+| Solid circular shaft in torsion, axisymmetric with twist (Saint-Venant), quad4 2 × 4 | theory (Timoshenko & Goodier 1970, ch. 10) | u_θ and τ_zθ to the round-off of the solve (τ_rθ −1.4·10⁻¹³ at 80 MPa) | round-off | `shaft-torsion-axisymmetric` (oracle) |
+| Hollow circular shaft in torsion, axisymmetric with twist, quad8 2 × 5 | theory (Timoshenko & Goodier 1970, ch. 10) | u_θ and τ_zθ to round-off | round-off | `shaft-torsion-hollow-axisymmetric` (oracle) |
+| Torsion of shafts (solid and hollow) and conical shaft, axisymmetric with twist, tri3 to quad8 | theory | solid shaft quad8 u 3.7·10⁻¹⁵; conical shaft quad8 u 6.6·10⁻⁵; tube under hoop traction quad8 2.3·10⁻⁵ → 1.7·10⁻⁶ (quad4 3.2·10⁻³) | as stated | `crates/solver/tests/plane.rs` |
+| Torsional frequency, axisymmetric with twist, quad8 | theory | 1.0·10⁻⁶ relative | as stated | `crates/solver/tests/plane.rs` |
 | Shape functions, every family | theory | Kronecker delta, partition of unity, monomial reproduction to `degree()` with gradients and Hessians, derivatives against central differences, physical Hessians on affine and curved maps | round-off | `basis::tests`, `dof::tests`, `jet::tests` |
 
 The migration of the solvers to `DofLayout` was checked bit for bit: every result of the solver,
@@ -563,16 +684,19 @@ explicit, engine and io test suites hashed identically before and after.
 
 ## Limitations
 
-- Shells: tri3 and quad4 only (tri6 and quad8 shells are refused); flat facets; homogeneous
-  sections are isotropic (orthotropic shells are one-ply composites); composite sections are
-  linear elastic and report section-level stresses (not ply by ply); decks: Abaqus writes them
-  (`*SHELL SECTION, COMPOSITE` with the orientation or element distribution of their material
-  axes), Nastran and LS-DYNA refuse them; for strongly unsymmetric stacks the transverse shear stiffness can differ from Abaqus's by
-  about 2 % (one 6-ply sandwich with a one-sided doubler: +2.2 %, its deflection −0.20 %, with a
-  layered solid reference between the two); no initial-stress stiffness (refused in buckling), no large rotations
+- Shells: tri3 and quad4 only (tri6 and quad8 shells are refused); flat facets (warped quadrilaterals
+  tied to their mean plane by rigid links; a twisted thick shell is soft by (t τ)² / (6 (1 − ν) γ/G),
+  see Shells); homogeneous sections are isotropic (orthotropic shells are one-ply composites);
+  composite sections are linear elastic and report section-level stresses (not ply by ply); decks:
+  Abaqus writes them (`*SHELL SECTION, COMPOSITE` with the orientation or element distribution of
+  their material axes), Nastran and LS-DYNA refuse them; for strongly unsymmetric stacks the
+  transverse shear stiffness can differ from Abaqus's by about 2 % (one 6-ply sandwich with a
+  one-sided doubler: +2.2 %, its deflection −0.20 %, with a layered solid reference between the
+  two); no initial-stress stiffness (refused in buckling), no large rotations
   (refused in nonlinear steps), no heat conduction, no thermal strain.
-- Beams: two-node Timoshenko only; isotropic material; no warping of open sections; refused in
+- Beams: two-node only (Timoshenko or Euler–Bernoulli); isotropic material; no warping of open sections; refused in
   buckling, nonlinear and heat transfer steps; no thermal strain.
+- Pipes under pressure: uniform pressures per load, closed ends only (an open end takes an opposite nodal force); corners are rigid joints with no elbow flexibility or Bourdon effect; no stiffening of a pressurised pipe against bending (second order); the fluid's mass is not added in frequency steps; Abaqus decks only.
 - Trusses: isotropic Young's modulus only; refused in buckling and nonlinear steps.
 - Reduced integration exists for hex20 and quad8 only in implicit analyses; reduced hex8 and quad4
   need hourglass control and are refused there.
@@ -580,11 +704,13 @@ explicit, engine and io test suites hashed identically before and after.
   continuous nodal-pressure (Taylor–Hood) elements are not implemented.
 - quad9, hex27 and wedge15 have shape functions only; there are no wedge15 or pyramid13 elements.
 - Solid and 2D material axes are the global axes (orientations exist for composite shells only).
-- A 2D model takes no couplings, no shells or beams; an axisymmetric model takes no trusses,
-  point masses, springs or dashpots.
-- Not implemented: Euler–Bernoulli (cubic), three-node and planar 2D beams; pipe and elbow
-  elements; open-section beams with warping; rebar and stringers; generalized plane strain,
-  axisymmetric elements with twist and axisymmetric shells; quad8 and tri6 shells, continuum
+- A 2D model takes no couplings and no shells; its beams have their orientation along Z; a frame of
+  beams alone is a 3D model; a pipe pressure is not supported in a 2D model; an axisymmetric model takes no trusses, beams, point masses, springs or dashpots.
+- Axisymmetric twist: linear static and frequency steps only; hoop body forces are refused.
+  Nastran and LS-DYNA decks do not take axisymmetric sections; the Abaqus deck writes CGAX
+  elements and refuses a non-zero prescribed hoop displacement and incompatible modes.
+- Not implemented: three-node beams; elbow elements (ovalisation of pipe bends, von Kármán's flexibility); open-section beams with warping; rebar and stringers; generalized plane strain
+  and axisymmetric shells; quad8 and tri6 shells, continuum
   shells, ply-by-ply stresses and failure indices; membranes and surface elements; a modified quadratic tet;
   cohesive, gasket, infinite, acoustic and rigid elements; heat conduction in 2D, shell and beam
   elements.
@@ -601,8 +727,9 @@ explicit, engine and io test suites hashed identically before and after.
 | `crates/fem/src/plane.rs` | `plane_type`, `formulation`, `Plane` |
 | `crates/fem/src/shell.rs` | `ShellSection`, `Shell` (MITC4, MITC3, drilling, mass, `stresses`) |
 | `crates/fem/src/beam.rs`, `frame.rs` | `BeamSection`, `properties`, the beam kernel and `forces`; local frames |
+| `crates/fem/src/pipe.rs` | `PipePressure`, `PipeWall` (Lamé), `PipeStress`; `Beam::pressure_load`, `Beam::pipe_stress` in `beam.rs` |
 | `crates/fem/src/truss.rs` | `Truss`, `young_modulus`, `DOFS` |
-| `crates/solver/src/system.rs` | `Mesh::new` (sections to elements), `Elem::kernel`, `Structural` |
+| `crates/solver/src/system.rs` | `Mesh::new` (sections to elements), `Elem::kernel`, `Structural`, `structural_kinds`, `kind_block` |
 | `crates/solver/src/discrete.rs` | point masses, springs, dashpots: `needs`, `dof_of` |
 
 ## References
@@ -629,6 +756,7 @@ explicit, engine and io test suites hashed identically before and after.
 - Z. Friedman, J. B. Kosmatka. *An improved two-node Timoshenko beam finite element.* Computers & Structures 47(3):473–481, 1993.
 - G. R. Cowper. *The shear coefficient in Timoshenko's beam theory.* J. Appl. Mech. 33(2):335–340, 1966.
 - S. P. Timoshenko, J. N. Goodier. *Theory of Elasticity*, 3rd ed. McGraw-Hill, 1970.
+- C. P. Sparks. *The influence of tension, pressure and weight on pipe and riser deformations and stresses.* J. Energy Resources Technology 106(1):46–54, 1984.
 - W. D. Pilkey. *Analysis and Design of Elastic Beams.* Wiley, 2002.
 - R. H. MacNeal, R. L. Harder. *A proposed standard set of problems to test finite element accuracy.* Finite Elements in Analysis and Design 1(1):3–20, 1985.
 - D. P. Flanagan, T. Belytschko. *A uniform strain hexahedron and quadrilateral with orthogonal hourglass control.* IJNME 17(5):679–706, 1981. doi:[10.1002/nme.1620170504](https://doi.org/10.1002/nme.1620170504)

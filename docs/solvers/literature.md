@@ -535,6 +535,19 @@ checked against the DOI handle API and Crossref, as above.
 - J. D. Sterling, S. Chen. *Stability Analysis of Lattice Boltzmann Methods.* JCP 123(1):196–206, 1996. DOI [10.1006/jcph.1996.0016](https://doi.org/10.1006/jcph.1996.0016).
 - P. Lallemand, L.-S. Luo. *Theory of the lattice Boltzmann method: Dispersion, dissipation, isotropy, Galilean invariance, and stability.* PRE 61:6546–6562, 2000. DOI [10.1103/PhysRevE.61.6546](https://doi.org/10.1103/PhysRevE.61.6546).
 - **Use.** Linear stability (von Neumann) analysis of BGK/MRT; the source for the stable (u, τ) region and the case for MRT.
+  Lallemand & Luo (Sec. 6, Fig. 2) find BGK unstable above V ≈ 0.07 at 1/τ = 1.99 (τ ≈ 0.5025), worst for sound along
+  the flow; their stable MRT relaxes the odd moments fast (1.92).
+- **Also.** F. Wissocq, P. Sagaut, J.-F. Boussuge, *An extended spectral analysis of the lattice Boltzmann method:
+  modal interactions and stability issues*, J. Comput. Phys. 380:311–333, 2019. DOI
+  [10.1016/j.jcp.2018.12.015](https://doi.org/10.1016/j.jcp.2018.12.015). The same linearisation about a uniform mean
+  flow (App. B.2), all wavevector directions; BGK's instability arises from collisions of non-hydrodynamic with
+  acoustic/shear modes as the Mach number rises (Sec. 5), on oblique waves rather than along the flow. No TRT.
+- **Used as.** `crates/lbm/tests/trt_stability.rs` applies this analysis to D3Q19 TRT about #820's uniform stream
+  (U = 0.05 along x, 16³ modes): with Λ = 3/16 growing modes for τ⁺ ≤ 0.502, none from 0.5025; at τ⁺ = 0.5005 stable only to
+  U = 0.01, or with Λ ≤ 1e-5. About an oblique stream (#1063) it is stable up to a lattice speed of 5.6 (τ⁺ − ½) at the smallest oblique onset
+  found, a cell Reynolds number of 16.8 (`setup::TRT_STREAM_LIMIT`; 6.18 along (1, 1, 0)). Wissocq & Sagaut (J. Comput. Phys., 2022, article 110858, Sec. 7.8)
+  analyse TRT along x only. No published TRT boundary covers these cases; the analysis and its numbers are ours.
+  `crates/lbm/tests/mrt_stability.rs` applies it to the MRT collision (C2.1) at rest and about streams at lattice Mach 0.1 and 0.2: the source of `mrt::MIN_VISCOSITY`.
 
 **C1.6 Guo, Zheng, Shi 2002, forcing.** **Verdict: build on.** PRE 65:046308, 2002. DOI [10.1103/PhysRevE.65.046308](https://doi.org/10.1103/PhysRevE.65.046308). The second-order body-force scheme every IB-LBM coupling (D2) needs.
 
@@ -544,12 +557,7 @@ checked against the DOI handle API and Crossref, as above.
 - **Citation.** D. d'Humières, I. Ginzburg, M. Krafczyk, P. Lallemand, L.-S. Luo. *Multiple-relaxation-time lattice Boltzmann models in three dimensions.* Phil. Trans. R. Soc. A 360(1792):437–451, 2002. DOI [10.1098/rsta.2001.0955](https://doi.org/10.1098/rsta.2001.0955).
 - **Method.** Collide in moment space with a separate relaxation rate per moment group (D3Q15/D3Q19 matrices given);
   free rates damp non-hydrodynamic modes, raising stability and fixing the wall location.
-- **Limits.** Still loses stability at very high Re; parameters need care. In under-resolved turbulent channels it
-  reaches an unphysical state of spurious high-wavenumber oscillations without mesh convergence: P. Nathen,
-  D. Gaudlitz, M. J. Krause, N. A. Adams, *On the stability and accuracy of the BGK, MRT and RLB Boltzmann schemes for
-  the simulation of turbulent flows*, Commun. Comput. Phys. 23:846–876, 2018, DOI
-  [10.4208/cicp.OA-2016-0229](https://doi.org/10.4208/cicp.OA-2016-0229) (Re_τ 395 and 590, the same rates as ours). Our
-  Han et al. channel at C_s 0.1 shows the same signature (docs/manual/fluid/les.md, Han, Ooka & Kikumoto).
+- **Limits.** Still loses stability at very high Re; parameters need care. The paper's own linear analysis bounds the viscosity from below: "ν > 2.54 × 10⁻³" at speeds up to 0.19 with its optimised equilibria (appendix A). With the single-relaxation-time-equivalent equilibria FieldCraft uses, our analysis (`crates/lbm/tests/mrt_stability.rs`) finds the state of rest unstable below a lattice viscosity of 1.1801 × 10⁻³ (τ 0.50354), 1.2295 × 10⁻³ at lattice Mach 0.1; a step below it is refused. P. Nathen, D. Gaudlitz, M. J. Krause, N. A. Adams, *On the stability and accuracy of the BGK, MRT and RLB Boltzmann schemes for the simulation of turbulent flows*, Commun. Comput. Phys. 23:846–876, 2018, DOI [10.4208/cicp.OA-2016-0229](https://doi.org/10.4208/cicp.OA-2016-0229), report an unphysical state of this MRT in channels at Re_τ 395 and 590; our Han et al. channel showed grid-scale noise for the reason above (docs/manual/fluid/les.md), which we had first put down to under-resolution.
 - **Complexity.** Low–moderate (a constant 19×19 transform).
 - **As implemented** (`crates/lbm/src/mrt.rs`, `collision: "mrt"`, #664): D3Q19, the 19 orthogonal moments built
   from their integer polynomials in c (so independent of the direction order), the inverse as the transpose over the
@@ -567,6 +575,11 @@ checked against the DOI handle API and Crossref, as above.
   opposite pairs to the incoming density deviation. This enforces TRT's conserved zeroth moment to f32 summation
   accuracy after relaxation (Guo's force has zero mass moment); closing only the equilibria still allowed an f32
   mass drift on NVIDIA (#906).
+- **Also.** I. Ginzburg, F. Verhaeghe, D. d'Humières, *Study of simple hydrodynamic solutions with the
+  two-relaxation-times lattice Boltzmann scheme*, Commun. Comput. Phys. 3(3):519–581, 2008. DOI
+  [10.4208/cicp.2008.v3.p519](https://doi.org/10.4208/cicp.2008.v3.p519). Eq. 2.29 gives the effective Poiseuille
+  width of halfway bounce-back, `H_eff² = H² + (16Λ − 3)/3`: the cost of any Λ ≠ 3/16, e.g. of a near-BGK Λ chosen
+  for bulk stability close to τ⁺ = ½ (#820).
 - **Complexity.** Low.
 
 **C2.3 Geier et al. 2015, cumulant LBM.** **Verdict: build on (high-Re collision, D3Q27).**
@@ -633,11 +646,13 @@ JCP 232(1):100–117, 2013, DOI [10.1016/j.jcp.2012.07.023](https://doi.org/10.1
 
 **C3.2 Bouzidi, Firdaouss, Lallemand 2001, interpolated bounce-back.** **Verdict: build on.**
 - **Citation.** Phys. Fluids 13(11):3452–3459, 2001. DOI [10.1063/1.1399290](https://doi.org/10.1063/1.1399290).
-- **Method.** For each wall link, the fraction q ∈ (0, 1] of the link inside the fluid; linear or quadratic
+- **Method.** For each wall link, the fraction q ∈ [0, 1] of the link inside the fluid; linear or quadratic
   interpolation of the reflected population, second-order for curved walls.
 - **Needs from meshing.** q comes from ray–triangle intersection of the lattice link with the face-tagged boundary
   surface — robust predicates (fieldcraft-mesh) give the inside/outside decision; q itself is a constructed value.
-- **Limits.** Not mass conservative; small q (< ~0.01) can destabilise: treat as q = 0 or use the Mei variant.
+- **Limits.** Not mass conservative. Both interpolations are bounded on the whole of [0, 1] (at q = 0 they return
+  the next node's population), so q takes no floor (#1059); the small-fraction trouble Mei, Luo & Shyy report belongs
+  to the Filippova–Hänel weighting.
 - **Also.** R. Mei, L.-S. Luo, W. Shyy, JCP 155(2):307–330, 1999, DOI [10.1006/jcph.1999.6334](https://doi.org/10.1006/jcph.1999.6334) — the alternative curved-boundary scheme. **Reference.**
 - **Built (#732).** `walls: "interpolated"` on the fluid step (default `"halfway"`), CPU and GPU: the linear
   interpolation at every link into an obstacle (`crates/lbm/src/flow.rs`, `bouzidi`), with Ladd's
@@ -646,8 +661,8 @@ JCP 232(1):100–117, 2013, DOI [10.1016/j.jcp.2012.07.023](https://doi.org/10.1
   momentum exchange in the wall's frame (Y. Wen, Z. Zhou, C. Shu, H. Ho, J. Fan, JCP 266:161–170,
   2014, DOI [10.1016/j.jcp.2014.02.018](https://doi.org/10.1016/j.jcp.2014.02.018)). q is the
   nearest crossing of the link with the obstacle's triangles by exact `orient3d` tests, or with the
-  face's exact curved surface where it has one (`crates/lbm/src/voxel.rs`, `link_fraction`), held
-  at 0.01 or above. A link with q < ½ and no second fluid cell behind it, or with no crossing, keeps
+  face's exact curved surface where it has one (`crates/lbm/src/voxel.rs`, `link_fraction`), taken in
+  [0, 1] (no floor since #1059). A link with q < ½ and no second fluid cell behind it, or with no crossing, keeps
   halfway bounce-back and is counted in a warning. Box faces, the temperature lattice and
   conducting interfaces stay halfway (#631). Refused with a wall model and a free surface. The
   quadratic variant is not built.
@@ -667,6 +682,12 @@ JCP 232(1):100–117, 2013, DOI [10.1016/j.jcp.2012.07.023](https://doi.org/10.1
   non-equilibrium part normal to the boundary.
 - **Limits.** Defined for flat, axis-aligned boundaries; corners need special treatment; unstable at high Re outlets —
   use regularised or convective/sponge outlets there.
+- **D3Q19.** M. Hecht, J. Harting, *Implementation of on-site velocity boundary conditions for D3Q19 lattice
+  Boltzmann simulations*, J. Stat. Mech. 2010, P01018. DOI
+  [10.1088/1742-5468/2010/01/P01018](https://doi.org/10.1088/1742-5468/2010/01/P01018) (erratum J. Stat. Mech.
+  2013, E02001, DOI [10.1088/1742-5468/2013/02/E02001](https://doi.org/10.1088/1742-5468/2013/02/E02001)). The
+  transverse-momentum correction that carries Zou–He's bounce-back to D3Q19; with it, the base closure of every
+  FieldCraft velocity inlet.
 
 **C3.3a Guo, Zheng & Shi 2002, non-equilibrium extrapolation.** **Verdict: build on (uniform-pressure outlets).**
 - **Citation.** Z. Guo, C. Zheng, B. Shi, *Non-equilibrium extrapolation method for velocity and pressure
@@ -676,6 +697,88 @@ JCP 232(1):100–117, 2013, DOI [10.1016/j.jcp.2012.07.023](https://doi.org/10.1
   non-equilibrium populations and normal velocity while prescribing boundary density and zero
   tangential velocity. Implementation is independent, from the published method; no solver code
   was used. Constant-flow sweeps and the pressure-channel controls test the closure.
+- **Also used as.** The TRT velocity-inlet correction (`crates/lbm/src/inlet.rs`, #820) takes the
+  equilibrium/non-equilibrium split from it, but extrapolates only the non-equilibrium stress trace
+  (`2 trace(inner1) − trace(inner2)`) and, through C3.3b, the high-frequency part of the density
+  residual; the five deviatoric stress components and the prescribed velocity stay Zou–He's. This
+  selective combination is our own, not the paper's closure.
+
+**C3.3b Shapiro 1970, selective smoothing filters.** **Verdict: build on (TRT inlet density residual, #820).**
+- **Citation.** R. Shapiro, *Smoothing, filtering, and boundary effects*, Reviews of Geophysics
+  8(2):359–387 (1970). DOI [10.1029/RG008i002p00359](https://doi.org/10.1029/RG008i002p00359).
+- **Also.** R. Shapiro, *Linear filtering*, Math. Comp. 29(132):1094–1097 (1975). DOI
+  [10.1090/S0025-5718-1975-0389356-X](https://doi.org/10.1090/S0025-5718-1975-0389356-X): the order-2n operator in
+  general, which removes the two-cell wave and, among such operators, damps every other wave least without a phase
+  shift.
+- **Method.** Repeated three-point smoothing combined into high-order filters whose response is one at
+  zero wavenumber and zero at the two-cell wave; the n = 2 (fourth-order) one is `[−1, 4, 10, 4, −1]/16`, with
+  response `1 − sin⁴(k/2)`.
+- **Used as.** `crates/lbm/src/inlet.rs` and the GPU `inlet_apply` (on residuals staged by `inlet_prepare`) apply `I − S₁S₂` (S along
+  each tangential axis, periodic sides wrapped, wall sides reflected) to the inlet's density
+  extrapolation residual only, so the alternating boundary mode is removed while the slowly varying
+  density, where extrapolating outright made long acoustic waves unstable, keeps Zou–He's value.
+  Never applied to the bulk flow or the imposed velocity.
+
+**C3.3c Velocity inlets tried for #820 and not adopted.** **Verdict: reference.**
+- J. Latt, B. Chopard, O. Malaspinas, M. Deville, A. Michler, *Straight velocity boundaries in the lattice Boltzmann
+  method*, Phys. Rev. E 77:056703, 2008. DOI [10.1103/PhysRevE.77.056703](https://doi.org/10.1103/PhysRevE.77.056703).
+  The regularised reconstruction from the prescribed velocity and the non-equilibrium stress.
+- Characteristic inlets: J. Izquierdo, N. Fueyo, *Characteristic nonreflecting boundary conditions for
+  open boundaries in lattice Boltzmann methods*, Phys. Rev. E 78:046707, 2008. DOI
+  [10.1103/PhysRevE.78.046707](https://doi.org/10.1103/PhysRevE.78.046707) (D2Q9 MRT; LODI amplitudes with a pressure
+  relaxation, velocity bounce-back); S. Heubes, A. Bartel, M. Ehrhardt, *Characteristic boundary conditions in the
+  lattice Boltzmann method for fluid and gas dynamics*, J. Comput. Appl. Math. 262:51–61, 2014. DOI
+  [10.1016/j.cam.2013.09.019](https://doi.org/10.1016/j.cam.2013.09.019) (D2Q9 BGK; LODI density and velocity, then
+  equilibrium or extrapolated non-equilibrium populations).
+- **Tried as.** On the #820 box at τ⁺ = 0.5005, U = 0.05, Smagorinsky 0.1: a LODI boundary density (outgoing
+  amplitude from one-sided interior differences, the velocity held, a pressure relaxation of 0–0.5 per step) with
+  velocity bounce-back, equilibrium, extrapolated or regularised populations; also the Latt et al. inlet, plain
+  equilibrium and full non-equilibrium extrapolation. With Λ = 3/16 every one went unstable; with a near-BGK Λ (bulk
+  stable) they failed or kept departures of 1e-3–1e-2 against a 1e-6 seed. None was shown near τ = ½ in its paper.
+  From τ⁺ = 0.505 to 0.52 (no turbulence model, Λ = 3/16) the LODI inlet fails at every τ⁺, with bounce-back
+  (steps 1 150–22 000) or regularised populations (300–11 500), and Latt et al.'s below 0.52 (400–1 000); the
+  comparison table is in `docs/verification.md`. The adopted inlet (C3.3e) is FieldCraft's own and completed
+  30 000 steps at each tested τ⁺ (0.505, 0.507, 0.51 and 0.52).
+
+**C3.3d Selective filters and absorbing layers in LBM, considered for #820.** **Verdict: reference.**
+- D. Ricot, S. Marié, P. Sagaut, C. Bailly, *Lattice Boltzmann method with selective viscosity filter*, J. Comput.
+  Phys. 228(12):4478–4490, 2009. DOI [10.1016/j.jcp.2009.03.030](https://doi.org/10.1016/j.jcp.2009.03.030). The LBM
+  precedent for a selective spatial filter (3- to 9-point stencils) that removes the high-wavenumber modes von
+  Neumann analysis finds unstable while leaving large scales alone; it filters the flow itself (the populations,
+  the macroscopic fields or the collision), which changes the effective viscosity at high wavenumbers everywhere.
+- H. Xu, P. Sagaut, *Analysis of the absorbing layers for the weakly-compressible lattice Boltzmann methods*,
+  J. Comput. Phys. 245:14–42, 2013. DOI [10.1016/j.jcp.2013.02.051](https://doi.org/10.1016/j.jcp.2013.02.051);
+  A. Najafi-Yazdi, L. Mongeau, *An absorbing boundary condition for the lattice Boltzmann method based on the
+  perfectly matched layer*, Comput. Fluids 68:203–218, 2012. DOI
+  [10.1016/j.compfluid.2012.07.017](https://doi.org/10.1016/j.compfluid.2012.07.017). Sponge and PML layers that
+  absorb outgoing acoustic waves over a band of cells next to the boundary.
+- **Why not used for #820.** The #820 mode is born in the inlet's own closure (its density/kinetic coupling, see
+  C3.3e), with the two-cell wavelength along the inlet plane; it is not an outgoing wave that reflects. A sponge or
+  PML damps waves crossing a layer of cells but leaves the closure that feeds the mode as it is, and it changes the
+  flow (and the domain) in that layer; Ricot et al.'s filter would act on the bulk, which #820 rules out (collision
+  and viscosity stay as set). FieldCraft takes Ricot et al.'s idea, a selective filter that removes only the
+  unstable high-wavenumber part, and applies it to the inlet's density residual alone. Neither absorbing layer was
+  implemented and measured.
+
+**C3.3e The TRT velocity inlet (#820): FieldCraft's own combination.** **Verdict: build on (own method).**
+- **Parts.** Base closure: Zou & He 1997 with Hecht & Harting 2010 (C3.3). Extrapolation: Guo, Zheng & Shi 2002's
+  equilibrium/non-equilibrium split and two-point extrapolation (C3.3a), of the non-equilibrium stress trace and
+  the density only. Filter: Shapiro's n = 2 operator (C3.3b) as `I − S₁S₂` on the density residual
+  `2ρ₁ − ρ₂ − ρ_ZH`, after Ricot et al. 2009's idea of filtering only the unstable high wavenumbers (C3.3d).
+- **What is new.** The cited inflow conditions do not filter the density of the inlet reconstruction this way; the combination,
+  and restricting it to the trace and the density residual, is ours. Each part alone, and full extrapolation, failed
+  while it was built (module docs of `crates/lbm/src/inlet.rs`).
+- **Consistency.** Each tangential filter pass is symmetric with unit row sums, so the density correction sums to
+  zero over the face. This preserves Zou–He's net mass flux when the prescribed normal velocity is uniform; for a varying profile the
+  flux correction is `Σ δρᵢ u_n,ᵢ`, which need not vanish. The equilibrium correction carries momentum `δρ u`, while
+  the trace term carries no mass or momentum, so the prescribed velocity is exact; the five deviatoric stresses
+  are untouched. Tested: `the_density_correction_adds_no_mass_over_a_face`,
+  `correction_preserves_velocity_and_deviatoric_stress` (`inlet.rs`) and
+  `a_duct_with_the_corrected_inlet_balances_its_mass_at_steady_state` (`tests/inlet_slip.rs`). Poiseuille converges
+  at second order, as with Zou–He (`docs/verification.md`).
+- **Tested range.** On the 16³ slip box at Mach 0.087, Λ = 3/16, without a turbulence model, checkerboard and
+  broadband seeds stay bounded for 30 000 steps at τ⁺ = 0.505, 0.507, 0.51 and 0.52 (`docs/verification.md`).
+  These finite-grid checks are not a general stability proof. The setup warns below 0.505 (C1.5).
 
 **C3.4 Orlanski 1976, convective outflow condition.** **Verdict: build on (convective outlets, #599).**
 - **Citation.** I. Orlanski, *A simple boundary condition for unbounded hyperbolic flows*, J. Comput. Phys.
@@ -689,6 +792,27 @@ JCP 232(1):100–117, 2013, DOI [10.1016/j.jcp.2012.07.023](https://doi.org/10.1
   Zou–He where the flow comes back in (`fieldcraft_lbm::outlet`).
 - **Limits.** Holding each cell at the face's pressure still reflects part of a strong vortex's pressure field;
   a characteristic (non-reflecting) outlet would pass it.
+
+**C3.5 Poinsot & Lele 1992, characteristic (LODI) boundary conditions.** **Verdict: build on (characteristic
+outlets, #904).**
+- **Citation.** T. J. Poinsot, S. K. Lele, *Boundary conditions for direct simulations of compressible viscous
+  flows*, J. Comput. Phys. 101:104–129, 1992. DOI [10.1016/0021-9991(92)90046-2](https://doi.org/10.1016/0021-9991(92)90046-2).
+- **Method.** At a subsonic outlet the wave leaving the domain is computed from the interior, and the wave entering
+  it is prescribed; a partially non-reflecting outlet sets the incoming wave to a relaxation of the pressure towards
+  its target, `L₁ = K (p − p∞)`, `K = σ (1 − M²) c / L`.
+- **Used as.** `Outflow::Characteristic` on a pressure face (`Flow::characteristic_outlet`): the linearised balance in
+  density units advances each outlet cell's density and normal velocity, without the 1 − M² factor, and the cell
+  takes the Guo, Zheng & Shi closure (C3.3a) at that state. Implementation is independent, from the paper.
+- **Reflection.** L. Selle, F. Nicoud, T. Poinsot, *Actual impedance of nonreflecting boundary conditions: implications
+  for computation of resonators*, AIAA J. 42(5):958–964, 2004, derive the relaxed outlet's `R(ω) = −1/(1 − 2iω/K)`, so
+  `|R| = K/√(K² + 4ω²)`: a one-pole low-pass of rate K/2 on a fully reflected wave. The oracle case
+  [`characteristic-outlet-reflection`](../../tests/oracle/characteristic-outlet-reflection/) checks that response in time. **σ.** D. H. Rudy, J. C. Strikwerda, *A
+  nonreflecting outflow boundary condition for subsonic Navier–Stokes calculations*, J. Comput. Phys. 36:55–70, 1980
+  (σ ≈ 0.25, the default).
+- **Limits.** One-dimensional along the face's normal (no transverse terms); through the relaxation, waves slower than
+  about K / 2 come back (|R| → 1 as ω → 0); besides it, the closure reflects directly 0.23 % of an incident pulse's
+  peak at σ 0.25, 0.5 and 1.0. Where the flow comes back in, the outflow treatment is kept (a subsonic inflow needs more
+  prescribed waves).
 
 ### C4. Grid refinement
 
@@ -783,8 +907,10 @@ JCP 232(1):100–117, 2013, DOI [10.1016/j.jcp.2012.07.023](https://doi.org/10.1
 - **Stress imposition in LBM.**
   - H. Asmuth, C. F. Janßen, H. Olivares-Espinosa, S. Ivanell. *Wall-modeled lattice Boltzmann large-eddy simulation of neutral atmospheric boundary layers.* Phys. Fluids 33:105111, 2021. DOI [10.1063/5.0065701](https://doi.org/10.1063/5.0065701). A slip bounce-back that carries the modelled stress; the first node's velocity is under-predicted at every resolution, and an SGS model whose ν_t vanishes at the wall gives large near-wall gradients, possibly reversed wall velocities.
   - Y. Kuwata, K. Suga. *Wall-modeled large eddy simulation of turbulent heat transfer by the lattice Boltzmann method.* J. Comput. Phys. 433:110186, 2021. DOI [10.1016/j.jcp.2021.110186](https://doi.org/10.1016/j.jcp.2021.110186). Specular reflection with a body force carrying the wall stress.
-  - M. Han, R. Ooka, H. Kikumoto. *A wall function approach in lattice Boltzmann method: algorithm and validation using turbulent channel flow.* Fluid Dyn. Res. 53:045506, 2021. DOI [10.1088/1873-7005/ac1782](https://doi.org/10.1088/1873-7005/ac1782). An on-node bounce-back whose diagonals into the fluid are the specular images of the incoming ones plus Spalding's stress at the node one cell above (their eq. 14): `spalding_bounce` implements eq. 14 as stated (CPU; `crates/lbm/src/bounce.rs`, the paper's Table A-1 numbering mapped to ours by velocity vector). `spalding_bounce_halfway` (method two as run so far) is our halfway variant, not their scheme: the wall half a cell outside the outermost cells, specular reflection there, each wall cell's own stress at half a cell taken off its inward diagonals after streaming; with the halfway variant their channel is not reproduced with their MRT at C_s 0.1 (docs/verification.md).
+  - M. Han, R. Ooka, H. Kikumoto. *A wall function approach in lattice Boltzmann method: algorithm and validation using turbulent channel flow.* Fluid Dyn. Res. 53:045506, 2021. DOI [10.1088/1873-7005/ac1782](https://doi.org/10.1088/1873-7005/ac1782). An on-node bounce-back whose diagonals into the fluid are the specular images of the incoming ones plus Spalding's stress at the node one cell above (their eq. 14). The half cell's body force (½ ρ a) goes to the wall: the term their momentum equation leaves unstated; the balance is S. B. Pope, *Turbulent Flows*, Cambridge University Press 2000, doi [10.1017/CBO9780511840531](https://doi.org/10.1017/CBO9780511840531), the balance of mean forces. `spalding_bounce` implements eq. 14 as stated (CPU; `crates/lbm/src/bounce.rs`, the paper's Table A-1 numbering mapped to ours by velocity vector). `spalding_bounce_halfway` (method two as run so far) is our halfway variant, not their scheme: the wall half a cell outside the outermost cells, specular reflection there, each wall cell's own stress at half a cell taken off its inward diagonals after streaming; with the halfway variant their channel is not reproduced with their MRT at C_s 0.1 (docs/verification.md).
   - None of these reports the carried skin friction within 5 % on 20–30 cells per δ.
+- **Wall law of the one-equation model.**
+  - P. R. Spalart, S. R. Allmaras. *A one-equation turbulence model for aerodynamic flows.* AIAA Paper 92-0439, 1992, DOI [10.2514/6.1992-439](https://doi.org/10.2514/6.1992-439); La Recherche Aérospatiale 1:5–21, 1994. Its sections "Near-wall region, high Reynolds number" (c_w1 = c_b1/κ² + (1 + c_b2)/σ balances the log layer) and "Near-wall region, finite Reynolds number" (eqs. 7–9: χ = κ y⁺ and S̃ = u_τ/(κy) all the way to the wall, eq. 9 in equilibrium down to d = 0) make χ = κ y⁺ an exact solution of the steady equation in a constant-stress layer; `spalart_allmaras_bounce` (`crates/lbm/src/sa_law.rs`) takes that layer's velocity profile, integrated in closed form, as the on-node wall's law, and sets ν̃ = κ u_τ y at the first interior node.
 - **Velocity imposition in LBM.** A. Pasquali, M. Geier, M. Krafczyk, *Near-wall treatment for the simulation of turbulent flow by the cumulant lattice Boltzmann method*, Comput. Math. Appl. 79:195–212, 2020, DOI [10.1016/j.camwa.2017.11.022](https://doi.org/10.1016/j.camwa.2017.11.022), and M. Haussmann et al., Comput. Math. Appl. 78:3285–3302, 2019, DOI [10.1016/j.camwa.2019.04.033](https://doi.org/10.1016/j.camwa.2019.04.033), drive the channel with the model's u_τ and normalise by it. Neither reports the carried drag beside it.
 - **Removing the log-layer mismatch (finite volume).**
   - Kawai & Larsson 2012 (C5.4): sample the wall model at the third cell or above, and converge by refining at fixed h/δ.
@@ -1256,7 +1382,9 @@ the module docs):
   in Engineering 2:135–148, 1991.
 - Sparse Cholesky: T. A. Davis, *Direct Methods for Sparse Linear Systems*, SIAM 2006; J. W. H.
   Liu, SIAM J. Matrix Anal. Appl. 11(1):134–172, 1990; supernodes: J. W. H. Liu, E. G. Ng, B. W.
-  Peyton, SIAM J. Matrix Anal. Appl. 14(1):242–252, 1993; left-looking supernodal factorization:
+  Peyton, SIAM J. Matrix Anal. Appl. 14(1):242–252, 1993; the compressed graph of indistinguishable
+  unknowns (the symbolic analysis by blocks of three): C. Ashcraft, SIAM J. Sci. Comput.
+  16(6):1404–1411, 1995; left-looking supernodal factorization:
   E. Ng, B. W. Peyton, SIAM J. Sci. Comput. 14(5):1034–1056, 1993; parallel block factorization:
   E. Rothberg, A. Gupta, SIAM J. Sci. Comput. 15(6):1413–1439, 1994.
 - Eigenvalues: T. Ericsson, A. Ruhe, Math. Comp. 35(152):1251–1268, 1980; R. G. Grimes, J. G.
@@ -1279,8 +1407,9 @@ the module docs):
   Finite Element Methods*, ch. 8 (University of Colorado lecture notes); automatic choice of the
   dependent degree of freedom, J. F. Abel, M. S. Shephard, IJNME 14(3):464–467, 1979; the
   distributing (interpolation) constraint as a least-squares rigid fit with loads spread by
-  virtual work, G. H. K. Heirman, W. Desmet, Multibody Syst. Dyn. 24(2):219–234, 2010; the
-  reduced matrix product T_fᵀ K T_f row by row, F. G. Gustavson, ACM TOMS 4(3):250–269, 1978.
+  virtual work, G. H. K. Heirman, W. Desmet, Multibody Syst. Dyn. 24(2):219–234, 2010, with the
+  consistent (L2) weights over the set's faces from O. C. Zienkiewicz, R. L. Taylor, J. Z. Zhu, *The Finite
+  Element Method*, 7th ed., 2013, §6.6; the reduced matrix product T_fᵀ K T_f row by row, F. G. Gustavson, ACM TOMS 4(3):250–269, 1978.
 - Trusses and discrete elements: the isoparametric bar along its arc, R. D. Cook, D. S. Malkus,
   M. E. Plesha, R. J. Witt, *Concepts and Applications of Finite Element Analysis*, 4th ed.,
   Wiley 2002, §3.6 and §6.2, and Hughes 2000, §1.10; springs k [n nᵀ, −n nᵀ; −n nᵀ, n nᵀ],
@@ -1359,9 +1488,9 @@ lattice Boltzmann package's code was opened.
   momentum exchange also after R. Mei, D. Yu, W. Shyy, L.-S. Luo, *Force evaluation in the
   lattice Boltzmann method involving curved geometry*, PRE 65:041203, 2002 (DOI not checked).
 - Inlets and outlets: Zou & He 1997 (C3.3), with the D3Q19 transverse-momentum correction of
-  M. Hecht, J. Harting, *Implementation of on-site velocity boundary conditions for D3Q19
-  lattice Boltzmann simulations*, J. Stat. Mech. 2010, P01018 (DOI not checked); convective
-  outlets after Orlanski 1976 (C3.4).
+  Hecht & Harting 2010 (C3.3); the TRT
+  velocity-inlet correction, FieldCraft's own after Guo, Zheng & Shi 2002 and Shapiro 1970 (C3.3e);
+  convective outlets after Orlanski 1976 (C3.4).
 - Stability limits (Mach ≤ 0.3, τ⁺ ≥ 0.505, runtime speed ≤ 0.5): Sterling & Chen 1996 and
   Lallemand & Luo 2000 (C1.5) for the shrinking stable region as τ → ½.
 - Voxelisation: Shewchuk's exact `orient2d`/`orient3d` (`fieldcraft_mesh::predicates`) with a
@@ -1667,3 +1796,93 @@ API, Crossref, Open Library).
   through its depth bends stress-free to the curvature α dT₀/dz, a linear residual stress
   s (2z/H − 1) is released into the curvature 2 s/(E H), and a self-equilibrated residual stress
   held by the supports moves nothing.
+
+## Part T: Finite cell method on a background grid, as implemented
+
+The sources `fieldcraft-fcm` and `fieldcraft_solver::ordering::element_dissection` are written
+from (cited again in the module docs); docs/architecture.md ("Finite cell solver") describes the
+pipeline. Every DOI below resolved at Crossref on 2026-11-27 and its first author, year, title
+and venue were checked against the metadata there; the books have no DOI and are cited by title,
+edition and publisher.
+
+- **The method.** Embed the part in a Cartesian grid of cells, put higher-order shape functions
+  on the cells that hold material and integrate the weak form over the part only, with a small
+  stiffness in the rest of a cut cell: J. Parvizian, A. Düster, E. Rank, *Finite cell method: h-
+  and p-extension for embedded domain problems in solid mechanics*, Comput. Mech.
+  41(1):121–133, 2007, DOI [10.1007/s00466-007-0173-y](https://doi.org/10.1007/s00466-007-0173-y);
+  in three dimensions, with the octree of a cut cell, A. Düster, J. Parvizian, Z. Yang, E. Rank,
+  *The finite cell method for three-dimensional problems of solid mechanics*, Comput. Methods
+  Appl. Mech. Engrg. 197(45–48):3768–3782, 2008,
+  DOI [10.1016/j.cma.2008.02.036](https://doi.org/10.1016/j.cma.2008.02.036).
+- **Shape functions.** Integrated Legendre polynomials, the tensor product and the trunk space
+  of the hexahedron: B. Szabó, I. Babuška, *Finite Element Analysis*, Wiley 1991. Cell matrices
+  from the Legendre moments of the material by sum factorisation: S. A. Orszag, *Spectral
+  methods for problems in complex geometries*, J. Comput. Phys. 37(1):70–92, 1980,
+  DOI [10.1016/0021-9991(80)90005-4](https://doi.org/10.1016/0021-9991(80)90005-4);
+  J. M. Melenk, K. Gerdes, C. Schwab, *Fully discrete hp-finite elements: fast quadrature*,
+  Comput. Methods Appl. Mech. Engrg. 190(32–33):4339–4364, 2001,
+  DOI [10.1016/S0045-7825(00)00322-4](https://doi.org/10.1016/S0045-7825(00)00322-4).
+- **Cut cells integrated from their triangles.** The moments of a polyhedron reduced to its
+  faces and their edges by the divergence theorem: B. Mirtich, *Fast and accurate computation
+  of polyhedral mass properties*, J. Graphics Tools 1(2):31–50, 1996,
+  DOI [10.1080/10867651.1996.10487458](https://doi.org/10.1080/10867651.1996.10487458); for
+  cells cut by an interface, Y. Sudhakar, J. P. Moitinho de Almeida, W. A. Wall, *An accurate,
+  robust, and easy-to-implement method for integration over arbitrary polyhedra: application to
+  embedded interface methods*, J. Comput. Phys. 273:393–415, 2014,
+  DOI [10.1016/j.jcp.2014.05.019](https://doi.org/10.1016/j.jcp.2014.05.019). Coincidences
+  (a face of the part in a grid plane, a corner on a plane) by symbolic perturbation:
+  H. Edelsbrunner, E. P. Mücke, *Simulation of simplicity: a technique to cope with degenerate
+  cases in geometric algorithms*, ACM Trans. Graph. 9(1):66–104, 1990,
+  DOI [10.1145/77635.77639](https://doi.org/10.1145/77635.77639).
+- **Which cells are cut.** A triangle and the inside of a box by the separating axis theorem
+  (S. Gottschalk, M. C. Lin, D. Manocha, *OBBTree: a hierarchical structure for rapid
+  interference detection*, SIGGRAPH 1996, pp. 171–180,
+  DOI [10.1145/237170.237244](https://doi.org/10.1145/237170.237244); T. Akenine-Möller, *Fast 3D
+  triangle-box overlap testing*, J. Graphics Tools 6(1):29–33, 2001,
+  DOI [10.1080/10867651.2001.10487535](https://doi.org/10.1080/10867651.2001.10487535)), each of
+  its thirteen directions decided by a comparison of coordinates or the sign of an adaptive
+  precision predicate (J. R. Shewchuk, *Adaptive precision floating-point arithmetic and fast
+  robust geometric predicates*, Discrete Comput. Geom. 18(3):305–363, 1997,
+  DOI [10.1007/PL00009321](https://doi.org/10.1007/PL00009321)). The pieces of a triangle in the
+  cells by I. E. Sutherland, G. W. Hodgman, *Reentrant polygon clipping*, Commun. ACM
+  17(1):32–42, 1974, DOI [10.1145/360767.360802](https://doi.org/10.1145/360767.360802).
+- **Supports.** Imposed weakly: J. Nitsche, *Über ein Variationsprinzip zur Lösung von
+  Dirichlet-Problemen bei Verwendung von Teilräumen, die keinen Randbedingungen unterworfen
+  sind*, Abh. Math. Sem. Univ. Hamburg 36(1):9–15, 1971,
+  DOI [10.1007/BF02995904](https://doi.org/10.1007/BF02995904); for finite cells, M. Ruess,
+  D. Schillinger, Y. Bazilevs, V. Varduhn, E. Rank, *Weakly enforced essential boundary
+  conditions for NURBS-embedded and trimmed NURBS geometries on the basis of the finite cell
+  method*, Int. J. Numer. Meth. Engng 95(10):811–846, 2013,
+  DOI [10.1002/nme.4522](https://doi.org/10.1002/nme.4522). The parameter of a cell is twice the
+  largest eigenvalue of the cell's traction matrix against its stiffness, computed and not
+  chosen: A. Embar, J. Dolbow, I. Harari, *Imposing Dirichlet boundary conditions with Nitsche's
+  method and spline-based finite elements*, Int. J. Numer. Meth. Engng 83(7):877–898, 2010,
+  DOI [10.1002/nme.2863](https://doi.org/10.1002/nme.2863); that it grows without bound in a
+  cell that holds a sliver of the face, F. de Prenter, C. Lehrenfeld, A. Massing, *A note on the
+  stability parameter in Nitsche's method for unfitted boundary value problems*, Comput. Math.
+  Appl. 75(12):4322–4336, 2018,
+  DOI [10.1016/j.camwa.2018.03.032](https://doi.org/10.1016/j.camwa.2018.03.032). The surface
+  quadrature of a triangle: M. G. Duffy, *Quadrature over a pyramid or cube of integrands with a
+  singularity at a vertex*, SIAM J. Numer. Anal. 19(6):1260–1262, 1982,
+  DOI [10.1137/0719090](https://doi.org/10.1137/0719090).
+- **Ordering.** Nested dissection of the cells, the separator the unknowns two halves share:
+  A. George, *Nested dissection of a regular finite element mesh*, SIAM J. Numer. Anal.
+  10(2):345–363, 1973, DOI [10.1137/0710032](https://doi.org/10.1137/0710032); from the elements
+  upward, as the direct solvers of hp finite elements order, M. Paszyński, D. Pardo,
+  C. Torres-Verdín, L. Demkowicz, V. Calo, *A parallel direct solver for the self-adaptive hp
+  Finite Element Method*, J. Parallel Distrib. Comput. 70(3):270–281, 2010,
+  DOI [10.1016/j.jpdc.2009.09.007](https://doi.org/10.1016/j.jpdc.2009.09.007); the balance of
+  a cut, R. J. Lipton, R. E. Tarjan, *A separator theorem for planar graphs*, SIAM J. Appl.
+  Math. 36(2):177–189, 1979, DOI [10.1137/0136016](https://doi.org/10.1137/0136016), and
+  R. J. Lipton, D. J. Rose, R. E. Tarjan, *Generalized nested dissection*, SIAM J. Numer. Anal.
+  16(2):346–358, 1979, DOI [10.1137/0716027](https://doi.org/10.1137/0716027).
+- **Verification** (`crates/fcm/tests`). The orders of convergence the tests measure on Lamé's
+  cylinder, h^(p+1) in the displacement and h^p in the stress, are those of halving the cells
+  at a fixed degree p on a smooth solution (Szabó & Babuška 1991) and hold on cut cells: M. Dauge, A. Düster, E. Rank,
+  *Theoretical and numerical investigation of the finite cell method*, J. Sci. Comput.
+  65(3):1039–1064, 2015, DOI [10.1007/s10915-015-9997-3](https://doi.org/10.1007/s10915-015-9997-3);
+  with supports by Nitsche's method, E. Burman, P. Hansbo, *Fictitious domain finite element
+  methods using cut elements: II. A stabilized Nitsche method*, Appl. Numer. Math.
+  62(4):328–341, 2012, DOI [10.1016/j.apnum.2011.01.008](https://doi.org/10.1016/j.apnum.2011.01.008).
+  The targets of the standard problems are those of the oracle's cases (docs/verification.md):
+  Lamé's and Kirsch's closed forms, NAFEMS LE1, MacNeal–Harder.

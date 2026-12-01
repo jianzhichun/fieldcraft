@@ -37,10 +37,13 @@ pub mod elide;
 pub mod feature_graph;
 pub mod fields;
 pub mod files;
+#[cfg(not(target_arch = "wasm32"))]
+mod fonts;
 pub mod form;
 pub mod frame;
 pub mod framing;
 pub mod gpu;
+pub mod i18n;
 pub mod icons;
 pub mod inbox;
 pub mod links;
@@ -48,6 +51,7 @@ pub mod menu;
 pub mod navigation;
 pub mod node_move;
 pub mod palette;
+pub mod panels;
 pub mod path_panel;
 pub mod privacy;
 pub mod reply;
@@ -73,7 +77,6 @@ use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
 use fieldcraft_engine::catalogue::{self, Tab, Workspace};
-use fieldcraft_engine::view::display_tolerance;
 use fieldcraft_engine::{EngineError, Session};
 use fieldcraft_model::DisplaySystem;
 use fieldcraft_render::glyphs::{self, Definition, Drawn, Glyphs};
@@ -83,7 +86,11 @@ use serde_json::{Value, json};
 
 pub use control::ControlRequest;
 pub use files::{FilePicker, Filter, Services};
+#[cfg(not(target_arch = "wasm32"))]
+pub use panels::native::canonicalize_monitors;
 pub use scene::Style;
+#[cfg(not(target_arch = "wasm32"))]
+pub use solidcraft_ui_kit::panel_runtime::NativeMonitor;
 
 /// The viewport height symbols are sized for before the viewport is first drawn (points).
 const DEFAULT_VIEW_HEIGHT: f64 = 800.0;
@@ -429,6 +436,8 @@ pub struct ModelApp {
     pub viewport: Viewport,
     /// Where the cards over the viewport were drawn this frame ([`shell`]).
     pub shell: shell::State,
+    /// Shared Craft-family panel layout/host runtime (`panel_runtime`).
+    pub(crate) panels: Option<panels::PanelHost>,
     /// The toolbar's buttons drawn last frame, by catalogue id (for the control channel).
     pub toolbar_rects: Vec<(&'static str, egui::Rect, toolbar::Fit)>,
     /// The GPU adapter, for the status bar and diagnostics.
@@ -511,6 +520,8 @@ pub struct ModelApp {
     pub start_page: start::StartPage,
     /// The user's preferences as last saved.
     prefs: files::Prefs,
+    /// Backoff state when saving preferences transiently fails.
+    prefs_retry: Option<PrefsRetry>,
     /// The host's go-ahead to share usage, when this run may ([`privacy`]).
     usage: Option<privacy::UsageHost>,
     /// The consent question was asked in this run.
@@ -518,6 +529,7 @@ pub struct ModelApp {
     /// Settings (the kit's Preferences window, [`settings`]): open, the page shown, its search and
     /// the snapshot Cancel puts back.
     pub(crate) settings: solidcraft_ui_kit::prefs_window::State<settings::Snapshot>,
+    pub(crate) settings_edited: settings::Edited,
     /// Checking for and installing updates, when this run may ([`updates`]).
     updates: Option<updates::State>,
     /// The web app: a new deployment is out, and this reloads the page into it.
@@ -584,6 +596,16 @@ pub struct ModelApp {
     search: Option<(String, std::sync::Arc<Vec<palette::Hit>>)>,
 }
 
+struct PrefsRetry {
+    next_attempt: web_time::Instant,
+    failures: u32,
+}
+
+fn prefs_retry_backoff(failures: u32) -> web_time::Duration {
+    let shift = failures.saturating_sub(1).min(8);
+    web_time::Duration::from_millis(100u64.saturating_mul(1u64 << shift)).min(web_time::Duration::from_secs(30))
+}
+
 /// Register the engine's picture drawer ([`fieldcraft_engine::view::register_drawer`]) for the
 /// pictures commands draw themselves (`results.export.animation`): the viewport's GPU pipeline on
 /// the process's shared headless device under `FIELDCRAFT_GPU`, the CPU rasterizer without one.
@@ -611,6 +633,7 @@ impl ModelApp {
             forms_opened: 0,
             viewport: Viewport::default(),
             shell: shell::State::default(),
+            panels: panels::PanelHost::from_prefs(&files::Prefs::default(), false).map_err(|e| log::warn!("panel host init failed: {e}")).ok(),
             toolbar_rects: Vec::new(),
             gpu_info: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -652,9 +675,11 @@ impl ModelApp {
             recent: files::Recent::default(),
             start_page: start::StartPage::default(),
             prefs: files::Prefs::default(),
+            prefs_retry: None,
             usage: None,
             consent_asked: false,
             settings: Default::default(),
+            settings_edited: Default::default(),
             updates: None,
             reload: None,
             setup: (None, std::sync::Arc::default()),
@@ -707,6 +732,14 @@ impl ModelApp {
         self.ui.browser_eye_left = self.prefs.browser_eye_left;
         self.ui.status_bar = self.prefs.status_bar;
         self.ui.history_dock = self.prefs.history_dock;
+        self.panels = panels::PanelHost::from_prefs(&self.prefs, false).map_err(|e| log::warn!("panel host hydrate failed: {e}")).ok();
+        if let Some(panels) = &self.panels {
+            self.ui.browser_width = panels.browser_width();
+            self.ui.browser_collapsed = panels.browser_collapsed();
+            self.ui.history_dock = panels.history_dock();
+            self.ui.show_tree = panels.is_open(panels::PANEL_BROWSER);
+            self.ui.show_timeline = panels.is_open(panels::PANEL_HISTORY);
+        }
         self.services = services;
         self
     }
@@ -1240,9 +1273,9 @@ impl ModelApp {
             }
             self.pick.names.clear();
             // Hidden bodies and surfaces are neither drawn nor picked.
-            for (names, mesh) in self.bodies.1.iter().filter(|(n, _)| self.session.shows(fieldcraft_engine::ItemKind::Body, &n.name)) {
+            for (names, mesh, normals) in self.bodies.1.iter().filter(|(n, ..)| self.session.shows(fieldcraft_engine::ItemKind::Body, &n.name)) {
                 d.add_curves(&mesh.edges);
-                d.add_surface(&mesh.positions, &mesh.triangles, &mesh.tri_face);
+                d.add_shaded_surface(&mesh.positions, normals, &mesh.triangles, &mesh.tri_face);
                 self.pick.names.push(names.clone());
             }
             // An imported surface's faces are named by their tags.
@@ -1257,6 +1290,9 @@ impl ModelApp {
                     vertices: Vec::new(),
                 });
             }
+            // The design's bodies without elements are drawn beside the mesh, in their colours.
+            let names: Vec<&str> = self.pick.names.iter().map(|n| n.name.as_str()).collect();
+            (d.meshed, d.colors) = fieldcraft_engine::view::body_context(&self.session, &names);
             let was_empty = self.display.1.bounds.is_empty();
             self.display = (Some(self.revision), d);
             self.glyphs = self.session.glyphs();
@@ -1279,6 +1315,7 @@ impl ModelApp {
         let plot = self.plot.1.as_ref().map(|p| Arc::as_ptr(p) as usize);
         let marks = fieldcraft_engine::view::geometry_marks(&self.session).map(|m| m as *const _ as usize);
         (self.revision, self.ui.style, self.ui.show(), self.ui.dark, plot, self.selected_datum(), marks).hash(&mut h);
+        self.session.section.map(|p| [p.origin.x, p.origin.y, p.origin.z, p.normal.x, p.normal.y, p.normal.z].map(f64::to_bits)).hash(&mut h);
         format!("{:?}", self.datum_preview()).hash(&mut h);
         h.finish()
     }
@@ -1329,8 +1366,14 @@ impl ModelApp {
             let t = theme::Tokens::get(self.ui.dark);
             let (style, show) = (self.ui.style, self.ui.show());
             let mut s = match &self.plot.1 {
-                Some(p) => results::scene(p, style, show, &t),
-                None => scene::build(&self.display.1, style, show, &t),
+                Some(p) => results::scene(p, style, show, &t, Some(&self.session)),
+                None => {
+                    let mut s = scene::build(&self.display.1, style, show, &t);
+                    if let Some(plane) = &self.session.section {
+                        fieldcraft_engine::view::cut_scene(&mut s, &self.session, &self.display.1, show, plane, None, &t.palette());
+                    }
+                    s
+                }
             };
             // The elements Mark Bad Elements marked, in the error colour over the element faces.
             if self.plot.1.is_none() && show.mesh && style != scene::Style::Wireframe {
@@ -2258,9 +2301,14 @@ impl ModelApp {
 
     /// Per-frame logic before layout: theme, camera projection, control requests, screenshots.
     pub fn logic(&mut self, ctx: &egui::Context) {
+        let _lang = crate::i18n::scope(&self.prefs.language);
         self.now = ctx.input(|i| i.time);
         if self.styled != Some(self.ui.dark) {
             theme::apply(ctx, self.ui.dark);
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.services.system_fonts {
+                fonts::install(ctx);
+            }
             self.styled = Some(self.ui.dark);
         }
         self.drain_control(ctx);
@@ -2339,7 +2387,7 @@ impl ModelApp {
     /// Undo (Ctrl/Cmd+Z), redo (Ctrl/Cmd+Shift+Z or Ctrl/Cmd+Y), open (Ctrl/Cmd+O), save
     /// (Ctrl/Cmd+S), save as (Ctrl/Cmd+Shift+S) and delete the browser's selection (Delete),
     /// unless a text field has the keyboard (it undoes its own typing).
-    fn shortcuts(&mut self, ctx: &egui::Context) {
+    pub(crate) fn shortcuts(&mut self, ctx: &egui::Context) {
         if ctx.memory(|m| m.focused().is_some()) {
             return;
         }
@@ -2392,14 +2440,17 @@ impl ModelApp {
         let shortcut = |modifiers, key| egui::KeyboardShortcut::new(modifiers, key);
         let shift = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
         // Shift first: the plain shortcut matches it too.
-        let (redo, undo) = ctx.input_mut(|i| {
-            let redo = i.consume_shortcut(&shortcut(shift, egui::Key::Z)) || i.consume_shortcut(&shortcut(egui::Modifiers::COMMAND, egui::Key::Y));
-            (redo, i.consume_shortcut(&shortcut(egui::Modifiers::COMMAND, egui::Key::Z)))
-        });
-        if redo {
-            let _ = self.run("edit.redo", json!({}));
-        } else if undo {
-            let _ = self.run("edit.undo", json!({}));
+        if self.prompt.is_none() {
+            let (redo, undo) = ctx.input_mut(|i| {
+                let redo =
+                    i.consume_shortcut(&shortcut(shift, egui::Key::Z)) || i.consume_shortcut(&shortcut(egui::Modifiers::COMMAND, egui::Key::Y));
+                (redo, i.consume_shortcut(&shortcut(egui::Modifiers::COMMAND, egui::Key::Z)))
+            });
+            if redo {
+                let _ = self.run("edit.redo", json!({}));
+            } else if undo {
+                let _ = self.run("edit.undo", json!({}));
+            }
         }
         // Delete (or Backspace) deletes the definition selected in the browser, after asking.
         if self.prompt.is_none()
@@ -2451,11 +2502,16 @@ impl ModelApp {
 
     /// Lay out the whole window.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
+        let _lang = crate::i18n::scope(&self.prefs.language);
         // The kit's widgets publish where they are drawn into its registry every frame; last
         // frame's entries go first (the registry's contract), or they pile up for the session.
         solidcraft_ui_registry::clear_handles();
         self.show_gpu_errors();
         self.layout.clear();
+        #[cfg(not(target_arch = "wasm32"))]
+        let had_dialog = self.dialog.is_some();
+        #[cfg(not(target_arch = "wasm32"))]
+        let had_refused = self.refused.is_some();
         appbar::app_bar(self, ui);
         status_bar::show(self, ui);
         // The start page takes the workspace's place while it is up.
@@ -2469,6 +2525,19 @@ impl ModelApp {
         privacy::show(self, ui.ctx());
         settings::show(self, ui.ctx());
         updates::show(self, ui.ctx());
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.capturing {
+            self.with_panels(|app, panels| panels.show_desktop_windows(app, ui.ctx()));
+        }
+        let native_commands = self.with_panels(|_, panels| panels.drain_commands()).unwrap_or_default();
+        let had_native_commands = !native_commands.is_empty();
+        if had_native_commands {
+            panels::content::execute_commands(self, native_commands);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.capturing {
+            self.with_panels(|app, panels| panels.finish_cross_viewport_sync(app, ui.ctx(), had_dialog, had_refused, had_native_commands));
+        }
         if self.custom_titlebar {
             titlebar::resize_zones(ui);
         }
@@ -2479,32 +2548,97 @@ impl ModelApp {
         }
     }
 
-    /// The shell as SolidCraft's (`shell`; SolidCraft `lib.rs`, the floating layout of its
-    /// workspace UI): the viewport fills the window below the application bar, and the ribbon,
-    /// History, browser and context cards are drawn over it as kit cards, each recording where in
-    /// [`ModelApp::shell`]. The context cards float at the right, clear of the top cards and
-    /// History ([`context::panel`]).
+    /// Push desktop monitor topology and global-coordinate capability from the desktop binary.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn refresh_panel_monitors(&mut self, monitors: impl FnOnce() -> Vec<NativeMonitor>, global_coords_available: bool) {
+        let prefs = self.prefs.clone();
+        self.with_panels(|_, panels| {
+            panels.sync_desktop_monitors(&prefs, monitors, global_coords_available);
+        });
+    }
+
+    /// Signal that the desktop application is exiting so pending child-close layout writes do not
+    /// overwrite saved multi-monitor placements.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn mark_exiting(&mut self) {
+        self.with_panels(|_, panels| panels.mark_exiting());
+    }
+
+    /// Borrow `self.panels` alongside `&mut self`, always restoring it on return or unwind.
+    pub(crate) fn with_panels<R>(&mut self, f: impl FnOnce(&mut Self, &mut panels::PanelHost) -> R) -> Option<R> {
+        let mut panels = self.panels.take()?;
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self, &mut panels)));
+        self.panels = Some(panels);
+        match outcome {
+            Ok(value) => Some(value),
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+
+    /// Reset panel layout to defaults, show Browser and History, and persist preferences.
+    pub(crate) fn reset_panel_layout(&mut self) -> Result<(), String> {
+        let host_result = self.with_panels(|app, panels| {
+            panels.reset_layout().map_err(|err| err.to_string())?;
+            app.ui.browser_width = panels.browser_width();
+            app.ui.browser_collapsed = panels.browser_collapsed();
+            app.ui.history_dock = panels.history_dock();
+            Ok::<(), String>(())
+        });
+        if let Some(Err(err)) = host_result {
+            log::warn!("reset panel layout failed: {err}");
+            return Err(err);
+        }
+        self.ui.history_dock = shell::HistoryDock::Bottom;
+        self.ui.browser_float = false;
+        self.ui.show_tree = true;
+        self.ui.show_timeline = true;
+        if self.panels.is_none() {
+            self.ui.browser_width = browser::WIDTH;
+            self.ui.browser_collapsed = false;
+        }
+        self.settings_edited.history_dock = None;
+        self.settings_edited.browser_float = None;
+        self.save_prefs();
+        Ok(())
+    }
+
+    /// Update the History dock placement (`Top` or `Bottom`) in both `UiState` and `PanelHost`.
+    pub(crate) fn set_history_dock(&mut self, dock: shell::HistoryDock) {
+        self.ui.history_dock = dock;
+        self.with_panels(|_, panels| {
+            let _ = panels.set_history_dock(dock);
+        });
+    }
+
+    /// The workspace shell in strict 7-step frame order:
+    /// 1. viewport-scoped hover preamble (`context::clear_stale_hover`);
+    /// 2. top cards (`toolbar::toolbar`);
+    /// 3. in-window `PanelHost` pass (populates `shell` zone geometry and queues commands);
+    /// 4. transient right cards (`context::panel`);
+    /// 5. 3D viewport (`viewport::show`);
+    /// 6. native viewport hook (PR 4b);
+    /// 7. drain deferred `PanelCommand`s, persist dirty layout transitions, and paint top corners.
     fn shell(&mut self, ui: &mut egui::Ui) {
+        context::clear_stale_hover(self);
         self.shell.clear(self.ui.history_dock);
-        // The workspace and ribbon cards first, over the whole width below the application bar.
         toolbar::toolbar(self, ui);
         let rest = ui.available_rect_before_wrap();
-        // The cards over the view: History at its dock first, then the browser on the left and
-        // the context cards on the right, clear of the top cards and History.
+        let prepared = self.with_panels(|app, panels| panels.prepare(app, ui, rest)).unwrap_or(false);
         let mut over = ui.new_child(egui::UiBuilder::new().id_salt("fc_shell_cards").max_rect(rest));
-        if self.ui.show_timeline {
-            timeline::timeline(self, &mut over);
-        }
-        // What a docked host left of the view (none once every card floats).
-        let view = over.available_rect_before_wrap();
-        if self.ui.show_tree {
-            browser::browser(self, &mut over);
-        }
         context::panel(self, &mut over);
-        // The view last on the window's own layer: the cards are areas above it, which keep the
-        // pointer over them, and its framing keeps clear of them (`viewport::overlays`).
+        let view = over.available_rect_before_wrap();
         let mut viewport = ui.new_child(egui::UiBuilder::new().id_salt("fc_shell_view").max_rect(view));
         viewport::show(self, &mut viewport);
+        if prepared {
+            let mut host_ui = ui.new_child(egui::UiBuilder::new().id_salt("fc_shell_panels").max_rect(rest));
+            self.with_panels(|app, panels| panels.paint_and_finish(app, &mut host_ui, rest));
+        }
+        // Step 6: native multi-viewport pass (PR 4b; no-op in PR 4a).
+        // Step 7: drain deferred panel commands and paint concave corners.
+        let commands = self.with_panels(|_, panels| panels.drain_commands()).unwrap_or_default();
+        if !commands.is_empty() {
+            panels::content::execute_commands(self, commands);
+        }
         if !self.shell.cards.is_empty() {
             shell::paint_top_corners(ui.painter(), view, solidcraft_theme::Tokens::get().app_bar);
         }
@@ -2531,27 +2665,77 @@ impl ModelApp {
         self.follow_units();
     }
 
+    /// Set the interface language preference (`i18n::validate_preference`) and save preferences.
+    pub fn set_language(&mut self, language: String) {
+        let normalized = crate::i18n::validate_preference(&language).unwrap_or_else(|_| crate::i18n::ENGLISH.into());
+        if self.prefs.language != normalized {
+            self.prefs.language = normalized;
+            self.prefs.save(self.services.prefs.as_ref());
+        }
+    }
+
     pub(crate) fn save_prefs(&mut self) {
+        self.save_prefs_at(web_time::Instant::now());
+    }
+
+    fn save_prefs_at(&mut self, now: web_time::Instant) {
+        if self.capturing {
+            return;
+        }
+        let panel_dirty = self.panels.as_ref().is_some_and(panels::PanelHost::is_dirty);
         let p = &self.prefs;
         let u = &self.ui;
-        if u.nav_preset != p.nav_preset
+        let ui_changed = u.nav_preset != p.nav_preset
             || u.reverse_zoom != p.reverse_zoom
             || u.browser_width != p.browser_width
             || u.browser_collapsed != p.browser_collapsed
             || u.browser_float != p.browser_float
             || u.browser_eye_left != p.browser_eye_left
             || u.status_bar != p.status_bar
-            || u.history_dock != p.history_dock
-        {
-            self.prefs.nav_preset = self.ui.nav_preset.clone();
-            self.prefs.reverse_zoom = self.ui.reverse_zoom;
-            self.prefs.browser_width = self.ui.browser_width;
-            self.prefs.browser_collapsed = self.ui.browser_collapsed;
-            self.prefs.browser_float = self.ui.browser_float;
-            self.prefs.browser_eye_left = self.ui.browser_eye_left;
-            self.prefs.status_bar = self.ui.status_bar;
-            self.prefs.history_dock = self.ui.history_dock;
-            self.prefs.save(self.services.prefs.as_ref());
+            || u.history_dock != p.history_dock;
+        if !panel_dirty && !ui_changed {
+            self.prefs_retry = None;
+            return;
+        }
+        if self.prefs_retry.as_ref().is_some_and(|r| now < r.next_attempt) {
+            return;
+        }
+        let mut next = self.prefs.clone();
+        next.nav_preset = self.ui.nav_preset.clone();
+        next.reverse_zoom = self.ui.reverse_zoom;
+        next.browser_width = self.ui.browser_width;
+        next.browser_collapsed = self.ui.browser_collapsed;
+        next.browser_float = self.ui.browser_float;
+        next.browser_eye_left = self.ui.browser_eye_left;
+        next.status_bar = self.ui.status_bar;
+        next.history_dock = self.ui.history_dock;
+        if panel_dirty {
+            match self.panels.as_ref().map(panels::PanelHost::encode_prefs_layout) {
+                Some(panels::store::EncodedLayout::Ready(raw)) => next.panel_layout = Some(raw),
+                Some(panels::store::EncodedLayout::ExceedsBudget) => next.panel_layout = None,
+                Some(panels::store::EncodedLayout::Error) | None => {}
+            }
+        }
+        match next.save(self.services.prefs.as_ref()) {
+            files::PrefsSaveOutcome::NoStore | files::PrefsSaveOutcome::Saved => {
+                self.prefs = next;
+                if let Some(panels) = &mut self.panels {
+                    panels.ack_dirty();
+                }
+                self.prefs_retry = None;
+            }
+            files::PrefsSaveOutcome::SavedWithoutLayout => {
+                next.panel_layout = None;
+                self.prefs = next;
+                if let Some(panels) = &mut self.panels {
+                    panels.ack_dirty();
+                }
+                self.prefs_retry = None;
+            }
+            files::PrefsSaveOutcome::Failed => {
+                let failures = self.prefs_retry.as_ref().map_or(1, |r| r.failures.saturating_add(1));
+                self.prefs_retry = Some(PrefsRetry { next_attempt: now + prefs_retry_backoff(failures), failures });
+            }
         }
     }
 
@@ -2636,7 +2820,9 @@ impl ModelApp {
 }
 
 /// A design's bodies tessellated for drawing and picking, each with its names.
-type BodyMeshes = Vec<(selection::BodyNames, fieldcraft_geometry::SurfaceMesh)>;
+/// Each drawn body: its names, its display tessellation (in metres) and the surface's unit
+/// normal at each of its positions (empty: drawn flat).
+type BodyMeshes = Vec<(selection::BodyNames, fieldcraft_geometry::SurfaceMesh, Vec<[f64; 3]>)>;
 
 /// Whether `a` and `b` are the same open design (or both none).
 fn same_design(a: &Option<Arc<fieldcraft_geometry::Design>>, b: &Option<Arc<fieldcraft_geometry::Design>>) -> bool {
@@ -2656,8 +2842,8 @@ fn tessellate(design: &fieldcraft_geometry::Design) -> (BodyMeshes, Vec<String>)
         .bodies
         .iter()
         .filter_map(|body| {
-            let tolerance = body.measure().map(|m| display_tolerance(&Aabb3 { min: m.bbox_min.into(), max: m.bbox_max.into() }));
-            let mut mesh = tolerance.and_then(|t| body.tessellate(t)).map_err(|e| failed.push(format!("{}: {e}", body.name))).ok()?;
+            // SolidCraft's display tessellation: each face in its own (u, v), with surface normals.
+            let (mut mesh, normals) = body.display_mesh().map_err(|e| failed.push(format!("{}: {e}", body.name))).ok()?;
             // The geometry is in millimetres, the scene in metres.
             let m = fieldcraft_engine::units::geometry_point;
             let names = selection::BodyNames {
@@ -2668,7 +2854,7 @@ fn tessellate(design: &fieldcraft_geometry::Design) -> (BodyMeshes, Vec<String>)
                 vertices: body.vertex_names(&mesh).into_iter().map(|v| (v.name, m(v.point).into())).collect(),
             };
             mesh.positions.iter_mut().chain(mesh.edges.iter_mut().flatten()).for_each(|p| *p = m(*p));
-            Some((names, mesh))
+            Some((names, mesh, normals))
         })
         .collect();
     (meshes, failed)
@@ -2747,9 +2933,10 @@ fn probe_rows(reply: &Value, plot: Option<&results::Plot>, units: &DisplaySystem
     let mut rows = Vec::new();
     // Commands return solved data, independently of display interpolation. Keep that
     // distinction beside the numbers, including when an earlier nonlinear shape is drawn.
+    use fieldcraft_engine::results::Kind;
     match plot.map(|p| p.result.kind()) {
-        Some(fieldcraft_engine::results::Kind::Static(_)) => rows.push(("Probe values".into(), "Solved final state".into())),
-        Some(fieldcraft_engine::results::Kind::Frequency(_)) => rows.push(("Probe values".into(), "Unscaled mode shape".into())),
+        Some(Kind::Static(_)) => rows.push(("Probe values".into(), "Solved final state".into())),
+        Some(Kind::Frequency(_) | Kind::Buckling(_)) => rows.push(("Probe values".into(), "Unscaled mode shape".into())),
         _ => {}
     }
     let vector_row = |rows: &mut Vec<(String, String)>, name: &str, v: [f64; 3], q: Quantity, scale: f64| {
@@ -4008,7 +4195,7 @@ mod tests {
             assert!((half - full * 0.5).abs() < full.abs().max(1.0) * 1e-12);
         }
         let colors = |p: &results::Plot| {
-            results::scene(p, Style::Shaded, crate::scene::Show::DEFAULT, &theme::Tokens::dark())
+            results::scene(p, Style::Shaded, crate::scene::Show::DEFAULT, &theme::Tokens::dark(), None)
                 .tris
                 .into_iter()
                 .map(|t| t.color)
@@ -4249,7 +4436,7 @@ mod tests {
         assert!((timeline.bottom() - (900.0 - solidcraft_ui_kit::SHELL_GAP)).abs() < 1.0 && view.contains_rect(timeline), "{timeline:?}");
         assert!((view.right() - 1400.0).abs() < 1.0, "no context: the viewport reaches the right edge");
         assert!(!app.layout.contains_key("context"));
-        for chrome in ["nav_bar", "axis_view", "workspace_switcher", "document_tab", "app_bar:solve"] {
+        for chrome in ["nav_bar", "axis_view", "workspace_switcher", "document_tab", "app_bar:report"] {
             let r = region(&app, chrome);
             assert!(r.is_positive(), "{chrome}");
         }
@@ -4396,15 +4583,6 @@ mod tests {
     }
 
     #[test]
-    fn display_tolerance_follows_the_size() {
-        let b = |max: [f64; 3]| Aabb3 { min: Vec3::ZERO, max: max.into() };
-        assert_eq!(display_tolerance(&b([100.0, 0.0, 0.0])), 0.1);
-        assert_eq!(display_tolerance(&b([0.0; 3])), 1e-3);
-        assert_eq!(display_tolerance(&b([1e9, 0.0, 0.0])), 1.0);
-        assert_eq!(display_tolerance(&Aabb3::EMPTY), 1e-3);
-    }
-
-    #[test]
     fn graphics_device_errors_reach_the_status_bar() {
         let mut app = ModelApp::new(Session::default());
         if let Ok(mut e) = app.viewport.gpu_errors.lock() {
@@ -4442,5 +4620,100 @@ mod tests {
         let mut empty = ModelApp::new(Session::default());
         empty.cam.target = Vec3::new(1.0, 2.0, 3.0);
         assert_eq!(empty.drawn_centre(), Vec3::new(1.0, 2.0, 3.0));
+    }
+
+    #[test]
+    fn with_services_restores_closed_browser_and_history_visibility() {
+        let dir = std::env::temp_dir().join(format!("fc-panel-vis-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("prefs.json");
+        let services = || files::Services { prefs: Some(files::PrefsStore::file(file.clone())), ..Default::default() };
+
+        let mut app = ModelApp::new(Session::default()).with_services(services());
+        app.ui.show_tree = false;
+        app.ui.show_timeline = false;
+        app.with_panels(|_, panels| {
+            panels.set_panel_visible(panels::PANEL_BROWSER, false).unwrap();
+            panels.set_panel_visible(panels::PANEL_HISTORY, false).unwrap();
+        });
+        app.save_prefs();
+
+        let mut reloaded = ModelApp::new(Session::default()).with_services(services());
+        assert!(!reloaded.ui.show_tree);
+        assert!(!reloaded.ui.show_timeline);
+
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let raw =
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0))), ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| reloaded.ui(ui));
+            out.textures_delta.clear();
+        }
+        assert!(!reloaded.ui.show_tree);
+        assert!(!reloaded.ui.show_timeline);
+        assert!(!reloaded.panels.as_ref().unwrap().is_open(panels::PANEL_BROWSER));
+        assert!(!reloaded.panels.as_ref().unwrap().is_open(panels::PANEL_HISTORY));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_prefs_keeps_dirty_and_retries_after_failure_and_acks_budget_omission() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let fail = Rc::new(RefCell::new(true));
+        let writes = Rc::new(RefCell::new(Vec::<Vec<u8>>::new()));
+        let fail_save = fail.clone();
+        let writes_save = writes.clone();
+        let store = files::PrefsStore {
+            load: Box::new(|| None),
+            save: Box::new(move |bytes| {
+                if *fail_save.borrow() {
+                    return Err("disk full".into());
+                }
+                writes_save.borrow_mut().push(bytes.to_vec());
+                Ok(())
+            }),
+        };
+
+        let mut app = ModelApp::new(Session::default()).with_services(files::Services { prefs: Some(store), ..Default::default() });
+        app.ui.reverse_zoom = true;
+        app.with_panels(|_, panels| {
+            panels.set_browser_width(320.0).unwrap();
+        });
+        assert!(app.panels.as_ref().unwrap().is_dirty());
+
+        let t0 = web_time::Instant::now();
+        app.save_prefs_at(t0);
+        assert!(app.panels.as_ref().unwrap().is_dirty(), "dirty flag retained on failed write");
+        assert!(!app.prefs.reverse_zoom, "in-memory prefs unchanged on failed write");
+        assert!(writes.borrow().is_empty());
+
+        // Store recovers, but backoff window has not elapsed yet: write is skipped.
+        *fail.borrow_mut() = false;
+        app.save_prefs_at(t0 + web_time::Duration::from_millis(50));
+        assert!(app.panels.as_ref().unwrap().is_dirty());
+        assert!(writes.borrow().is_empty());
+
+        // Once backoff elapses, retry persists both UI and panel layout and clears dirty.
+        app.save_prefs_at(t0 + web_time::Duration::from_millis(150));
+        assert!(!app.panels.as_ref().unwrap().is_dirty());
+        assert!(app.prefs.reverse_zoom);
+        assert!(app.prefs.panel_layout.is_some());
+        assert_eq!(writes.borrow().len(), 1);
+
+        // Oversized payload triggers SavedWithoutLayout, clears dirty, and does not loop.
+        let huge = format!("\"{}\"", "a".repeat(66_000));
+        app.prefs.panel_layout = Some(files::RawJson::from_json_string(huge).unwrap());
+        app.ui.status_bar = true;
+        app.save_prefs_at(t0 + web_time::Duration::from_millis(200));
+        assert_eq!(writes.borrow().len(), 2);
+        assert!(app.prefs.status_bar);
+        assert_eq!(app.prefs.panel_layout, None);
+        assert!(!app.panels.as_ref().unwrap().is_dirty());
+
+        app.save_prefs_at(t0 + web_time::Duration::from_millis(250));
+        assert_eq!(writes.borrow().len(), 2, "no repeated write after budget omission");
     }
 }

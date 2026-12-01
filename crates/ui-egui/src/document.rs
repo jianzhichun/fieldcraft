@@ -54,7 +54,6 @@ impl ModelApp {
             toolbar_rects: _,
             // Whether this frame's input came from the control channel.
             driven: _,
-            // The title bar's offer span as drawn last frame.
             gpu_info: _,
             #[cfg(not(target_arch = "wasm32"))]
                 capturer: _,
@@ -101,6 +100,7 @@ impl ModelApp {
             recent: _,
             start_page: _,
             prefs: _,
+            prefs_retry: _,
             // The Preferences window: the user's settings, not the document's.
             settings: _,
             usage: _,
@@ -138,6 +138,8 @@ impl ModelApp {
             properties: _,
             mesh_made: _,
             search,
+            panels: _,
+            settings_edited: _,
         } = self;
         ui.document_replaced(tab);
         *dialog = None;

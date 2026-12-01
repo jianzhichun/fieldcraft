@@ -49,7 +49,7 @@ pub fn version_backup_paths(path: &Path, format: Option<u32>) -> impl Iterator<I
 
 /// What the existing file at `path` is when it is a FieldCraft model or a SolidCraft design,
 /// which no export, deck or picture may replace: by its extension (`.fieldcraft`,
-/// `.solidcraft`, any case) or by its content (a FieldCraft package with a format tag, a
+/// `.sc`, `.solidcraft`, STEP or IGES, any case) or by its content (a FieldCraft package with a format tag, a
 /// SolidCraft design's `"format": "solidcraft/…"`). `None` when there is no file or it is
 /// neither.
 pub fn protected_kind(path: &Path) -> Option<&'static str> {
@@ -62,12 +62,22 @@ pub fn protected_kind(path: &Path) -> Option<&'static str> {
     }
     let head = read_prefix(path, 4096);
     let text = String::from_utf8_lossy(&head);
+    if matches!(ext.as_deref(), Some("step" | "stp")) || text.trim_start().starts_with("ISO-10303-21;") {
+        return Some("STEP geometry file");
+    }
+    // An IGES start record ends with S and its seven-column sequence number.
+    let start = head.split(|&b| b == b'\n').next().unwrap_or_default();
+    let start = start.strip_suffix(b"\r").unwrap_or(start);
+    let first_sequence = start.get(73..).and_then(|s| s.trim_ascii_start().strip_suffix(b"1")).is_some_and(|pad| pad.iter().all(|&b| b == b'0'));
+    if matches!(ext.as_deref(), Some("iges" | "igs")) || (start.len() == 80 && start.get(72) == Some(&b'S') && first_sequence) {
+        return Some("IGES geometry file");
+    }
     let design = text.trim_start().starts_with('{') && text.contains("\"solidcraft/");
-    (ext.as_deref() == Some("solidcraft") || design).then_some("SolidCraft design")
+    (matches!(ext.as_deref(), Some("sc" | "solidcraft")) || design).then_some("SolidCraft design")
 }
 
 /// Write an export, a deck, a picture or any other output that is not the model's own file:
-/// atomically, with no backup, but never over a FieldCraft model or SolidCraft design
+/// atomically, with no backup, but never over a FieldCraft model or a supported CAD source
 /// ([`protected_kind`]), which that would destroy with nothing kept.
 pub fn write_output(path: &Path, bytes: &[u8]) -> crate::Result<()> {
     if let Some(kind) = protected_kind(path) {
@@ -138,6 +148,16 @@ mod browser {
         FILES.with(|f| f.borrow().list(dir))
     }
 
+    /// The folders directly in `dir`, implied by the paths of the files under them.
+    pub fn list_dirs(dir: &Path) -> Result<Vec<PathBuf>> {
+        Ok(FILES.with(|f| f.borrow().dirs(dir)))
+    }
+
+    /// Whether `dir` holds nothing (no file under it; folders are implied by files' paths).
+    pub fn is_empty_dir(dir: &Path) -> Result<bool> {
+        Ok(!FILES.with(|f| f.borrow().holds_any(dir)))
+    }
+
     /// Files in memory keep no modification time.
     pub fn modified(_path: &Path) -> Option<u64> {
         None
@@ -164,6 +184,10 @@ mod disk {
     use std::fs::{self, OpenOptions};
     use std::io::{Read, Write};
     use std::path::{Path, PathBuf};
+
+    /// The most entries one directory listing returns (a cap on what a hostile folder can make
+    /// a listing hold).
+    const MAX_LISTED: usize = 1_000_000;
 
     use super::{backup_path, version_backup_paths};
     use crate::{Error, FORMAT_VERSION, Result};
@@ -395,16 +419,48 @@ mod disk {
         fs::remove_file(path).map_err(|e| io_error(path, e))
     }
 
-    /// The files directly in `dir` (at most a million).
+    /// The files directly in `dir` (at most [`MAX_LISTED`]).
     pub fn list(dir: &Path) -> Vec<PathBuf> {
         fs::read_dir(dir)
             .into_iter()
             .flatten()
             .flatten()
-            .take(1_000_000)
             .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+            .take(MAX_LISTED)
             .map(|e| e.path())
             .collect()
+    }
+
+    /// The folders directly in `dir`, none when it does not exist. A directory of more than
+    /// [`MAX_LISTED`] entries, or one that cannot be read, is an error: never a list cut short in
+    /// the platform's order.
+    pub fn list_dirs(dir: &Path) -> Result<Vec<PathBuf>> {
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(io_error(dir, e)),
+        };
+        let mut out = Vec::new();
+        for (seen, entry) in entries.enumerate() {
+            if seen >= MAX_LISTED {
+                return Err(Error::Limit(format!("{}: more than {MAX_LISTED} entries", dir.display())));
+            }
+            let entry = entry.map_err(|e| io_error(dir, e))?;
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                out.push(entry.path());
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether `dir` holds nothing: no file and no folder. A missing directory holds nothing; one
+    /// that cannot be read is an error, never taken as empty.
+    pub fn is_empty_dir(dir: &Path) -> Result<bool> {
+        match fs::read_dir(dir) {
+            Ok(mut entries) => Ok(entries.next().is_none()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(e) => Err(io_error(dir, e)),
+        }
     }
 
     pub fn create_dir_all(dir: &Path) -> Result<()> {

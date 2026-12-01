@@ -160,7 +160,13 @@ impl Model {
                 }
                 for b in self.boundary_conditions.values_mut() {
                     use crate::BoundaryCondition as B;
-                    let (B::Fixed { target } | B::Displacement { target, .. } | B::Symmetry { target, .. } | B::Temperature { target, .. }) = b;
+                    let (B::Fixed { target }
+                    | B::Displacement { target, .. }
+                    | B::Symmetry { target, .. }
+                    | B::Temperature { target, .. }
+                    | B::PerfectConductor { target }
+                    | B::Conductor { target, .. }
+                    | B::WaveguidePort { target, .. }) = b;
                     swap_target(target, kind, from, to);
                 }
                 for l in self.loads.values_mut() {
@@ -173,7 +179,8 @@ impl Model {
                         | L::SurfaceFlux { set: s, .. }
                         | L::Convection { set: s, .. }
                         | L::Radiation { set: s, .. }
-                        | L::HeatSource { set: s, .. } => {
+                        | L::HeatSource { set: s, .. }
+                        | L::PipePressure { set: s, .. } => {
                             if set {
                                 swap(s, from, to);
                             }

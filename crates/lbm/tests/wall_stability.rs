@@ -7,7 +7,7 @@
 //! rows (about 3e-5 per step) until the run broke. Here a thin periodic box, 16 × (rows) × 2 cells
 //! in lattice units, both walls with the wall model, carries a steady x-uniform flow: the laminar
 //! profile between the walls whose first node reads the friction velocity the body force needs,
-//! `g · (fluid rows) = 2 u_τ²`, and whose first-node speed is Spalding's (κ 0.41, B 5.5) at that
+//! `g · 2N = 2 u_τ²`, and whose first-node speed is Spalding's (κ 0.41, B 5.5) at that
 //! u_τ. The subgrid model is off (the setup's constant set to 0 after it is built: the wall
 //! treatment alone). A checkerboard of 1e-6 in u_x is added to the first fluid row at each wall;
 //! the base is uniform in x, so the k_x = π part of the field evolves on its own, linearly. Its
@@ -60,16 +60,17 @@ struct Toy {
 fn toy(wall: WallModel, collision: Collision, tau: f64, u_plus: f64, steps: u64) -> Toy {
     let on_node = wall == WallModel::SpaldingBounce;
     let nu = (tau - 0.5) / 3.0;
-    // Rows across, fluid rows, the first node's distance from its wall, and each fluid row's
-    // distance from the lower wall.
-    let (ny, rows, d) = if on_node { (2 * N + 1, 2 * N - 1, 1.0) } else { (2 * N, 2 * N, 0.5) };
+    // Rows across, the first node's distance from its wall. The walls are 2N apart in both forms
+    // (the on-node walls through the centres of the outermost rows, the boundary nodes taking their
+    // half cells' body force, #1101).
+    let (ny, d) = if on_node { (2 * N + 1, 1.0) } else { (2 * N, 0.5) };
     let y_of = |j: usize| if on_node { j as f64 } else { j as f64 + 0.5 };
     let h = N as f64;
     // The base for a first-node u⁺: u_τ from y⁺ = u_τ d / ν, the body force from the balance, the
     // laminar profile above the first node.
     let base = |up: f64| {
         let ut = spalding_y_plus(up) * nu / d;
-        let g = 2.0 * ut * ut / rows as f64;
+        let g = ut * ut / h;
         let u1 = ut * up;
         (ut, g, move |y: f64| u1 + g / (2.0 * nu) * ((h - d).powi(2) - (h - y).powi(2)))
     };
@@ -177,7 +178,7 @@ fn the_on_node_bounce_damps_the_odd_even_mode_of_its_wall_rows() {
 }
 
 /// The full sweep: both forms, the regularised, hybrid (σ 0.99), MRT and TRT collisions,
-/// τ̄ 0.50015 to 0.8, first node at u⁺ ≈ 5 and ≈ 11 (lowered where the centreline would pass
+/// τ̄ 0.50015 to 0.8 (MRT only from its stability bound, so from 0.505), first node at u⁺ ≈ 5 and ≈ 11 (lowered where the centreline would pass
 /// lattice speed 0.1); 20 000 steps each. Prints the table of growth rates per step.
 #[test]
 #[ignore = "heavy: cargo xtask test --heavy (CI heavy job)"]
@@ -188,6 +189,10 @@ fn the_odd_even_mode_of_the_wall_rows_across_forms_collisions_and_tau() {
     for wall in [WallModel::SpaldingBounce, WallModel::SpaldingBounceHalfway] {
         for collision in [Collision::Regularized, Collision::Hrr, Collision::Mrt, Collision::Trt] {
             for tau in [0.50015, 0.5015, 0.505, 0.55, 0.8] {
+                // The MRT collision is refused below its own stability bound (`mrt::MIN_VISCOSITY`).
+                if collision == Collision::Mrt && (tau - 0.5) / 3.0 < fieldcraft_lbm::mrt::MIN_VISCOSITY {
+                    continue;
+                }
                 for aim in [5.0, 11.0] {
                     let t = toy(wall, collision, tau, aim, steps);
                     if wall == WallModel::SpaldingBounce {

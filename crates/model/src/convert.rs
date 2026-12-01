@@ -21,7 +21,21 @@ fn each(values: &mut [f64], q: Q, f: &mut dyn FnMut(Q, &mut f64)) {
 
 impl Quantities for Material {
     fn quantities(&mut self, f: &mut dyn FnMut(Q, &mut f64)) {
-        let Material { elastic, hyperelastic, density, fluid, plastic, damage, erosion, thermal, pvt, phase_change } = self;
+        // Relative permittivity and permeability are dimensionless.
+        let Material {
+            elastic,
+            hyperelastic,
+            electromagnetic: _,
+            density,
+            fluid,
+            plastic,
+            damage,
+            erosion,
+            thermal,
+            pvt,
+            phase_change,
+            temperature_dependent,
+        } = self;
         match elastic {
             Some(Elastic::Isotropic { young, poisson: _ }) => f(Q::Pressure, young),
             Some(Elastic::EngineeringConstants { young, poisson: _, shear }) => {
@@ -128,6 +142,12 @@ impl Quantities for Material {
             f(Q::Temperature, solidus);
             f(Q::Temperature, liquidus);
         }
+        for (q, table) in temperature_dependent.iter_mut().flat_map(|d| d.tables_mut()) {
+            for [t, v] in &mut table.0 {
+                f(Q::Temperature, t);
+                f(q, v);
+            }
+        }
     }
 }
 
@@ -143,7 +163,7 @@ impl Quantities for Section {
     fn quantities(&mut self, f: &mut dyn FnMut(Q, &mut f64)) {
         let Section { set: _, material: _, kind, formulation: _ } = self;
         match kind {
-            SectionKind::Solid {} | SectionKind::Axisymmetric {} => {}
+            SectionKind::Solid {} | SectionKind::Axisymmetric { .. } => {}
             SectionKind::Shell { thickness, offset: _, points: _ } => f(Q::Length, thickness),
             SectionKind::Composite { plies, offset: _, orientation: _ } => {
                 for ply in plies {
@@ -170,8 +190,10 @@ impl Quantities for Section {
                         f(Q::Length, v);
                     }
                 }
-                BeamProfile::General { area, iy, iz, torsion } => {
-                    f(Q::Area, area);
+                BeamProfile::General { area, iy, iz, torsion, shear_y, shear_z } => {
+                    for v in [area, shear_y, shear_z] {
+                        f(Q::Area, v);
+                    }
                     for v in [iy, iz, torsion] {
                         f(Q::SecondMomentOfArea, v);
                     }
@@ -222,7 +244,13 @@ impl Quantities for Spring {
 impl Quantities for BoundaryCondition {
     fn quantities(&mut self, f: &mut dyn FnMut(Q, &mut f64)) {
         match self {
-            BoundaryCondition::Fixed { target: _ } | BoundaryCondition::Symmetry { target: _, plane: _ } => {}
+            BoundaryCondition::Fixed { target: _ }
+            | BoundaryCondition::Symmetry { target: _, plane: _ }
+            | BoundaryCondition::PerfectConductor { target: _ } => {}
+            // Conductivity has no quantity of its own (the units carry no electric current): it is
+            // given and stored in S/m; the permeability is a ratio.
+            BoundaryCondition::Conductor { target: _, conductivity: _, permeability: _ } => {}
+            BoundaryCondition::WaveguidePort { target: _, port: _ } => {}
             // Three displacements, then three rotations.
             BoundaryCondition::Displacement { target: _, values } => {
                 for (i, v) in values.iter_mut().enumerate() {
@@ -258,13 +286,17 @@ impl Quantities for Load {
             Load::Radiation { set: _, emissivity: _, ambient } => f(Q::Temperature, ambient),
             Load::HeatSource { set: _, power } => f(Q::HeatGeneration, power),
             Load::Temperature { target: _, value } => f(Q::Temperature, value),
+            Load::PipePressure { set: _, internal, external } => {
+                f(Q::Pressure, internal);
+                f(Q::Pressure, external);
+            }
         }
     }
 }
 
 fn face_condition(c: &mut FaceCondition, f: &mut dyn FnMut(Q, &mut f64)) {
     match c {
-        FaceCondition::Wall {} | FaceCondition::Slip {} | FaceCondition::Periodic {} => {}
+        FaceCondition::Wall {} | FaceCondition::Slip {} | FaceCondition::Symmetry {} | FaceCondition::Periodic {} => {}
         FaceCondition::MovingWall { velocity } | FaceCondition::Velocity { velocity, profile: _ } => each(velocity, Q::Velocity, f),
         FaceCondition::Pressure { pressure, .. } => f(Q::Pressure, pressure),
     }
@@ -296,6 +328,7 @@ impl Quantities for FluidDomain {
             fans,
             baffles,
             free_surface,
+            layers,
         } = self;
         each(min, Q::Length, f);
         each(max, Q::Length, f);
@@ -314,6 +347,12 @@ impl Quantities for FluidDomain {
         each(acceleration, Q::Acceleration, f);
         if let Some(t) = tolerance {
             f(Q::Length, t);
+        }
+        for AbsorbingLayer { face: _, width, reflection: _, reference_velocity } in layers {
+            f(Q::Length, width);
+            if let Some(v) = reference_velocity {
+                each(v, Q::Velocity, f);
+            }
         }
         for ThinWall { name: _, axis: _, position, conductance } in baffles {
             f(Q::Length, position);
@@ -387,10 +426,14 @@ impl Quantities for Step {
         let Step { name: _, procedure, output: _, boundary_conditions: _, loads: _ } = self;
         match procedure {
             Procedure::Static {} | Procedure::CoupledTemperatureDisplacement {} => {}
-            Procedure::Frequency { modes: _, min_hz, max_hz } => {
+            Procedure::Frequency { modes: _, min_hz, max_hz } | Procedure::Cavity { modes: _, min_hz, max_hz, order: _ } => {
                 for v in [min_hz, max_hz].into_iter().flatten() {
                     f(Q::Frequency, v);
                 }
+            }
+            Procedure::Driven { start_hz, stop_hz, points: _, order: _ } => {
+                f(Q::Frequency, start_hz);
+                f(Q::Frequency, stop_hz);
             }
             // The shift is a load factor.
             Procedure::Buckle { modes: _, shift: _ } => {}
@@ -437,8 +480,10 @@ impl Quantities for Step {
                 turbulence: _,
                 steady,
                 walls: _,
+                inlet_ramp,
+                trace_bulk_one: _,
             } => {
-                for v in [end_time, time_step].into_iter().flatten() {
+                for v in [end_time, time_step, inlet_ramp].into_iter().flatten() {
                     f(Q::Time, v);
                 }
                 if let Some(Steady { monitors: _, tolerance: _, window, min_time, divergence: _, averaging }) = steady {
@@ -748,5 +793,31 @@ mod tests {
         assert_eq!(back.node(2), m.node(2));
         assert_eq!(back.node(3).unwrap().xyz, [0.005, 0.0, 0.0]);
         assert!(m.converted(&|_, v| Some(v * f64::MAX * 4.0)).is_err());
+    }
+
+    /// A general beam profile's areas convert as areas and its second moments and torsion
+    /// constant as fourth powers of a length.
+    #[test]
+    fn general_beam_profiles_convert_by_quantity() {
+        let mut m = Model::default();
+        m.set_node(1, [0.0; 3]).unwrap();
+        m.set_node(2, [1.0, 0.0, 0.0]).unwrap();
+        m.set_element(1, crate::ElementKind::Beam2, vec![1, 2]).unwrap();
+        m.add_set("all", crate::Set { elements: vec![1], ..crate::Set::default() }).unwrap();
+        let profile = BeamProfile::General { area: 1e-3, iy: 2e-6, iz: 3e-6, torsion: 4e-6, shear_y: 5e-4, shear_z: 6e-4 };
+        let kind = SectionKind::Beam { profile, orientation: [0.0, 1.0, 0.0] };
+        m.add_material(
+            "Steel",
+            crate::Material { elastic: Some(crate::Elastic::Isotropic { young: 2.1e11, poisson: 0.3 }), ..crate::Material::default() },
+        )
+        .unwrap();
+        m.add_section("b", Section { set: "all".into(), material: "Steel".into(), kind, formulation: crate::Formulation::default() }).unwrap();
+        let mm = crate::units::DisplaySystem::new(crate::units::Preset::MmTonneS);
+        let shown = m.converted(&|q, v| mm.express(q, v).ok()).unwrap();
+        let SectionKind::Beam { profile, .. } = shown.section("b").unwrap().kind else { panic!("a beam section") };
+        let BeamProfile::General { area, iy, iz, torsion, shear_y, shear_z } = profile else { panic!("{profile:?}") };
+        let close = |a: f64, b: f64| (a / b - 1.0).abs() < 1e-12;
+        assert!(close(area, 1e3) && close(shear_y, 5e2) && close(shear_z, 6e2), "{profile:?}");
+        assert!(close(iy, 2e6) && close(iz, 3e6) && close(torsion, 4e6), "{profile:?}");
     }
 }

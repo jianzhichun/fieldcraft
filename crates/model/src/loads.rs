@@ -3,7 +3,9 @@
 //! In a 2D model (plane stress, plane strain, axisymmetric sections) loads lie in the XY plane:
 //! surface loads act on the element edges of the set, forces are totals over the thickness (or
 //! over the full circumference for axisymmetric models), and a vector with a Z component is an
-//! error.
+//! error. In an axisymmetric model with twist a force or traction may have a Z (hoop) component,
+//! and a moment on a set is a torque about the Y axis, spread over element edges by the weights
+//! of a shear that grows with the radius (about r² ds per edge).
 
 use std::collections::BTreeMap;
 
@@ -43,7 +45,8 @@ impl SurfaceRadiation {
 pub enum Distribution {
     /// The vector is the total. On a set with element faces it is split by the faces' consistent
     /// nodal weights (area-weighted, [`Model::surface_weights`]); on a set of nodes only, equally.
-    /// The total is the same on every mesh of the set.
+    /// The total is the same on every mesh of the set. A torque in an axisymmetric model with twist
+    /// is spread over element edges by the weights of a shear growing with the radius (Saint-Venant's distribution, F_i = T q_i / J with q_i = ∫ N_i r 2πr ds).
     #[default]
     Total,
     /// The vector is applied at every node of the set, so the total grows with the number of
@@ -140,6 +143,18 @@ pub enum Load {
     /// thermally (ε = α (T − T_ref)); nodes it does not reach stay at their material's reference
     /// temperature.
     Temperature { target: Target, value: f64 },
+    /// Uniform pressure inside (`internal`) and around (`external`) the pipes of the set: beam
+    /// elements whose profile is a pipe with a bore ([`crate::BeamProfile::bore`]). The pressures
+    /// stress the wall (Lamé) and act on the pipe's closed ends: every element carries the end
+    /// force p_i A_i − p_o A_o of its bore and outer areas, which cancels between elements in
+    /// line and remains at a closed end and at a bend.
+    PipePressure {
+        set: String,
+        #[serde(default)]
+        internal: f64,
+        #[serde(default)]
+        external: f64,
+    },
 }
 
 /// The centrifugal acceleration ω² r at `x` of a rotation at `angular_velocity` about the axis
@@ -154,7 +169,8 @@ pub fn centrifugal_acceleration(angular_velocity: f64, point: [f64; 3], axis: [f
 }
 
 impl Load {
-    /// `force`, `moment`, `traction`, `pressure`, `gravity` or `body_force`.
+    /// The `type` it is written with: `force`, `moment`, `traction`, `pressure`, `gravity`,
+    /// `body_force`, `centrifugal`, the heat loads, `temperature` or `pipe_pressure`.
     pub fn kind(&self) -> &'static str {
         match self {
             Load::Force { .. } => "force",
@@ -170,6 +186,7 @@ impl Load {
             Load::Radiation { .. } => "radiation",
             Load::HeatSource { .. } => "heat_source",
             Load::Temperature { .. } => "temperature",
+            Load::PipePressure { .. } => "pipe_pressure",
         }
     }
 
@@ -189,7 +206,8 @@ impl Load {
             | Load::SurfaceFlux { set, .. }
             | Load::Convection { set, .. }
             | Load::Radiation { set, .. }
-            | Load::HeatSource { set, .. } => Some(set),
+            | Load::HeatSource { set, .. }
+            | Load::PipePressure { set, .. } => Some(set),
             Load::Gravity { set, .. } | Load::Centrifugal { set, .. } => set.as_deref(),
             Load::PressureField { .. } => None,
         }
@@ -254,6 +272,14 @@ impl Load {
                 finite("temperature", *value)?;
                 if let Target::ReferencePoint(r) = target {
                     return Err(Error::Invalid(format!("reference points have no temperature (`{r}`); apply it to a set")));
+                }
+                return Ok(());
+            }
+            Load::PipePressure { internal, external, .. } => {
+                finite("internal pressure", *internal)?;
+                finite("external pressure", *external)?;
+                if *internal == 0.0 && *external == 0.0 {
+                    return Err(Error::Invalid("a pipe pressure needs an internal or an external pressure that is not zero".into()));
                 }
                 return Ok(());
             }
@@ -334,5 +360,18 @@ mod tests {
         }
         let l = Load::Radiation { set: set(), emissivity: 0.9, ambient: 300.0 };
         assert!(l.is_thermal() && l.set() == Some("s") && l.kind() == "radiation");
+    }
+
+    #[test]
+    fn pipe_pressures_validate() {
+        let load: Load = serde_json::from_value(serde_json::json!({"type": "pipe_pressure", "set": "run", "internal": 2.5})).unwrap();
+        assert_eq!(load, Load::PipePressure { set: "run".into(), internal: 2.5, external: 0.0 });
+        assert!(load.validate().is_ok() && !load.is_thermal() && load.set() == Some("run") && load.kind() == "pipe_pressure");
+        assert!(Load::PipePressure { set: "run".into(), internal: 0.0, external: -1.0 }.validate().is_ok(), "suction outside");
+        for (internal, external) in [(0.0, 0.0), (f64::NAN, 1.0), (1.0, f64::INFINITY)] {
+            assert!(Load::PipePressure { set: "run".into(), internal, external }.validate().is_err(), "{internal} {external}");
+        }
+        let typo = serde_json::json!({"type": "pipe_pressure", "set": "run", "inside": 1});
+        assert!(serde_json::from_value::<Load>(typo).is_err(), "typos are errors");
     }
 }

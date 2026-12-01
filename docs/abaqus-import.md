@@ -101,7 +101,7 @@ the current document; save existing work before running it in a session you are 
 
 The reader inverts the writer's supported solid, shell, planar, beam and truss element types:
 tet4/tet10/wedge6/pyramid5/hex8/hex20; tri3/quad4/quad8 shells; plane stress, plane strain and
-axisymmetric triangles/quadrilaterals; B31 and two-/three-node trusses. Encoded reduced,
+axisymmetric triangles/quadrilaterals; B31 and B33 beams, the planar B21 (Timoshenko) and two-/three-node trusses. Encoded reduced,
 incompatible-mode and hybrid formulations are assigned to sections. A section mixing full and
 reduced hex elements is refused by name instead of being guessed or split.
 
@@ -158,8 +158,8 @@ The reply lists unread keywords with their original one-based physical lines. `u
 the first 100 records; `unknown_count` counts all of them. Read the warnings and this list before
 creating an analysis. No unknown text is stored in the model or re-emitted on export.
 
-Unsupported history, contact, `COUPLING` (distributing couplings, surfaces) and other model
-extensions are not imported. Every
+Unsupported history, contact, distributing couplings on surfaces and other model extensions are not
+imported. Every
 unsupported keyword inside a step stays reported, even if that keyword is supported at model
 level. A semantic history problem (unsupported mapping, missing target, duplicate/conflicting
 entry, or non-finite value) leaves that step and later steps unread with a line-numbered warning.
@@ -201,7 +201,8 @@ Element family/formulation is stored on sections, not on mesh elements. Sectionl
 therefore produce an explicit warning: the mesh can be inspected, but those physical semantics
 are not retained until compatible sections are assigned. T2D-only trusses without a planar
 continuum cannot retain the model's required planar context and are refused. Mixing T3D trusses
-with a planar continuum is refused rather than silently imposing different constraints.
+with a planar continuum is refused rather than silently imposing different constraints. The same
+holds for beams: B21 without a planar continuum and B31 with one are refused.
 
 Supported records must remain finite and consistent: missing referenced labels/sets/materials,
 overlapping section assignments, invalid connectivity/faces and unrepresentable section shapes
