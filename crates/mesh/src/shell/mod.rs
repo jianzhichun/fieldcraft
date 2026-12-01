@@ -233,6 +233,55 @@ impl Plate {
     }
 }
 
+/// The signed area of a loop on a cylinder, unrolled right-handedly about its axis (arc length
+/// turning counterclockwise seen along the axis, then the distance along it) from the loop's mean
+/// direction: positive when the loop runs counterclockwise seen from outside. Zero for a loop that
+/// wraps (nearly) all round.
+pub(crate) fn unrolled_area(c: &Cylinder, lp: &[P]) -> f64 {
+    let q = unrolled(c, lp);
+    if q.is_empty() {
+        return 0.0;
+    }
+    0.5 * (0..q.len()).map(|i| q[i][0] * q[(i + 1) % q.len()][1] - q[(i + 1) % q.len()][0] * q[i][1]).sum::<f64>()
+}
+
+/// How far round its cylinder a loop reaches: the spread of its unrolled arc lengths (zero for a
+/// loop that wraps all round).
+pub(crate) fn unrolled_width(c: &Cylinder, lp: &[P]) -> f64 {
+    let q = unrolled(c, lp);
+    let (lo, hi) = q.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), x| (l.min(x[0]), h.max(x[0])));
+    if q.is_empty() { 0.0 } else { hi - lo }
+}
+
+/// A loop's points unrolled right-handedly about the cylinder's axis from the loop's mean
+/// direction (empty when it wraps nearly all round).
+fn unrolled(c: &Cylinder, lp: &[P]) -> Vec<[f64; 2]> {
+    let l = norm(c.axis);
+    if !(l > 0.0) || lp.len() < 3 {
+        return Vec::new();
+    }
+    let axis = scale(c.axis, 1.0 / l);
+    let radial = |p: P| {
+        let d = sub(p, c.origin);
+        let r = sub(d, scale(axis, dot(d, axis)));
+        let n = norm(r);
+        (n > 0.0).then(|| scale(r, 1.0 / n))
+    };
+    let mean = lp.iter().filter_map(|&p| radial(p)).fold([0.0; 3], add);
+    let m = norm(mean);
+    if !(m > TURN_SPREAD * lp.len() as f64) {
+        return Vec::new();
+    }
+    let e1 = scale(mean, 1.0 / m);
+    let e2 = cross(axis, e1);
+    lp.iter()
+        .map(|&p| {
+            let d = sub(p, c.origin);
+            [c.radius * libm::atan2(dot(d, e2), dot(d, e1)), dot(d, axis)]
+        })
+        .collect()
+}
+
 /// A size field read on a plate: its plane (or unrolled cylinder) coordinates taken to the 3D point.
 pub(crate) struct ChartField<'a> {
     pub field: &'a dyn crate::size::SizeField,
