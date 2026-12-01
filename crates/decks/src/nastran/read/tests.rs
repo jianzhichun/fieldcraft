@@ -136,7 +136,7 @@ MPC*                   2               4               3              1.
 *                                      5               4           -2.75
 MPCADD,4,2
 SPC1,1,123,6,THRU,7
-SPC,1,1,456,0.
+SPC,1,6,456,0.
 GRAV,30,,9800.,0.,0.,-1.
 PLOAD4,31,1,.01,,,,THRU,2
 LOAD,10,1.,1.,30,2.,31
@@ -204,7 +204,7 @@ fn a_run_reads_with_its_subcases() {
     assert_eq!(steps[0].boundary_conditions, steps[1].boundary_conditions);
     assert_eq!(m.sets()["SPC_1_123"].nodes, vec![6, 7]);
     assert!(matches!(
-        m.boundary_conditions()["SPC_1_grid_1_456"],
+        m.boundary_conditions()["SPC_1_grid_6_456"],
         BoundaryCondition::Displacement { values: [None, None, None, Some(_), Some(_), Some(_)], .. }
     ));
     assert_eq!(steps[0].loads.iter().cloned().collect::<Vec<_>>(), vec!["GRAV_30".to_string(), "PLOAD4_31_x2".to_string()]);
@@ -244,4 +244,69 @@ fn what_would_change_the_answer_is_refused_with_its_line() {
     assert!(fails(corners).contains("corner pressures differ"), "{}", fails(corners));
     let no_shear = "MAT8,9,.2,.2,.5,.1\n";
     assert!(fails(no_shear).contains("G1Z and G2Z"), "{}", fails(no_shear));
+}
+
+/// What the reader takes, the writer writes and the reader takes again: the same shells, plies,
+/// material directions, equations, pressures, gravity and steps.
+#[test]
+fn written_and_read_back_alike() {
+    let first = read(RUN).model;
+    let deck = crate::nastran::write(&first, Preset::MmTonneS).unwrap();
+    assert!(deck.starts_with("$ Nastran bulk data\n") && !deck.contains("FieldCraft"), "{}", &deck[..200]);
+    assert!(deck.contains("PCOMP") && deck.contains("MAT8") && deck.contains("MPC") && deck.contains("PLOAD4"), "{deck}");
+    let again = read(&deck);
+    let second = &again.model;
+    assert_eq!(again.unknown_count, 0, "{:?}", again.unknown_all);
+    assert_eq!(first.nodes(), second.nodes());
+    assert_eq!(first.elements(), second.elements());
+
+    // the laminate: plies, offset and each element's material 1 direction
+    let layered = |m: &Model| {
+        m.sections().values().find_map(|s| match &s.kind {
+            SectionKind::Composite { plies, offset, orientation } => {
+                Some((plies.iter().map(|p| (p.thickness, p.angle)).collect::<Vec<_>>(), *offset, orientation.clone()))
+            }
+            _ => None,
+        })
+    };
+    let ((plies_a, offset_a, axis_a), (plies_b, offset_b, axis_b)) = (layered(&first).unwrap(), layered(second).unwrap());
+    assert_eq!(plies_a, plies_b);
+    assert!((offset_a - offset_b).abs() < 1e-12);
+    for label in [1, 2] {
+        let el = first.element(label).unwrap();
+        let (p, q) = (first.node(el.nodes[0]).unwrap().xyz, first.node(el.nodes[1]).unwrap().xyz);
+        let turn = |a: &MaterialAxis| {
+            let d = a.direction(label, p, q);
+            let (s, c) = a.rotation.to_radians().sin_cos();
+            let n = [0.0, 0.0, 1.0];
+            let nd = cross(n, d);
+            unit([d[0] * c + nd[0] * s, d[1] * c + nd[1] * s, d[2] * c + nd[2] * s]).unwrap()
+        };
+        let (da, db) = (turn(&axis_a), turn(&axis_b));
+        assert!(da.iter().zip(db).all(|(x, y)| (x - y).abs() < 1e-9), "element {label}: {da:?} {db:?}");
+    }
+
+    // equations, pressures, gravity per step
+    let terms = |m: &Model| m.equations().values().flat_map(|e| e.terms.iter().map(|t| (t.node, t.dof, t.coefficient))).collect::<Vec<_>>();
+    assert_eq!(terms(&first), terms(second));
+    let step_loads = |m: &Model, step: &str| {
+        let s = m.steps().iter().find(|s| s.name == step).unwrap();
+        let mut g = [0.0; 3];
+        let mut p = BTreeMap::new();
+        for name in &s.loads {
+            match &m.loads()[name] {
+                Load::Gravity { acceleration, .. } => (0..3).for_each(|i| g[i] += acceleration[i]),
+                Load::PressureField { faces } => faces.iter().for_each(|f| *p.entry((f.face.element, f.face.face)).or_insert(0.0) += f.magnitude),
+                other => panic!("{other:?}"),
+            }
+        }
+        (g, p)
+    };
+    for step in ["FWD", "UP"] {
+        let ((ga, pa), (gb, pb)) = (step_loads(&first, step), step_loads(second, step));
+        assert!(ga.iter().zip(gb).all(|(x, y)| (x - y).abs() < 1e-9), "{step}: {ga:?} {gb:?}");
+        assert_eq!(pa.keys().collect::<Vec<_>>(), pb.keys().collect::<Vec<_>>());
+        assert!(pa.values().zip(pb.values()).all(|(x, y)| (x - y).abs() < 1e-6), "{step}");
+    }
+    assert_eq!(second.couplings().len(), 1);
 }

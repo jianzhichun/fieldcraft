@@ -65,7 +65,7 @@ use std::fmt::Write as _;
 
 use fieldcraft_model::{
     BeamProfile, BeamProperties, BeamTheory, Coupling, CouplingKind, Dofs, Elastic, ElementKind, Formulation, Hardening, Integration, Load,
-    MAX_LABEL, Model, OutputVariable, Plastic, Procedure, Resolved, SectionKind, Step,
+    MAX_LABEL, MaterialAxis, Model, OrientationRule, OutputVariable, Plastic, Procedure, Resolved, SectionKind, Step,
 };
 
 use fieldcraft_model::units::Preset;
@@ -243,6 +243,13 @@ enum Property {
         mid: u32,
         area: f64,
     },
+    /// A layered shell: `PCOMP` with its plies (material, thickness, angle) bottom to top and the
+    /// bottom surface's distance `z0` from the grids; each element's material angle is in
+    /// `Deck::element_theta`.
+    Composite {
+        plies: Vec<(u32, f64, f64)>,
+        z0: f64,
+    },
     /// Plane stress: a shell with only a membrane material.
     Membrane {
         mid: u32,
@@ -290,6 +297,12 @@ struct Deck<'m> {
     spc_sets: Vec<(u32, Constraints)>,
     /// Multipoint constraint sets (inclined symmetry planes) by id.
     mpc_sets: Vec<(u32, Vec<crate::Equation>)>,
+    /// The model's equations, held in every subcase: their set id.
+    equations: Option<u32>,
+    /// Sets of multipoint constraint sets (`MPCADD`): a subcase's symmetry planes and the equations.
+    mpc_unions: Vec<(u32, Vec<u32>)>,
+    /// A layered shell element's material angle (degrees from its G1–G2 edge, about its normal).
+    element_theta: BTreeMap<u32, f64>,
     /// Load name → load set id.
     load_sids: BTreeMap<&'m str, u32>,
     /// Combinations: (id, load set ids).
@@ -343,6 +356,9 @@ impl<'m> Deck<'m> {
             dependent: BTreeMap::new(),
             spc_sets: Vec::new(),
             mpc_sets: Vec::new(),
+            equations: None,
+            mpc_unions: Vec::new(),
+            element_theta: BTreeMap::new(),
             load_sids: BTreeMap::new(),
             combinations: Vec::new(),
         }
@@ -354,6 +370,7 @@ impl<'m> Deck<'m> {
         self.plan_couplings()?;
         self.plan_discrete()?;
         self.plan_constraints()?;
+        self.plan_equations()?;
         self.plan_loads()?;
         self.problems.extend(crate::thermal_items(self.model));
         for name in self.model.contacts().keys() {
@@ -361,12 +378,6 @@ impl<'m> Deck<'m> {
         }
         for name in self.model.ties().keys() {
             self.problems.insert(format!("tie `{name}` (this writer does not write glued contact yet)"));
-        }
-        for name in self.model.equations().keys() {
-            self.problems.insert(format!("equation `{name}` (this writer does not write MPC yet)"));
-        }
-        for (name, _) in self.model.loads().iter().filter(|(_, l)| matches!(l, Load::PressureField { .. })) {
-            self.problems.insert(format!("load `{name}`: a pressure field (this writer does not write PLOAD4 per element yet)"));
         }
         for sub in &mut self.subcases {
             if matches!(sub.step.procedure, Procedure::Frequency { .. }) {
@@ -388,8 +399,13 @@ impl<'m> Deck<'m> {
                     u.shell = true
                 }
                 SectionKind::Beam { .. } | SectionKind::Rod { .. } => u.line = true,
-                // Refused in plan_sections: the plies' materials are not written.
                 SectionKind::Composite { .. } => {}
+            }
+            // A layered section's plies name their own materials (MAT1 or MAT8 of a PCOMP).
+            if let SectionKind::Composite { plies, .. } = &s.kind {
+                for ply in plies {
+                    uses.entry(ply.material.as_str()).or_default().shell = true;
+                }
             }
         }
         let mut next_mid = 1u32;
@@ -449,8 +465,33 @@ impl<'m> Deck<'m> {
             let elements = r.sets.get(&sec.set).map(|s| s.elements.as_slice()).unwrap_or_default();
             let kind_of = |e: u32| model.element(e).map(|el| el.kind);
             match sec.kind {
-                SectionKind::Composite { .. } => {
-                    self.problems.insert(format!("section `{sname}`: layered (composite) shells (this writer does not write PCOMP yet)"));
+                SectionKind::Composite { ref plies, offset, ref orientation } => {
+                    if sec.formulation.integration == Integration::Reduced {
+                        self.problems.insert(format!("section `{sname}`: reduced integration of shells (Nastran's shells have one formulation)"));
+                    }
+                    let mut out = Vec::with_capacity(plies.len());
+                    for ply in plies {
+                        let ids = self.materials.get(ply.material.as_str()).copied().unwrap_or_default();
+                        match ids.isotropic.or(ids.shell) {
+                            Some(mid) => out.push((mid, ply.thickness, ply.angle)),
+                            None => {
+                                self.problems.insert(format!("section `{sname}`: ply material `{}` has no elastic constants", ply.material));
+                            }
+                        }
+                    }
+                    if out.len() != plies.len() {
+                        continue;
+                    }
+                    // The nodes lie on the reference surface, `offset` thicknesses from the
+                    // mid-surface along the normal: the bottom surface is at -(offset + 1/2) T.
+                    let total: f64 = plies.iter().map(|p| p.thickness).sum();
+                    let z0 = -(offset + 0.5) * total;
+                    for &e in elements {
+                        if let Some(theta) = self.material_angle(e, orientation) {
+                            self.element_theta.insert(e, theta);
+                        }
+                    }
+                    self.add_property(sname, Property::Composite { plies: out, z0 }, elements.iter().copied())?;
                 }
                 SectionKind::Solid {} => {
                     let Some(mid) = ids.isotropic.or(ids.solid) else { continue };
@@ -549,6 +590,70 @@ impl<'m> Deck<'m> {
         let mut z = corners.iter().map(|n| self.model.node(*n).map(|n| n.xyz[2]));
         let first = z.next().flatten();
         first.is_some() && z.all(|v| v == first)
+    }
+
+    /// A shell element's material angle in degrees, as `THETA` measures it: from the G1–G2 edge to
+    /// the section's material 1 direction, about the element normal (the G1–G3 by G2–G4 diagonals
+    /// of a quadrilateral, G1–G2 by G1–G3 of a triangle), plus the section's rotation.
+    fn material_angle(&self, label: u32, axis: &MaterialAxis) -> Option<f64> {
+        let el = self.model.element(label)?;
+        let at = |i: usize| el.nodes.get(i).and_then(|n| self.model.node(*n)).map(|n| n.xyz);
+        let (a, b) = (at(0)?, at(1)?);
+        if axis.rule == OrientationRule::FirstEdge && !axis.elements.contains_key(&label) {
+            return Some(axis.rotation);
+        }
+        let sub = |p: [f64; 3], q: [f64; 3]| [p[0] - q[0], p[1] - q[1], p[2] - q[2]];
+        let cross = |p: [f64; 3], q: [f64; 3]| [p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2], p[0] * q[1] - p[1] * q[0]];
+        let dot = |p: [f64; 3], q: [f64; 3]| p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
+        let n = match el.kind.corner_count() {
+            4 => cross(sub(at(2)?, a), sub(at(3)?, b)),
+            _ => cross(sub(b, a), sub(at(2)?, a)),
+        };
+        let edge = sub(b, a);
+        let d = axis.direction(label, a, b);
+        // both projected onto the element's plane, the angle between them signed about n
+        let nn = dot(n, n);
+        if nn <= 0.0 {
+            return None;
+        }
+        let project = |v: [f64; 3]| {
+            let k = dot(v, n) / nn;
+            [v[0] - k * n[0], v[1] - k * n[1], v[2] - k * n[2]]
+        };
+        let (e, d) = (project(edge), project(d));
+        let angle = dot(cross(e, d), n).atan2(dot(e, d) * nn.sqrt()).to_degrees();
+        Some(angle + axis.rotation)
+    }
+
+    /// The model's equations: one `MPC` set every subcase selects, with its inclined symmetry
+    /// planes' set when it has one (`MPCADD`). The first term of each is its dependent degree of
+    /// freedom, which no coupling may make dependent too.
+    fn plan_equations(&mut self) -> Result<()> {
+        let model = self.model;
+        if model.equations().is_empty() {
+            return Ok(());
+        }
+        for (name, e) in model.equations() {
+            let Some(first) = e.terms.first() else { continue };
+            let node = first.node.or_else(|| first.reference_point.as_ref().and_then(|p| self.r.reference_point_nodes.get(p).copied()));
+            if let Some((dofs, coupling)) = node.and_then(|n| self.dependent.get(&n))
+                && dofs.contains(first.dof)
+            {
+                self.problems.insert(format!(
+                    "equation `{name}`: its first (dependent) degree of freedom is one coupling `{coupling}` already makes dependent"
+                ));
+            }
+        }
+        let sid = next_id(&mut self.next_sid)?;
+        self.equations = Some(sid);
+        for i in 0..self.subcases.len() {
+            let mpc = match self.subcases[i].mpc {
+                None => sid,
+                Some(planes) => intern(&mut self.mpc_unions, &mut self.next_sid, vec![planes, sid])?,
+            };
+            self.subcases[i].mpc = Some(mpc);
+        }
+        Ok(())
     }
 
     /// Rigid element ids and the degrees of freedom couplings make dependent.
@@ -770,14 +875,16 @@ impl<'m> Deck<'m> {
 
     fn emit(&self, units: Preset) -> Result<String> {
         let mut out = String::new();
-        out.push_str("$ Nastran bulk data written by FieldCraft\n");
+        out.push_str("$ Nastran bulk data\n");
         let _ = writeln!(out, "$ units: {}", units.label());
         let _ = writeln!(out, "$ in one consistent unit system: {}; masses are masses (WTMASS 1.0)", crate::units_in_words(units));
-        let _ = writeln!(out, "SOL {}\nCEND\nTITLE = FieldCraft model\nECHO = NONE", self.sol);
+        let _ = writeln!(out, "SOL {}\nCEND\nTITLE = model\nECHO = NONE", self.sol);
         for (i, sub) in self.subcases.iter().enumerate() {
             let _ = writeln!(out, "SUBCASE {}", i + 1);
-            let title: String = format!("  SUBTITLE = {}", sub.step.name).chars().take(72).collect();
-            let _ = writeln!(out, "{title}");
+            for key in ["SUBTITLE", "LABEL"] {
+                let line: String = format!("  {key} = {}", sub.step.name).chars().take(72).collect();
+                let _ = writeln!(out, "{line}");
+            }
             for (key, sid) in [("SPC", sub.spc), ("MPC", sub.mpc), ("LOAD", sub.load), ("METHOD", sub.method)] {
                 if let Some(sid) = sid {
                     let _ = writeln!(out, "  {key} = {sid}");
@@ -889,6 +996,12 @@ impl<'m> Deck<'m> {
                 Property::Beam { mid, profile, .. } => beam_property(pid, *mid, *profile),
                 Property::Rod { mid, area } => Card::new("PROD").int(pid).int(*mid).real(*area),
                 Property::Membrane { mid, thickness, .. } => Card::new("PSHELL").int(pid).int(*mid).real(*thickness),
+                // PID Z0 NSM SB FT TREF GE LAM, then MIDi Ti THETAi SOUTi per ply.
+                Property::Composite { plies, z0 } => plies
+                    .iter()
+                    .fold(Card::new("PCOMP").int(pid).real(*z0).blank().blank().blank().blank().blank().blank(), |card, (mid, t, angle)| {
+                        card.int(*mid).real(*t).real(*angle).blank()
+                    }),
             };
             write_named(out, &format!("section {section}"), pid, card)?;
         }
@@ -909,6 +1022,10 @@ impl<'m> Deck<'m> {
                 Property::Shell { offset, mcid, .. } => card.opt(*mcid).opt(*offset),
                 Property::Membrane { mcid, .. } if el.kind == ElementKind::Quad8 => card.blank().blank().blank().blank().opt(*mcid),
                 Property::Membrane { mcid, .. } => card.opt(*mcid),
+                Property::Composite { .. } => {
+                    let theta = self.element_theta.get(label).copied().unwrap_or(0.0);
+                    if el.kind == ElementKind::Quad8 { card.blank().blank().blank().blank().real(theta) } else { card.real(theta) }
+                }
                 Property::Solid { .. } | Property::Rod { .. } => card,
             };
             card.write(out)?;
@@ -1002,6 +1119,27 @@ impl<'m> Deck<'m> {
                 card.write(out)?;
             }
         }
+        if let Some(sid) = self.equations {
+            comment(out, &format!("equations, MPC {sid} (the first grid component of each is dependent)"));
+            for (name, e) in self.model.equations() {
+                comment(out, &format!("equation {name}"));
+                // SID, then (G, C, A) triples: two on the first line (its last field blank), two
+                // per continuation after a blank first field.
+                let mut card = Card::new("MPC").int(sid);
+                for (i, t) in e.terms.iter().enumerate() {
+                    if i % 2 == 0 && i > 0 {
+                        card = card.blank().blank();
+                    }
+                    let node =
+                        t.node.or_else(|| t.reference_point.as_ref().and_then(|p| self.r.reference_point_nodes.get(p).copied())).unwrap_or_default();
+                    card = card.int(node).int(i64::from(t.dof)).real(t.coefficient);
+                }
+                card.write(out)?;
+            }
+        }
+        for (sid, sets) in &self.mpc_unions {
+            Card::new("MPCADD").int(*sid).ints(sets.iter().copied()).write(out)?;
+        }
         Ok(())
     }
 
@@ -1027,8 +1165,13 @@ impl<'m> Deck<'m> {
                         entry(Card::new(card).int(*sid).int(*node).blank().real(1.0).reals(*v), out, &mut first)?;
                     }
                 }
-                // Refused before (plan).
-                Load::PressureField { .. } => {}
+                Load::PressureField { faces } => {
+                    for f in faces {
+                        if let Some(card) = self.pressure(*sid, f.face, f.magnitude) {
+                            entry(card, out, &mut first)?;
+                        }
+                    }
+                }
                 Load::Pressure { .. } if self.r.is_planar() => {
                     let forces = crate::edge_pressure_loads(self.model, self.r, [*name])?;
                     let mut by_node: BTreeMap<u32, [f64; 3]> = BTreeMap::new();

@@ -1,5 +1,5 @@
 *KEYWORD long=y
-$ Written by FieldCraft: implicit linear analysis, long format (20-column fields).
+$ Implicit linear analysis, long format (20-column fields).
 $ Units: m-kg-s-N-Pa (metre, kilogram, second, newton, pascal, kelvin, consistent).
 *CONTROL_UNITS
 $             length                time                mass                temp

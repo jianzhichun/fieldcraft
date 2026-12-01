@@ -1,12 +1,13 @@
-$ Nastran bulk data written by FieldCraft
+$ Nastran bulk data
 $ units: mm-t-s-N-MPa
 $ in one consistent unit system: millimetre, tonne, second, newton, megapascal, degree Celsius; masses are masses (WTMASS 1.0)
 SOL 101
 CEND
-TITLE = FieldCraft model
+TITLE = model
 ECHO = NONE
 SUBCASE 1
   SUBTITLE = Load
+  LABEL = Load
   SPC = 1
   LOAD = 2
   DISPLACEMENT = ALL
