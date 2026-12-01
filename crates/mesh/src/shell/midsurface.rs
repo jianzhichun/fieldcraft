@@ -217,8 +217,11 @@ fn join_pass(plates: &mut [MidPlate], reach: f64) {
         };
         let own = base(&originals[a].outline.name).to_string();
         for lp in plate.outline.loops.iter_mut() {
-            // Each point's move: the plane it reaches and where it lands.
+            // Each point's move (the plane it reaches and where it lands), and every move it has.
             let mut moves: Vec<Option<(usize, P)>> = Vec::with_capacity(lp.len());
+            let mut options: Vec<Vec<(usize, P)>> = Vec::with_capacity(lp.len());
+            // Whether it is a bend's point (on a cylinder plate, or on a bend's tangent line).
+            let mut bound: Vec<bool> = Vec::with_capacity(lp.len());
             for v in lp.iter() {
                 // The planes the point already lies on (it keeps to them), and the candidates.
                 let mut held: Vec<P> = Vec::new();
@@ -286,24 +289,68 @@ fn join_pass(plates: &mut [MidPlate], reach: f64) {
                 };
                 // The nearest plane first.
                 candidates.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
-                let mut chosen = None;
+                // Every plane it can reach (near the neighbour: within the two thicknesses of its
+                // outline's bounding box), nearest first.
+                let mut reach: Vec<(usize, P)> = Vec::new();
                 for &(_, b) in &candidates {
                     let (Some(Some((pb, nb))), Some(other)) = (planes.get(b).copied(), originals.get(b)) else { continue };
                     let Some(w) = along(nb) else { continue };
                     let s = dot(sub(*v, pb), nb);
                     let moved = sub(*v, scale(w, s / dot(nb, w)));
-                    // Near the neighbour: within the two thicknesses of its outline's bounding box.
                     if near_outline(&other.outline, moved, other.thickness + plate_thickness_of(&originals, a)) {
-                        chosen = Some((b, moved));
-                        break;
+                        reach.push((b, moved));
                     }
                 }
-                moves.push(chosen);
+                moves.push(reach.first().copied());
+                options.push(reach);
+                bound.push(axial.is_some() || on_bend.is_some());
             }
             // An edge parallel to the plane one of its ends reaches moves whole or not at all: a
             // side panel's back edge, only one end of which is near the back panel, would otherwise
             // slant across the panel (and the back panel's foot would cut a needle off it).
+            // A bend's point whose nearest plane the rest of its run cannot reach (the points either
+            // side as far from that plane: an edge, or an arc of edges, parallel to it) takes instead
+            // the plane the rest of its run all chose: a bend's corner a hair from a small plate only
+            // it is near goes with the bend's end to the panel. Other points are left as they were.
             let n = lp.len();
+            let first: Vec<Option<usize>> = options.iter().map(|o| o.first().map(|x| x.0)).collect();
+            let run = |i: usize, b: usize| -> Vec<usize> {
+                let (Some(Some((pb, nb))), Some(other)) = (planes.get(b).copied(), originals.get(b)) else { return Vec::new() };
+                let si = dot(sub(lp[i], pb), nb);
+                let level = |j: usize| (dot(sub(lp[j], pb), nb) - si).abs() <= SAME_OFFSET * other.thickness;
+                let mut out = Vec::new();
+                for step in [n - 1, 1] {
+                    let mut j = (i + step) % n;
+                    while j != i && out.len() < n && level(j) {
+                        out.push(j);
+                        j = (j + step) % n;
+                    }
+                }
+                out
+            };
+            let mut switched: Vec<(usize, (usize, P))> = Vec::new();
+            for i in 0..n {
+                if !bound.get(i).copied().unwrap_or(false) {
+                    continue;
+                }
+                let (Some(Some(b0)), Some(opts)) = (first.get(i).copied(), options.get(i)) else { continue };
+                let r0 = run(i, b0);
+                if r0.is_empty() || r0.iter().all(|&j| options.get(j).is_some_and(|o| o.iter().any(|x| x.0 == b0))) {
+                    continue;
+                }
+                let alt = opts.iter().skip(1).find(|&&(b, _)| {
+                    let r = run(i, b);
+                    !r.is_empty() && r.iter().all(|&j| first.get(j).copied().flatten() == Some(b))
+                });
+                if let Some(&m) = alt {
+                    switched.push((i, m));
+                }
+            }
+            for (i, m) in switched {
+                if let Some(slot) = moves.get_mut(i) {
+                    *slot = Some(m);
+                }
+            }
             loop {
                 let mut changed = false;
                 for i in 0..n {

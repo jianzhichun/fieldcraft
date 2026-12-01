@@ -991,6 +991,39 @@ fn a_rolled_thick_plate_has_a_cylinder_midsurface_between_its_flats() {
 }
 
 #[test]
+fn a_rolled_plate_reaches_its_side_panels_flats_and_bend_alike() {
+    use crate::shell::midsurface::{MidPlate, join_midplates, sheet_midplates};
+    let (ri, ro) = (49.6, 75.0);
+    let s = rolled_plate(300.0, 20.0, 200.0, ri, ro, 18);
+    let mut plates = sheet_midplates(&s, &[], "Top", 10.0).unwrap();
+    // Side panels 25.4 thick against both ends (midplanes x = −12.7 and 212.7).
+    let side = |x: f64, name: &str| MidPlate {
+        outline: outline(name, vec![vec![[x, -150.0, -300.0], [x, 400.0, -300.0], [x, 400.0, 100.0], [x, -150.0, 100.0]]]),
+        thickness: 25.4,
+        faces: [0, 0],
+    };
+    plates.push(side(-12.7, "Left"));
+    plates.push(side(212.7, "Right"));
+    // A small plate square to the axis just inside the left end (a bracket 0.95 in, below the
+    // flange), within reach of the flange's end edge and of the bend's corner only: the corner must
+    // still go with the rest of the bend's end to the panel.
+    plates.push(MidPlate {
+        outline: outline("Bracket", vec![vec![[0.95, -66.0, -40.0], [0.95, -58.0, -40.0], [0.95, -58.0, -24.0], [0.95, -66.0, -24.0]]]),
+        thickness: 2.0,
+        faces: [0, 0],
+    });
+    join_midplates(&mut plates, 0.75);
+    // The top and the bend reach both panels (the flange, whose whole end edge the bracket reaches,
+    // may stop at it).
+    for m in plates.iter().filter(|m| m.outline.name.starts_with("Top")) {
+        let (lo, hi) = m.outline.loops[0].iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), p| (l.min(p[0]), h.max(p[0])));
+        let flange = m.outline.cylinder.is_none() && m.outline.loops[0].iter().all(|p| p[2] < 1.0);
+        let ok = (lo + 12.7).abs() < 1e-9 || (flange && (lo - 0.95).abs() < 1e-9);
+        assert!(ok && (hi - 212.7).abs() < 1e-9, "{} spans x {lo}..{hi}", m.outline.name);
+    }
+}
+
+#[test]
 fn a_section_of_two_regions_makes_two_plates() {
     use crate::shell::midsurface::{MidPlate, split_islands};
     let sq = |x0: f64, s: f64| vec![[x0, 0.0, 0.0], [x0 + s, 0.0, 0.0], [x0 + s, s, 0.0], [x0, s, 0.0]];
