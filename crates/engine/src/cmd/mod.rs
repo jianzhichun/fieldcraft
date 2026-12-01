@@ -1,6 +1,7 @@
 //! The command registry. Each area has its own module; [`ALL`] lists every command.
 
 mod block;
+mod caliber;
 mod cells;
 mod contact;
 pub(crate) mod datum;
@@ -246,6 +247,8 @@ pub static ALL: &[CommandSpec] = &[
     edit::REDO,
     deck::WRITE,
     deck::READ,
+    caliber::LOAD,
+    caliber::METRICS,
     openfoam::WRITE,
     openfoam::read::READ,
     solve::RUN,

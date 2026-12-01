@@ -491,6 +491,6 @@ fn invalid_prompt_requests_are_bounded_protocol_errors_and_leave_the_server_usab
     assert_eq!(send(&mut s, json!({"jsonrpc": "2.0", "id": 3, "method": "ping"}))["result"], json!({}));
     assert_eq!(
         send(&mut s, json!({"jsonrpc": "2.0", "id": 4, "method": "prompts/list", "params": {}}))["result"]["prompts"].as_array().unwrap().len(),
-        2
+        3
     );
 }
