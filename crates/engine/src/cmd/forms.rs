@@ -2201,6 +2201,7 @@ const SHELL_MID: &[Field] = &[
     text("surfaces", "Imported surfaces").help("`all`, or a list of imported surface indices, instead of bodies.").hint("all"),
     num("fill_holes", "Fill holes below", D::Length).help("Holes of a smaller diameter are filled; 0 keeps them all.").def("0"),
     flag("grid", "Cut along openings").help("Cut panels along their openings' edge extensions into blocks.").def("false"),
+    flag("bends", "Rolled bends").help("A plate rolled round a radius gets a cylinder midsurface between its flats.").def("false"),
     num("equivalence", "Merge nodes within", D::Length)
         .help("Nodes of different plates closer than this are merged; a tenth of the size when empty, 0 none.")
         .hint("a tenth of the size"),

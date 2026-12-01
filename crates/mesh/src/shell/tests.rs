@@ -723,7 +723,7 @@ fn a_folded_channel_has_a_midplate_per_flange_joined_across_its_bends() {
         0.0,
         100.0,
     );
-    let mut flanges = sheet_midplates(&s, &[], "Channel").unwrap();
+    let mut flanges = sheet_midplates(&s, &[], "Channel", 5.0).unwrap();
     assert_eq!(flanges.len(), 3, "{:?}", flanges.iter().map(|m| (&m.outline.name, m.thickness)).collect::<Vec<_>>());
     assert!(flanges.iter().all(|m| (m.thickness - 2.0).abs() < 1e-9));
     join_midplates(&mut flanges, 0.75);
@@ -748,7 +748,7 @@ fn a_channel_reaching_a_tilted_end_plate_keeps_its_bends() {
         0.0,
         100.0,
     );
-    let mut plates = sheet_midplates(&s, &[], "Channel").unwrap();
+    let mut plates = sheet_midplates(&s, &[], "Channel", 5.0).unwrap();
     let z = |x: f64, y: f64| 110.0 - 0.1 * (x - 30.0) - 0.1 * (y - 16.0);
     let end = [[-10.0, -10.0], [70.0, -10.0], [70.0, 42.0], [-10.0, 42.0]].map(|[x, y]| [x, y, z(x, y)]);
     plates.push(MidPlate { outline: outline("End", vec![end.to_vec()]), thickness: 20.0, faces: [0, 0] });
@@ -882,6 +882,101 @@ fn a_panel_bent_round_a_cylinder_into_a_flange_conforms() {
     for n in bend_nodes {
         let q = node(&m, n);
         assert!((libm::hypot(q[1], q[2]) - r).abs() < 1e-9, "{q:?}");
+    }
+}
+
+/// A thick plate rolled round the x axis: a top (z from `ri` to `ro`, y from 0 to `l`), a quarter
+/// bend (radii `ri`, `ro` about the x axis, from 90° to 180°) and a flange (y from −`ro` to −`ri`,
+/// z from −`f` to 0), `w` long along x; each bend skin one tagged face of `segs` facets.
+fn rolled_plate(l: f64, f: f64, w: f64, ri: f64, ro: f64, segs: usize) -> crate::surface::BoundarySurface {
+    let arc2 = |r: f64| (0..=segs).map(move |i| (180.0 - 90.0 * i as f64 / segs as f64).to_radians()).map(move |t| [r * t.cos(), r * t.sin()]);
+    let mut outer: Vec<[f64; 2]> = vec![[-ro, -f]];
+    outer.extend(arc2(ro));
+    outer.push([l, ro]);
+    let mut inner: Vec<[f64; 2]> = vec![[-ri, -f]];
+    inner.extend(arc2(ri));
+    inner.push([l, ri]);
+    // The section: the inner path, then the outer one back (counterclockwise in (y, z)); edge
+    // tags: the bend skins one each.
+    let m = outer.len();
+    let mut poly: Vec<[f64; 2]> = inner.clone();
+    poly.extend(outer.iter().rev().copied());
+    let n = poly.len();
+    let tag_of = |k: usize| -> u32 {
+        if (1..=segs).contains(&k) {
+            101 // the inner bend skin
+        } else if (m + 1..m + 1 + segs).contains(&k) {
+            100 // the outer bend skin
+        } else {
+            k as u32
+        }
+    };
+    let area: f64 = (0..n).map(|i| poly[i][0] * poly[(i + 1) % n][1] - poly[(i + 1) % n][0] * poly[i][1]).sum();
+    assert!(area > 0.0, "the section runs counterclockwise in (y, z)");
+    let mut pts: Vec<[f64; 3]> = poly.iter().map(|q| [0.0, q[0], q[1]]).collect();
+    pts.extend(poly.iter().map(|q| [w, q[0], q[1]]));
+    let (nn, mut tris, mut tags) = (n as u32, Vec::new(), Vec::new());
+    for k in 0..n {
+        let j = (k + 1) % n;
+        let (k3, j3) = (k as u32, j as u32);
+        tris.push([k3, j3, nn + j3]);
+        tris.push([k3, nn + j3, nn + k3]);
+        tags.extend([tag_of(k), tag_of(k)]);
+    }
+    // The ends: the strip between the inner and outer paths, counterclockwise in (y, z): facing +x
+    // at x = w, reversed at x = 0.
+    for i in 0..m - 1 {
+        let (i0, i1) = (i as u32, i as u32 + 1);
+        let (o0, o1) = ((n - 1 - i) as u32, (n - 2 - i) as u32);
+        for [a, b, c] in [[i0, i1, o1], [i0, o1, o0]] {
+            tris.push([nn + a, nn + b, nn + c]);
+            tags.push(201);
+            tris.push([a, c, b]);
+            tags.push(200);
+        }
+    }
+    crate::surface::BoundarySurface::new(&pts, &tris, &tags, &crate::surface::SurfaceOptions::default()).unwrap()
+}
+
+#[test]
+fn a_rolled_thick_plate_has_a_cylinder_midsurface_between_its_flats() {
+    use crate::shell::midsurface::{join_midplates, sheet_midplates};
+    let (ri, ro) = (49.6, 75.0);
+    let s = rolled_plate(300.0, 20.0, 200.0, ri, ro, 18);
+    let plates = sheet_midplates(&s, &[], "Top", 10.0).unwrap();
+    assert_eq!(plates.len(), 3, "{:?}", plates.iter().map(|m| (&m.outline.name, m.thickness, m.outline.cylinder)).collect::<Vec<_>>());
+    assert!(plates.iter().all(|m| (m.thickness - 25.4).abs() < 1e-6));
+    let bends: Vec<_> = plates.iter().filter_map(|m| m.outline.cylinder).collect();
+    assert_eq!(bends.len(), 1);
+    assert!((bends[0].radius - 62.3).abs() < 1e-6 && bends[0].axis[0].abs() > 0.999_999, "{:?}", bends[0]);
+    let mut plates = plates;
+    join_midplates(&mut plates, 0.75);
+    let outlines: Vec<Outline> = plates.iter().map(|m| m.outline.clone()).collect();
+    let c = complex(&outlines);
+    assert_eq!(c.curves.iter().filter(|k| k.plates.len() == 2).count(), 2, "the bend shares both tangent lines");
+    let m = mesh_plates(&c, &UniformSize(10.0), &ShellOptions::default()).unwrap();
+    check_planes(&c, &m);
+    assert!(edge_uses(&m).values().all(|&u| u <= 2));
+    let want = 200.0 * (300.0 + 62.3 * std::f64::consts::FRAC_PI_2 + 20.0);
+    assert!((area(&m) - want).abs() < 0.003 * want, "{} vs {want}", area(&m));
+    // One side of the sheet throughout: across each shared line the two elements' normals agree.
+    let mut by_edge: BTreeMap<(u32, u32), Vec<[f64; 3]>> = BTreeMap::new();
+    for e in &m.elements {
+        let pts: Vec<[f64; 3]> = e.iter().map(|&n| node(&m, n)).collect();
+        let mut a = [0.0; 3];
+        for k in 0..pts.len() {
+            a = add(a, cross(pts[k], pts[(k + 1) % pts.len()]));
+        }
+        let a = [a[0] / norm(a), a[1] / norm(a), a[2] / norm(a)];
+        for k in 0..e.len() {
+            let (x, y) = (e[k], e[(k + 1) % e.len()]);
+            by_edge.entry((x.min(y), x.max(y))).or_default().push(a);
+        }
+    }
+    for (edge, ns) in &by_edge {
+        if let [a, b] = ns.as_slice() {
+            assert!(dot(*a, *b) > 0.9, "normals flip across {edge:?}: {a:?} {b:?}");
+        }
     }
 }
 

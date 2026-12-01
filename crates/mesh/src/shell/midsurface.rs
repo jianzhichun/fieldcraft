@@ -15,6 +15,7 @@
 
 use std::collections::BTreeMap;
 
+use super::Cylinder;
 use super::plates::Outline;
 use crate::hex::Surface;
 use crate::hex::brep::Brep;
@@ -180,8 +181,12 @@ pub fn join_midplates(plates: &mut [MidPlate], reach: f64) {
 const JOIN_PASSES: usize = 3;
 
 fn join_pass(plates: &mut [MidPlate], reach: f64) {
-    let planes: Vec<Option<(P, P)>> = plates.iter().map(|m| plane(&m.outline)).collect();
+    // A cylinder plate (a bend) is no plane to reach, and its parts' other pieces meet it, not
+    // each other.
+    let planes: Vec<Option<(P, P)>> = plates.iter().map(|m| if m.outline.cylinder.is_some() { None } else { plane(&m.outline) }).collect();
     let originals: Vec<MidPlate> = plates.to_vec();
+    let bent: std::collections::BTreeSet<String> =
+        originals.iter().filter(|m| m.outline.cylinder.is_some()).map(|m| base(&m.outline.name).to_string()).collect();
     // Whether plate `a` lies on one side of plate `b`'s plane (beyond the reach on neither side
     // but one): a plate that runs through another's plane (a floor under a wall) does not reach it.
     let one_side = |a: usize, b: usize| -> bool {
@@ -202,7 +207,14 @@ fn join_pass(plates: &mut [MidPlate], reach: f64) {
         lo > -r * tb || hi < r * tb
     };
     for (a, plate) in plates.iter_mut().enumerate() {
-        let Some(Some((_, na))) = planes.get(a).copied() else { continue };
+        // A plate moves its points along its own plane; a cylinder plate along its axis only, onto
+        // planes across it (the side panels its ends reach).
+        let axial = plate.outline.cylinder.map(|c| scale(c.axis, 1.0 / norm(c.axis).max(f64::MIN_POSITIVE)));
+        let na = match (axial, planes.get(a).copied().flatten()) {
+            (Some(_), _) => [0.0; 3],
+            (None, Some((_, n))) => n,
+            (None, None) => continue,
+        };
         let own = base(&originals[a].outline.name).to_string();
         for lp in plate.outline.loops.iter_mut() {
             // Each point's move: the plane it reaches and where it lands.
@@ -216,8 +228,13 @@ fn join_pass(plates: &mut [MidPlate], reach: f64) {
                         continue;
                     }
                     let Some(Some((pb, nb))) = planes.get(b).copied() else { continue };
-                    if norm(sub(nb, scale(na, dot(nb, na)))) < 0.1 {
-                        continue; // nearly parallel
+                    match axial {
+                        Some(ax) if dot(nb, ax).abs() < ACROSS_AXIS => continue,
+                        None if norm(sub(nb, scale(na, dot(nb, na)))) < 0.1 => continue, // nearly parallel
+                        _ => {}
+                    }
+                    if base(&other.outline.name) == own && bent.contains(&own) {
+                        continue;
                     }
                     let s = dot(sub(*v, pb), nb);
                     let pad = other.thickness + plate_thickness_of(&originals, a);
@@ -239,6 +256,9 @@ fn join_pass(plates: &mut [MidPlate], reach: f64) {
                 // Along the plate's own plane, or along its line with the one plane it already
                 // lies on; on two, the point stays.
                 let along = |nb: P| -> Option<P> {
+                    if let Some(ax) = axial {
+                        return held.is_empty().then_some(ax);
+                    }
                     match held.as_slice() {
                         [] => {
                             let w = sub(nb, scale(na, dot(nb, na)));
@@ -333,6 +353,9 @@ pub(crate) fn remove_spikes(lp: &mut Vec<P>, tol: f64) {
 /// A turn back whose sine is below this is a fold (a spike of no width).
 const SPIKE_SINE: f64 = 1e-6; // unit-factors: a sine
 
+/// A cylinder plate's ends reach only planes whose normal is within this cosine of its axis.
+const ACROSS_AXIS: f64 = 0.9;
+
 /// Two points whose distances from a plane differ by less than this fraction of its plate's
 /// thickness are as far from it (the edge between them runs parallel to it).
 const SAME_OFFSET: f64 = 0.01;
@@ -390,6 +413,7 @@ pub fn clean_midplate(m: &mut MidPlate, h: f64, fill: f64) {
         }
     }
     if fill > 0.0
+        && m.outline.cylinder.is_none()
         && let Some((_, n)) = plane(&m.outline)
     {
         let outer = m.outline.loops.first().cloned();
@@ -555,16 +579,66 @@ pub fn midplate_lenient(
 /// midplate, its outline the larger face's boundary projected onto the plane halfway. Flanges are
 /// named `name#0`, `name#1`, … and joined across their bends by [`join_midplates`] with a reach of
 /// [`BEND_REACH`] sheet thicknesses. A part with one pair is a flat plate, as [`midplate`] gives it.
-pub fn sheet_midplates(surface: &BoundarySurface, surfaces: &[Option<Surface>], name: &str) -> Result<Vec<MidPlate>> {
+///
+/// A bend rolled round a radius (two coaxial cylinder faces a sheet thickness apart, the outer
+/// facing away from the axis and the inner toward it) and reaching at least `min_bend` round gives
+/// a cylinder midplate halfway between them, its outline the larger face's boundary moved round
+/// onto that radius; its flanges then meet it at its tangent lines, not each other. Pieces face one
+/// side of the sheet throughout.
+pub fn sheet_midplates(surface: &BoundarySurface, surfaces: &[Option<Surface>], name: &str, min_bend: f64) -> Result<Vec<MidPlate>> {
     let brep = Brep::new(surface, surfaces)?;
     let planar: Vec<(usize, P, P, f64)> =
         brep.faces.iter().enumerate().filter_map(|(i, f)| f.plane.map(|(p, n)| (i, p, n, f.area))).filter(|x| x.3 > 0.0).collect();
-    // Candidate pairs: opposite, close for their size, each face's centroid over the other.
     let centroid = |f: usize| -> P {
         let Some(face) = brep.faces.get(f) else { return [0.0; 3] };
         let pts: Vec<P> = face.vertices.iter().map(|&v| brep.point(v)).collect();
         scale(pts.iter().fold([0.0; 3], |s, &p| add(s, p)), 1.0 / pts.len().max(1) as f64)
     };
+    // Bends: coaxial cylinder faces a wall apart (a thick plate rolled round an edge), each face's
+    // centroid, moved round onto the other's radius, over the other face.
+    let tol = FIT_TOLERANCE * brep.diagonal;
+    let round: Vec<(usize, Cylinder, f64)> = brep
+        .faces
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.plane.is_none() && f.area > 0.0)
+        .filter_map(|(i, f)| Some((i, face_cylinder(&brep, i, tol)?, f.area)))
+        .collect();
+    let mut bends: Vec<(usize, usize, f64, f64, Cylinder)> = Vec::new();
+    for (a, &(i, ci, ai)) in round.iter().enumerate() {
+        for &(j, cj, aj) in round.iter().skip(a + 1) {
+            if dot(ci.axis, cj.axis).abs() < PARALLEL_AXES || norm(cross(sub(cj.origin, ci.origin), ci.axis)) > tol {
+                continue;
+            }
+            let d = (ci.radius - cj.radius).abs();
+            if !(d > tol) || d >= ci.radius.max(cj.radius) {
+                continue;
+            }
+            // A wall: the outer skin faces away from the axis, the inner one toward it (not a
+            // counterbore's or a boss's two steps).
+            let (outer, inner) = if ci.radius > cj.radius { (i, j) } else { (j, i) };
+            if !(facing(&brep, outer, ci) > 0.0 && facing(&brep, inner, ci) < 0.0) {
+                continue;
+            }
+            let (big, small, cb) = if ai >= aj { (i, j, ci) } else { (j, i, cj) };
+            let rs = if big == i { cj.radius } else { ci.radius };
+            if !over_cylinder_face(&brep, big, round_onto(cb, centroid(small), cb.radius)) {
+                continue;
+            }
+            let mid = Cylinder { origin: ci.origin, axis: ci.axis, radius: 0.5 * (cb.radius + rs) };
+            // A bend shorter round than `min_bend` stays a sharp one: its flanges meet each other.
+            let reach = face_outline(&brep, big).first().map_or(0.0, |lp| {
+                let pts: Vec<P> = lp.iter().map(|&p| round_onto(mid, p, mid.radius)).collect();
+                super::unrolled_width(&mid, &pts)
+            });
+            if reach < min_bend {
+                continue;
+            }
+            bends.push((big, small, d, ai.min(aj), mid));
+        }
+    }
+    // Candidate flat pairs: opposite, close for their size (or a bend's wall apart), each face's
+    // centroid over the other.
     let mut pairs: Vec<(usize, usize, f64, f64)> = Vec::new();
     for (a, &(i, pi, ni, ai)) in planar.iter().enumerate() {
         for &(j, pj, nj, aj) in planar.iter().skip(a + 1) {
@@ -573,7 +647,11 @@ pub fn sheet_midplates(surface: &BoundarySurface, surfaces: &[Option<Surface>], 
             }
             let d = dot(sub(pi, pj), ni).abs();
             let area = ai.min(aj);
-            if !(d > 0.0) || d > THIN * area.sqrt() {
+            // Thick for its size, a pair is still a plate's when it runs on from a bend of its gap
+            // (its skins share edges with the bend's).
+            let bent =
+                bends.iter().any(|b| (b.2 - d).abs() <= SAME_GAP * b.2 && [i, j].iter().any(|&f| touches(&brep, f, b.0) || touches(&brep, f, b.1)));
+            if !(d > 0.0) || (d > THIN * area.sqrt() && !bent) {
                 continue;
             }
             // Overlapping: the smaller face's centroid, moved onto the larger's plane, lies within
@@ -585,17 +663,23 @@ pub fn sheet_midplates(surface: &BoundarySurface, surfaces: &[Option<Surface>], 
             pairs.push((big, small, d, area));
         }
     }
-    if pairs.is_empty() {
+    // A bend is a rolled plate's only where flat skins of its gap run on from it.
+    bends.retain(|b| {
+        pairs.iter().any(|p| (p.2 - b.2).abs() <= SAME_GAP * b.2 && [p.0, p.1].iter().any(|&f| touches(&brep, f, b.0) || touches(&brep, f, b.1)))
+    });
+    if pairs.is_empty() && bends.is_empty() {
         return Ok(Vec::new());
     }
     // The sheet thickness: the gap with the most pair area within a fifth of it.
-    let t = pairs
+    let votes: Vec<(f64, f64)> = pairs.iter().map(|p| (p.2, p.3)).chain(bends.iter().map(|b| (b.2, b.3))).collect();
+    let t = votes
         .iter()
-        .map(|&(_, _, d, _)| (d, pairs.iter().filter(|p| (p.2 - d).abs() <= SAME_GAP * d).map(|p| p.3).sum::<f64>()))
+        .map(|&(d, _)| (d, votes.iter().filter(|v| (v.0 - d).abs() <= SAME_GAP * d).map(|v| v.1).sum::<f64>()))
         .max_by(|a, b| a.1.total_cmp(&b.1))
         .map_or(0.0, |x| x.0);
     let mut used = vec![false; brep.faces.len()];
-    let mut out = Vec::new();
+    // Each piece: its midplate and its two faces, the one its outline came from first.
+    let mut out: Vec<(MidPlate, usize, usize)> = Vec::new();
     let mut chosen: Vec<&(usize, usize, f64, f64)> = pairs.iter().filter(|p| (p.2 - t).abs() <= SAME_GAP * t).collect();
     chosen.sort_by(|a, b| b.3.total_cmp(&a.3));
     for &&(big, small, d, _) in &chosen {
@@ -627,24 +711,300 @@ pub fn sheet_midplates(surface: &BoundarySurface, surfaces: &[Option<Surface>], 
                 lp.reverse();
             }
         }
-        if let Some(u) = used.get_mut(big) {
-            *u = true;
+        for f in [big, small] {
+            if let Some(u) = used.get_mut(f) {
+                *u = true;
+            }
         }
-        if let Some(u) = used.get_mut(small) {
-            *u = true;
-        }
-        out.push(MidPlate {
-            outline: Outline { name: String::new(), loops, points: Vec::new(), cylinder: None },
-            thickness: d,
-            faces: [fb.id, fs.id],
-        });
+        out.push((
+            MidPlate { outline: Outline { name: String::new(), loops, points: Vec::new(), cylinder: None }, thickness: d, faces: [fb.id, fs.id] },
+            big,
+            small,
+        ));
     }
+    // Each bend a wall thick: the larger face's boundary moved round onto the radius halfway.
+    let mut chosen_bends: Vec<&(usize, usize, f64, f64, Cylinder)> = bends.iter().filter(|b| (b.2 - t).abs() <= SAME_GAP * t).collect();
+    chosen_bends.sort_by(|a, b| b.3.total_cmp(&a.3));
+    for &&(big, small, d, _, mid) in &chosen_bends {
+        if used.get(big).copied().unwrap_or(true) || used.get(small).copied().unwrap_or(true) {
+            continue;
+        }
+        let (Some(fb), Some(fs)) = (brep.faces.get(big), brep.faces.get(small)) else { continue };
+        let mut loops: Vec<Vec<P>> = Vec::with_capacity(fb.loops.len());
+        for lp in &fb.loops {
+            let mut pts: Vec<P> = Vec::new();
+            for &(e, fwd) in lp {
+                let mut chain = brep.edge_points(e, fwd);
+                chain.pop();
+                pts.extend(chain.into_iter().map(|p| round_onto(mid, p, mid.radius)));
+            }
+            if pts.len() >= 3 {
+                loops.push(pts);
+            }
+        }
+        if loops.is_empty() {
+            continue;
+        }
+        for f in [big, small] {
+            if let Some(u) = used.get_mut(f) {
+                *u = true;
+            }
+        }
+        out.push((
+            MidPlate {
+                outline: Outline { name: String::new(), loops, points: Vec::new(), cylinder: Some(mid) },
+                thickness: d,
+                faces: [fb.id, fs.id],
+            },
+            big,
+            small,
+        ));
+    }
+    // One side of the sheet throughout: a piece's normal is the outward normal of its face on the
+    // side of the first piece's outline face, found across the faces' shared edges, so normals run
+    // on round the bends (else a flange would face against its bend).
+    let side = sheet_sides(&brep, &out);
     let many = out.len() > 1;
-    for (k, m) in out.iter_mut().enumerate() {
+    let mut plates = Vec::with_capacity(out.len());
+    for (k, ((mut m, big, _), front)) in out.into_iter().zip(side).enumerate() {
         m.outline.name = if many { format!("{name}#{k}") } else { name.to_string() };
+        match m.outline.cylinder {
+            None => {
+                if front != big {
+                    for lp in m.outline.loops.iter_mut() {
+                        lp.reverse();
+                    }
+                }
+            }
+            Some(c) => {
+                // Outward from the axis when the front face is the outer one.
+                let outer = brep.faces.get(front).and_then(|_| face_cylinder(&brep, front, tol)).is_some_and(|f| f.radius > c.radius);
+                let ccw = m.outline.loops.first().is_some_and(|lp| super::unrolled_area(&c, lp) > 0.0);
+                if ccw != outer {
+                    for lp in m.outline.loops.iter_mut() {
+                        lp.reverse();
+                    }
+                }
+            }
+        }
+        plates.push(m);
     }
-    Ok(out)
+    Ok(plates)
 }
+
+/// A face's boundary loops as points.
+fn face_outline(brep: &Brep, f: usize) -> Vec<Vec<P>> {
+    let Some(face) = brep.faces.get(f) else { return Vec::new() };
+    face.loops
+        .iter()
+        .map(|lp| {
+            let mut pts = Vec::new();
+            for &(e, fwd) in lp {
+                let mut chain = brep.edge_points(e, fwd);
+                chain.pop();
+                pts.extend(chain);
+            }
+            pts
+        })
+        .collect()
+}
+
+/// Whether faces `a` and `b` share an edge.
+fn touches(brep: &Brep, a: usize, b: usize) -> bool {
+    brep.edges.iter().any(|e| (e.faces[0] == a && e.faces[1] == b) || (e.faces[0] == b && e.faces[1] == a))
+}
+
+/// For each piece (`(midplate, outline face, other face)`), the face on the sheet's front side:
+/// the first piece's outline face, then across shared edges the face next to a front face (or the
+/// other one next to a back face); a piece reached by neither keeps its outline face.
+fn sheet_sides(brep: &Brep, pieces: &[(MidPlate, usize, usize)]) -> Vec<usize> {
+    let faces: Vec<(usize, usize)> = pieces.iter().map(|p| (p.1, p.2)).collect();
+    let touches = |a: usize, b: usize| touches(brep, a, b);
+    let mut front: Vec<Option<usize>> = vec![None; faces.len()];
+    if let (Some(f), Some(&(a, _))) = (front.first_mut(), faces.first()) {
+        *f = Some(a);
+    }
+    for _ in 0..faces.len() {
+        let mut changed = false;
+        for q in 0..faces.len() {
+            if front.get(q).copied().flatten().is_some() {
+                continue;
+            }
+            let Some(&(qa, qb)) = faces.get(q) else { continue };
+            let found = faces.iter().zip(&front).find_map(|(&(pa, pb), f)| {
+                let f = (*f)?;
+                let back = if pa == f { pb } else { pa };
+                if touches(qa, f) || touches(qb, back) {
+                    Some(qa)
+                } else if touches(qb, f) || touches(qa, back) {
+                    Some(qb)
+                } else {
+                    None
+                }
+            });
+            if let Some(x) = found
+                && let Some(slot) = front.get_mut(q)
+            {
+                *slot = Some(x);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    front.iter().zip(&faces).map(|(f, p)| f.unwrap_or(p.0)).collect()
+}
+
+/// A face's cylinder: its own analytic surface when the geometry gave one, else fitted to its
+/// triangles: the axis across the normals of two of them, every normal square to it, and the
+/// circle through its vertices seen along the axis (an algebraic least-squares circle: Kåsa, *A
+/// circle fitting procedure and its error analysis*, IEEE Trans. Instrum. Meas. IM-25(1):8–14,
+/// 1976), every vertex within `tol` of it.
+fn face_cylinder(brep: &Brep, f: usize, tol: f64) -> Option<Cylinder> {
+    let face = brep.faces.get(f)?;
+    if let Some(Surface::Cylinder { origin, axis, radius }) = face.surface {
+        return Some(Cylinder { origin, axis, radius });
+    }
+    let tris = brep.surface.triangles();
+    let normals: Vec<(P, f64)> = face
+        .triangles
+        .iter()
+        .filter_map(|&t| {
+            let [a, b, c] = *tris.get(t as usize)?;
+            let (pa, pb, pc) = (brep.point(a), brep.point(b), brep.point(c));
+            let n = cross(sub(pb, pa), sub(pc, pa));
+            let l = norm(n);
+            (l > 0.0).then(|| (scale(n, 1.0 / l), l))
+        })
+        .collect();
+    let &(n0, _) = normals.iter().max_by(|a, b| a.1.total_cmp(&b.1))?;
+    let (nk, sine) = normals.iter().map(|&(n, _)| (n, norm(cross(n0, n)))).max_by(|a, b| a.1.total_cmp(&b.1))?;
+    if sine < MIN_TURN {
+        return None;
+    }
+    let axis = scale(cross(n0, nk), 1.0 / sine);
+    if normals.iter().any(|(n, _)| dot(*n, axis).abs() > SQUARE) {
+        return None;
+    }
+    let k = if axis[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+    let e1 = {
+        let v = cross(axis, k);
+        scale(v, 1.0 / norm(v))
+    };
+    let e2 = cross(axis, e1);
+    let pts: Vec<[f64; 2]> = face.vertices.iter().map(|&v| brep.point(v)).map(|p| [dot(p, e1), dot(p, e2)]).collect();
+    if pts.len() < 3 {
+        return None;
+    }
+    // Shifted to the points' mean for conditioning, then x² + y² = 2a x + 2b y + c.
+    let n = pts.len() as f64;
+    let m = pts.iter().fold([0.0; 2], |s, q| [s[0] + q[0] / n, s[1] + q[1] / n]);
+    let (mut sxx, mut sxy, mut syy, mut sx, mut sy, mut sxz, mut syz, mut sz) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    for q in &pts {
+        let (x, y) = (q[0] - m[0], q[1] - m[1]);
+        let z = x * x + y * y;
+        sxx += x * x;
+        sxy += x * y;
+        syy += y * y;
+        sx += x;
+        sy += y;
+        sxz += x * z;
+        syz += y * z;
+        sz += z;
+    }
+    let mat = [[2.0 * sxx, 2.0 * sxy, sx], [2.0 * sxy, 2.0 * syy, sy], [2.0 * sx, 2.0 * sy, n]];
+    let [ca, cb, cc] = solve3(mat, [sxz, syz, sz])?;
+    let r2 = cc + ca * ca + cb * cb;
+    if !(r2 > 0.0) {
+        return None;
+    }
+    let radius = r2.sqrt();
+    let centre = [ca + m[0], cb + m[1]];
+    if pts.iter().any(|q| (libm::hypot(q[0] - centre[0], q[1] - centre[1]) - radius).abs() > tol) {
+        return None;
+    }
+    Some(Cylinder { origin: add(scale(e1, centre[0]), scale(e2, centre[1])), axis, radius })
+}
+
+/// Which way face `f` faces about cylinder `c`'s axis: its triangles' normals dotted with the
+/// direction away from the axis, area-weighted (positive: away from it, a convex skin).
+fn facing(brep: &Brep, f: usize, c: Cylinder) -> f64 {
+    let Some(face) = brep.faces.get(f) else { return 0.0 };
+    let tris = brep.surface.triangles();
+    face.triangles
+        .iter()
+        .filter_map(|&t| {
+            let [a, b, k] = *tris.get(t as usize)?;
+            let (pa, pb, pk) = (brep.point(a), brep.point(b), brep.point(k));
+            let n = cross(sub(pb, pa), sub(pk, pa));
+            let mid = scale(add(add(pa, pb), pk), 1.0 / 3.0);
+            let d = sub(mid, c.origin);
+            Some(dot(n, sub(d, scale(c.axis, dot(d, c.axis)))))
+        })
+        .sum()
+}
+
+/// The solution of a 3 × 3 linear system by Cramer's rule, if it has one.
+fn solve3(a: [[f64; 3]; 3], b: [f64; 3]) -> Option<[f64; 3]> {
+    let det = |m: [[f64; 3]; 3]| {
+        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+    };
+    let d = det(a);
+    let scale_ = a.iter().flatten().fold(0.0f64, |s, x| s.max(x.abs()));
+    if !(d.abs() > SINGULAR * scale_.powi(3)) {
+        return None;
+    }
+    let mut x = [0.0; 3];
+    for (i, xi) in x.iter_mut().enumerate() {
+        let mut m = a;
+        for (r, row) in m.iter_mut().enumerate() {
+            row[i] = b[r];
+        }
+        *xi = det(m) / d;
+    }
+    Some(x)
+}
+
+/// `p` moved radially onto the cylinder about `c`'s axis of radius `r`.
+fn round_onto(c: Cylinder, p: P, r: f64) -> P {
+    let d = sub(p, c.origin);
+    let a = scale(c.axis, dot(d, c.axis));
+    let radial = sub(d, a);
+    let l = norm(radial);
+    if !(l > 0.0) {
+        return p;
+    }
+    add(add(c.origin, a), scale(radial, r / l))
+}
+
+/// Whether `q` lies within the box of face `f`'s vertices (padded).
+fn over_cylinder_face(brep: &Brep, f: usize, q: P) -> bool {
+    let Some(face) = brep.faces.get(f) else { return false };
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for &v in &face.vertices {
+        let x = brep.point(v);
+        for i in 0..3 {
+            lo[i] = lo[i].min(x[i]);
+            hi[i] = hi[i].max(x[i]);
+        }
+    }
+    let pad = BOX_PAD * crate::vec3::dist(lo, hi);
+    (0..3).all(|i| q[i] >= lo[i] - pad && q[i] <= hi[i] + pad)
+}
+
+/// Vertices within this fraction of the part's diagonal of a fitted cylinder lie on it.
+const FIT_TOLERANCE: f64 = 1e-6; // unit-factors: relative to the diagonal
+/// Two cylinders' axes this close to parallel (cosine) can be coaxial.
+const PARALLEL_AXES: f64 = 0.999_999;
+/// A face whose triangles' normals turn less than this sine is no cylinder (too flat to tell).
+const MIN_TURN: f64 = 0.05;
+/// A cylinder's triangles' normals are square to its axis within this cosine.
+const SQUARE: f64 = 1e-3; // unit-factors: a cosine
+/// A 3 × 3 system whose determinant is below this fraction of its largest entry cubed is singular.
+const SINGULAR: f64 = 1e-14;
 
 /// A point within this fraction of a face's box diagonal of the box is over the face.
 const BOX_PAD: f64 = 1e-6; // unit-factors: relative to the face's box
