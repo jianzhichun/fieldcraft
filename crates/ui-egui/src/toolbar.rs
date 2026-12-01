@@ -10,8 +10,9 @@
 //! collapses panels into one button and moves the last ones into its » menu. Nothing is dropped.
 //!
 //! A ready entry starts its command ([`ModelApp::start`]); a coming-soon entry does nothing and
-//! its tooltip says when it comes. The milestone badge is FieldCraft's; the drop-downs hang from
-//! their panel labels as SolidCraft's do (`crate::frame::surface_popup`), without its pinning.
+//! its tooltip says when it comes. The milestone badge is FieldCraft's; the drop-downs are the kit's
+//! menus hanging from their panel labels as SolidCraft's are (`kit::Menu::popup`), without its
+//! pinning.
 
 use egui::{FontId, Rect, pos2, vec2};
 use fieldcraft_engine::catalogue::{self, Capability, Tab, Workspace};
@@ -258,21 +259,18 @@ pub fn toolbar(app: &mut ModelApp, ui: &mut egui::Ui) {
                     more: entries
                         .iter()
                         .zip(states)
-                        .map(|(c, s)| ribbon::MoreRow {
-                            id: c.id,
-                            label: c.label,
-                            icon: c.id,
-                            shortcut: "",
-                            enabled: s.enabled,
-                            checked: None,
-                            hint: Some(s.tip.as_str()),
+                        .map(|(c, s)| {
+                            let mut item = kit::Item::action(c.id, c.label, c.id);
+                            item.enabled = s.enabled;
+                            item.tip = Some(s.tip.clone());
+                            item
                         })
                         .collect(),
                 }
             })
             .collect();
         let row = ribbon::Row { groups, labels: true, accent, exit: false, reveal: None, more_tip: "More toolbar panels", handles: HANDLES };
-        let out = ribbon::show(ui, &row, Rect::from_min_max(pos2(r.left(), top), r.max), &mut |_, _| false);
+        let out = ribbon::show(ui, &row, Rect::from_min_max(pos2(r.left(), top), r.max), &mut |_| None);
         // FieldCraft's part of each button: its hover text and milestone badge.
         for d in &out.buttons {
             let Some(c) = shown.get(d.group).and_then(|s| s.get(d.index)) else { continue };
@@ -314,12 +312,10 @@ pub fn toolbar(app: &mut ModelApp, ui: &mut egui::Ui) {
         }
         for (group, anchor) in anchors {
             let (Some(entries), Some(key)) = (panels.get(group), keys.get(group)) else { continue };
-            // SolidCraft's panel drop-down: the kit's menu surface hanging from the panel's label.
-            let shown = crate::frame::surface_popup(app, ui, key, anchor, |app, ui| {
-                kit::Menu::show_frame(ui, kit::Menu::frame(), |ui| dropdown(app, ui, entries))
-            });
-            if let Some(shown) = shown {
-                app.place("toolbar_dropdown", shown.response.rect);
+            if app.ui.menu.as_deref() == Some(key.as_str())
+                && let Some(id) = dropdown(app, ui.ctx(), key, anchor, entries)
+            {
+                start = Some(id);
             }
         }
         for card in [cards.workspace, cards.ribbon] {
@@ -386,37 +382,49 @@ fn workspace_switcher(app: &mut ModelApp, ui: &mut egui::Ui, ws: Rect) {
     if app_bar::switcher(ui, &switcher, ws) {
         app.toggle_menu("workspace");
     }
-    let current = app.ui.workspace;
-    let items: Vec<kit::Item> = Workspace::ALL
-        .into_iter()
-        .map(|w| {
-            let mut item = kit::Item::action(w.label(), w.label(), w.icon());
-            if w == current {
-                item.shortcut = "current".into();
-            }
-            item
-        })
-        .collect();
-    let style = |item: &kit::Item| {
-        let w = Workspace::ALL.into_iter().find(|w| w.label() == item.id)?;
-        let (description, tabs) = workspace_ids(w);
-        Some(kit::WorkspaceStyle { slug: w.label(), description, tabs: Some(tabs), ramp: None })
-    };
-    let height = ui.ctx().content_rect().bottom() - ws.bottom();
-    let picked = crate::frame::surface_popup(app, ui, "workspace", ws, |_, ui| {
-        kit::workspace_menu(
-            ui,
-            &kit::WorkspaceMenu { items: &items, style: &style, footer: solidcraft_ui_text::tr("ui.workspace_footer") },
-            None,
-            height,
-        )
-    });
-    if let Some(Some(item)) = picked.map(|p| p.inner)
-        && let Some(w) = Workspace::ALL.into_iter().find(|w| w.label() == item.id)
-    {
+    let picked = crate::frame::surface_popup(app, ui, "workspace", ws, |app, ui| workspace_menu(ui, app.ui.workspace));
+    if let Some(Some(w)) = picked.map(|p| p.inner) {
         app.ui.select_workspace(w);
         app.ui.menu = None;
     }
+}
+
+/// The workspace menu's rows, as SolidCraft's (`context_menu::workspace_rows`): its heading, then
+/// each workspace as the kit's large row ([`kit::ItemDetail`]) with its line and its tabs, the
+/// one you are in badged Current. Each is `menu:<label>` and `workspace:menu:<label>`.
+pub fn workspace_rows(current: Workspace) -> Vec<kit::Item> {
+    let mut rows = vec![kit::Item::heading(solidcraft_ui_text::tr("ui.ribbon_workspace"))];
+    rows.extend(Workspace::ALL.into_iter().map(|w| {
+        let (description, tabs) = workspace_ids(w);
+        // Translate each tab even when this composed message falls back to English.
+        let tabs = solidcraft_ui_text::tr(tabs).split('·').map(|label| solidcraft_ui_text::tr_label(label.trim())).collect::<Vec<_>>().join(" · ");
+        let mut item = kit::Item::action(w.label(), w.label(), w.icon()).alias(&format!("workspace:menu:{}", w.label()));
+        if w == current {
+            item.shortcut = "current".into();
+        }
+        let badge = (w == current).then(|| solidcraft_ui_text::tr("ui.workspace_current").to_string());
+        item.detail(kit::ItemDetail { lines: vec![solidcraft_ui_text::tr(description).to_string(), tabs], badge, ramp: None })
+    }));
+    rows
+}
+
+/// The workspace menu on its surface: [`workspace_rows`] (the kit's shared menu rows, Up, Down
+/// and Enter through them) over FieldCraft's footer note. The workspace picked; Escape closes it.
+fn workspace_menu(ui: &mut egui::Ui, current: Workspace) -> Option<Workspace> {
+    let id = egui::Id::unique("fc_workspace_menu");
+    let just_opened = !kit::Menu::is_open(ui.ctx(), id);
+    crate::frame::menu_surface(ui, |ui| {
+        let t = solidcraft_theme::Tokens::get();
+        let out = kit::Menu::items(ui, id, &workspace_rows(current), just_opened);
+        kit::Menu::separator(ui);
+        ui.add_space(t.space_2);
+        ui.add(egui::Label::new(egui::RichText::new(solidcraft_ui_text::tr("ui.workspace_footer")).size(t.font_small).color(t.text_dim)).wrap());
+        ui.add_space(t.space_4);
+        if out.close {
+            ui.close();
+        }
+        out.picked.and_then(|item| Workspace::ALL.into_iter().find(|w| w.label() == item.id))
+    })
 }
 
 /// One row of a panel's drop-down.
@@ -465,80 +473,47 @@ fn rows(app: &ModelApp, entries: &'static [Capability]) -> Vec<Row> {
     rows
 }
 
-/// Where the drop-downs' rows keep their keyboard focus ([`ribbon::list_keys`]); FieldCraft's
-/// ribbon has no pinning, so the pin's parts are unused.
-fn menu_style(ctx: &egui::Context) -> ribbon::MenuStyle<'static> {
-    ribbon::MenuStyle {
-        pin_tip: "",
-        unpin_tip: "",
-        accent: TabAccent::current(ctx),
-        focus: egui::Id::unique("fc_dropdown_row"),
-        entry: &["dropdown:"],
-        pin: "dropdown_pin:",
-        more: "",
-        more_tip: "",
-        hot: "dropdown_hot:",
-        reveal: "ribbon:reveal",
-    }
+/// The kit's menu rows of a panel's drop-down: [`rows`], each with its note where SolidCraft shows
+/// the shortcut and its hover text, also published as `dropdown:<id>` (its handle before the kit's
+/// shared menus).
+fn menu_items(rows: &[Row]) -> Vec<kit::Item> {
+    rows.iter()
+        .map(|row| {
+            let mut item = kit::Item::action(row.id, row.label, row.icon).key(&row.note).alias(&format!("dropdown:{}", row.id));
+            item.enabled = row.enabled;
+            item.tip = Some(row.tip.clone());
+            item
+        })
+        .collect()
 }
 
-/// A drop-down row as SolidCraft's ([`ribbon::menu_row`]) without its pin and drag: the kit's
-/// menu row [`ribbon::ROW_H`] high and `width` wide, focused by [`ribbon::list_keys`], its hover
-/// text beside the menu ([`ribbon::menu_tip`]).
-fn menu_row(ui: &mut egui::Ui, row: &Row, width: f32, style: &ribbon::MenuStyle) -> egui::Response {
-    let (rect, _) = ui.allocate_exact_size(vec2(width, ribbon::ROW_H), egui::Sense::hover());
-    let resp = ui.interact(rect, style.focus_id(row.id), if row.enabled { egui::Sense::click() } else { egui::Sense::hover() });
-    if resp.has_focus() && !ui.clip_rect().contains_rect(rect) {
-        resp.scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
-    }
-    let mut item = kit::MenuItem::new(row.id, row.label, row.icon);
-    item.enabled = row.enabled;
-    item.shortcut = &row.note;
-    item.highlighted = row.enabled && (resp.hovered() || resp.has_focus());
-    item.paint(ui, rect, &resp, 0.0);
-    // The menu's rect from the last pass: the tip sits beside it, never over its rows.
-    let menu = egui::containers::AreaState::load(ui.ctx(), ui.layer_id().id).map_or(rect, |s| s.rect());
-    ribbon::menu_tip(ui, menu, &resp, |ui| {
-        ui.label(&row.tip);
-    });
-    resp
+/// The kit's id of the drop-down `key` ([`panel_key`]).
+fn dropdown_id(key: &str) -> egui::Id {
+    egui::Id::unique(("fc_panel_menu", key))
 }
 
-/// The kit's width for a drop-down of `rows`: each row's label, its note where SolidCraft shows
-/// the shortcut, and its icon; no row is checkable.
-fn menu_width(ui: &egui::Ui, rows: &[Row]) -> f32 {
-    ribbon::menu_width(ui, rows.iter().map(|r| (r.label, r.note.as_str(), r.icon, false)))
-}
-
-/// A panel's drop-down, as SolidCraft's: its [`rows`] at the kit's menu width, Up and Down through
-/// the enabled ones, scrolling when the window is too short. A click (or Enter) starts the row's
-/// command and closes it.
-pub fn dropdown(app: &mut ModelApp, ui: &mut egui::Ui, entries: &'static [Capability]) {
+/// A panel's drop-down `key`, as SolidCraft's: the kit's menu ([`kit::Menu::popup`]) hanging from
+/// the panel's label `anchor`, its [`rows`], Up and Down through the enabled ones, scrolling when the
+/// window is too short. A click (or Enter) on a row closes it and gives the row's command to
+/// start; Escape or a click outside closes it.
+fn dropdown(app: &mut ModelApp, ctx: &egui::Context, key: &str, anchor: Rect, entries: &'static [Capability]) -> Option<&'static str> {
     let rows = rows(app, entries);
-    let style = menu_style(ui.ctx());
-    ui.spacing_mut().item_spacing.y = 0.0;
-    let width = menu_width(ui, &rows);
-    ui.set_width(width);
-    let enabled: Vec<&str> = rows.iter().filter(|r| r.enabled).map(|r| r.id).collect();
-    ribbon::list_keys(ui, &enabled, &style);
-    let room = (ui.ctx().content_rect().bottom() - ui.cursor().top() - 64.0).max(ribbon::ROW_H * 3.0);
-    let mut start = None;
-    egui::ScrollArea::vertical().id_salt("fc_panel_menu_rows").max_height(room).min_scrolled_height(room).show(ui, |ui| {
-        for row in &rows {
-            let resp = menu_row(ui, row, width, &style);
-            if row.entry {
-                app.toolbar_rects.push((row.id, resp.rect, Fit::Menu));
-            }
-            if resp.clicked() && row.enabled {
-                start = Some(row.id);
-            }
-        }
-    });
-    if let Some(id) = start {
-        app.ui.menu = None;
-        ui.close();
-        let _ = app.start(id);
+    let id = dropdown_id(key);
+    let just_opened = !kit::Menu::is_open(ctx, id);
+    let out = kit::Menu::popup(ctx, id, kit::MenuAnchor::Rect(anchor), &menu_items(&rows), just_opened);
+    if let Some(rect) = out.rect {
+        app.place("toolbar_dropdown", rect);
     }
+    for (item, resp) in &out.rows {
+        if let Some(row) = rows.iter().find(|r| r.entry && r.id == item.id) {
+            app.toolbar_rects.push((row.id, resp.rect, Fit::Menu));
+        }
+    }
+    if out.close {
+        app.ui.menu = None;
+    }
+    let picked = out.picked?;
+    rows.iter().find(|r| r.enabled && r.id == picked.id).map(|r| r.id)
 }
 
 /// The toolbar as the control channel reports it: the workspaces and tabs, the current ones, the
@@ -621,7 +596,7 @@ mod tests {
     }
 
     /// A panel's drop-down is SolidCraft's: the kit's menu hanging from the panel's label, its rows
-    /// at the kit's menu width, Down focusing its first enabled row.
+    /// the kit's menu rows across it, Down choosing its first enabled row.
     #[test]
     fn a_drop_down_hangs_from_its_panel_label_with_ribbon_rows() {
         let mut app = ModelApp::new(fieldcraft_engine::Session::default());
@@ -644,20 +619,21 @@ mod tests {
         assert!((menu.left_top() - label.left_bottom()).length() < 0.5, "menu {menu:?}, label {label:?}");
         let entries = catalogue::panels(Tab::Mesh).find(|p| p.first().is_some_and(|c| c.panel == "Tet")).unwrap_or_default();
         let rows = rows(&app, entries);
-        let mut width = 0.0;
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| width = menu_width(ui, &rows));
-        let margin = kit::Menu::frame().total_margin().sum().x;
-        assert!((menu.width() - width - margin).abs() < 1.0, "menu {} wide, rows {width} + {margin}", menu.width());
+        let height = kit::Menu::height(&menu_items(&rows));
+        assert!((menu.height() - height).abs() < 1.0, "menu {} high, rows {height}", menu.height());
+        let k = solidcraft_theme::Tokens::get();
+        let inner = menu.width() - kit::Menu::frame().total_margin().sum().x;
         for c in entries.iter() {
             let row = app.toolbar_rects.iter().rev().find(|(id, _, f)| *id == c.id && *f == Fit::Menu).map(|(_, r, _)| *r);
-            assert!(row.is_some_and(|r| (r.height() - ribbon::ROW_H).abs() < 0.5 && menu.contains_rect(r)), "{}: {row:?}", c.id);
+            let kit_row = |r: Rect| (r.height() - (k.control_height + k.space_2)).abs() < 0.5 && (r.width() - inner).abs() < 1.0;
+            assert!(row.is_some_and(|r| kit_row(r) && menu.contains_rect(r)), "{}: {row:?} in {menu:?}", c.id);
         }
-        let first = rows.iter().find(|r| r.enabled).map(|r| r.id).unwrap_or_else(|| panic!("no enabled row"));
+        let first = rows.iter().position(|r| r.enabled).unwrap_or_else(|| panic!("no enabled row"));
         let down =
             egui::Event::Key { key: egui::Key::ArrowDown, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::default() };
         run(&mut app, vec![down]);
         run(&mut app, Vec::new());
-        assert_eq!(ctx.memory(|m| m.focused()), Some(menu_style(&ctx).focus_id(first)));
+        assert_eq!(kit::Menu::cursor(&ctx, dropdown_id(&key), 0), Some(first));
         assert_eq!(app.ui.menu.as_deref(), Some(key.as_str()));
     }
 

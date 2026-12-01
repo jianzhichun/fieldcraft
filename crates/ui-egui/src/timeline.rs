@@ -378,7 +378,9 @@ impl history_bar::Contents for Steps<'_> {
                         self.run(strip, run, open);
                     }
                 }
-                Entry::End => strip.end_tray(),
+                Entry::End => {
+                    strip.end_tray();
+                }
             }
         }
     }

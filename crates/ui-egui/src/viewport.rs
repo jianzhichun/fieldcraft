@@ -27,7 +27,6 @@ use crate::selection::{Filter, Mode};
 use crate::theme::Tokens;
 use crate::{ModelApp, NavMode};
 use solidcraft_ui_kit as kit;
-use solidcraft_ui_kit::BackingTooltipExt as _;
 
 /// Wheel zoom per point scrolled.
 const ZOOM_PER_POINT: f64 = 0.0015;
@@ -361,37 +360,52 @@ fn context_menu(app: &mut ModelApp, response: &egui::Response) {
     if response.secondary_clicked() {
         app.viewport.menu_target = response.interact_pointer_pos().and_then(|at| menu_target(app, at));
     }
-    crate::frame::context_menu(response, |ui| {
-        if let Some(target) = app.viewport.menu_target.clone() {
-            let Target::Def(def, name) = &target else { return };
-            crate::frame::menu_heading(ui, &format!("{} {name}", def.label()));
-            if let Some(action) = menu::show(app, ui, &target) {
-                menu::apply(app, target, action);
-                return;
-            }
-            kit::Menu::separator(ui);
-        }
-        let has = !app.pick.selection.is_empty();
-        if crate::frame::menu_row(ui, "selection.create_set", "Create set from selection…", None, has).backing_on_hover_text(CREATE_SET_TIP).clicked()
-        {
+    // Its rows are made only while its menu is asked for or open.
+    if !kit::Menu::context_active(response) {
+        return;
+    }
+    let target = app.viewport.menu_target.clone();
+    let Some(picked) = kit::Menu::context_items(response, &context_items(app, target.as_ref())) else { return };
+    if let (Some(target), Some(action)) = (target, menu::action(&picked)) {
+        menu::apply(app, target, action);
+        return;
+    }
+    match picked.id.as_str() {
+        "selection.create_set" => {
             let _ = app.create_set_from_selection();
-            ui.close();
         }
-        if crate::frame::menu_row(ui, "selection.clear", "Clear selection", Some("Esc"), has).clicked() {
-            app.clear_selection();
-            ui.close();
-        }
-        kit::Menu::separator(ui);
-        for f in Filter::ALL {
-            let label = format!("Select {}", f.label().to_lowercase());
-            let mut row = kit::MenuItem::new(f.label(), &label, "");
-            row.checked = Some(app.pick.filter == f);
-            if row.show(ui).clicked() {
+        "selection.clear" => app.clear_selection(),
+        _ => {
+            if let Some(f) = Filter::ALL.into_iter().find(|f| f.label() == picked.id) {
                 app.pick.filter = f;
-                ui.close();
             }
         }
-    });
+    }
+}
+
+/// The viewport menu's rows: a definition's item menu under its name ([`menu::items`]) when the
+/// right click was on one, then the selection's rows and the pick filter (checked).
+fn context_items(app: &ModelApp, target: Option<&Target>) -> Vec<kit::Item> {
+    let mut items = Vec::new();
+    if let Some(target) = target {
+        // Only a datum or a partition is a target here ([`menu_target`]).
+        let Target::Def(def, name) = target else { return items };
+        items.push(kit::Item::heading(&format!("{} {name}", def.label())));
+        items.extend(menu::items(app, target));
+        items.push(kit::Item::sep());
+    }
+    let has = !app.pick.selection.is_empty();
+    let mut create = kit::Item::action("selection.create_set", "Create set from selection…", "");
+    create.enabled = has;
+    create.tip = Some(CREATE_SET_TIP.into());
+    let mut clear = kit::Item::action("selection.clear", "Clear selection", "").key("Esc");
+    clear.enabled = has;
+    items.extend([create, clear, kit::Item::sep()]);
+    items.extend(Filter::ALL.into_iter().map(|f| {
+        let label = format!("Select {}", f.label().to_lowercase());
+        kit::Item::action(f.label(), &label, "").checked(app.pick.filter == f)
+    }));
+    items
 }
 
 const SELECTION_BAR: &str = "fc_selection_bar";

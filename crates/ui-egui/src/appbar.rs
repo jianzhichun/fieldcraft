@@ -367,7 +367,7 @@ fn document_tab(app: &mut ModelApp, ui: &mut egui::Ui, r: Rect, x0: f32, x1: f32
         }
     }
     let close_key = shortcut("W");
-    let menu = [app_bar::TabMenuRow::new("close", "Close", &close_key)];
+    let menu = [kit::Item::action("close", "Close", "").key(&close_key)];
     let mut strip = app_bar::TabStrip {
         tabs: vec![app_bar::DocTab { name: &name, list_name: &name, dirty, place: &place, security: None, views: &[], collapsed: false }],
         selected: 0,
@@ -785,6 +785,9 @@ mod tests {
         draw(&mut app, Vec::new());
         let more = solidcraft_ui_registry::handle_at("appbar:overflow").unwrap_or_else(|| panic!("no appbar:overflow handle"));
         click_at(&mut app, more);
+        // A menu just opened measures itself unseen first; its rows are where they stay a frame
+        // later (as the kit's own More menu test reads them).
+        draw(&mut app, Vec::new());
         let theme_row =
             solidcraft_ui_registry::handle_at("menu:appbar:overflow:quick:0").unwrap_or_else(|| panic!("no menu:appbar:overflow:quick:0 handle"));
         click_at(&mut app, theme_row);

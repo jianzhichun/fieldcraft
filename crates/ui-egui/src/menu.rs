@@ -15,7 +15,6 @@ use serde_json::{Value, json};
 use crate::ModelApp;
 use crate::browser::Def;
 use solidcraft_ui_kit as kit;
-use solidcraft_ui_kit::BackingTooltipExt as _;
 
 /// What the menu is for.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -49,8 +48,8 @@ impl Target {
     }
 }
 
-/// A menu entry chosen.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A menu entry chosen (carried in its row's params, [`action`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub enum Action {
     Edit,
     /// Rename a definition (`model.rename`'s form, filled in).
@@ -129,87 +128,67 @@ pub fn disabled_tip(target: &Target, action: &Action) -> Option<&'static str> {
     }
 }
 
-/// Draw the menu's entries for `target`; the entry clicked.
-pub fn show(app: &ModelApp, ui: &mut egui::Ui, target: &Target) -> Option<Action> {
-    let mut chosen = None;
-    let mut entry = |ui: &mut egui::Ui, enabled: bool, label: &str, action: Action| {
-        let mut row = kit::MenuItem::new(label, label, "");
-        row.enabled = enabled;
-        let mut response = row.show(ui);
-        if enabled {
-            if let Some(hover) = tip(target, &action) {
-                response = response.backing_on_hover_text(hover);
-            }
-        } else if let Some(hover) = disabled_tip(target, &action) {
-            response = response.backing_on_disabled_hover_text(hover);
-        }
-        if response.clicked() {
-            chosen = Some(action);
-        }
+/// The menu's entries for `target`, as the kit's menu rows ([`kit::Menu::context_items`]): each
+/// row's id is its label (its handle is `menu:<label>`, as before), its hover text says what it
+/// does ([`tip`]) or why it is off ([`disabled_tip`]), and its params carry its [`Action`]
+/// ([`action`]). Active in step is a flyout of the steps, each checked where the item is active.
+pub fn items(app: &ModelApp, target: &Target) -> Vec<kit::Item> {
+    let mut items = Vec::new();
+    let entry = |enabled: bool, label: &str, action: Action| {
+        let mut item = kit::Item::action(label, label, "").with(json!({ "action": action }));
+        item.enabled = enabled;
+        item.tip = if enabled { tip(target, &action) } else { disabled_tip(target, &action).map(str::to_string) };
+        item
     };
     if let Target::Def(def, name) = target {
-        entry(ui, def.edit_command(&app.session.model, name).is_some(), "Edit…", Action::Edit);
+        items.push(entry(def.edit_command(&app.session.model, name).is_some(), "Edit…", Action::Edit));
         if def.apply(&app.session.model, name).is_some() {
-            entry(ui, true, "Apply…", Action::Apply);
+            items.push(entry(true, "Apply…", Action::Apply));
         }
         if def.rename_kind().is_some() {
-            entry(ui, true, "Rename…", Action::Rename);
+            items.push(entry(true, "Rename…", Action::Rename));
         }
         if let Some((_, suppressed)) = suppression(app, *def, name) {
-            entry(ui, true, if suppressed { "Unsuppress" } else { "Suppress" }, Action::Suppress(!suppressed));
+            items.push(entry(true, if suppressed { "Unsuppress" } else { "Suppress" }, Action::Suppress(!suppressed)));
         }
     }
     match target {
-        Target::Seed(_) | Target::Render(_) => entry(ui, true, "Edit…", Action::Edit),
-        Target::View(_) => entry(ui, true, "Restore", Action::Restore),
-        Target::RigidWall { step, index } => entry(ui, rigid_wall_params(app, step, *index).is_some(), "Edit…", Action::Edit),
+        Target::Seed(_) | Target::Render(_) => items.push(entry(true, "Edit…", Action::Edit)),
+        Target::View(_) => items.push(entry(true, "Restore", Action::Restore)),
+        Target::RigidWall { step, index } => items.push(entry(rigid_wall_params(app, step, *index).is_some(), "Edit…", Action::Edit)),
         Target::Def(..) | Target::Body(_) | Target::Surface(_) => {}
     }
     if let Some(item) = target.item() {
         if app.session.shows(item.kind, &item.name) {
-            entry(ui, true, "Hide", Action::Hide);
+            items.push(entry(true, "Hide", Action::Hide));
         } else {
-            entry(ui, true, "Show", Action::Show);
+            items.push(entry(true, "Show", Action::Show));
         }
-        entry(ui, true, "Isolate", Action::Isolate);
+        items.push(entry(true, "Isolate", Action::Isolate));
     }
     if !app.session.view.is_empty() {
-        entry(ui, true, "Show All", Action::ShowAll);
+        items.push(entry(true, "Show All", Action::ShowAll));
     }
     let steps = activity(app, target);
     if !steps.is_empty() {
-        let mut item = kit::MenuItem::new("active_in_step", "Active in step", "model.step.activate");
-        item.submenu = true;
-        kit::Menu::item_button(ui, &item, |ui| {
-            kit::scope(ui, |ui| {
-                for (step, on) in steps {
-                    let mut checked = on;
-                    let action = Action::Active { step: step.clone(), active: !on };
-                    let mut response = kit::checkbox(ui, &step, &mut checked);
-                    if let Some(hover) = tip(target, &action) {
-                        response = response.backing_on_hover_text(hover);
-                    }
-                    if response.changed() {
-                        chosen = Some(Action::Active { step, active: checked });
-                        ui.close();
-                    }
-                }
-            });
-        });
+        let children =
+            steps.into_iter().map(|(step, on)| entry(true, &step, Action::Active { step: step.clone(), active: !on }).checked(on)).collect();
+        items.push(kit::Item::submenu("active_in_step", "Active in step", "model.step.activate", children));
     }
     if let Some(hover) = tip(target, &Action::Delete) {
-        kit::Menu::separator(ui);
+        items.push(kit::Item::sep());
         let label = if matches!(target, Target::Seed(_) | Target::RigidWall { .. }) { "Delete" } else { "Delete…" };
-        let mut row = kit::MenuItem::new("delete", label, "");
-        row.danger = true;
-        if row.show(ui).backing_on_hover_text(hover).clicked() {
-            chosen = Some(Action::Delete);
-        }
+        let mut item = kit::Item::action("delete", label, "").with(json!({ "action": Action::Delete }));
+        item.danger = true;
+        item.tip = Some(hover);
+        items.push(item);
     }
-    if chosen.is_some() {
-        ui.close();
-    }
-    chosen
+    items
+}
+
+/// The [`Action`] of a row of [`items`] picked; `None` for a row of another menu.
+pub fn action(item: &kit::Item) -> Option<Action> {
+    serde_json::from_value(item.params.as_ref()?.get("action")?.clone()).ok()
 }
 
 /// Do what the menu entry chosen asks.

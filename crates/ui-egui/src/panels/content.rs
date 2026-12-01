@@ -96,9 +96,14 @@ impl PanelController for FieldCraftPanelController {
 
     fn presentation(&self) -> PanelPresentation {
         match self.id {
-            PANEL_BROWSER => {
-                PanelPresentation { title: tr("panel.browser").into(), icon: "list".into(), status: None, attention: false, actions: Vec::new() }
-            }
+            PANEL_BROWSER => PanelPresentation {
+                title: tr("panel.browser").into(),
+                icon: "list".into(),
+                status: None,
+                attention: false,
+                actions: Vec::new(),
+                menu_heading: None,
+            },
             PANEL_HISTORY => {
                 let actions = [
                     ("first", tr("ui.history_first")),
@@ -111,7 +116,14 @@ impl PanelController for FieldCraftPanelController {
                     Some(RuntimeAction { id: ControlId::new(id).ok()?, label: label.into(), enabled: true, disabled_reason: None, pressed: None })
                 })
                 .collect();
-                PanelPresentation { title: tr("panel.history").into(), icon: "ui.views".into(), status: None, attention: false, actions }
+                PanelPresentation {
+                    title: tr("panel.history").into(),
+                    icon: "ui.views".into(),
+                    status: None,
+                    attention: false,
+                    actions,
+                    menu_heading: None,
+                }
             }
             PANEL_RESULTS => PanelPresentation {
                 title: tr("panel.results").into(),
@@ -119,13 +131,21 @@ impl PanelController for FieldCraftPanelController {
                 status: None,
                 attention: false,
                 actions: Vec::new(),
+                menu_heading: None,
             },
             PANEL_INSPECTOR => {
                 let shared = self.shared.borrow();
                 let (icon, title) = shared.inspector_heading.clone().unwrap_or_else(|| ("list".into(), tr("panel.inspector").into()));
-                PanelPresentation { title, icon, status: None, attention: false, actions: Vec::new() }
+                PanelPresentation { title, icon, status: None, attention: false, actions: Vec::new(), menu_heading: None }
             }
-            _ => PanelPresentation { title: self.id.into(), icon: "list".into(), status: None, attention: false, actions: Vec::new() },
+            _ => PanelPresentation {
+                title: self.id.into(),
+                icon: "list".into(),
+                status: None,
+                attention: false,
+                actions: Vec::new(),
+                menu_heading: None,
+            },
         }
     }
 
@@ -192,6 +212,11 @@ impl FramePanelContent for FieldCraftFrameContent<'_> {
         if !matches!(slot, ContentSlot::Body | ContentSlot::Inline) {
             return Ok(());
         }
+        // The host draws its chrome with labels it has translated (`resolved_labels`); the
+        // panels' own content is FieldCraft's, whose labels the catalogue translates, as
+        // SolidCraft's panel content restores it (the kit's form headers name their close
+        // button by its message id, `ui.close`).
+        let _catalog_labels = solidcraft_ui_text::catalog_labels();
         let outer = egui::Rect::from_min_size(
             egui::pos2(context.outer.origin.x, context.outer.origin.y),
             egui::vec2(context.outer.size.width, context.outer.size.height),
