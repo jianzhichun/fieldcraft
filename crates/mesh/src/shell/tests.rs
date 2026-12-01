@@ -1024,6 +1024,66 @@ fn a_rolled_plate_reaches_its_side_panels_flats_and_bend_alike() {
 }
 
 #[test]
+fn side_panels_are_split_along_a_rolled_plates_seam_and_join_the_bend() {
+    use crate::shell::midsurface::{MidPlate, join_midplates, sheet_midplates};
+    let (ri, ro) = (49.6, 75.0);
+    let s = rolled_plate(300.0, 20.0, 200.0, ri, ro, 18);
+    let mut plates = sheet_midplates(&s, &[], "Top", 10.0).unwrap();
+    let side = |x: f64, name: &str| MidPlate {
+        outline: outline(name, vec![vec![[x, -150.0, -300.0], [x, 400.0, -300.0], [x, 400.0, 100.0], [x, -150.0, 100.0]]]),
+        thickness: 25.4,
+        faces: [0, 0],
+    };
+    plates.push(side(-12.7, "Left"));
+    plates.push(side(212.7, "Right"));
+    join_midplates(&mut plates, 0.75);
+    let outlines: Vec<Outline> = plates.iter().map(|m| m.outline.clone()).collect();
+    let c = complex(&outlines);
+    // Every curve of the bend is shared: the two tangent lines with the top and the flange, the two
+    // end arcs with the side panels' pieces.
+    let bend = c.plates.iter().position(|p| p.curved()).unwrap();
+    for k in c.curves.iter().filter(|k| k.plates.contains(&bend)) {
+        assert!(k.plates.len() >= 2, "a curve of the bend is free: {:?}", k.points.first());
+    }
+    let m = mesh_plates(&c, &UniformSize(10.0), &ShellOptions::default()).unwrap();
+    check_planes(&c, &m);
+    // T joints along the seam: the panel's two pieces and the bend (or a flat).
+    assert!(edge_uses(&m).values().all(|&u| u <= 3));
+    assert!(edge_uses(&m).values().any(|&u| u == 3));
+}
+
+#[test]
+fn a_side_panel_following_a_rolled_plates_profile_joins_it_round_the_bend() {
+    use crate::shell::midsurface::{MidPlate, join_midplates, sheet_midplates};
+    let (ri, ro) = (49.6, 75.0);
+    let s = rolled_plate(300.0, 20.0, 200.0, ri, ro, 18);
+    let mut plates = sheet_midplates(&s, &[], "Top", 10.0).unwrap();
+    // A side panel on each end whose outline is the plate's outer profile: its top edge on the
+    // top's outer skin, its corner round the outer radius, its front edge on the flange's outer skin.
+    let side = |x: f64, name: &str| {
+        let mut lp = vec![[x, 300.0, -20.0], [x, 300.0, ro]];
+        lp.extend((0..=24).map(|i| (90.0 + 90.0 * i as f64 / 24.0).to_radians()).map(|t| [x, ro * t.cos(), ro * t.sin()]));
+        lp.push([x, -ro, -20.0]);
+        MidPlate { outline: outline(name, vec![lp]), thickness: 25.4, faces: [0, 0] }
+    };
+    plates.push(side(-12.7, "Left"));
+    plates.push(side(212.7, "Right"));
+    join_midplates(&mut plates, 0.75);
+    let outlines: Vec<Outline> = plates.iter().map(|m| m.outline.clone()).collect();
+    let c = complex(&outlines);
+    let bend = c.plates.iter().position(|p| p.curved()).unwrap();
+    let left = c.plates.iter().position(|p| p.name.starts_with("Left")).unwrap();
+    for k in c.curves.iter().filter(|k| k.plates.contains(&bend)) {
+        assert!(k.plates.len() >= 2, "a curve of the bend is free: {:?}", k.points.first());
+    }
+    assert!(c.curves.iter().any(|k| k.plates.contains(&bend) && k.plates.contains(&left)), "the bend's end joins the panel");
+    let m = mesh_plates(&c, &UniformSize(10.0), &ShellOptions::default()).unwrap();
+    check_planes(&c, &m);
+    // L joints all round: no edge has more than two elements.
+    assert!(edge_uses(&m).values().all(|&u| u <= 2));
+}
+
+#[test]
 fn a_section_of_two_regions_makes_two_plates() {
     use crate::shell::midsurface::{MidPlate, split_islands};
     let sq = |x0: f64, s: f64| vec![[x0, 0.0, 0.0], [x0 + s, 0.0, 0.0], [x0 + s, s, 0.0], [x0, s, 0.0]];
