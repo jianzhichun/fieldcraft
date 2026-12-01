@@ -264,6 +264,70 @@ pub fn remove_face(cx: &mut TetComplex, t: u32, k: usize) -> Result<bool> {
     Ok(cx.replace(&change)?.is_some())
 }
 
+/// Flip away the first interior face of tetrahedron `t` that is not locally Delaunay (the
+/// vertex across it lies inside `t`'s circumsphere), by a 2-3 or a 3-2 flip; the new
+/// tetrahedra, or `None` when every face of `t` is locally Delaunay or none can be flipped so (a
+/// 4-4 flip, or a flat new tetrahedron). Interior faces only: the boundary and its tags stay
+/// exactly. Each such flip lowers the lifted triangulation, so flips alone never cycle (B. Joe,
+/// *Construction of three-dimensional Delaunay triangulations using local transformations*,
+/// CAGD 8(2), 1991).
+pub fn flip_to_delaunay(cx: &mut TetComplex, t: u32) -> Result<Option<Vec<u32>>> {
+    for k in 0..4 {
+        if let Some(new) = delaunay_flip(cx, t, k)? {
+            return Ok(Some(new));
+        }
+    }
+    Ok(None)
+}
+
+/// The 2-3 or 3-2 flip that removes the interior face opposite vertex `k` of tetrahedron `t`
+/// when that face is not locally Delaunay; the new tetrahedra, or `None` when the face is
+/// locally Delaunay or no such flip applies.
+fn delaunay_flip(cx: &mut TetComplex, t: u32, k: usize) -> Result<Option<Vec<u32>>> {
+    let vs = cx.tet(t)?;
+    let u = cx.adj(t)?.get(k).copied().unwrap_or(NONE);
+    if u == NONE {
+        return Ok(None);
+    }
+    // f has a = vs[k] on its positive side; b is the vertex of u across it.
+    let (a, f) = (vs[k], face_toward(vs, k));
+    let Some(b) = cx.tet(u)?.into_iter().find(|v| !f.contains(v)) else { return Ok(None) };
+    if !cx.in_sphere(vs, &cx.point(b)?)? {
+        return Ok(None);
+    }
+    // (f_i, f_{i+1}, b, a) is positive for every edge exactly when ab crosses the face inside:
+    // the 2-3 flip. One negative: ab passes beside that edge, which a 3-2 flip removes when
+    // three tetrahedra hold it (the third being (f_i, f_{i+1}, a, b)).
+    let edge = |i: usize| (f[i], f[(i + 1) % 3]);
+    let mut signs = [Sign::Zero; 3];
+    for (i, s) in signs.iter_mut().enumerate() {
+        let (p, q) = edge(i);
+        *s = cx.orient([p, q, b, a])?;
+    }
+    let (old, new) = if signs.iter().all(|s| *s == Sign::Positive) {
+        if cx.edge_tet(a, b)?.is_some() {
+            return Ok(None);
+        }
+        (vec![t, u], (0..3).map(|i| [edge(i).0, edge(i).1, b, a]).collect::<Vec<_>>())
+    } else {
+        let negative: Vec<usize> = (0..3).filter(|&i| signs[i] == Sign::Negative).collect();
+        let &[i] = negative.as_slice() else { return Ok(None) };
+        if signs.contains(&Sign::Zero) {
+            return Ok(None);
+        }
+        let (p, q) = edge(i);
+        let r = f[(i + 2) % 3];
+        let Some(ring) = cx.edge_ring_at(t, p, q)? else { return Ok(None) };
+        if !ring.closed || ring.tets.len() != 3 || !ring.verts.contains(&a) || !ring.verts.contains(&b) || !ring.verts.contains(&r) {
+            return Ok(None);
+        }
+        let positive = |x: [u32; 4]| -> Result<[u32; 4]> { Ok(if cx.orient(x)? == Sign::Positive { x } else { [x[1], x[0], x[2], x[3]] }) };
+        (ring.tets.clone(), vec![positive([a, b, r, p])?, positive([a, b, r, q])?])
+    };
+    let change = Change { old, new, new_boundary: Vec::new(), drop_curves: Vec::new() };
+    cx.replace(&change)
+}
+
 /// A face `(p, r, x)` sandwiched between `a` and `b` (tetrahedra `a ∪ f` and `b ∪ f` both exist)
 /// next to edge `pr`, not already in `faces`.
 fn sandwiched_across(cx: &mut TetComplex, a: u32, b: u32, p: u32, r: u32, faces: &[[u32; 3]]) -> Result<Option<([u32; 3], u32, u32)>> {

@@ -185,6 +185,86 @@ fn edge_and_face_removal_keep_the_mesh_valid() {
     }
 }
 
+/// Vertices moved inside the cube (keeping the connectivity, as smoothing does) leave faces
+/// whose far vertex lies inside a tetrahedron's circumsphere; flipping them gives a mesh of the
+/// same volume and boundary in which every interior face is locally Delaunay again.
+#[test]
+fn flips_restore_local_delaunay_and_keep_the_boundary() {
+    let mut cx = cube();
+    let inside = [
+        [0.27, 0.24, 0.26],
+        [0.74, 0.27, 0.23],
+        [0.26, 0.73, 0.28],
+        [0.72, 0.76, 0.25],
+        [0.25, 0.26, 0.77],
+        [0.76, 0.23, 0.74],
+        [0.24, 0.75, 0.73],
+        [0.73, 0.74, 0.76],
+    ];
+    let mut moving = Vec::new();
+    for x in inside {
+        let p = Point3::try_from(x).unwrap();
+        let Walk::Inside(t) = cx.walk(0, &p, 100).unwrap().unwrap() else { panic!() };
+        moving.push((insert_delaunay(&mut cx, p, VertexKind::Interior, Site::Interior(t)).unwrap().unwrap(), x));
+    }
+    let boundary = |cx: &TetComplex| -> Vec<([u32; 3], u32)> {
+        let mut out: Vec<([u32; 3], u32)> = cx
+            .live_tets()
+            .flat_map(|(t, vs)| {
+                let (ns, tags) = (cx.adj(t).unwrap(), cx.tags(t).unwrap());
+                (0..4).filter(move |&k| ns[k] == NONE).map(move |k| (sorted3(face_toward(vs, k)), tags[k]))
+            })
+            .collect();
+        out.sort_unstable();
+        out
+    };
+    let skin = boundary(&cx);
+    let not_delaunay = |cx: &TetComplex| -> usize {
+        let mut n = 0;
+        for (t, vs) in cx.live_tets() {
+            for k in 0..4 {
+                let u = cx.adj(t).unwrap()[k];
+                if u == NONE {
+                    continue;
+                }
+                let f = face_toward(vs, k);
+                let b = cx.tet(u).unwrap().into_iter().find(|w| !f.contains(w)).unwrap();
+                n += usize::from(cx.in_sphere(vs, &cx.point(b).unwrap()).unwrap());
+            }
+        }
+        n
+    };
+    assert_eq!(not_delaunay(&cx), 0, "Delaunay insertion keeps the mesh Delaunay");
+    for (v, x) in moving {
+        if cx.try_move(v, Point3::try_from([x[0] + 0.2 * (0.5 - x[0]), x[1] + 0.9 * (0.5 - x[1]), x[2]]).unwrap()).unwrap() {
+            break;
+        }
+    }
+    assert!(not_delaunay(&cx) > 0, "a move left the mesh Delaunay");
+    let mut flips = 0;
+    loop {
+        let tets: Vec<u32> = cx.live_tets().map(|(t, _)| t).collect();
+        let mut changed = false;
+        for t in tets {
+            if cx.is_live(t) && flip_to_delaunay(&mut cx, t).unwrap().is_some() {
+                (flips, changed) = (flips + 1, true);
+            }
+        }
+        assert!(flips < 100);
+        if !changed {
+            break;
+        }
+    }
+    assert!(flips > 0);
+    assert_eq!(not_delaunay(&cx), 0);
+    cx.validate().unwrap();
+    assert!((volume(&cx) - 1.0).abs() < 1e-14);
+    assert_eq!(boundary(&cx), skin, "the boundary and its tags stay");
+    for (_, vs) in cx.live_tets() {
+        assert_eq!(cx.orient(vs).unwrap(), crate::predicates::Sign::Positive);
+    }
+}
+
 mod pipeline {
     use super::super::geometry::AnalyticSurface;
     use super::super::{Order, QualityOptions, quality_mesh};
