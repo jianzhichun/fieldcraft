@@ -13,7 +13,6 @@ use super::decompose::{PlateBlocks, curve_polyline, extension_cuts, is_cut, layo
 use super::mesher::{PlateData, PlateGate, ShellOptions, count_failing, improve, plane_loops, scheme_name};
 use super::optimize::ShapeGate;
 use crate::hex::interval::Intervals;
-use crate::hex::layered::PlaneField;
 use crate::hex::region::{self, Scheme};
 use crate::size::{SizeField, divide_polyline};
 use crate::vec3::P;
@@ -38,7 +37,7 @@ pub(super) fn mesh_standalone(
     gate: Option<&PlateGate>,
 ) -> Result<PlateData> {
     let plate = complex.plates.get(p).ok_or_else(|| Error::Failed("plate index".into()))?;
-    let plane = PlaneField { field, frame: plate.frame, h: 0.0 };
+    let plane = super::ChartField { field, plate };
     let loops = plane_loops(complex, plate);
     let uses: Vec<usize> = plate.loops.iter().flatten().map(|u| u.0).collect();
     let locked: Vec<bool> = uses.iter().map(|&c| own.get(c).copied().flatten().is_some()).collect();
@@ -218,7 +217,7 @@ fn mesh_blocks(
     field: &dyn SizeField,
 ) -> Result<PlateData> {
     let arr = &b.arr;
-    let plane = PlaneField { field, frame: plate.frame, h: 0.0 };
+    let plane = super::ChartField { field, plate };
     // Scratch nodes: (plane point, fixed, the complex node it is).
     let mut scratch: Vec<(Q, bool, u32)> = Vec::new();
     let make = |scratch: &mut Vec<(Q, bool, u32)>, q: Q, fixed: bool, owner: u32| -> u32 {

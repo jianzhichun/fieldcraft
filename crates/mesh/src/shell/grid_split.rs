@@ -31,7 +31,7 @@ pub fn split_on_extensions(outlines: &[Outline], h: f64) -> Vec<Outline> {
 }
 
 fn split_one(o: &Outline, h: f64) -> Option<Vec<Outline>> {
-    if o.loops.len() < 2 && !has_concave_corner(o) {
+    if o.cylinder.is_some() || (o.loops.len() < 2 && !has_concave_corner(o)) {
         return None;
     }
     let (c, n) = plane(o)?;
@@ -82,10 +82,10 @@ fn split_one(o: &Outline, h: f64) -> Option<Vec<Outline>> {
     // Every piece must make a plate on its own (no slit, no sliver); else the plate stays whole.
     let extent = o.loops.iter().flatten().fold(0.0f64, |m, p| m.max(norm(sub(*p, c))));
     let tol = PIECE_TOLERANCE * extent.max(1.0);
-    if pieces
-        .iter()
-        .any(|loops| super::PlateComplex::from_outlines(&[Outline { name: o.name.clone(), loops: loops.clone(), points: Vec::new() }], tol).is_err())
-    {
+    if pieces.iter().any(|loops| {
+        super::PlateComplex::from_outlines(&[Outline { name: o.name.clone(), loops: loops.clone(), points: Vec::new(), cylinder: None }], tol)
+            .is_err()
+    }) {
         return None;
     }
     let points = &o.points;
@@ -95,7 +95,7 @@ fn split_one(o: &Outline, h: f64) -> Option<Vec<Outline>> {
             .enumerate()
             .map(|(k, loops)| {
                 let mine: Vec<P> = points.iter().copied().filter(|&p| inside(&loops[0], p, n)).collect();
-                Outline { name: format!("{}#{k}", o.name), loops, points: mine }
+                Outline { name: format!("{}#{k}", o.name), loops, points: mine, cylinder: None }
             })
             .collect(),
     )

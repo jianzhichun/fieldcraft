@@ -19,6 +19,8 @@ pub struct Outline {
     /// Hard points on the plate (fasteners, couplings): each gets a node of its own, at the centre
     /// of a 2 × 2 patch of quadrilaterals (a 3 × 3 lattice of nodes round it).
     pub points: Vec<[f64; 3]>,
+    /// The cylinder the plate lies on (a bend's midsurface), or none: on its plane.
+    pub cylinder: Option<super::Cylinder>,
 }
 
 /// A free edge of one plate that lies on another plate, away from that plate's boundary: the two
@@ -64,10 +66,13 @@ impl PlateComplex {
         // Plates another plate stands on are split along its foot ([`super::feet`]).
         let split = super::feet::split_on_feet(outlines, tolerance);
         let outlines = split.as_slice();
-        // Planes.
+        // Planes (a cylinder plate's points checked on its cylinder instead).
         let mut planes = Vec::with_capacity(outlines.len());
         for o in outlines {
-            planes.push(plane(o, tolerance)?);
+            planes.push(match o.cylinder {
+                None => plane(o, tolerance)?,
+                Some(c) => on_cylinder(o, c, tolerance)?,
+            });
         }
         // Shared points: each loop as a cycle of vertices.
         let mut weld = Weld::new(tolerance);
@@ -126,10 +131,15 @@ impl PlateComplex {
             for lp in loops {
                 out.push(loop_uses(lp, &curves, &by_segment).map_err(|e| context(outlines, p, e))?);
             }
-            let mut plate = Plate::new(name(outlines, p), p as u32, *point, *normal, out)
-                .ok_or_else(|| Error::Invalid(format!("plate `{}` has no normal", name(outlines, p))))?;
-            for &q in outlines.get(p).map(|o| o.points.as_slice()).unwrap_or(&[]) {
-                if dot(sub(q, *point), *normal).abs() > tolerance {
+            let o = outlines.get(p).ok_or_else(|| Error::Failed("an outline index".into()))?;
+            let mut plate = match o.cylinder {
+                None => Plate::new(name(outlines, p), p as u32, *point, *normal, out)
+                    .ok_or_else(|| Error::Invalid(format!("plate `{}` has no normal", name(outlines, p))))?,
+                Some(c) => Plate::on_cylinder(name(outlines, p), p as u32, c, o.loops.first().map(Vec::as_slice).unwrap_or(&[]), out)
+                    .ok_or_else(|| Error::Invalid(format!("plate `{}` wraps half a turn or more round its cylinder", name(outlines, p))))?,
+            };
+            for &q in o.points.iter() {
+                if plate.off_surface(q) > tolerance {
                     return Err(Error::invalid(message![
                         format!("a hard point of plate `{}` is off its plane: ", name(outlines, p)),
                         message::point(q)
@@ -208,6 +218,37 @@ fn plane(o: &Outline, tolerance: f64) -> Result<(P, P)> {
         }
     }
     Ok((c, normal))
+}
+
+/// A cylinder plate's points must lie within `tolerance` of its cylinder; its "plane" is the
+/// axis's point and direction (the plate's own point and normal are set from its chart).
+fn on_cylinder(o: &Outline, c: super::Cylinder, tolerance: f64) -> Result<(P, P)> {
+    let l = norm(c.axis);
+    if !(l > 0.0 && l.is_finite() && c.radius > tolerance && c.radius.is_finite()) {
+        return Err(Error::Invalid(format!("plate `{}` has no proper cylinder (an axis and a radius above the tolerance)", o.name)));
+    }
+    let axis = scale(c.axis, 1.0 / l);
+    for lp in &o.loops {
+        if lp.len() < 3 {
+            return Err(Error::Invalid(format!("a loop of plate `{}` has fewer than 3 points", o.name)));
+        }
+    }
+    for p in o.loops.iter().flatten() {
+        let d = sub(*p, c.origin);
+        let off = (norm(sub(d, scale(axis, dot(d, axis)))) - c.radius).abs();
+        if off > tolerance {
+            return Err(Error::invalid(message![
+                format!("plate `{}` is off its cylinder: ", o.name),
+                message::point(*p),
+                " lies ",
+                message::length(off),
+                " from it (tolerance ",
+                message::length(tolerance),
+                ")"
+            ]));
+        }
+    }
+    Ok((c.origin, axis))
 }
 
 /// Points within a tolerance are one: a grid of cells the tolerance wide, each point joining the
@@ -458,7 +499,7 @@ fn unjoined(complex: &PlateComplex, outlines: &[Outline], tolerance: f64) -> Vec
         let (Some(&a), Some(&b)) = (curve.points.get(k.saturating_sub(1)), curve.points.get(k.max(1))) else { continue };
         let m = scale(add(a, b), 0.5);
         for (p, plate) in complex.plates.iter().enumerate() {
-            if p == *own || dot(sub(m, plate.point), plate.normal).abs() > tolerance {
+            if p == *own || plate.off_surface(m) > tolerance {
                 continue;
             }
             let Some(o) = outlines.get(p) else { continue };

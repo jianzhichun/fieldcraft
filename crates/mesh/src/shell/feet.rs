@@ -20,6 +20,7 @@ pub(crate) fn split_on_feet(outlines: &[Outline], tolerance: f64) -> Vec<Outline
     let feet: Vec<(usize, P, P)> = outlines
         .iter()
         .enumerate()
+        .filter(|(_, o)| o.cylinder.is_none())
         .flat_map(|(i, o)| o.loops.iter().flat_map(move |lp| (0..lp.len()).filter_map(move |k| Some((i, *lp.get(k)?, *lp.get((k + 1) % lp.len())?)))))
         .filter(|(_, a, b)| dist(*a, *b) > tolerance)
         .collect();
@@ -29,6 +30,9 @@ pub(crate) fn split_on_feet(outlines: &[Outline], tolerance: f64) -> Vec<Outline
         changed = false;
         'plates: for p in 0..plates.len() {
             let Some(plate) = plates.get(p) else { continue };
+            if plate.cylinder.is_some() {
+                continue;
+            }
             let Some((c, n)) = plane(plate) else { continue };
             for &(owner, a, b) in &feet {
                 if plate_owner(outlines, &plates, p) == Some(owner) {
@@ -176,7 +180,10 @@ fn split(plate: &Outline, a: P, b: P, n: P, tolerance: f64) -> Option<(Outline, 
         }
     }
     let (pa, pb): (Vec<P>, Vec<P>) = plate.points.iter().partition(|&&p| (side(p) > 0.0) == (side_first > 0.0));
-    Some((Outline { name: plate.name.clone(), loops: a_loops, points: pa }, Outline { name: plate.name.clone(), loops: b_loops, points: pb }))
+    Some((
+        Outline { name: plate.name.clone(), loops: a_loops, points: pa, cylinder: None },
+        Outline { name: plate.name.clone(), loops: b_loops, points: pb, cylinder: None },
+    ))
 }
 
 /// Whether `q` (on the polygon's plane, normal `n`) is inside it: the winding of the polygon round
