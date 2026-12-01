@@ -13,7 +13,7 @@ jobs:
   build:
     if: ${{ !github.event.deleted }}
     runs-on: ${{ github.ref_name == 'fieldz/render-ci/windows' && 'windows-latest' || 'macos-15-intel' }}
-    timeout-minutes: 150
+    timeout-minutes: 330   # a cold cache on the Intel image (new lockfile) needs over 2.5 h; hosted jobs stop at 6 h
     env:
       CARGO_PROFILE_RELEASE_DEBUG: '0'
       TARGET: ${{ github.ref_name == 'fieldz/render-ci/windows' && 'x86_64-pc-windows-msvc' || 'aarch64-apple-darwin' }}
