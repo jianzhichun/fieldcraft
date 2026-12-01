@@ -736,6 +736,67 @@ fn a_folded_channel_has_a_midplate_per_flange_joined_across_its_bends() {
 }
 
 #[test]
+fn a_channel_reaching_a_tilted_end_plate_keeps_its_bends() {
+    use crate::shell::midsurface::{MidPlate, join_midplates, sheet_midplates};
+    // The U-channel of 2 mm sheet, z ∈ [0, 100], and a 20 mm end plate past it whose midplane is
+    // tilted (normal (0.1, 0.1, 1)): the channel's ends reach it, and each bend's corner must reach
+    // it along the bend (on both flanges' planes), not along one flange's plane alone.
+    let s = crate::hex::tests::prism(
+        &[[0.0, 0.0], [60.0, 0.0], [60.0, 32.0], [58.0, 32.0], [58.0, 2.0], [2.0, 2.0], [2.0, 32.0], [0.0, 32.0]],
+        0.0,
+        100.0,
+    );
+    let mut plates = sheet_midplates(&s, &[], "Channel").unwrap();
+    let z = |x: f64, y: f64| 110.0 - 0.1 * (x - 30.0) - 0.1 * (y - 16.0);
+    let end = [[-10.0, -10.0], [70.0, -10.0], [70.0, 42.0], [-10.0, 42.0]].map(|[x, y]| [x, y, z(x, y)]);
+    plates.push(MidPlate { outline: outline("End", vec![end.to_vec()]), thickness: 20.0, faces: [0, 0] });
+    join_midplates(&mut plates, 0.75);
+    // Every channel corner past z = 100 lies on the end plate's midplane.
+    for m in plates.iter().filter(|m| m.outline.name.starts_with("Channel")) {
+        for p in m.outline.loops[0].iter().filter(|p| p[2] > 50.0) {
+            assert!((p[2] - z(p[0], p[1])).abs() < 1e-9, "{}: {p:?}", m.outline.name);
+        }
+    }
+    let outlines: Vec<Outline> = plates.iter().filter(|m| m.outline.name.starts_with("Channel")).map(|m| m.outline.clone()).collect();
+    let c = complex(&outlines);
+    assert_eq!(c.curves.iter().filter(|k| k.plates.len() == 2).count(), 2, "joined at both bends: {:?}", outlines);
+    let m = mesh_plates(&c, &UniformSize(5.0), &ShellOptions::default()).unwrap();
+    check_planes(&c, &m);
+    assert!(edge_uses(&m).values().all(|&u| u <= 2));
+}
+
+#[test]
+fn a_side_panel_overhanging_a_back_panel_keeps_its_back_edge_straight() {
+    use crate::shell::midsurface::{MidPlate, join_midplates};
+    // A side panel (x = 0 midplane, 20 thick) whose back edge runs from z = -100 to 1920 at y = 812,
+    // and a back panel (y = 800 midplane, 24 thick) from z = 100 to 1900 only: the back edge's top
+    // end is near the back panel, its bottom end is not. The edge must not slant: it stays whole.
+    let side = vec![[0.0, 0.0, -100.0], [0.0, 812.0, -100.0], [0.0, 812.0, 1920.0], [0.0, 0.0, 1920.0]];
+    let back = vec![[10.0, 800.0, 100.0], [10.0, 800.0, 1900.0], [500.0, 800.0, 1900.0], [500.0, 800.0, 100.0]];
+    let mut plates = vec![
+        MidPlate { outline: outline("Side", vec![side]), thickness: 20.0, faces: [0, 0] },
+        MidPlate { outline: outline("Back", vec![back]), thickness: 24.0, faces: [0, 0] },
+    ];
+    join_midplates(&mut plates, 0.75);
+    let ys: Vec<f64> = plates[0].outline.loops[0].iter().filter(|p| p[1] > 700.0).map(|p| p[1]).collect();
+    assert!(ys.iter().all(|&y| (y - ys[0]).abs() < 1e-9), "the back edge slants: {:?}", plates[0].outline.loops[0]);
+    // The back panel still reaches the side panel's midplane.
+    assert!(plates[1].outline.loops[0].iter().any(|p| p[0].abs() < 1e-9), "{:?}", plates[1].outline.loops[0]);
+}
+
+#[test]
+fn a_loop_folded_back_along_itself_loses_its_spike() {
+    // A 10 × 5 rectangle whose top edge runs out to x = 14 and back to x = 10 (a fold of no width).
+    let mut lp = vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 5.0, 0.0], [14.0, 5.0, 0.0], [10.0, 5.0, 0.0], [0.0, 5.0, 0.0]];
+    crate::shell::midsurface::remove_spikes(&mut lp, 1e-9);
+    assert_eq!(lp, vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 5.0, 0.0], [0.0, 5.0, 0.0]]);
+    // A plain rectangle keeps its corners.
+    let mut r = vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 5.0, 0.0], [0.0, 5.0, 0.0]];
+    crate::shell::midsurface::remove_spikes(&mut r, 1e-9);
+    assert_eq!(r.len(), 4);
+}
+
+#[test]
 fn a_section_of_two_regions_makes_two_plates() {
     use crate::shell::midsurface::{MidPlate, split_islands};
     let sq = |x0: f64, s: f64| vec![[x0, 0.0, 0.0], [x0 + s, 0.0, 0.0], [x0 + s, s, 0.0], [x0, s, 0.0]];
@@ -763,4 +824,45 @@ fn a_narrow_plate_gets_at_least_two_elements_across() {
     assert!(rows(&capped) >= 3 && rows(&capped) > rows(&plain), "{} vs {}", rows(&capped), rows(&plain));
     assert_eq!(along(&capped), along(&plain));
     check_planes(&c, &capped);
+}
+
+#[test]
+fn nearby_nodes_of_different_plates_are_merged_only_when_asked() {
+    // Two coplanar squares side by side with a 0.05 gap: unjoined, so their facing edges have nodes
+    // of their own; an equivalence of 0.1 merges each facing pair, and nothing within a square.
+    let sq = |x0: f64| outline(&format!("S{x0}"), vec![vec![[x0, 0.0, 0.0], [x0 + 10.0, 0.0, 0.0], [x0 + 10.0, 10.0, 0.0], [x0, 10.0, 0.0]]]);
+    let (c, _) = PlateComplex::from_outlines(&[sq(0.0), sq(10.05)], 1e-6).unwrap();
+    let apart = mesh_plates(&c, &UniformSize(2.5), &ShellOptions::default()).unwrap();
+    let merged = mesh_plates(&c, &UniformSize(2.5), &ShellOptions { equivalence: 0.1, ..ShellOptions::default() }).unwrap();
+    assert_eq!(apart.merged, 0);
+    assert_eq!(merged.merged, 5);
+    assert_eq!(merged.nodes.len() + 5, apart.nodes.len());
+    assert_eq!(merged.elements.len(), apart.elements.len());
+    for e in &merged.elements {
+        let mut u = e.clone();
+        u.sort_unstable();
+        u.dedup();
+        assert_eq!(u.len(), e.len(), "an element lost a node: {e:?}");
+    }
+}
+
+#[test]
+fn a_slit_narrower_than_the_equivalence_is_closed() {
+    // A 20 × 10 plate with a 0.05 wide slit from its top edge halfway down: the slit's two sides
+    // have nodes of their own (one plate, no element across); merged, they are one seam.
+    let lp = vec![
+        [0.0, 0.0, 0.0],
+        [20.0, 0.0, 0.0],
+        [20.0, 10.0, 0.0],
+        [10.025, 10.0, 0.0],
+        [10.025, 5.0, 0.0],
+        [9.975, 5.0, 0.0],
+        [9.975, 10.0, 0.0],
+        [0.0, 10.0, 0.0],
+    ];
+    let (c, _) = PlateComplex::from_outlines(&[outline("Slit", vec![lp])], 1e-6).unwrap();
+    let open = mesh_plates(&c, &UniformSize(1.25), &ShellOptions::default()).unwrap();
+    let closed = mesh_plates(&c, &UniformSize(1.25), &ShellOptions { equivalence: 0.1, ..ShellOptions::default() }).unwrap();
+    assert!(closed.merged >= 4, "{}", closed.merged);
+    assert_eq!(closed.nodes.len() + closed.merged, open.nodes.len());
 }

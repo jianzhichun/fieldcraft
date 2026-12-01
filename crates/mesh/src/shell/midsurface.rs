@@ -155,9 +155,12 @@ pub(crate) fn section(points: &[P], triangles: &[[u32; 3]], p: P, n: P) -> Resul
     Ok(loops)
 }
 
-/// Extend midplates to meet, in passes until nothing moves: every outline point of a plate within `reach` times its neighbour's
-/// thickness of a neighbour's plane, and near the neighbour's outline, moves along its own plane onto
-/// the neighbour's plane. Plates parallel to each other do not reach.
+/// Extend midplates to meet, in passes until nothing moves: every outline point of a plate within
+/// `reach` times its neighbour's thickness of a neighbour's plane, and near the neighbour's outline,
+/// moves along its own plane onto the nearest such plane. A point already on another plate's plane
+/// moves only along that plane's line with its own, so a bend's corner reaching a third plate stays
+/// on the bend (and a point is never pulled off one plane onto another, pass after pass); a point on
+/// two planes stays. Plates parallel to each other do not reach.
 pub fn join_midplates(plates: &mut [MidPlate], reach: f64) {
     // A corner point may have to reach two planes (a floor's and a back wall's): a pass each.
     for _ in 0..JOIN_PASSES {
@@ -196,37 +199,97 @@ fn join_pass(plates: &mut [MidPlate], reach: f64) {
     };
     for (a, plate) in plates.iter_mut().enumerate() {
         let Some(Some((_, na))) = planes.get(a).copied() else { continue };
+        let own = base(&originals[a].outline.name).to_string();
         for lp in plate.outline.loops.iter_mut() {
-            for v in lp.iter_mut() {
-                let mut best: Option<(f64, P)> = None;
+            // Each point's move: the plane it reaches and where it lands.
+            let mut moves: Vec<Option<(usize, P)>> = Vec::with_capacity(lp.len());
+            for v in lp.iter() {
+                // The planes the point already lies on (it keeps to them), and the candidates.
+                let mut held: Vec<P> = Vec::new();
+                let mut candidates: Vec<(f64, usize)> = Vec::new();
                 for (b, other) in originals.iter().enumerate() {
                     if b == a || !one_side(a, b) {
                         continue;
                     }
                     let Some(Some((pb, nb))) = planes.get(b).copied() else { continue };
-                    let w = sub(nb, scale(na, dot(nb, na)));
-                    let wl = norm(w);
-                    if wl < 0.1 {
+                    if norm(sub(nb, scale(na, dot(nb, na)))) < 0.1 {
                         continue; // nearly parallel
                     }
-                    let w = scale(w, 1.0 / wl);
                     let s = dot(sub(*v, pb), nb);
-                    let same_part = base(&other.outline.name) == base(&originals[a].outline.name);
-                    let r = if same_part { BEND_REACH.max(reach) } else { reach };
-                    if s.abs() > r * other.thickness || s.abs() == 0.0 {
+                    let pad = other.thickness + plate_thickness_of(&originals, a);
+                    if s.abs() <= ON_PLANE * other.thickness {
+                        // On the plane of a plate it meets (near its outline), not of one far off.
+                        if !near_outline(&other.outline, *v, pad) {
+                            continue;
+                        }
+                        if held.iter().all(|h| norm(cross(*h, nb)) > 0.1) {
+                            held.push(nb);
+                        }
                         continue;
                     }
-                    let moved = sub(*v, scale(w, s / dot(nb, w)));
-                    // Near the neighbour: within its thickness of its outline's bounding box.
-                    if !near_outline(&other.outline, moved, other.thickness + plate_thickness_of(&originals, a)) {
-                        continue;
-                    }
-                    if best.is_none_or(|bst| s.abs() < bst.0) {
-                        best = Some((s.abs(), moved));
+                    let r = if base(&other.outline.name) == own { BEND_REACH.max(reach) } else { reach };
+                    if s.abs() <= r * other.thickness {
+                        candidates.push((s.abs(), b));
                     }
                 }
-                if let Some((_, q)) = best {
-                    *v = q;
+                // Along the plate's own plane, or along its line with the one plane it already
+                // lies on; on two, the point stays.
+                let along = |nb: P| -> Option<P> {
+                    match held.as_slice() {
+                        [] => {
+                            let w = sub(nb, scale(na, dot(nb, na)));
+                            Some(scale(w, 1.0 / norm(w)))
+                        }
+                        [h] => {
+                            let d = cross(na, *h);
+                            let l = norm(d);
+                            (l > 0.1 && (dot(nb, d) / l).abs() > 0.1).then(|| scale(d, 1.0 / l))
+                        }
+                        _ => None,
+                    }
+                };
+                // The nearest plane first.
+                candidates.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
+                let mut chosen = None;
+                for &(_, b) in &candidates {
+                    let (Some(Some((pb, nb))), Some(other)) = (planes.get(b).copied(), originals.get(b)) else { continue };
+                    let Some(w) = along(nb) else { continue };
+                    let s = dot(sub(*v, pb), nb);
+                    let moved = sub(*v, scale(w, s / dot(nb, w)));
+                    // Near the neighbour: within the two thicknesses of its outline's bounding box.
+                    if near_outline(&other.outline, moved, other.thickness + plate_thickness_of(&originals, a)) {
+                        chosen = Some((b, moved));
+                        break;
+                    }
+                }
+                moves.push(chosen);
+            }
+            // An edge parallel to the plane one of its ends reaches moves whole or not at all: a
+            // side panel's back edge, only one end of which is near the back panel, would otherwise
+            // slant across the panel (and the back panel's foot would cut a needle off it).
+            let n = lp.len();
+            loop {
+                let mut changed = false;
+                for i in 0..n {
+                    let Some((b, _)) = moves.get(i).copied().flatten() else { continue };
+                    let (Some(Some((pb, nb))), Some(other)) = (planes.get(b).copied(), originals.get(b)) else { continue };
+                    let si = dot(sub(lp[i], pb), nb);
+                    let stays = [(i + n - 1) % n, (i + 1) % n].into_iter().any(|j| {
+                        let sj = dot(sub(lp[j], pb), nb);
+                        (si - sj).abs() <= SAME_OFFSET * other.thickness && moves.get(j).copied().flatten().map(|m| m.0) != Some(b)
+                    });
+                    if stays && let Some(m) = moves.get_mut(i) {
+                        *m = None;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            for (v, m) in lp.iter_mut().zip(&moves) {
+                if let Some((_, q)) = m {
+                    *v = *q;
                 }
             }
             // Points moved onto one another are one.
@@ -235,9 +298,43 @@ fn join_pass(plates: &mut [MidPlate], reach: f64) {
             while lp.len() > 1 && lp.first().zip(lp.last()).is_some_and(|(f, l)| crate::vec3::dist(*f, *l) <= SAME_POINT * size.max(1.0)) {
                 lp.pop();
             }
+            remove_spikes(lp, SAME_POINT * size.max(1.0));
         }
     }
 }
+
+/// Drop the tips of zero-width spikes from a closed loop: a point where the loop turns straight back
+/// along itself (points moved onto one line fold an edge over), and then any point left on top of
+/// its neighbour. `tol` is the distance under which points are one.
+pub(crate) fn remove_spikes(lp: &mut Vec<P>, tol: f64) {
+    // Each step either moves on or removes a point and steps back once: at most three per point.
+    let mut k = 0;
+    let mut steps = 3 * lp.len() + 3;
+    while lp.len() >= 3 && k < lp.len() && steps > 0 {
+        steps -= 1;
+        let n = lp.len();
+        let (a, b, c) = (lp[(k + n - 1) % n], lp[k], lp[(k + 1) % n]);
+        let (u, v) = (sub(b, a), sub(c, b));
+        let (lu, lv) = (norm(u), norm(v));
+        let folded = lu <= tol || lv <= tol || (dot(u, v) < 0.0 && norm(cross(u, v)) <= SPIKE_SINE * lu * lv);
+        if folded {
+            lp.remove(k);
+            k = k.saturating_sub(1);
+        } else {
+            k += 1;
+        }
+    }
+}
+
+/// A turn back whose sine is below this is a fold (a spike of no width).
+const SPIKE_SINE: f64 = 1e-6; // unit-factors: a sine
+
+/// Two points whose distances from a plane differ by less than this fraction of its plate's
+/// thickness are as far from it (the edge between them runs parallel to it).
+const SAME_OFFSET: f64 = 0.01;
+
+/// A point within this fraction of a plate's thickness of its plane lies on it.
+const ON_PLANE: f64 = 1e-6; // unit-factors: relative to the thickness
 
 /// A flange's part name (before its `#k`).
 fn base(name: &str) -> &str {
