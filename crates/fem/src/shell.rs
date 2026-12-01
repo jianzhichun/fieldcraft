@@ -1045,6 +1045,8 @@ mod tests {
         }
         let stress = shell.stresses(&rigid(&quad, 4)).unwrap();
         assert!(stress.top.iter().flatten().all(|v| v.abs() < 1e-6 * scale));
+    }
+
     /// One element of the MacNeal–Harder twisted beam at 12 × 2: its nodes are 3.1 % of its size off the mean plane.
     #[test]
     fn warped_quadrilaterals_are_free_of_rigid_motion() {

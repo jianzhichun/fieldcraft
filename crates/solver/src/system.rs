@@ -998,9 +998,6 @@ fn face_pressure(f: &mut [f64], model: &Model, mesh: &Mesh, name: &str, fc: fiel
     Ok(())
 }
 
-/// The translations (or rotations) of layout slot `slot`, if it has them: X, Y, Z, or X and Y
-/// for a node of a 2D model.
-fn vector_dofs(mesh: &Mesh, slot: usize, rotation: bool) -> Option<Vec<usize>> {
 /// The degrees of freedom of the X, Y and Z components of a force (or, with `rotation`, of a
 /// moment) at layout slot `slot`, if it has translations (rotations). A node of a 2D model has
 /// no Z translation, and of its rotations only the one about Z (at a beam's nodes).

@@ -414,7 +414,7 @@ fn perturbation_steps_read_element_pressures_gravity_and_general_beam_sections()
     assert!((mass["mass"][0].as_f64().unwrap() - m).abs() < 1e-12 * m, "{mass}");
     // The general section is read as given.
     let link = s.model.sections().values().find(|sec| matches!(sec.kind, fieldcraft_model::SectionKind::Beam { .. })).unwrap();
-    let fieldcraft_model::SectionKind::Beam { profile: fieldcraft_model::BeamProfile::General { area, iy, iz, torsion }, .. } = link.kind else {
+    let fieldcraft_model::SectionKind::Beam { profile: fieldcraft_model::BeamProfile::General { area, iy, iz, torsion, .. }, .. } = link.kind else {
         panic!()
     };
     for (got, want) in [(area, 13.63e-6), (iy, 14.79e-12), (iz, 14.79e-12), (torsion, 29.57e-12)] {

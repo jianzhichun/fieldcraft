@@ -1217,7 +1217,8 @@ fn section_kind(raw: &SectionRecord, typ: Type, units: &DisplaySystem) -> Result
             quantity(units, Quantity::SecondMomentOfArea, at(4), line)?,
         );
         let orientation = if v.len() == 5 { [0., 0., -1.] } else { [at(5), at(6), at(7)] };
-        return Ok(SectionKind::Beam { profile: BeamProfile::General { area, iy, iz, torsion }, orientation });
+        // No transverse shear stiffness given: Abaqus takes G A for both shear areas.
+        return Ok(SectionKind::Beam { profile: BeamProfile::General { area, iy, iz, torsion, shear_y: area, shear_z: area }, orientation });
     }
     if raw.keyword == "SHELLSECTION" {
         if typ.family != Family::Shell || v.is_empty() || v.len() > 2 {

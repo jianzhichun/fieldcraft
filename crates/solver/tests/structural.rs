@@ -1040,27 +1040,27 @@ fn planar_beam_models_that_cannot_be_solved_are_errors() {
     let stress = SectionKind::PlaneStress { thickness: 1.0 };
     let error = |b: &Build| solve_static(&b.model, None, &Limits::default()).unwrap_err().to_string();
     // Either way along Z is the same section.
-    assert!(solve_static(&build([0.0, 0.0, -2.0], 0.0, stress).model, None, &Limits::default()).is_ok());
+    assert!(solve_static(&build([0.0, 0.0, -2.0], 0.0, stress.clone()).model, None, &Limits::default()).is_ok());
     for (b, want) in [
-        (build([0.0, 1.0, 0.0], 0.0, stress), "along Z"),
-        (build([0.0, 0.0, 1.0], 0.5, stress), "off the XY plane"),
+        (build([0.0, 1.0, 0.0], 0.0, stress.clone()), "along Z"),
+        (build([0.0, 0.0, 1.0], 0.5, stress.clone()), "off the XY plane"),
         (build([0.0, 0.0, 1.0], 0.0, SectionKind::Axisymmetric { twist: false }), "cannot be mixed"),
     ] {
         let e = error(&b);
         assert!(e.contains(want), "{want}: {e}");
     }
-    let mut b = build([0.0, 0.0, 1.0], 0.0, stress);
+    let mut b = build([0.0, 0.0, 1.0], 0.0, stress.clone());
     b.model.add_set("end", Set { nodes: vec![3], ..Set::default() }).unwrap();
     b.load("twist", Load::Moment { target: Target::Set("end".into()), vector: [1.0, 0.0, 0.0], distribution: Distribution::Total });
     let e = error(&b);
     assert!(e.contains("about the Z axis"), "{e}");
     // The planar beam is a Timoshenko beam: an Euler–Bernoulli section is refused by name, and a
     // pipe pressure has no pipe wall to act on.
-    let mut b = build([0.0, 0.0, 1.0], 0.0, stress);
+    let mut b = build([0.0, 0.0, 1.0], 0.0, stress.clone());
     b.euler_bernoulli("beam");
     let e = error(&b);
     assert!(e.contains("section `beam`: an Euler-Bernoulli beam is not supported in a 2D model"), "{e}");
-    let mut b = build([0.0, 0.0, 1.0], 0.0, stress);
+    let mut b = build([0.0, 0.0, 1.0], 0.0, stress.clone());
     b.load("steam", Load::PipePressure { set: "beam".into(), internal: 1.0, external: 0.0 });
     let e = error(&b);
     assert!(e.contains("a pipe pressure is not supported in a 2D model"), "{e}");

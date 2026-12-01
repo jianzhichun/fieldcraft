@@ -229,7 +229,7 @@ impl Grid {
         self.face_set(&set, f);
         self.model.add_reference_point(name, ReferencePoint { xyz, label: 0 }).unwrap();
         let dofs = Dofs::try_from(dofs.to_vec()).unwrap();
-        self.model.add_coupling(&format!("{name}_coupling"), Coupling { reference_point: name.into(), set, kind, dofs }).unwrap();
+        self.model.add_coupling(&format!("{name}_coupling"), Coupling { reference_point: name.into(), reference_node: None, set, kind, dofs }).unwrap();
     }
 
     pub fn fixed(&mut self, name: &str, f: impl Fn([f64; 3]) -> bool) {

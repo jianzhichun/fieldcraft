@@ -599,14 +599,14 @@ fn axisymmetric_sections_with_twist_take_hoop_loads_and_torques() {
     let twist = SectionKind::Axisymmetric { twist: true };
     let plain = SectionKind::Axisymmetric { twist: false };
     // Saved models without the flag read and write as before.
-    assert_eq!(serde_json::to_value(plain).unwrap(), serde_json::json!({"type": "axisymmetric"}));
+    assert_eq!(serde_json::to_value(&plain).unwrap(), serde_json::json!({"type": "axisymmetric"}));
     assert_eq!(serde_json::from_value::<SectionKind>(serde_json::json!({"type": "axisymmetric"})).unwrap(), plain);
     assert_eq!(serde_json::from_value::<SectionKind>(serde_json::json!({"type": "axisymmetric", "twist": true})).unwrap(), twist);
     assert!(twist.twist() && !plain.twist() && twist.is_planar() && twist.name() == "axisymmetric");
 
     let errors = |m: &Model| -> Vec<String> { m.check().into_iter().filter(|d| d.severity == Severity::Error).map(|d| d.to_string()).collect() };
     let pi = std::f64::consts::PI;
-    let mut m = plate(twist, 0.0);
+    let mut m = plate(twist.clone(), 0.0);
     // The end y = 1: element edges from the axis (node 4) to r = 2 (node 6).
     m.add_set("top", Set { edges: vec![ElementEdge { element: 1, edge: 3 }, ElementEdge { element: 2, edge: 3 }], ..Set::default() }).unwrap();
     m.add_load("hoop", Load::Traction { set: "right".into(), vector: [0.0, 0.0, 5.0] }).unwrap();
@@ -635,7 +635,7 @@ fn axisymmetric_sections_with_twist_take_hoop_loads_and_torques() {
     }
 
     // What a twist model refuses.
-    let mut m = plate(twist, 0.0);
+    let mut m = plate(twist.clone(), 0.0);
     m.add_set("axis", Set { nodes: vec![4, 5], ..Set::default() }).unwrap();
     m.add_load("bent", Load::Moment { target: Target::Set("right".into()), vector: [1.0, 2.0, 0.0], distribution: Distribution::Total }).unwrap();
     m.add_load("centre", Load::Moment { target: Target::Set("axis".into()), vector: [0.0, 2.0, 0.0], distribution: Distribution::Total }).unwrap();
@@ -649,7 +649,7 @@ fn axisymmetric_sections_with_twist_take_hoop_loads_and_torques() {
     assert!(!e.iter().any(|e| e.contains("no nodes with rotations")), "{e:#?}");
 
     // Without twist nothing changes: no hoop loads, no torque on a set.
-    let mut m = plate(plain, 0.0);
+    let mut m = plate(plain.clone(), 0.0);
     m.add_load("ring", Load::Force { target: Target::Set("right".into()), vector: [0.0, 0.0, 8.0], distribution: Distribution::Total }).unwrap();
     m.add_load("rim", Load::Moment { target: Target::Set("right".into()), vector: [0.0, 12.0, 0.0], distribution: Distribution::Total }).unwrap();
     let e = errors(&m);
@@ -658,8 +658,8 @@ fn axisymmetric_sections_with_twist_take_hoop_loads_and_torques() {
     assert!(e.iter().any(|e| e.contains("load `rim`") && e.contains("no nodes with rotations")), "{e:#?}");
 
     // Twist and no twist in one model.
-    let mut m = plate(twist, 0.0);
+    let mut m = plate(twist.clone(), 0.0);
     m.add_set("one", Set { elements: vec![1], ..Set::default() }).unwrap();
-    m.add_section("other", Section { set: "one".into(), material: "Steel".into(), kind: plain, formulation: Formulation::default() }).unwrap();
+    m.add_section("other", Section { set: "one".into(), material: "Steel".into(), kind: plain.clone(), formulation: Formulation::default() }).unwrap();
     assert!(errors(&m).iter().any(|e| e.contains("with and without twist")), "{:#?}", errors(&m));
 }

@@ -818,7 +818,7 @@ fn orthotropic_solids_beams_and_rods_are_written() {
     f.add_material("Steel", steel()).unwrap();
     let i = BeamProfile::I { height: 100.0, width: 50.0, web: 5.0, flange: 8.0 };
     let beam = SectionKind::Beam { profile: i, orientation: [0.0, 1.0, 0.0] };
-    f.add_section("b", Section { set: "beam".into(), material: "Steel".into(), kind: beam, formulation: Formulation::default() }).unwrap();
+    f.add_section("b", Section { set: "beam".into(), material: "Steel".into(), kind: beam.clone(), formulation: Formulation::default() }).unwrap();
     let rod = SectionKind::Rod { area: 50.0 };
     f.add_section("r", Section { set: "rod".into(), material: "Steel".into(), kind: rod, formulation: Formulation::default() }).unwrap();
     f.add_boundary_condition("pin", BoundaryCondition::Fixed { target: Target::Set("base".into()) }).unwrap();
@@ -835,7 +835,7 @@ fn orthotropic_solids_beams_and_rods_are_written() {
     }
     // An Euler–Bernoulli section: the cubic beam, with the same profile.
     let shear_rigid = Formulation { beam_theory: BeamTheory::EulerBernoulli, ..Formulation::default() };
-    f.replace_section("b", Section { set: "beam".into(), material: "Steel".into(), kind: beam, formulation: shear_rigid }).unwrap();
+    f.replace_section("b", Section { set: "beam".into(), material: "Steel".into(), kind: beam.clone(), formulation: shear_rigid }).unwrap();
     let deck = abaqus::write(&f).unwrap();
     for expected in [
         "*ELEMENT, TYPE=B33\n1, 1, 2\n",
@@ -1152,7 +1152,7 @@ fn arc_length_steps() {
 fn a_distributing_coupling_writes_nodal_weights_on_faces() {
     let mut m = cantilever();
     m.add_reference_point("Tip", ReferencePoint { xyz: [110.0, 5.0, 5.0], label: 0 }).unwrap();
-    m.add_coupling("tie", Coupling { reference_point: "Tip".into(), set: "tip".into(), kind: CouplingKind::Distributing, dofs: Dofs::all() })
+    m.add_coupling("tie", Coupling { reference_node: None, reference_point: "Tip".into(), set: "tip".into(), kind: CouplingKind::Distributing, dofs: Dofs::all() })
         .unwrap();
     let text = abaqus::write(&m).unwrap();
     // The tip face is 10 × 10 mm: each of its four corner nodes has a quarter of the area.
@@ -1170,13 +1170,13 @@ fn a_distributing_coupling_writes_nodal_weights_on_faces() {
 
     // A set of nodes only keeps the equal weights.
     m.add_set("pins", Set { nodes: vec![17, 18, 19, 20], ..Set::default() }).unwrap();
-    m.replace_coupling("tie", Coupling { reference_point: "Tip".into(), set: "pins".into(), kind: CouplingKind::Distributing, dofs: Dofs::all() })
+    m.replace_coupling("tie", Coupling { reference_node: None, reference_point: "Tip".into(), set: "pins".into(), kind: CouplingKind::Distributing, dofs: Dofs::all() })
         .unwrap();
     assert!(abaqus::write(&m).unwrap().contains("NAME=tie-nodes\npins, 1.0\n"));
 
     // A set with faces and a node on none of them is refused.
     m.add_set("mixed", Set { faces: vec![ElementFace { element: 4, face: 4 }], nodes: vec![1], ..Set::default() }).unwrap();
-    m.replace_coupling("tie", Coupling { reference_point: "Tip".into(), set: "mixed".into(), kind: CouplingKind::Distributing, dofs: Dofs::all() })
+    m.replace_coupling("tie", Coupling { reference_node: None, reference_point: "Tip".into(), set: "mixed".into(), kind: CouplingKind::Distributing, dofs: Dofs::all() })
         .unwrap();
     let err = abaqus::write(&m).unwrap_err().to_string();
     assert!(err.contains("on none of the set's element faces"), "{err}");

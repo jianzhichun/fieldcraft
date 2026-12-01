@@ -286,7 +286,7 @@ fn a_distributing_coupling_refuses_nodes_off_its_faces() {
     g.model.add_reference_point("End", ReferencePoint { xyz: [4.0, 0.5, 0.5], label: 0 }).unwrap();
     let dofs = Dofs::try_from(ALL.to_vec()).unwrap();
     g.model
-        .add_coupling("End_coupling", Coupling { reference_point: "End".into(), set: "mixed".into(), kind: CouplingKind::Distributing, dofs })
+        .add_coupling("End_coupling", Coupling { reference_point: "End".into(), reference_node: None, set: "mixed".into(), kind: CouplingKind::Distributing, dofs })
         .unwrap();
     g.load("pull", force(rp("End"), [4.0, 0.0, 0.0]));
     let e = solve_static(&g.model, Some("Step"), &Limits::default()).unwrap_err().to_string();

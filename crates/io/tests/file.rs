@@ -484,7 +484,7 @@ fn results_round_trip_and_hostile_results_are_refused() {
     assert_encode_refused("Explicit", SolvedRef::Explicit(&explicit), "node or element labels do not ascend");
     assert_encode_refused("Heat", SolvedRef::Implicit(&other), "step `Heat` is step `Other`'s");
 
-    let static_result = fieldcraft_solver::StaticResult {
+    let static_result = fieldcraft_solver::StaticResult { energy: None,
         step: "Static".into(),
         nodes: vec![1],
         displacement: Vec::new(),

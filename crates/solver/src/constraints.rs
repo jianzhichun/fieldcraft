@@ -168,6 +168,8 @@ pub fn equation_rows<'m>(model: &'m Model, mesh: &Mesh) -> Result<Vec<Row<'m>>> 
         rows.push(Row { terms, pivot, coupling: name, source: Source::Equation });
     }
     Ok(rows)
+}
+
 /// The weights of a distributing coupling's set and the rigid fit they define about the centroid.
 struct Fit {
     /// The centroid c about which the rotations and levers are taken.

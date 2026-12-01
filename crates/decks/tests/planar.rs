@@ -371,16 +371,16 @@ fn axisymmetric_elements_with_twist_in_every_format() {
     let red = Formulation { integration: Integration::Reduced, ..Formulation::default() };
     let im = Formulation { incompatible_modes: true, ..Formulation::default() };
     for (element, f, want) in [(ElementKind::Quad4, full, "CGAX4"), (ElementKind::Quad4, red, "CGAX4R"), (ElementKind::Tri3, full, "CGAX3")] {
-        let deck = abaqus::write(&plate(twist, element, f)).unwrap();
+        let deck = abaqus::write(&plate(twist.clone(), element, f)).unwrap();
         assert!(deck.contains(&format!("*ELEMENT, TYPE={want}\n")), "{want}\n{deck}");
         assert!(deck.contains("*SOLID SECTION, ELSET=all, MATERIAL=Steel\n,\n"), "{deck}");
         assert!(deck.contains("left, ENCASTRE\n"), "{deck}");
     }
-    assert!(unsupported(abaqus::write(&plate(twist, ElementKind::Quad4, im))).contains("CGAX4I"));
+    assert!(unsupported(abaqus::write(&plate(twist.clone(), ElementKind::Quad4, im))).contains("CGAX4I"));
 
     // A hoop force −2 along Z at node 3 (r = 3: the moment about Y is −x F_z = 6) and a torque 12 on the right edge
     // (nodes 3 and 6, r = 3, 6 each): moments on 5.
-    let mut m = plate(twist, ElementKind::Quad4, full);
+    let mut m = plate(twist.clone(), ElementKind::Quad4, full);
     m.add_set("rim", Set { nodes: vec![3], ..Set::default() }).unwrap();
     m.add_set("top", Set { nodes: vec![5, 6], ..Set::default() }).unwrap();
     m.add_set("mid", Set { nodes: vec![2], ..Set::default() }).unwrap();
@@ -415,7 +415,7 @@ fn axisymmetric_elements_with_twist_in_every_format() {
     assert!(held("mid, 1, 1, ") >= 1 && held("mid, 5, 5") == 0 && held("mid, XSYMM") == 0, "{deck}");
 
     // A prescribed hoop displacement has no counterpart: Abaqus prescribes the twist angle.
-    let mut m = plate(twist, ElementKind::Quad4, full);
+    let mut m = plate(twist.clone(), ElementKind::Quad4, full);
     m.add_set("top", Set { nodes: vec![5, 6], ..Set::default() }).unwrap();
     m.add_boundary_condition(
         "turn",
@@ -426,8 +426,8 @@ fn axisymmetric_elements_with_twist_in_every_format() {
     assert!(unsupported(abaqus::write(&m)).contains("hoop displacement"));
 
     // Nastran and LS-DYNA write no axisymmetric elements, with twist or without.
-    assert!(unsupported(nastran::write(&plate(twist, ElementKind::Quad4, full))).contains("differ between dialects"));
-    match lsdyna::write(&plate(twist, ElementKind::Tri3, red)) {
+    assert!(unsupported(nastran::write(&plate(twist.clone(), ElementKind::Quad4, full))).contains("differ between dialects"));
+    match lsdyna::write(&plate(twist.clone(), ElementKind::Tri3, red)) {
         Err(Error::Unsupported { what, .. }) => assert!(what.contains("axisymmetric"), "{what}"),
         other => panic!("{other:?}"),
     }

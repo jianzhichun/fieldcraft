@@ -3879,7 +3879,7 @@ pub(crate) mod tests {
         let (_, want) = tip(json!({"type": "rectangle", "width": 1, "height": 2}));
         assert!(got.iter().zip(&want).all(|(g, w)| (g - w).abs() <= 1e-12 * w.abs()), "{got:?} {want:?}");
         let Some(fieldcraft_model::SectionKind::Beam { profile: fieldcraft_model::BeamProfile::General { area, iy, .. }, .. }) =
-            s.model.section("post").map(|x| x.kind)
+            s.model.section("post").map(|x| x.kind.clone())
         else {
             panic!("a general profile")
         };
