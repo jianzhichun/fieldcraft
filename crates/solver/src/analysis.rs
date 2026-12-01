@@ -3,9 +3,10 @@
 use fieldcraft_fem::ElementType;
 use fieldcraft_fem::beam::BeamForces;
 use fieldcraft_fem::element::{Extrapolation, extrapolation};
+use fieldcraft_fem::pipe::PipeStress;
 use fieldcraft_fem::quadrature::Rule;
 use fieldcraft_fem::shell::ShellStress;
-use fieldcraft_fem::{DofKind, DofLayout, PointStress, von_mises};
+use fieldcraft_fem::{DofKind, DofLayout, DofSet, PointStress, von_mises};
 use fieldcraft_model::{ElementKind, Model, Procedure, Resolved, Step};
 use serde::Serialize;
 
@@ -18,8 +19,8 @@ use crate::ldlt::{Kind, Symmetric};
 use crate::ordering::fill_reducing_order;
 use crate::sparse::{Csr, NodeGraph, add_block, add_diagonal, add_scalar};
 use crate::system::{
-    InitialState, Mesh, Structural, StructuralKernel, add_thermal_loads, inelastic_warnings, loads, prescribed, structural_body_forces,
-    temperature_loads, translation_block,
+    InitialState, Mesh, StructuralKernel, add_thermal_loads, inelastic_warnings, kind_block, kind_spread, loads, pipe_pressures, prescribed,
+    structural_body_forces, temperature_loads, translation_block,
 };
 use crate::{Error, Limits, Result};
 
@@ -45,12 +46,15 @@ pub struct ShellResult {
     pub stress: ShellStress,
 }
 
-/// End section forces of one beam element.
+/// End section forces of one beam element and, for a pipe under a pipe pressure, its wall
+/// stresses.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BeamResult {
     pub label: u32,
     pub kind: ElementKind,
     pub forces: BeamForces,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipe: Option<PipeStress>,
 }
 
 /// Stresses of one element.
@@ -167,11 +171,18 @@ pub struct StaticResult {
     pub beams: Vec<BeamResult>,
     /// The coupled reference points, by name.
     pub reference_points: Vec<PointResult>,
-    /// Sum of the applied forces and of the reaction forces (moments are not included).
+    /// Sum of the applied forces and of the reaction forces (moments are not included). In an
+    /// axisymmetric model with twist the Z sums are of hoop forces, which balance as torques about
+    /// the axis, not as sums.
     pub applied_total: [f64; 3],
     pub reaction_total: [f64; 3],
     pub stats: Stats,
     pub warnings: Vec<String>,
+    /// The temperature tables the step's heat solution read beyond their ranges, in kelvin:
+    /// warnings the caller words in its display system. Reported by the solve, not saved, like
+    /// [`crate::heat::HeatResult::table_ranges`].
+    #[serde(skip)]
+    pub table_ranges: Vec<fieldcraft_model::TableRange>,
     /// The temperatures of a coupled temperature–displacement step, per node.
     pub temperature: Option<Vec<f64>>,
     /// The increments of a nonlinear static step (its stresses are Cauchy stresses and its
@@ -217,9 +228,6 @@ pub struct FrequencyResult {
     pub total_mass: f64,
     pub stats: Stats,
     pub warnings: Vec<String>,
-    /// For a buckling step: its modes' eigenvalues are load factors (`frequency`, participation
-    /// and total mass are zero) and this says what else the eigenproblem found.
-    pub buckling: Option<crate::buckle::Buckling>,
 }
 
 /// Mass matrix choice for a frequency analysis.
@@ -304,18 +312,20 @@ pub(crate) fn assemble(mesh: &Mesh, graph: &NodeGraph, mass: Option<MassKind>) -
         }
     }
     // Beams and shells as the solids: their matrices in parallel, a round at a time, added in
-    // order, so the sums and the first error are those of a sequential loop.
+    // order, so the sums and the first error are those of a sequential loop. In a 2D model a
+    // beam keeps its in-plane block (Ux, Uy, Rz).
+    let structural = mesh.structural_kinds();
     for round in parallel::blocks(mesh.structural.len(), ROUND) {
         let elements = mesh.structural.get(round).unwrap_or_default();
         let matrices = parallel::map_grained(elements.len(), GRAIN, |i| -> Result<_> {
             let Some(s) = elements.get(i) else { return Err(Error::Internal("element index".into())) };
             let kernel = s.kernel()?;
             let at = |err| Error::element(s.label, err);
-            let stiffness = kernel.stiffness().map_err(at)?.data;
+            let stiffness = kind_block(&kernel.stiffness().map_err(at)?.data, s.nodes.len(), DofSet::STRUCTURAL, structural);
             let element_mass = match (m.is_some(), mass) {
                 (true, Some(kind)) => {
                     let rho = s.density.ok_or_else(|| Error::Invalid(format!("element {} has no density", s.label)))?;
-                    Some(kernel.mass(rho, kind).map_err(at)?.data)
+                    Some(kind_block(&kernel.mass(rho, kind).map_err(at)?.data, s.nodes.len(), DofSet::STRUCTURAL, structural))
                 }
                 _ => None,
             };
@@ -323,9 +333,9 @@ pub(crate) fn assemble(mesh: &Mesh, graph: &NodeGraph, mass: Option<MassKind>) -
         });
         for (s, computed) in elements.iter().zip(matrices) {
             let (stiffness, element_mass) = computed?;
-            add_block(&mut k, layout, &s.nodes, Structural::KINDS, &stiffness)?;
+            add_block(&mut k, layout, &s.nodes, structural, &stiffness)?;
             if let (Some(mm), Some(data)) = (m.as_mut(), element_mass) {
-                add_block(mm, layout, &s.nodes, Structural::KINDS, &data)?;
+                add_block(mm, layout, &s.nodes, structural, &data)?;
             }
         }
     }
@@ -482,9 +492,10 @@ pub(crate) fn static_on(setup: &Setup<'_>, limits: &Limits) -> Result<StaticResu
     warnings.extend(inelastic_warnings(model));
     // The temperature field: the coupled step's own heat solution, or the step's temperature
     // loads.
+    let mut table_ranges = Vec::new();
     let (field, temperature) = match step.procedure {
         Procedure::CoupledTemperatureDisplacement {} => {
-            let field = crate::heat::temperatures_at(model, resolved, step, limits, &mesh.labels)?;
+            let field = crate::heat::temperatures_at(model, resolved, step, limits, &mesh.labels, &mut warnings, &mut table_ranges)?;
             let temperature = field.iter().map(|t| t.unwrap_or(0.0)).collect();
             (Some(field), Some(temperature))
         }
@@ -604,13 +615,14 @@ pub(crate) fn static_on(setup: &Setup<'_>, limits: &Limits) -> Result<StaticResu
     elements.sort_by_key(|e| e.label);
     let (mut shells, mut beams) = (Vec::new(), Vec::new());
     let per_volume = structural_body_forces(model, resolved, mesh, step)?;
-    for (s, body) in mesh.structural.iter().zip(&per_volume) {
+    let pressures = pipe_pressures(model, resolved, mesh, step)?;
+    let structural = mesh.structural_kinds();
+    for ((s, body), pressure) in mesh.structural.iter().zip(&per_volume).zip(&pressures) {
         let at = |err| Error::element(s.label, err);
-        let dofs = mesh
-            .layout
-            .element_dofs(&s.nodes, Structural::KINDS)
-            .ok_or_else(|| Error::Internal(format!("element {} degrees of freedom", s.label)))?;
-        let ue: Vec<f64> = dofs.iter().map(|d| u.get(*d).copied().unwrap_or(0.0)).collect();
+        let dofs =
+            mesh.layout.element_dofs(&s.nodes, structural).ok_or_else(|| Error::Internal(format!("element {} degrees of freedom", s.label)))?;
+        let own: Vec<f64> = dofs.iter().map(|d| u.get(*d).copied().unwrap_or(0.0)).collect();
+        let ue = kind_spread(&own, s.nodes.len(), DofSet::STRUCTURAL, structural);
         match s.kernel()? {
             StructuralKernel::Shell(shell) => {
                 let stress = shell.stresses(&ue).map_err(at)?;
@@ -624,16 +636,43 @@ pub(crate) fn static_on(setup: &Setup<'_>, limits: &Limits) -> Result<StaticResu
                 }
                 shells.push(ShellResult { label: s.label, kind: s.kind, stress });
             }
-            StructuralKernel::Beam(beam) => beams.push(BeamResult { label: s.label, kind: s.kind, forces: beam.forces(&ue, *body).map_err(at)? }),
+            StructuralKernel::Beam(beam) => {
+                let forces = beam.forces(&ue, *body, *pressure).map_err(at)?;
+                let pipe = pressure.map(|p| beam.pipe_stress(&forces, p)).transpose().map_err(at)?;
+                beams.push(BeamResult { label: s.label, kind: s.kind, forces, pipe });
+            }
         }
     }
     let stress: Vec<[f64; 6]> = sum.iter().zip(&count).map(|(s, c)| s.map(|v| if *c > 0 { v / f64::from(*c) } else { 0.0 })).collect();
     let von_mises = stress.iter().map(von_mises).collect();
-    let scale = crate::system::balance_scale(&applied_total, &reaction_total, &reaction);
+    // With twist the hoop forces (Z) balance as torques about the axis, r F_θ, not as sums.
+    let directions = if mesh.twist { 2 } else { 3 };
+    let in_balance = |v: &[f64; 3]| if mesh.twist { [v[0], v[1], 0.0] } else { *v };
+    let scale =
+        crate::system::balance_scale(&in_balance(&applied_total), &in_balance(&reaction_total), &reaction.iter().map(in_balance).collect::<Vec<_>>());
     let ground = mesh.discrete.ground_force(&u, mesh);
-    let imbalance = (0..3).map(|c| (applied_total[c] + reaction_total[c] + ground[c]).abs()).fold(0.0, f64::max);
+    let imbalance = (0..directions).map(|c| (applied_total[c] + reaction_total[c] + ground[c]).abs()).fold(0.0, f64::max);
     if scale > 0.0 && imbalance > crate::system::BALANCE_TOLERANCE * scale {
         warnings.push(format!("loads and reactions differ by {imbalance:.3e} (relative {:.1e})", imbalance / scale));
+    }
+    if mesh.twist {
+        // Applied and reaction torques, and the largest nodal one for the scale.
+        let (mut applied, mut reacted, mut largest) = (0.0, 0.0, 0.0f64);
+        for (dof, (fv, rv)) in f.iter().zip(&reactions).enumerate() {
+            let Some((slot, DofKind::Uz)) = mesh.layout.locate(dof) else { continue };
+            let radius = mesh.xyz.get(slot).map_or(0.0, |p| p[0]);
+            applied += radius * fv;
+            reacted += radius * rv;
+            largest = largest.max((radius * rv).abs());
+        }
+        let scale = largest.max(applied.abs()).max(reacted.abs());
+        let imbalance = (applied + reacted).abs();
+        if scale > 0.0 && imbalance > crate::system::BALANCE_TOLERANCE * scale {
+            warnings.push(format!(
+                "the torques of the loads and reactions about the axis differ by {imbalance:.3e} (relative {:.1e})",
+                imbalance / scale
+            ));
+        }
     }
     Ok(StaticResult {
         step: step.name.clone(),
@@ -652,6 +691,7 @@ pub(crate) fn static_on(setup: &Setup<'_>, limits: &Limits) -> Result<StaticResu
         reaction_total,
         stats: Stats { dofs: mesh.dofs(), equations: red.neq(), factor_entries: chol.entries(), lanczos_vectors: 0 },
         warnings,
+        table_ranges,
         temperature,
         nonlinear: None,
         contacts: Vec::new(),
@@ -674,6 +714,9 @@ impl Operator for ShiftInvert<'_> {
     fn solve(&self, x: &mut [f64]) -> Result<()> {
         self.factor.solve(x)
     }
+    fn solve_many(&self, xs: &mut [Vec<f64>]) -> Result<()> {
+        self.factor.solve_many(&mut xs.iter_mut().map(Vec::as_mut_slice).collect::<Vec<_>>())
+    }
 }
 
 /// Block size of the Lanczos iteration: enough for the six rigid-body modes of a free body.
@@ -690,8 +733,9 @@ pub(crate) fn lanczos_basis(limits: &Limits, neq: usize) -> usize {
 /// diagonal (stiffness over mass): below the rigid-body modes, above round-off.
 const RIGID_SHIFT: f64 = 1e-6; // unit-factors: relative to the diagonal's ratio
 
-/// Relative residual of an accepted Ritz pair.
-pub(crate) const TOLERANCE: f64 = 1e-9; // unit-factors: a relative residual
+/// Relative residual of an accepted Ritz pair: a value θ of the shift-inverted problem is
+/// accepted at a residual below `TOLERANCE` · θ, which for a symmetric problem bounds θ's error.
+pub const TOLERANCE: f64 = 1e-9; // unit-factors: a relative residual
 
 /// Solve a frequency step (the step named `step`, or the model's only frequency step): the
 /// lowest natural modes within the step's frequency range.
@@ -805,7 +849,6 @@ pub fn solve_frequency(model: &Model, step: Option<&str>, options: &FrequencyOpt
         total_mass,
         stats: Stats { dofs: mesh.dofs(), equations: neq, factor_entries: chol.entries(), lanczos_vectors: pairs.basis },
         warnings,
-        buckling: None,
     })
 }
 
@@ -824,6 +867,8 @@ pub enum StepResult {
     Static(StaticResult),
     Frequency(FrequencyResult),
     Heat(crate::heat::HeatResult),
+    Cavity(crate::cavity::CavityResult),
+    Buckling(crate::buckle::BucklingResult),
 }
 
 impl StepResult {
@@ -832,6 +877,8 @@ impl StepResult {
             StepResult::Static(r) => &r.step,
             StepResult::Frequency(r) => &r.step,
             StepResult::Heat(r) => &r.step,
+            StepResult::Cavity(r) => &r.step,
+            StepResult::Buckling(r) => &r.step,
         }
     }
 
@@ -840,6 +887,8 @@ impl StepResult {
             StepResult::Static(r) => &r.nodes,
             StepResult::Frequency(r) => &r.nodes,
             StepResult::Heat(r) => &r.nodes,
+            StepResult::Cavity(r) => &r.nodes,
+            StepResult::Buckling(r) => &r.nodes,
         }
     }
 
@@ -852,7 +901,8 @@ impl StepResult {
         match self {
             StepResult::Static(r) => r.reference_points.iter().position(|p| p.label == label),
             StepResult::Frequency(r) => r.reference_points.iter().position(|p| p.1 == label),
-            StepResult::Heat(_) => None,
+            StepResult::Buckling(r) => r.reference_points.iter().position(|p| p.1 == label),
+            StepResult::Heat(_) | StepResult::Cavity(_) => None,
         }
         .map(Location::Point)
     }

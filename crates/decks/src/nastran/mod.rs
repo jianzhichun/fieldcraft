@@ -7,7 +7,11 @@
 //!
 //! - nodes and reference points: `GRID`;
 //! - solids: `CTETRA` (tet4, tet10), `CPENTA` (wedge6), `CPYRAM` (pyramid5), `CHEXA` (hex8, hex20) with `PSOLID`;
-//!   shells: `CTRIA3`, `CQUAD4`, `CTRIA6`, `CQUAD8` with `PSHELL`; beams: `CBEAM` with `PBEAML`;
+//!   shells: `CTRIA3`, `CQUAD4`, `CTRIA6`, `CQUAD8` with `PSHELL`; beams: `CBEAM` with `PBEAML`
+//!   (Euler–Bernoulli sections: `CBAR` with a `PBAR` of the profile's area, second moments and
+//!   torsion constant, whose blank K1 and K2 mean no transverse shear flexibility; a general
+//!   profile's own properties likewise); a general profile otherwise: `PBEAM` with its section
+//!   properties, see `beam_property`;
 //!   rods: `CROD` with `PROD`. Nastran numbers a 20-node hexahedron's mid-side nodes bottom
 //!   edges, vertical edges, top edges, where the model has bottom, top, vertical
 //!   ([`grids`] reorders them); every other kind keeps the model's order;
@@ -29,11 +33,14 @@
 //!   so every writer and the solver share one distribution; pressure: `PLOAD4` per element face;
 //!   gravity: `GRAV`; a step with several loads combines them with `LOAD`;
 //! - kinematic coupling: `RBE2` (the reference point independent); distributing coupling: `RBE3`
-//!   (equal weights on the set's translations; the reference point dependent);
+//!   (each node weighted by ∫ N dA over the set's faces; a set of nodes only: equal weights; the
+//!   reference point dependent);
 //! - frequency steps: `EIGRL` (Lanczos) with the step's mode count and range;
 //! - 2D models: plane stress as membranes, `CTRIA3`, `CQUAD4`, `CTRIA6`, `CQUAD8` with a
 //!   `PSHELL` that has only a membrane material, every grid holding its out-of-plane degrees of
-//!   freedom 3–6 (`GRID` field PS); edge pressures as the consistent `FORCE`s the model's edge
+//!   freedom 3–6 (`GRID` field PS), or 3–5 at the grids of beams, which are the 3D `CBEAM` held
+//!   in the plane and keep their rotation about Z; edge pressures as the consistent `FORCE`s the
+//!   model's edge
 //!   integration gives. Plane strain and axisymmetric elements are not written: their cards
 //!   (`PPLANE`/`PLPLANE` with `CPLSTN*`/`CQUADX`, `CTRIAX6`, `PAXI`) differ between Nastran
 //!   dialects, so a deck could not be read the same everywhere;
@@ -56,8 +63,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use fieldcraft_model::{
-    BeamProfile, Coupling, CouplingKind, Dofs, Elastic, ElementKind, Formulation, Hardening, Integration, Load, MAX_LABEL, Model, OutputVariable,
-    Plastic, Procedure, Resolved, SectionKind, Step,
+    BeamProfile, BeamProperties, BeamTheory, Coupling, CouplingKind, Dofs, Elastic, ElementKind, Formulation, Hardening, Integration, Load,
+    MAX_LABEL, Model, OutputVariable, Plastic, Procedure, Resolved, SectionKind, Step,
 };
 
 use fieldcraft_model::units::Preset;
@@ -228,6 +235,8 @@ enum Property {
         mid: u32,
         profile: BeamProfile,
         orientation: [f64; 3],
+        /// An Euler–Bernoulli section's properties: written as a `PBAR` of `CBAR` elements.
+        shear_rigid: Option<BeamProperties>,
     },
     Rod {
         mid: u32,
@@ -374,7 +383,7 @@ impl<'m> Deck<'m> {
             let u = uses.entry(s.material.as_str()).or_default();
             match s.kind {
                 SectionKind::Solid {} => u.solid = true,
-                SectionKind::Shell { .. } | SectionKind::PlaneStress { .. } | SectionKind::PlaneStrain { .. } | SectionKind::Axisymmetric {} => {
+                SectionKind::Shell { .. } | SectionKind::PlaneStress { .. } | SectionKind::PlaneStrain { .. } | SectionKind::Axisymmetric { .. } => {
                     u.shell = true
                 }
                 SectionKind::Beam { .. } | SectionKind::Rod { .. } => u.line = true,
@@ -488,12 +497,19 @@ impl<'m> Deck<'m> {
                     let offset = (offset != 0.0).then_some(-offset * thickness);
                     self.add_property(sname, Property::Shell { mid, thickness, offset, mcid }, elements.iter().copied())?;
                 }
-                SectionKind::Beam { profile: BeamProfile::General { .. }, .. } => {
-                    self.problems.insert(format!("section `{sname}`: a general beam section (this writer does not write PBEAM properties yet)"));
-                }
                 SectionKind::Beam { profile, orientation } => {
                     let Some(mid) = ids.isotropic else { continue };
-                    self.add_property(sname, Property::Beam { mid, profile, orientation }, elements.iter().copied())?;
+                    let shear_rigid = match sec.formulation.beam_theory {
+                        BeamTheory::Timoshenko => None,
+                        BeamTheory::EulerBernoulli => match model.material(&sec.material).and_then(|m| m.elastic) {
+                            Some(Elastic::Isotropic { poisson, .. }) => Some(profile.properties(poisson)),
+                            _ => {
+                                self.problems.insert(format!("section `{sname}`: an Euler–Bernoulli beam needs an isotropic elastic material"));
+                                continue;
+                            }
+                        },
+                    };
+                    self.add_property(sname, Property::Beam { mid, profile, orientation, shear_rigid }, elements.iter().copied())?;
                 }
                 SectionKind::Rod { area } => {
                     if elements.iter().any(|e| kind_of(*e) == Some(ElementKind::Rod3)) {
@@ -515,7 +531,7 @@ impl<'m> Deck<'m> {
                     };
                     self.add_property(sname, Property::Membrane { mid, thickness, mcid }, elements.iter().copied())?;
                 }
-                SectionKind::PlaneStrain { .. } | SectionKind::Axisymmetric {} => {
+                SectionKind::PlaneStrain { .. } | SectionKind::Axisymmetric { .. } => {
                     self.problems.insert(format!(
                         "section `{sname}`: {} elements (Nastran's plane strain and axisymmetric cards differ between dialects; not written)",
                         sec.kind.name()
@@ -709,6 +725,10 @@ impl<'m> Deck<'m> {
                     Load::BodyForce { .. } => {
                         self.problems.insert(format!("load `{name}`: a body force (Nastran has no force-per-volume load for these elements)"));
                     }
+                    Load::PipePressure { .. } => {
+                        self.problems
+                            .insert(format!("load `{name}`: a pipe pressure (the CBEAM this writer writes takes no pressure inside or around it)"));
+                    }
                     Load::Gravity { set: Some(s), .. } if r.sets.get(s).map(|s| s.elements.len()) != Some(model.elements().len()) => {
                         self.problems.insert(format!("load `{name}`: gravity on part of the model (set `{s}`); Nastran's gravity acts on all of it"));
                     }
@@ -769,8 +789,8 @@ impl<'m> Deck<'m> {
                     OutputVariable::ReactionForce => "SPCFORCES",
                     OutputVariable::Stress => "STRESS",
                     OutputVariable::Strain => "STRAIN",
-                    // Heat transfer steps are refused (thermal_items).
-                    OutputVariable::Temperature | OutputVariable::HeatFlux => continue,
+                    // Heat transfer and electromagnetic steps are refused (thermal_items).
+                    OutputVariable::Temperature | OutputVariable::HeatFlux | OutputVariable::ElectricField => continue,
                 };
                 let _ = writeln!(out, "  {request} = ALL");
             }
@@ -802,10 +822,13 @@ impl<'m> Deck<'m> {
     /// Grids, materials, properties, elements and couplings.
     fn emit_mesh(&self, out: &mut String) -> Result<()> {
         comment(out, "nodes");
+        // A 2D model's grids hold their out-of-plane translation and rotations; the grids of its
+        // beams keep the rotation about Z.
+        let turning = if self.r.is_planar() { self.model.rotating_nodes() } else { BTreeSet::new() };
         for (label, node) in self.model.nodes() {
             let grid = Card::new("GRID").int(*label).blank().reals(node.xyz);
-            // A 2D model's grids hold their out-of-plane translation and rotations.
-            let grid = if self.r.is_planar() { grid.blank().int(3456) } else { grid };
+            let held = if turning.contains(label) { 345 } else { 3456 };
+            let grid = if self.r.is_planar() { grid.blank().int(held) } else { grid };
             grid.write(out)?;
         }
         if !self.model.reference_points().is_empty() {
@@ -857,10 +880,12 @@ impl<'m> Deck<'m> {
             let card = match p {
                 Property::Solid { mid, rule: (network, scheme) } => Card::new("PSOLID").int(pid).int(*mid).blank().opt(*network).blank().opt(*scheme),
                 Property::Shell { mid, thickness, .. } => Card::new("PSHELL").int(pid).int(*mid).real(*thickness).int(*mid).blank().int(*mid),
-                Property::Beam { mid, profile, .. } => {
-                    let (shape, dims) = beam_dimensions(*profile);
-                    Card::new("PBEAML").int(pid).int(*mid).blank().text(shape).end_line().reals(dims)
-                }
+                // I1 bends in the plane of the element's y axis (the profile's height, local 2): the model's I_y.
+                // K1 and K2 left blank: a CBAR's shear factors then default to infinite, so the bar
+                // has no transverse shear flexibility (MSC Nastran Linear Static Analysis User's
+                // Guide, the CBAR element); I12 is zero for every profile.
+                Property::Beam { mid, shear_rigid: Some(p), .. } => Card::new("PBAR").int(pid).int(*mid).reals([p.area, p.iy, p.iz, p.torsion]),
+                Property::Beam { mid, profile, .. } => beam_property(pid, *mid, *profile),
                 Property::Rod { mid, area } => Card::new("PROD").int(pid).int(*mid).real(*area),
                 Property::Membrane { mid, thickness, .. } => Card::new("PSHELL").int(pid).int(*mid).real(*thickness),
             };
@@ -871,7 +896,11 @@ impl<'m> Deck<'m> {
         for (label, el) in self.model.elements() {
             let Some(pid) = self.element_pid.get(label).copied() else { continue };
             let Some((_, property)) = usize::try_from(pid).ok().and_then(|p| self.properties.get(p - 1)) else { continue };
-            let card = Card::new(element_card(el.kind)).int(*label).int(pid).ints(grids(el.kind, &el.nodes));
+            let name = match property {
+                Property::Beam { shear_rigid: Some(_), .. } => "CBAR",
+                _ => element_card(el.kind),
+            };
+            let card = Card::new(name).int(*label).int(pid).ints(grids(el.kind, &el.nodes));
             let card = match property {
                 Property::Beam { orientation, .. } => card.reals(self.beam_vector(&el.nodes, *orientation)),
                 // CQUAD8 has four corner thicknesses before the material axes and the offset.
@@ -890,13 +919,23 @@ impl<'m> Deck<'m> {
         for (eid, name, c) in &self.rigid {
             let rp = c.reference_label(&self.r.reference_point_nodes).unwrap_or_default();
             let nodes = self.r.sets.get(&c.set).map(|s| s.nodes.as_slice()).unwrap_or_default();
-            let card = match c.kind {
-                CouplingKind::Kinematic => Card::new("RBE2").int(*eid).int(rp).int(component(c.dofs)).ints(nodes.iter().copied()),
-                // Equal weights on the set's translations.
+            // RBE3 (Quick Reference Guide): after REFC, groups of WTi, Ci, Gi,j; a real opens a group.
+            // A face set: one group per node, its weight ∫ N dA. A node set: one group, equal weights.
+            let (card, weighted) = match c.kind {
+                CouplingKind::Kinematic => (Card::new("RBE2").int(*eid).int(rp).int(component(c.dofs)).ints(nodes.iter().copied()), false),
                 CouplingKind::Distributing => {
-                    Card::new("RBE3").int(*eid).blank().int(rp).int(component(c.dofs)).real(1.0).int(123).ints(nodes.iter().copied())
+                    let head = Card::new("RBE3").int(*eid).blank().int(rp).int(component(c.dofs));
+                    match crate::coupling_weights(self.model, self.r, name, c)? {
+                        Some(weights) => (weights.into_iter().fold(head, |card, (node, w)| card.real(w).int(123).int(node)), true),
+                        None => (head.real(1.0).int(123).ints(nodes.iter().copied()), false),
+                    }
                 }
             };
+            if weighted {
+                for line in crate::NODAL_WEIGHTS {
+                    comment(out, line);
+                }
+            }
             write_named(out, &format!("coupling {name}"), *eid, card)?;
         }
         if !self.discrete.is_empty() {
@@ -1016,6 +1055,7 @@ impl<'m> Deck<'m> {
                     entry(Card::new("RFORCE").int(*sid).blank().blank().real(a).reals(*axis), out, &mut first)?
                 }
                 Load::BodyForce { .. }
+                | Load::PipePressure { .. }
                 | Load::SurfaceFlux { .. }
                 | Load::Convection { .. }
                 | Load::Radiation { .. }
@@ -1057,7 +1097,7 @@ impl<'m> Deck<'m> {
         })
     }
 
-    /// The `CBEAM` orientation vector: the profile's local 1 direction (the section's
+    /// The `CBEAM` or `CBAR` orientation vector: the profile's local 1 direction (the section's
     /// orientation) is Nastran's element z axis, so v = axis × orientation.
     fn beam_vector(&self, nodes: &[u32], o: [f64; 3]) -> [f64; 3] {
         let p = |i: usize| nodes.get(i).and_then(|n| self.model.node(*n)).map(|n| n.xyz).unwrap_or_default();
@@ -1067,19 +1107,39 @@ impl<'m> Deck<'m> {
     }
 }
 
-/// `PBEAML`'s shape and dimensions. Nastran's sections have their height along the element y
-/// axis and their width (flanges) along z, which [`Deck::beam_vector`] makes the profile's
-/// local 1 direction.
-fn beam_dimensions(p: BeamProfile) -> (&'static str, Vec<f64>) {
+/// A beam section's property entry: `PBEAML` with a shape's dimensions, or `PBEAM` with a general
+/// profile's section properties.
+///
+/// Nastran's sections have their height along the element y axis and their width (flanges)
+/// along z, which [`Deck::beam_vector`] makes the profile's local 1 direction. So plane 1 (the
+/// element x–y plane) bends across the profile's height: `PBEAM`'s I1 is the model's I_y and I2
+/// its I_z, and the shear factors are K1 = A_s,z / A and K2 = A_s,y / A. A uniform `PBEAM` is
+/// written out in full: end A's properties, its stress recovery points (at the centroid), end B
+/// (`SO` YESA, `X/XB` 1.0) with the same properties, then K1 and K2, whose default differs
+/// between Nastran dialects.
+fn beam_property(pid: u32, mid: u32, p: BeamProfile) -> Card {
+    let pbeaml = |shape: &'static str, dims: Vec<f64>| Card::new("PBEAML").int(pid).int(mid).blank().text(shape).end_line().reals(dims);
     match p {
-        BeamProfile::Rectangle { width, height } => ("BAR", vec![width, height]),
-        BeamProfile::Circle { radius } => ("ROD", vec![radius]),
-        BeamProfile::Pipe { radius, thickness } if radius - thickness > 0.0 => ("TUBE", vec![radius, radius - thickness]),
-        BeamProfile::Pipe { radius, .. } => ("ROD", vec![radius]),
-        BeamProfile::I { height, width, web, flange } => ("I", vec![height, width, width, web, flange, flange]),
-        BeamProfile::Box { width, height, thickness } => ("BOX", vec![width, height, thickness, thickness]),
-        // Refused before (plan_sections).
-        BeamProfile::General { .. } => ("BAR", Vec::new()),
+        BeamProfile::Rectangle { width, height } => pbeaml("BAR", vec![width, height]),
+        BeamProfile::Circle { radius } => pbeaml("ROD", vec![radius]),
+        BeamProfile::Pipe { radius, thickness } if radius - thickness > 0.0 => pbeaml("TUBE", vec![radius, radius - thickness]),
+        BeamProfile::Pipe { radius, .. } => pbeaml("ROD", vec![radius]),
+        BeamProfile::I { height, width, web, flange } => pbeaml("I", vec![height, width, width, web, flange, flange]),
+        BeamProfile::Box { width, height, thickness } => pbeaml("BOX", vec![width, height, thickness, thickness]),
+        BeamProfile::General { area, iy, iz, torsion, shear_y, shear_z } => {
+            let section = [area, iy, iz, 0.0, torsion];
+            Card::new("PBEAM")
+                .int(pid)
+                .int(mid)
+                .reals(section)
+                .blank()
+                .reals([0.0; 8])
+                .text("YESA")
+                .real(1.0)
+                .reals(section)
+                .blank()
+                .reals([shear_z / area, shear_y / area])
+        }
     }
 }
 
@@ -1160,7 +1220,7 @@ mod tests {
 
     #[test]
     fn formulations_map_or_are_named() {
-        let f = |integration, incompatible_modes, hybrid| Formulation { integration, incompatible_modes, hybrid };
+        let f = |integration, incompatible_modes, hybrid| Formulation { integration, incompatible_modes, hybrid, ..Formulation::default() };
         assert_eq!(solid_rule(ElementKind::Hex8, f(Integration::Full, false, false)), Ok((Some("TWO"), Some("FULL"))));
         assert_eq!(solid_rule(ElementKind::Hex8, f(Integration::Full, true, false)), Ok((Some("BUBBLE"), None)));
         assert_eq!(solid_rule(ElementKind::Hex20, f(Integration::Reduced, false, false)), Ok((Some("TWO"), Some("FULL"))));

@@ -399,6 +399,37 @@ fn every_format_1_fixture_opens_as_its_writer_read_it() {
     }
 }
 
+/// Every format 3 file (0.8.0, 0.8.1) opens through the tag-only step 3 → 4 as its writer read
+/// it, with its embedded geometry: the parts format 3 and later may list. Its results, saved in
+/// the MCRSLT05 encoding, are dropped since MCRSLT06, as every older encoding's are.
+#[test]
+fn every_format_3_fixture_opens_as_its_writer_read_it() {
+    let all = fixtures(3);
+    let writers: std::collections::BTreeSet<&str> = all.iter().map(|f| f.writer.as_str()).collect();
+    assert_eq!(writers.into_iter().collect::<Vec<_>>(), ["0.8.0", "0.8.1"]);
+    for f in &all {
+        let name = f.name();
+        let bytes = std::fs::read(&f.path).unwrap();
+        assert_eq!(format_of(Cursor::new(&bytes)), Some(3), "{name}");
+        let (file, format) = read_versioned(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(format, 3, "{name}");
+        let got = as_recorded(&file);
+        let want = expected(f.recorded.clone(), 3);
+        for key in ["model", "geometry", "journal", "view"] {
+            assert!(got[key] == want[key], "{name}: {key} differs from what its writer read at {}", first_difference(&got[key], &want[key], ""));
+        }
+        // Its writer kept a solved step, saved in the MCRSLT05 results encoding. Since MCRSLT06 an
+        // older encoding's results are dropped (the model opens; the step is solved again), with a
+        // note naming the encoding.
+        assert!(want["results"].as_u64().is_some_and(|n| n > 0), "{name}: the fixture keeps a solved step");
+        assert!(file.results.is_empty(), "{name}: MCRSLT05 results are dropped");
+        assert!(file.results_note.as_deref().is_some_and(|note| note.contains("MCRSLT05")), "{name}: {:?}", file.results_note);
+        assert_eq!(json!(file.embedded.keys().collect::<Vec<_>>()), want["embedded"], "{name}");
+        assert_eq!(file.geometry.meshes.len(), 1, "{name}");
+        assert_eq!(file.geometry.meshes[0].unit(), None, "{name}: a format 3 mesh is read in millimetres");
+    }
+}
+
 /// The step 1 → 2 on every real format 1 file: only the tag changes; every part's content is
 /// the same.
 #[test]
@@ -674,6 +705,9 @@ fn outputs_never_replace_a_model_or_a_design() {
     std::fs::write(&design, b"{\n  \"format\": \"solidcraft/21\",\n  \"features\": []\n}").unwrap();
     let named_design = dir.join("empty.SolidCraft");
     std::fs::write(&named_design, b"").unwrap();
+    // Newer SolidCraft saves designs as `.sc`, not always JSON: known by the name alone.
+    let sc_design = dir.join("bracket.SC");
+    std::fs::write(&sc_design, b"").unwrap();
     let named_model = dir.join("blank.FIELDCRAFT");
     std::fs::write(&named_model, b"").unwrap();
     for (path, kind) in [
@@ -682,12 +716,31 @@ fn outputs_never_replace_a_model_or_a_design() {
         (&named_model, "FieldCraft model"),
         (&design, "SolidCraft design"),
         (&named_design, "SolidCraft design"),
+        (&sc_design, "SolidCraft design"),
     ] {
         assert_eq!(protected_kind(path), Some(kind), "{}", path.display());
         let before = std::fs::read(path).unwrap();
         let e = write_output(path, b"*HEADING").unwrap_err();
         assert!(e.to_string().contains(kind) && e.to_string().contains("choose another file name"), "{e}");
         assert_eq!(std::fs::read(path).unwrap(), before);
+    }
+    for (name, kind) in [("part.StEp", "STEP"), ("part.STP", "STEP"), ("part.IGES", "IGES"), ("part.IgS", "IGES")] {
+        let path = dir.join(name);
+        assert_eq!(protected_kind(&path), None);
+        std::fs::write(&path, b"original").unwrap();
+        assert!(write_output(&path, b"new output").unwrap_err().to_string().contains(kind));
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+    }
+    // A confined read or write can follow a CAD symlink to a target with no suffix.
+    for (header, kind) in [
+        ("ISO-10303-21;\nHEADER;".to_string(), "STEP"),
+        (format!("{:<72}S      1\r\n", "Block"), "IGES"),
+        (format!("{:<72}S0000001\n", "Block"), "IGES"),
+    ] {
+        let target = dir.join("geometry");
+        std::fs::write(&target, &header).unwrap();
+        assert!(write_output(&target, b"new output").unwrap_err().to_string().contains(kind));
+        assert_eq!(std::fs::read_to_string(target).unwrap(), header);
     }
     assert_eq!(std::fs::read(&model).unwrap(), original);
     // Other files, and new ones, are written as before.

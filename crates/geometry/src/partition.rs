@@ -87,9 +87,18 @@ fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
-fn lexical(a: &[f64; 3], b: &[f64; 3]) -> std::cmp::Ordering {
-    a.iter().zip(b).map(|(x, y)| x.total_cmp(y)).find(|o| o.is_ne()).unwrap_or(std::cmp::Ordering::Equal)
+fn lexical(a: &[f64; 3], b: &[f64; 3], grid: f64) -> std::cmp::Ordering {
+    // Coordinates within `grid` of each other are the same position: a kernel's round-off in a
+    // centroid must not decide which of two pieces stacked along z comes first.
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| if (x - y).abs() <= grid { std::cmp::Ordering::Equal } else { x.total_cmp(y) })
+        .find(|o| o.is_ne())
+        .unwrap_or(std::cmp::Ordering::Equal)
 }
+
+/// The grid positions are compared on: a millionth of the body's size.
+const POSITION_GRID: f64 = 1e-6;
 
 /// The plane of a cut, with its unit normal.
 fn plane_of(cut: &Cut) -> Result<(Plane, [f64; 3])> {
@@ -332,13 +341,14 @@ fn split(body: &Shape, plane: &Plane, n: [f64; 3], cut: &Cut) -> Result<Split> {
     let parent = Faces::of(body, tol)?;
     let mut cells: Vec<(bool, [f64; 3], Shape)> = Vec::with_capacity(parts.len());
     for part in parts {
-        let mut shape = Shape { name: String::new(), body: part, faces: Vec::new(), face_map: Vec::new(), cuts: Vec::new() };
+        let mut shape = Shape { name: String::new(), body: part, faces: Vec::new(), face_map: Vec::new(), cuts: Vec::new(), color: body.color };
         let m = shape.measure()?;
         let negative = dot(sub(m.centroid, cut.point), n) < 0.0;
         shape.faces = (0..m.faces).map(|_| Face { name: String::new(), exact: false, members: Vec::new(), kept_surface: None }).collect();
         cells.push((negative, m.centroid, shape));
     }
-    cells.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| lexical(&a.1, &b.1)));
+    let grid = POSITION_GRID * body.size()?.max(f64::MIN_POSITIVE);
+    cells.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| lexical(&a.1, &b.1, grid)));
     let mut faces = 0;
     let count = |neg: bool| cells.iter().filter(|c| c.0 == neg).count();
     let (na, nb) = (count(true), count(false));
@@ -528,7 +538,8 @@ fn name_faces(cell: &mut Shape, parent: &Faces, cut: &Cut, n: [f64; 3], size: f6
     }
     // Several pieces of one face on the cell: numbered by position.
     let mut order: Vec<usize> = (0..count).collect();
-    order.sort_by(|&a, &b| lexical(centroid.get(a).unwrap_or(&[0.0; 3]), centroid.get(b).unwrap_or(&[0.0; 3])));
+    let grid = POSITION_GRID * size.max(f64::MIN_POSITIVE);
+    order.sort_by(|&a, &b| lexical(centroid.get(a).unwrap_or(&[0.0; 3]), centroid.get(b).unwrap_or(&[0.0; 3]), grid));
     let bases: Vec<String> = names.iter().map(|(nm, _)| base_name(nm).to_string()).collect();
     let mut numbered = vec![None; count];
     for (i, base) in bases.iter().enumerate() {

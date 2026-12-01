@@ -20,7 +20,9 @@
 //! angles). CAD boundaries have small angles, so termination is guaranteed here by bounds
 //! instead: a boundary face smaller than a fraction of the local size is not split, a
 //! tetrahedron whose point could not be inserted is not retried, and the number of insertions
-//! and tetrahedra are capped (the stop is reported).
+//! and tetrahedra are capped (the stop is reported). A circumcentre is inserted only as far
+//! from the vertices as a Delaunay mesh would have it ([`MIN_INSERTION_RADIUS`]): the smoothing
+//! between rounds does not keep the mesh Delaunay.
 
 use crate::predicates::{Point3, snap_to_domain};
 use crate::size::SizeField;
@@ -98,6 +100,15 @@ pub struct RefineStats {
 
 /// Refinement never puts a vertex closer than this times the local size to another.
 pub const MIN_GAP: f64 = 0.05;
+
+/// A circumcentre is not inserted when a vertex lies closer to it than this times the
+/// tetrahedron's circumradius. In a Delaunay mesh the circumsphere is empty, so the centre is a
+/// whole circumradius from every vertex (Shewchuk's insertion radius) and this refuses nothing.
+/// The ODT moves between rounds keep the connectivity while they move vertices, so a vertex can
+/// come to lie deep inside a neighbour's circumsphere: the centre would then go in beside it,
+/// [`MIN_GAP`] of the size being no bar, and the short edge would set off shape refinement
+/// round it, piling vertices where the field asks for no more than elsewhere.
+pub const MIN_INSERTION_RADIUS: f64 = 0.5;
 
 /// Most steps of a point location walk.
 const MAX_WALK: usize = 1 << 16;
@@ -324,7 +335,8 @@ pub fn refine(cx: &mut TetComplex, ctx: &Context, o: &RefineOptions) -> Result<R
                         v
                     }
                     (Some(ti), None) => {
-                        let v = ops::insert_delaunay_apart(cx, p, VertexKind::Interior, Site::Interior(ti), MIN_GAP * ctx.h(c, 1.0))?;
+                        let gap = (MIN_INSERTION_RADIUS * measure::dist(c, x[0])).max(MIN_GAP * ctx.h(c, 1.0));
+                        let v = ops::insert_delaunay_apart(cx, p, VertexKind::Interior, Site::Interior(ti), gap)?;
                         stats.interior += usize::from(v.is_some());
                         v
                     }

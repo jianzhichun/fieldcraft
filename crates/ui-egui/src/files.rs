@@ -20,8 +20,10 @@ use std::sync::Arc;
 use std::sync::mpsc::{Sender, TryRecvError};
 use std::task::{Context, Poll, Waker};
 
+use fieldcraft_geometry::formats::{self, Source};
 use fieldcraft_model::progress::Progress;
 
+pub use fieldcraft_engine::OpenFileKind as Kind;
 use fieldcraft_engine::Session;
 use serde_json::{Value, json};
 use solidcraft_ui_kit as kit;
@@ -31,10 +33,28 @@ use crate::{ModelApp, Prebuilt};
 use solidcraft_ui_kit::BackingTooltipExt as _;
 
 /// A file type a picker offers: a name and its extensions (without the dot).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Filter {
     pub name: &'static str,
-    pub extensions: &'static [&'static str],
+    pub extensions: Vec<String>,
+}
+
+impl Filter {
+    /// A filter with exactly these extensions.
+    pub fn new(name: &'static str, extensions: &[&str]) -> Filter {
+        Filter { name, extensions: extensions.iter().map(|e| (*e).to_string()).collect() }
+    }
+
+    /// A filter whose extensions each appear in lower and upper case: the file choosers match
+    /// extension globs case-sensitively on some platforms.
+    fn cased(name: &'static str, extensions: &[&str]) -> Filter {
+        let mut out = Vec::with_capacity(extensions.len() * 2);
+        for e in extensions {
+            out.push((*e).to_string());
+            out.push(e.to_ascii_uppercase());
+        }
+        Filter { name, extensions: out }
+    }
 }
 
 /// The host picks a file to open from the filters (the first is selected), or `None` when the
@@ -69,6 +89,9 @@ pub struct Services {
     /// Opens a link in the browser (Help › Report a Bug); without it, egui's own
     /// `open_url` (the browser build opens the link itself).
     pub open_url: Option<OpenUrl>,
+    /// Draws a character the interface's faces lack with an installed font (`fonts`, the desktop
+    /// only): off in tests, so their text does not depend on the machine's fonts.
+    pub system_fonts: bool,
 }
 
 enum PickerAction {
@@ -97,71 +120,87 @@ pub(crate) struct PendingPicker {
     document: u64,
 }
 
-const MODEL: Filter = Filter { name: "FieldZ model", extensions: &["fieldcraft"] };
-const DESIGN: Filter = Filter { name: "SolidCraft design", extensions: &["solidcraft"] };
-const MESH: Filter = Filter { name: "Face-tagged mesh (3MF)", extensions: &["3mf", "3MF"] };
-const ORPHAN: Filter = Filter { name: "Orphan mesh (Gmsh MSH 4.1)", extensions: &["msh", "MSH"] };
+fn model() -> Filter {
+    Filter::new("FieldZ model", &["fieldcraft"])
+}
+fn orphan() -> Filter {
+    Filter::cased("Orphan mesh (Gmsh MSH 4.1)", &["msh"])
+}
 /// The Delete confirmation's icon: the kit's bin, as its delete buttons draw.
 pub(crate) const DELETE_ICON: &str = "delete";
-const SCRIPT: Filter = Filter { name: "FieldZ script (JSON)", extensions: &["json", "JSON"] };
+fn script() -> Filter {
+    Filter::cased("FieldZ script (JSON)", &["json"])
+}
 /// Largest script File › Run Script… reads (bytes), as `fieldcraft-cli run`.
 const MAX_SCRIPT_BYTES: u64 = 256 * 1024 * 1024;
-const ANY: Filter = Filter { name: "Models, designs and meshes", extensions: &["fieldcraft", "solidcraft", "3mf", "3MF", "msh", "MSH"] };
 
-/// The Open picker's filters: everything FieldCraft opens, then each type.
-pub const OPEN_FILTERS: &[Filter] = &[ANY, MODEL, DESIGN, MESH, ORPHAN];
-
-/// What opening a file does with it, from its extension.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
-    /// A `.fieldcraft` model replaces the session (`file.open`).
-    Model,
-    /// A `.solidcraft` design becomes the geometry (`geometry.open`).
-    Design,
-    /// A `.3mf` face-tagged mesh is added as a surface (`geometry.import.mesh`).
-    Mesh,
-    /// A `.msh` orphan mesh replaces the mesh (`mesh.import.orphan`).
-    Orphan,
+/// The format table's rows this build opens as geometry (designs and CAD), for the pickers.
+fn geometry_formats() -> Vec<formats::Format> {
+    formats::formats().into_iter().filter(|f| f.source != Source::Triangles).collect()
 }
 
-impl Kind {
-    /// The kind of a file by its extension (any case); `None` for a file FieldCraft does not open.
-    pub fn of(path: &str) -> Option<Kind> {
-        let ext = Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
-        match ext.as_str() {
-            "fieldcraft" => Some(Kind::Model),
-            "solidcraft" => Some(Kind::Design),
-            "3mf" => Some(Kind::Mesh),
-            "msh" => Some(Kind::Orphan),
-            _ => None,
-        }
-    }
+/// SolidCraft's designs and CAD: one filter for the geometry the Design picker opens.
+fn geometry() -> Filter {
+    let exts = formats::extensions(Source::Design).into_iter().chain(formats::extensions(Source::Brep)).collect::<Vec<_>>();
+    Filter::cased("CAD geometry and SolidCraft designs", &exts)
+}
 
-    pub fn command(self) -> &'static str {
-        match self {
-            Kind::Model => "file.open",
-            Kind::Design => "geometry.open",
-            Kind::Mesh => "geometry.import.mesh",
-            Kind::Orphan => "mesh.import.orphan",
-        }
-    }
+/// One filter per format row that opens as geometry (SolidCraft design, STEP, IGES, FreeCAD, Rhino).
+fn per_format() -> Vec<Filter> {
+    geometry_formats().into_iter().map(|f| Filter::cased(f.label, &f.extensions)).collect()
+}
 
-    /// The picker's filters when the user asked for this kind (its own type first).
-    fn filters(self) -> &'static [Filter] {
-        match self {
-            Kind::Model => &[MODEL, ANY],
-            Kind::Design => &[DESIGN, ANY],
-            Kind::Mesh => &[MESH, ANY],
-            Kind::Orphan => &[ORPHAN, ANY],
-        }
-    }
+fn triangles() -> Filter {
+    Filter::cased("Triangle meshes (3MF, STL, OBJ, PLY, glTF)", &formats::extensions(Source::Triangles))
+}
 
-    /// What the window says while it opens and once it has.
-    fn verbs(self) -> (&'static str, &'static str) {
-        match self {
-            Kind::Model | Kind::Design => (crate::words::ts("Opening"), crate::words::ts("Opened")),
-            Kind::Mesh | Kind::Orphan => (crate::words::ts("Importing"), crate::words::ts("Imported")),
+/// Everything FieldCraft opens: a model, then every format of the table, then the orphan mesh.
+fn any() -> Filter {
+    let mut exts = vec!["fieldcraft"];
+    exts.extend(formats::formats().iter().flat_map(|f| f.extensions.iter().copied()));
+    exts.push("msh");
+    Filter::cased("Models, designs and meshes", &exts)
+}
+
+// Linux file choosers may match extension globs case-sensitively (for example, part.StP).
+#[cfg(target_os = "linux")]
+fn all_files() -> Filter {
+    Filter::new("All files", &["*"])
+}
+
+/// The Open picker's filters: everything FieldCraft opens, then each type.
+pub fn open_filters() -> Vec<Filter> {
+    let mut out = vec![any(), model()];
+    out.extend(per_format());
+    out.push(triangles());
+    out.push(orphan());
+    #[cfg(target_os = "linux")]
+    out.push(all_files());
+    out
+}
+
+/// The picker's filters when the user asked for this kind (its own type first).
+fn filters(kind: Kind) -> Vec<Filter> {
+    match kind {
+        Kind::Model => vec![model(), any()],
+        Kind::Design => {
+            let mut out = vec![geometry()];
+            out.extend(per_format());
+            out.push(any());
+            #[cfg(target_os = "linux")]
+            out.push(all_files());
+            out
         }
+        Kind::Mesh => vec![triangles(), any()],
+        Kind::Orphan => vec![orphan(), any()],
+    }
+}
+
+/// What the window says while it opens and once it has.
+fn verbs(kind: Kind) -> (&'static str, &'static str) {
+    match kind {
+        Kind::Model | Kind::Design => (crate::words::ts("Opening"), crate::words::ts("Opened")),
+        Kind::Mesh | Kind::Orphan => (crate::words::ts("Importing"), crate::words::ts("Imported")),
     }
 }
 
@@ -265,7 +304,7 @@ impl Recent {
 }
 
 /// Largest preferences file read.
-const MAX_PREFS_BYTES: u64 = 64 * 1024;
+pub(crate) const MAX_PREFS_BYTES: u64 = 64 * 1024;
 
 /// Where the preferences are kept: reads their JSON (`None` when there is none) and writes it.
 pub struct PrefsStore {
@@ -313,7 +352,11 @@ pub struct Prefs {
     /// The version the user skipped (the automatic check does not offer it); empty for none.
     pub update_skip: String,
     /// The units numbers are shown and typed in, for a model without its own (docs/units.md).
+    /// A preset or unit this version does not know reads as the default system.
+    #[serde(deserialize_with = "known_or_default")]
     pub units: fieldcraft_model::DisplaySystem,
+    /// Interface language preference (`system` or a catalogue id: `i18n::validate_preference`).
+    pub language: String,
     /// The browser card's width, in points.
     pub browser_width: f32,
     /// The browser card folded to its header.
@@ -330,6 +373,50 @@ pub struct Prefs {
     /// The title bar shows the Donate and the Discord pills ([`crate::links`]).
     pub show_donate_button: bool,
     pub show_discord_button: bool,
+    /// Saved panel layout envelope (`solidcraft-panel-layout`), kept as unparsed JSON text so
+    /// malformed numbers (such as `1e400`) or future payloads never drop other preferences.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel_layout: Option<RawJson>,
+}
+
+/// Raw JSON text kept unparsed by [`Prefs`] so malformed numbers or unknown schemas inside
+/// `panel_layout` never cause [`Prefs::load`] to discard other preferences.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct RawJson(Box<serde_json::value::RawValue>);
+
+impl RawJson {
+    /// Validate and wrap a JSON text fragment.
+    pub fn from_json_string(json: String) -> Result<Self, serde_json::Error> {
+        serde_json::value::RawValue::from_string(json).map(Self)
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.0.get()
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        self.0.get().as_bytes()
+    }
+}
+
+impl PartialEq for RawJson {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.get() == other.0.get()
+    }
+}
+
+impl Eq for RawJson {}
+
+/// Outcome of [`Prefs::save`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrefsSaveOutcome {
+    NoStore,
+    Saved,
+    /// The complete JSON exceeded [`MAX_PREFS_BYTES`], so `panel_layout` was omitted and the
+    /// remaining preferences were written within the desktop read limit.
+    SavedWithoutLayout,
+    Failed,
 }
 
 /// A preference as saved, or its default when this version cannot read it (a value a newer
@@ -350,6 +437,7 @@ impl Default for Prefs {
             update_checked_at: 0,
             update_skip: String::new(),
             units: fieldcraft_model::DisplaySystem::default(),
+            language: crate::i18n::ENGLISH.into(),
             browser_width: crate::browser::WIDTH,
             browser_collapsed: false,
             browser_float: false,
@@ -358,6 +446,7 @@ impl Default for Prefs {
             history_dock: crate::shell::HistoryDock::default(),
             show_donate_button: true,
             show_discord_button: true,
+            panel_layout: None,
         }
     }
 }
@@ -365,16 +454,67 @@ impl Default for Prefs {
 impl Prefs {
     /// The preferences kept in `store` (unreadable or malformed ones give the defaults).
     pub fn load(store: Option<&PrefsStore>) -> Prefs {
-        store.and_then(|s| (s.load)()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        let mut prefs: Prefs = store.and_then(|s| (s.load)()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        prefs.language = crate::i18n::validate_preference(&prefs.language).unwrap_or_else(|_| crate::i18n::ENGLISH.into());
+        prefs
     }
 
-    /// Write them to `store`; a failure is logged (the preferences stay for this run).
-    pub fn save(&self, store: Option<&PrefsStore>) {
-        let Some(store) = store else { return };
-        if let Err(e) = (store.save)(&serde_json::to_vec_pretty(self).unwrap_or_default()) {
-            log::warn!("preferences: {e}");
+    /// Write them to `store`, enforcing [`MAX_PREFS_BYTES`] on the serialized bytes actually
+    /// written: pretty JSON normally, compact JSON if pretty formatting pushes a valid payload
+    /// past the limit, and omitting `panel_layout` only when even compact JSON exceeds the limit.
+    pub fn save(&self, store: Option<&PrefsStore>) -> PrefsSaveOutcome {
+        let Some(store) = store else { return PrefsSaveOutcome::NoStore };
+        match serialize_within_limit(self) {
+            Ok(Some(bytes)) => {
+                return match (store.save)(&bytes) {
+                    Ok(()) => PrefsSaveOutcome::Saved,
+                    Err(e) => {
+                        log::warn!("preferences: {e}");
+                        PrefsSaveOutcome::Failed
+                    }
+                };
+            }
+            Ok(None) => {}
+            Err(e) => {
+                log::warn!("preferences: {e}");
+                return PrefsSaveOutcome::Failed;
+            }
         }
+        if self.panel_layout.is_some() {
+            log::warn!("preferences exceed {} bytes; omitting panel_layout so other settings stay within read limit", MAX_PREFS_BYTES);
+            let mut without_layout = self.clone();
+            without_layout.panel_layout = None;
+            let fallback_bytes = match serialize_within_limit(&without_layout) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => {
+                    log::warn!("preferences exceed {} bytes even without panel_layout; skipping write", MAX_PREFS_BYTES);
+                    return PrefsSaveOutcome::Failed;
+                }
+                Err(e) => {
+                    log::warn!("preferences: {e}");
+                    return PrefsSaveOutcome::Failed;
+                }
+            };
+            return match (store.save)(&fallback_bytes) {
+                Ok(()) => PrefsSaveOutcome::SavedWithoutLayout,
+                Err(e) => {
+                    log::warn!("preferences: {e}");
+                    PrefsSaveOutcome::Failed
+                }
+            };
+        }
+        log::warn!("preferences exceed {} bytes; skipping write", MAX_PREFS_BYTES);
+        PrefsSaveOutcome::Failed
     }
+}
+
+fn serialize_within_limit(prefs: &Prefs) -> Result<Option<Vec<u8>>, serde_json::Error> {
+    let pretty = serde_json::to_vec_pretty(prefs)?;
+    if pretty.len() <= MAX_PREFS_BYTES as usize {
+        return Ok(Some(pretty));
+    }
+    let compact = serde_json::to_vec(prefs)?;
+    Ok((compact.len() <= MAX_PREFS_BYTES as usize).then_some(compact))
 }
 
 /// A command running in the background on a copy of the session: a file opening, a solve, a
@@ -716,7 +856,7 @@ impl ModelApp {
         // The filter names are FieldCraft's (the extensions are not): the host's dialog shows
         // them in the thread's language.
         let shown = |filters: &[Filter]| -> Vec<Filter> {
-            filters.iter().map(|f| Filter { name: crate::words::ts(f.name), extensions: f.extensions }).collect()
+            filters.iter().map(|f| Filter { name: crate::words::ts(f.name), extensions: f.extensions.clone() }).collect()
         };
         let path = match request {
             FilePicker::Open { filters } => self.services.pick_open.as_ref().and_then(|p| p(&shown(&filters))),
@@ -735,7 +875,7 @@ impl ModelApp {
         let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pending.future.as_mut().poll(&mut Context::from_waker(Waker::noop()))));
         let Ok(polled) = polled else {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(pending)));
-            self.set_status(CHOOSER_FAILED, true);
+            self.set_status(crate::words::ts(CHOOSER_FAILED), true);
             return false;
         };
         match polled {
@@ -898,7 +1038,7 @@ impl ModelApp {
         let path = kind_of_command(command).and(params.get("path")).and_then(Value::as_str).map(str::to_string);
         let (title, done) = match (kind_of_command(command), &path) {
             (Some(kind), Some(path)) => {
-                let (doing, done) = kind.verbs();
+                let (doing, done) = verbs(kind);
                 (format!("{doing} {}", file_name(path)), format!("{done} {}", file_name(path)))
             }
             _ => (label.clone(), crate::words::wfmt!("{label} done")),
@@ -917,7 +1057,7 @@ impl ModelApp {
             self.open_form(kind.unwrap_or(Kind::Model).command(), json!({}));
             return;
         }
-        self.pick_file(FilePicker::Open { filters: kind.map_or(OPEN_FILTERS, Kind::filters).to_vec() }, PickerAction::Open);
+        self.pick_file(FilePicker::Open { filters: kind.map_or_else(open_filters, filters) }, PickerAction::Open);
     }
 
     /// File › Run Script…: pick a JSON script (an array of `{"command", "params"}`, or a journal)
@@ -927,7 +1067,7 @@ impl ModelApp {
             self.set_status(crate::words::ts("Run Script needs a file chooser; scripts also run with fieldcraft-cli run"), true);
             return;
         }
-        self.pick_file(FilePicker::Open { filters: vec![SCRIPT] }, PickerAction::Script);
+        self.pick_file(FilePicker::Open { filters: vec![script()] }, PickerAction::Script);
     }
 
     /// Read the script at `path` (bounded in size) and run it; the status says what happened.
@@ -959,7 +1099,9 @@ impl ModelApp {
     pub fn open_path(&mut self, path: &str) {
         let Some(kind) = Kind::of(path) else {
             self.set_status(
-                crate::words::wfmt!("{path}: FieldZ opens .fieldcraft models, .solidcraft designs, .3mf tagged meshes and .msh orphan meshes"),
+                crate::words::wfmt!(
+                    "{path}: FieldZ opens .fieldcraft models, .sc/.solidcraft designs, STEP/IGES geometry, .3mf tagged meshes and .msh orphan meshes"
+                ),
                 true,
             );
             return;
@@ -978,7 +1120,7 @@ impl ModelApp {
             return;
         }
         let name = file_name(&path);
-        let (doing, done) = kind.verbs();
+        let (doing, done) = verbs(kind);
         self.begin_job(kind.command(), json!({"path": path}), format!("{doing} {name}"), format!("{done} {name}"), Some(path));
     }
 
@@ -1278,7 +1420,7 @@ impl ModelApp {
             return false;
         }
         self.pick_file(
-            FilePicker::Save { name: format!("{}.fieldcraft", self.model_name()), filters: vec![MODEL] },
+            FilePicker::Save { name: format!("{}.fieldcraft", self.model_name()), filters: vec![model()] },
             PickerAction::Save { params, next },
         )
     }
@@ -1300,7 +1442,7 @@ impl ModelApp {
             "k" => &["k", "key", "dyn"],
             _ => &[],
         };
-        let filter = Filter { name: crate::words::ts("Solver deck"), extensions: exts };
+        let filter = Filter::new(crate::words::ts("Solver deck"), exts);
         self.pick_file(
             FilePicker::Save { name: format!("{}.{}", self.model_name(), f.extension), filters: vec![filter] },
             PickerAction::Export { command: "deck.write".into(), params: json!({"format": format}), extension: f.extension, alternatives: exts },
@@ -1329,7 +1471,7 @@ impl ModelApp {
         };
         let name = format!("{}-{}-{what}.csv", self.model_name(), part("step"));
         self.pick_file(
-            FilePicker::Save { name, filters: vec![Filter { name: "CSV", extensions: &["csv"] }] },
+            FilePicker::Save { name, filters: vec![Filter::new("CSV", &["csv"])] },
             PickerAction::Export { command: command.into(), params, extension: "csv", alternatives: &["csv"] },
         );
     }
@@ -1352,7 +1494,10 @@ impl ModelApp {
         let go = match answer {
             Answer::Save => self.save(),
             Answer::Discard => true,
-            Answer::Cancel => false,
+            Answer::Cancel => {
+                self.quit_requested = false;
+                false
+            }
         };
         if !go {
             return;
@@ -1486,7 +1631,10 @@ pub fn show(app: &mut ModelApp, ctx: &egui::Context) {
         let fraction = app.loading.as_ref().and_then(|l| l.progress.snapshot().fraction());
         let text = match app.loading.as_ref() {
             Some(l) => l.line(),
-            None => crate::words::ts("Drop to open: .fieldcraft models, .solidcraft designs, .3mf tagged meshes, .msh orphan meshes").into(),
+            None => crate::words::ts(
+                "Drop to open: .fieldcraft models, .sc/.solidcraft designs, STEP/IGES geometry, .3mf tagged meshes, .msh orphan meshes",
+            )
+            .into(),
         };
         let mut cancel = false;
         // A notification surface (the kit's Toast), independent of the workspace layout, with the
@@ -1828,7 +1976,7 @@ pub(crate) mod tests {
         app.save_as();
         app.open_dialog(Some(Kind::Design));
         assert_eq!(chooser.requests.borrow().len(), 1);
-        assert_eq!(chooser.requests.borrow()[0], FilePicker::Open { filters: OPEN_FILTERS.to_vec() });
+        assert_eq!(chooser.requests.borrow()[0], FilePicker::Open { filters: open_filters() });
         let ctx = egui::Context::default();
         for _ in 0..8 {
             let mut output = ctx.run_ui(Default::default(), |ui| app.logic(ui.ctx()));
@@ -1891,7 +2039,7 @@ pub(crate) mod tests {
         app.wait_loaded();
         assert!(app.session.model.node(1).is_some());
         app.open_dialog(Some(Kind::Mesh));
-        assert_eq!(chooser.requests.borrow().last(), Some(&FilePicker::Open { filters: Kind::Mesh.filters().to_vec() }));
+        assert_eq!(chooser.requests.borrow().last(), Some(&FilePicker::Open { filters: filters(Kind::Mesh).to_vec() }));
         // A bad import is still handled by the normal error path without replacing the model.
         *chooser.answer.borrow_mut() = Some(Some(dir.join("missing.3mf").to_string_lossy().into_owned()));
         app.poll_picker();
@@ -1980,7 +2128,7 @@ pub(crate) mod tests {
         assert!(std::fs::read_to_string(deck).unwrap().to_ascii_uppercase().contains("*NODE"));
         assert_eq!(
             chooser.requests.borrow()[0],
-            FilePicker::Save { name: "Cantilever (sample).inp".into(), filters: vec![Filter { name: "Solver deck", extensions: &["inp"] }] }
+            FilePicker::Save { name: "Cantilever (sample).inp".into(), filters: vec![Filter::new("Solver deck", &["inp"])] }
         );
         app.export_csv(json!({"what": "reactions", "step": "Load"}));
         let csv = dir.join("reactions.CSV");
@@ -1990,7 +2138,7 @@ pub(crate) mod tests {
         assert!(text.starts_with("set,nodes,fx [N]") && text.contains("\r\ntotal,"));
         assert_eq!(
             chooser.requests.borrow()[1],
-            FilePicker::Save { name: "Cantilever (sample)-Load-reactions.csv".into(), filters: vec![Filter { name: "CSV", extensions: &["csv"] }] }
+            FilePicker::Save { name: "Cantilever (sample)-Load-reactions.csv".into(), filters: vec![Filter::new("CSV", &["csv"])] }
         );
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -2091,6 +2239,119 @@ pub(crate) mod tests {
         std::fs::write(&file, br#"{"reverse_zoom": true, "history_dock": "top"}"#).unwrap();
         let prefs = Prefs::load(Some(&store));
         assert_eq!((prefs.reverse_zoom, prefs.history_dock), (true, crate::shell::HistoryDock::Top), "a known dock is read");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Units this version does not know (a preset or an override a newer FieldCraft saved) read as
+    /// the default system, and every other preference is kept (#954: they were all reset).
+    #[test]
+    fn unknown_units_keep_the_other_preferences() {
+        let dir = temp("prefs-units");
+        let file = dir.join("prefs.json");
+        let store = PrefsStore::file(file.clone());
+        let kept = Prefs { nav_preset: "solidworks".into(), reverse_zoom: true, ..Prefs::default() };
+        for units in [
+            r#""from_the_future""#,
+            r#"{"preset": "from_the_future", "overrides": {}}"#,
+            r#"{"preset": "mm_t_s", "overrides": {"length": "parsec"}}"#,
+        ] {
+            std::fs::write(&file, format!(r#"{{"nav_preset": "solidworks", "reverse_zoom": true, "units": {units}}}"#)).unwrap();
+            assert_eq!(Prefs::load(Some(&store)), kept, "units {units}");
+        }
+        let si = fieldcraft_model::DisplaySystem::new(fieldcraft_model::units::Preset::MKgS);
+        std::fs::write(&file, format!(r#"{{"reverse_zoom": true, "units": {}}}"#, serde_json::to_string(&si).unwrap())).unwrap();
+        let prefs = Prefs::load(Some(&store));
+        assert_eq!((prefs.reverse_zoom, prefs.units), (true, si), "known units are read");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn corrupt_or_unknown_panel_layout_keeps_other_preferences() {
+        let dir = temp("prefs-panel-layout");
+        let file = dir.join("prefs.json");
+        let store = PrefsStore::file(file.clone());
+        for bad in [
+            r#""not-an-object""#,
+            r#"[1, 2, 3]"#,
+            r#"{"format":"wrong","version":999,"x":1e40}"#,
+            r#"{"format":"wrong","version":999,"x":1e400}"#,
+            r#"{"x":1e400}"#,
+            r#"{"unknown_future_key":true}"#,
+        ] {
+            std::fs::write(
+                &file,
+                format!(r#"{{"nav_preset":"solidworks","reverse_zoom":true,"history_dock":"top","browser_float":true,"panel_layout":{bad}}}"#),
+            )
+            .unwrap();
+            let loaded = Prefs::load(Some(&store));
+            assert_eq!(loaded.nav_preset, "solidworks");
+            assert!(loaded.reverse_zoom);
+            assert_eq!(loaded.history_dock, crate::shell::HistoryDock::Top);
+            assert!(loaded.browser_float);
+            assert!(loaded.panel_layout.is_some());
+        }
+        // Pre-PR 4a compatibility: unknown top-level keys are ignored safely.
+        std::fs::write(&file, br#"{"nav_preset":"fusion","future_flag":123}"#).unwrap();
+        let loaded = Prefs::load(Some(&store));
+        assert_eq!(loaded.nav_preset, "fusion");
+        assert_eq!(loaded.panel_layout, None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn oversized_panel_layout_is_omitted_on_save_within_read_limit() {
+        let dir = temp("prefs-budget");
+        let file = dir.join("prefs.json");
+        let store = PrefsStore::file(file.clone());
+        let huge = "a".repeat(65_400);
+        let compact = format!(r#"{{"reverse_zoom":true,"panel_layout":"{huge}"}}"#);
+        assert!(compact.len() <= MAX_PREFS_BYTES as usize, "compact fixture fits under desktop read limit");
+        std::fs::write(&file, compact).unwrap();
+
+        let mut loaded = Prefs::load(Some(&store));
+        assert!(loaded.reverse_zoom);
+        assert!(loaded.panel_layout.is_some());
+        loaded.status_bar = true;
+        assert_eq!(loaded.save(Some(&store)), PrefsSaveOutcome::SavedWithoutLayout);
+        assert!(std::fs::metadata(&file).unwrap().len() <= MAX_PREFS_BYTES);
+
+        let reloaded = Prefs::load(Some(&store));
+        assert!(reloaded.reverse_zoom);
+        assert!(reloaded.status_bar);
+        assert_eq!(reloaded.panel_layout, None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn compact_fallback_preserves_valid_panel_layout_near_read_limit() {
+        let dir = temp("prefs-compact-fallback");
+        let file = dir.join("prefs.json");
+        let store = PrefsStore::file(file.clone());
+
+        let reg = crate::panels::build_registry().unwrap();
+        let seed_prefs = Prefs { browser_width: 340.0, browser_collapsed: true, ..Prefs::default() };
+        let (seeded_layout, layout_store) = crate::panels::store::FieldCraftLayoutStore::load_from_prefs(&seed_prefs, &reg, false).unwrap();
+        let raw_layout = layout_store.to_prefs_value(&seeded_layout, &reg).unwrap();
+
+        let mut prefs = Prefs { panel_layout: Some(raw_layout), ..Prefs::default() };
+        let base_compact = serde_json::to_vec(&prefs).unwrap().len();
+        let pad = (MAX_PREFS_BYTES as usize).saturating_sub(base_compact).saturating_sub(64);
+        prefs.install_id = "x".repeat(pad);
+
+        assert!(serde_json::to_vec(&prefs).unwrap().len() <= MAX_PREFS_BYTES as usize);
+        assert!(serde_json::to_vec_pretty(&prefs).unwrap().len() > MAX_PREFS_BYTES as usize);
+
+        prefs.status_bar = true;
+        assert_eq!(prefs.save(Some(&store)), PrefsSaveOutcome::Saved);
+        assert!(std::fs::metadata(&file).unwrap().len() <= MAX_PREFS_BYTES);
+
+        let reloaded = Prefs::load(Some(&store));
+        assert!(reloaded.status_bar);
+        assert!(reloaded.panel_layout.is_some());
+        let (reloaded_layout, _) = crate::panels::store::FieldCraftLayoutStore::load_from_prefs(&reloaded, &reg, false).unwrap();
+        let browser = reloaded_layout.containing(&solidcraft_panel_layout::InstanceId::new(crate::panels::PANEL_BROWSER).unwrap()).unwrap();
+        assert!((browser.size.width - 340.0).abs() < 1e-6);
+        assert!(browser.collapsed);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2258,16 +2519,95 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn open_design_offers_all_geometry_formats_in_its_first_filter() {
+        let mut app = ModelApp::new(Session::default());
+        let chooser = deferred(&mut app);
+        app.open_dialog(Some(Kind::Design));
+        let requests = chooser.requests.borrow();
+        let FilePicker::Open { filters } = &requests[0] else { panic!("expected an open dialog") };
+        for suffix in ["sc", "SC", "solidcraft", "SOLIDCRAFT", "step", "STEP", "stp", "STP", "iges", "IGES", "igs", "IGS"] {
+            assert!(filters[0].extensions.iter().any(|x| x == suffix), "{suffix}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_open_dialogs_offer_all_files_for_mixed_case_cad_names() {
+        let dir = temp("mixed-case-cad");
+        let path = dir.join("pair.StP");
+        std::fs::write(&path, fieldcraft_geometry::sample::step_assembly(10.0).unwrap()).unwrap();
+        for (kind, first) in [(None, any()), (Some(Kind::Design), geometry())] {
+            let mut app = ModelApp::new(Session::default());
+            let chooser = deferred(&mut app);
+            app.open_dialog(kind);
+            let requests = chooser.requests.borrow();
+            let FilePicker::Open { filters } = &requests[0] else { panic!("expected an open dialog") };
+            assert_eq!(filters.first(), Some(&first));
+            assert_eq!(filters.last().unwrap().extensions, ["*"]);
+            *chooser.answer.borrow_mut() = Some(Some(path.to_str().unwrap().to_owned()));
+            app.poll_picker();
+            app.wait_loaded();
+            assert_eq!(app.session.design.as_ref().unwrap().bodies.len(), 2);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn file_types_dispatch_to_their_command() {
         assert_eq!(Kind::of("a/b.fieldcraft"), Some(Kind::Model));
         assert_eq!(Kind::of("B.SOLIDCRAFT"), Some(Kind::Design));
+        assert_eq!(Kind::of("Bracket.sc"), Some(Kind::Design));
+        assert_eq!(Kind::of("BRACKET.SC").map(Kind::command), Some("geometry.open"));
         assert_eq!(Kind::of("part.3MF").map(Kind::command), Some("geometry.import.mesh"));
         assert_eq!(Kind::of("part.MSH").map(Kind::command), Some("mesh.import.orphan"));
         assert!(is_long("mesh.import.orphan"));
-        assert_eq!(Kind::of("part.step"), None);
+        for path in ["part.step", "part.StP", "part.IGES", "part.igs"] {
+            assert_eq!(Kind::of(path).map(Kind::command), Some("geometry.open"));
+        }
+        for path in ["part.FCStd", "part.3dm", "old.solidcraft"] {
+            assert_eq!(Kind::of(path).map(Kind::command), Some("geometry.open"), "{path}");
+        }
+        assert_eq!(Kind::of("old.solvecraft"), None);
+        for path in ["part.stl", "part.OBJ", "scan.ply", "part.glb"] {
+            assert_eq!(Kind::of(path).map(Kind::command), Some("geometry.import.mesh"), "{path}");
+        }
+        assert_eq!(Kind::of("part.unknown"), None);
         assert_eq!(Kind::of("noext"), None);
         assert_eq!(with_extension("a/b".into(), "fieldcraft"), "a/b.fieldcraft");
         assert_eq!(with_extension("a/b.FIELDCRAFT".into(), "fieldcraft"), "a/b.FIELDCRAFT");
+    }
+
+    #[test]
+    fn open_filters_follow_the_format_table() {
+        let any = &open_filters()[0];
+        for e in ["fieldcraft", "sc", "solidcraft", "step", "IGES", "fcstd", "3dm", "stl", "STL", "obj", "ply", "3mf", "glb", "msh"] {
+            assert!(any.extensions.iter().any(|x| x == e), "{e}");
+        }
+        assert!(filters(Kind::Mesh)[0].extensions.iter().any(|x| x == "stl"));
+        assert!(filters(Kind::Design).iter().any(|f| f.name == "FreeCAD"));
+    }
+
+    #[test]
+    fn step_picker_opens_the_assembly_and_a_failed_drop_keeps_it() {
+        let dir = temp("step-picker");
+        let path = dir.join("assembly.STP").to_string_lossy().into_owned();
+        std::fs::write(&path, fieldcraft_geometry::sample::step_assembly(10.0).unwrap()).unwrap();
+        let offered = Rc::new(RefCell::new(Vec::new()));
+        let mut app = ModelApp::new(Session::default());
+        app.services.pick_open = Some(answering(Some(path.clone()), offered.clone()));
+        app.open_dialog(None);
+        assert!(offered.borrow()[0].iter().any(|f| f.name == "STEP"));
+        assert_eq!(app.busy(), Some("Opening assembly.STP"));
+        app.wait_loaded();
+        assert_eq!(app.session.design.as_ref().unwrap().bodies.len(), 2);
+        assert_eq!(app.recent.paths, [path]);
+        let broken = dir.join("empty.step");
+        std::fs::write(&broken, []).unwrap();
+        app.open_path(&broken.to_string_lossy());
+        app.wait_loaded();
+        assert!(app.status.as_ref().is_some_and(|s| s.error && s.text.contains("empty.step")));
+        assert_eq!(app.session.design.as_ref().unwrap().bodies.len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2281,7 +2621,7 @@ pub(crate) mod tests {
         app.services.pick_open = Some(answering(Some(path.clone()), offered.clone()));
         app.start("mesh.import.orphan").unwrap();
         assert!(app.dialog.is_none());
-        assert_eq!(offered.borrow()[0][0], ORPHAN);
+        assert_eq!(offered.borrow()[0][0], orphan());
         assert_eq!(app.busy(), Some("Importing input.msh"));
         app.wait_loaded();
         assert_eq!(app.session.model.elements().len(), 1);
@@ -2311,7 +2651,10 @@ pub(crate) mod tests {
         // Save As through the save picker: the extension is added, the file becomes the model's.
         let bare = dir.join("beam").to_string_lossy().to_string();
         first.services.pick_save = Some(Box::new(move |name: &str, f: &[Filter]| {
-            assert_eq!((name, f.first().map(|f| f.extensions)), ("Untitled.fieldcraft", Some(&["fieldcraft"][..])));
+            assert_eq!(
+                (name, f.first().map(|f| f.extensions.iter().map(String::as_str).collect::<Vec<_>>())),
+                ("Untitled.fieldcraft", Some(vec!["fieldcraft"]))
+            );
             Some(bare.clone())
         }));
         first.start("file.save_as").unwrap();
@@ -2325,7 +2668,7 @@ pub(crate) mod tests {
         app.services.pick_open = Some(answering(Some(saved.clone()), offered.clone()));
         app.start("file.open").unwrap();
         assert!(app.dialog.is_none(), "a picker, not the form");
-        assert_eq!(offered.borrow()[0][0], MODEL, "Open Model offers models first");
+        assert_eq!(offered.borrow()[0][0], model(), "Open Model offers models first");
         assert_eq!(app.busy(), Some("Opening beam.fieldcraft"));
         app.wait_loaded();
         assert_eq!(app.session.model.elements().len(), first.session.model.elements().len());
@@ -2381,7 +2724,7 @@ pub(crate) mod tests {
         let mut app = ModelApp::new(Session::default());
         app.services.pick_open = Some(answering(Some(script.to_string_lossy().into_owned()), offered.clone()));
         app.run_script_dialog();
-        assert_eq!(offered.borrow()[0][0], SCRIPT, "a script picker offers JSON scripts");
+        assert_eq!(offered.borrow()[0][0], super::script(), "a script picker offers JSON scripts");
         assert!(!app.session.model.elements().is_empty(), "the script built the model");
         assert_eq!(app.status.as_ref().map(|s| (s.text.as_str(), s.error)), Some(("Script done", false)));
         let journal = app.session.journal.len();
@@ -2399,7 +2742,7 @@ pub(crate) mod tests {
         let offered = Rc::new(RefCell::new(Vec::new()));
         app.services.pick_open = Some(answering(None, offered.clone()));
         app.open_dialog(None);
-        assert_eq!(offered.borrow()[0], OPEN_FILTERS.to_vec(), "File > Open offers every type");
+        assert_eq!(offered.borrow()[0], open_filters(), "File > Open offers every type");
         assert!(app.loading.is_none());
         // A file that does not open: the model stays, the error is shown.
         let dir = temp("broken");
@@ -2566,7 +2909,7 @@ pub(crate) mod tests {
         app.run_script(&fieldcraft_engine::sample::cantilever()).unwrap();
         let t = target.clone();
         app.services.pick_save = Some(Box::new(move |name: &str, f: &[Filter]| {
-            assert_eq!((name, f.first().map(|f| f.extensions)), ("Untitled.inp", Some(&["inp"][..])));
+            assert_eq!((name, f.first().map(|f| f.extensions.iter().map(String::as_str).collect::<Vec<_>>())), ("Untitled.inp", Some(vec!["inp"])));
             Some(t.clone())
         }));
         app.start("deck.write.abaqus").unwrap();
@@ -2592,7 +2935,10 @@ pub(crate) mod tests {
         app.dialog = None;
         let t = target.clone();
         app.services.pick_save = Some(Box::new(move |name: &str, f: &[Filter]| {
-            assert_eq!((name, f.first().map(|f| f.extensions)), ("Cantilever (sample)-Load-reactions.csv", Some(&["csv"][..])));
+            assert_eq!(
+                (name, f.first().map(|f| f.extensions.iter().map(String::as_str).collect::<Vec<_>>())),
+                ("Cantilever (sample)-Load-reactions.csv", Some(vec!["csv"]))
+            );
             Some(t.clone())
         }));
         app.export_csv(params);
@@ -2738,12 +3084,14 @@ pub(crate) mod tests {
     #[test]
     fn a_picked_design_meshes_from_the_ribbon_with_the_defaults() {
         let dir = temp("path");
-        let design = dir.join("plate.solidcraft").to_string_lossy().to_string();
+        let design = dir.join("plate.sc").to_string_lossy().to_string();
         std::fs::write(&design, fieldcraft_geometry::sample::plate_design(&fieldcraft_geometry::sample::Plate::default()).unwrap()).unwrap();
         let offered = Rc::new(RefCell::new(Vec::new()));
         let mut app = ModelApp::new(Session::default());
-        app.services.pick_open = Some(answering(Some(design.clone()), offered));
+        app.services.pick_open = Some(answering(Some(design.clone()), offered.clone()));
         app.open_dialog(None);
+        assert!(offered.borrow()[0][0].extensions.iter().any(|x| x == "sc"));
+        assert!(filters(Kind::Design)[0].extensions.iter().any(|x| x == "sc"));
         app.wait_loaded();
         assert_eq!(app.session.design.as_ref().map(|d| d.bodies.len()), Some(1), "{:?}", app.status);
         assert!(!app.display().bounds.is_empty());

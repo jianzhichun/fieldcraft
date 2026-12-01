@@ -201,6 +201,9 @@ impl Host {
         // desktop app's dark default (`--theme light` would otherwise draw the dark theme's ink on
         // its light panels).
         app.ui.dark = cfg.dark;
+        // The app enters its language preference on every pass (`i18n::scope`): the session's
+        // language is that preference. This app has no preferences file, so nothing is saved.
+        app.set_language(cfg.language.into());
         if let Some(rs) = painter.render_state() {
             // The whole-window pass is 1 sample with a depth buffer (the viewport's pipelines
             // expect one); the 3D viewport paints into this same pass.
@@ -440,6 +443,7 @@ impl Host {
             None => self.cfg.language,
         };
         self.cfg.language = lang;
+        self.app.set_language(lang.into());
         // Every string on the next full frame is in the new language.
         self.need_full = true;
         self.dirty();
@@ -447,11 +451,13 @@ impl Host {
         if params.get("probe").and_then(Value::as_bool).unwrap_or(false) {
             let _language = solidcraft_ui_text::scope(lang);
             let catalogue: serde_json::Map<String, Value> =
-                PROBE_IDS.iter().map(|id| ((*id).to_string(), json!(solidcraft_ui_text::tr(id)))).collect();
+                PROBE_IDS.iter().map(|id| ((*id).to_string(), json!(solidcraft_ui_text::tr(*id)))).collect();
             let chrome: serde_json::Map<String, Value> =
                 PROBE_CHROME.iter().map(|text| ((*text).to_string(), json!(fieldcraft_ui_egui::words::ts(text)))).collect();
             result["catalogue"] = Value::Object(catalogue);
             result["chrome"] = Value::Object(chrome);
+            // The language the app itself draws its passes in (its preference, `i18n::scope`).
+            result["drawn"] = json!(self.app.language());
         }
         self.reply(writer, id, json!({"ok": true, "result": result}));
     }
@@ -1075,6 +1081,7 @@ mod tests {
         assert_eq!(zh["result"]["catalogue"]["cap.mesh.tet.generate"], "四面体网格", "{zh}");
         assert_eq!(zh["result"]["chrome"]["Solve"], "求解", "{zh}");
         assert_eq!(zh["result"]["chrome"]["File"], "文件", "{zh}");
+        assert_eq!(zh["result"]["drawn"], "zh", "the app draws its passes in Chinese: {zh}");
 
         // Switching to English changes every sample, and the catalogue label the toolbar reads.
         write_message(&mut out, &json!({"t":"call","id":2,"method":"ui.language","params":{"lang":"en","probe":true}}), &[]).unwrap();
@@ -1083,6 +1090,7 @@ mod tests {
         assert_eq!(en["result"]["catalogue"]["ui.hide"], "Hide", "{en}");
         assert_eq!(en["result"]["catalogue"]["cap.mesh.tet.generate"], "Tet Mesh", "{en}");
         assert_eq!(en["result"]["chrome"]["Solve"], "Solve", "{en}");
+        assert_eq!(en["result"]["drawn"], "en", "the app draws its passes in English: {en}");
 
         // An unknown language is refused and leaves the current one in place.
         write_message(&mut out, &json!({"t":"call","id":3,"method":"ui.language","params":{"lang":"fr"}}), &[]).unwrap();
@@ -1091,6 +1099,7 @@ mod tests {
         write_message(&mut out, &json!({"t":"call","id":4,"method":"ui.language","params":{"probe":true}}), &[]).unwrap();
         let still = read_reply(&mut client, &mut out, 4);
         assert_eq!(still["result"]["lang"], "en", "{still}");
+        assert_eq!(still["result"]["drawn"], "en", "{still}");
 
         write_message(&mut out, &json!({"t":"stop","why":"test"}), &[]).unwrap();
         let (bye, _) = read_type(&mut client, &mut out, "bye");

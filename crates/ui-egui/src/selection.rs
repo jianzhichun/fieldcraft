@@ -690,7 +690,7 @@ impl Picker<'_> {
                     || in_body(region)
                     || in_body(face)
                 {
-                    s.tris.push(SceneTri { p: t.p, normal: t.normal, color });
+                    s.tris.push(SceneTri::flat(t.p, t.normal, color));
                 }
             }
             for (l, tag) in self.display.lines.iter().zip(&self.index.line_tag) {
@@ -720,7 +720,7 @@ impl Picker<'_> {
             for t in &self.display.surface_tris {
                 let b = t.body as usize;
                 if whole(b) || marked.get(b).and_then(|f| f.get(t.face as usize)).copied().unwrap_or(false) {
-                    s.tris.push(SceneTri { p: t.p, normal: t.normal, color });
+                    s.tris.push(SceneTri::flat(t.p, t.normal, color));
                 }
             }
         }

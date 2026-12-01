@@ -1,6 +1,6 @@
 use super::lex::{canonical, error};
 use crate::Result;
-use fieldcraft_model::{ElementKind as K, Formulation, Integration, SectionKind};
+use fieldcraft_model::{BeamTheory, ElementKind as K, Formulation, Integration, SectionKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Family {
@@ -10,6 +10,7 @@ pub(super) enum Family {
     Strain,
     Axis,
     Beam,
+    PlanarBeam,
     Rod,
     PlanarRod,
 }
@@ -36,8 +37,10 @@ impl Type {
             (Family::Rod, t)
         } else if let Some(t) = normalized.strip_prefix("T2D") {
             (Family::PlanarRod, t)
-        } else if normalized == "B31" {
+        } else if normalized == "B31" || normalized == "B33" {
             (Family::Beam, "2")
+        } else if normalized == "B21" {
+            (Family::PlanarBeam, "2")
         } else if let Some(t) = normalized.strip_prefix('S') {
             (Family::Shell, t)
         } else {
@@ -65,7 +68,7 @@ impl Type {
             (Family::Shell | Family::Stress | Family::Strain | Family::Axis, "8") => K::Quad8,
             (Family::Rod | Family::PlanarRod, "2") => K::Rod2,
             (Family::Rod | Family::PlanarRod, "3") => K::Rod3,
-            (Family::Beam, "2") => K::Beam2,
+            (Family::Beam | Family::PlanarBeam, "2") => K::Beam2,
             _ => return Err(error(line, format!("unsupported element type `{name}`"))),
         };
         let out = Self {
@@ -75,12 +78,13 @@ impl Type {
                 integration: if reduced { Integration::Reduced } else { Integration::Full },
                 incompatible_modes: incompatible,
                 hybrid,
+                beam_theory: if normalized == "B33" { BeamTheory::EulerBernoulli } else { BeamTheory::Timoshenko },
             },
         };
         let section =
             fieldcraft_model::Section { set: "Set".into(), material: "Material".into(), kind: out.section(1.0), formulation: out.formulation };
         let written = super::super::element_type(kind, &section).map_err(|_| error(line, format!("unsupported element type `{name}`")))?;
-        let written = if family == Family::PlanarRod { written.replacen("T3D", "T2D", 1) } else { written };
+        let written = if matches!(family, Family::PlanarRod | Family::PlanarBeam) { super::super::planar_line_type(written) } else { written };
         if written != normalized {
             return Err(error(line, format!("unsupported element type `{name}`")));
         }
@@ -92,9 +96,11 @@ impl Type {
             Family::Shell => SectionKind::Shell { thickness, offset: 0.0, points: 5 },
             Family::Stress => SectionKind::PlaneStress { thickness },
             Family::Strain => SectionKind::PlaneStrain { thickness },
-            Family::Axis => SectionKind::Axisymmetric {},
+            Family::Axis => SectionKind::Axisymmetric { twist: false },
             Family::Rod | Family::PlanarRod => SectionKind::Rod { area: thickness },
-            Family::Beam => SectionKind::Beam { profile: fieldcraft_model::BeamProfile::Circle { radius: thickness }, orientation: [0., 0., -1.] },
+            Family::Beam | Family::PlanarBeam => {
+                SectionKind::Beam { profile: fieldcraft_model::BeamProfile::Circle { radius: thickness }, orientation: [0., 0., -1.] }
+            }
         }
     }
 }

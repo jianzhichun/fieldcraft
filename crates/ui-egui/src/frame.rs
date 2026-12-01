@@ -78,11 +78,35 @@ fn list<R>(
     (width, close): (f32, Close),
     add: impl FnOnce(&mut crate::ModelApp, &mut Ui) -> R,
 ) -> Option<egui::Rect> {
-    hang(app, ui, key, anchor, close, |app, ui| kit::Menu::show(ui, width, |ui| add(app, ui))).map(|r| r.response.rect)
+    hang(app, ui, key, anchor, close, |app, ui| list_surface(ui, width, |ui| add(app, ui))).map(|r| r.response.rect)
 }
 
-/// As [`menu`], for content that draws its own surface (the kit's workspace menu, the ribbon's
-/// drop-downs); clicks inside keep it open, so its rows close it themselves (or `ui.close()`).
+/// A list menu's surface around `add`'s rows, `width` wide ([`menu_surface`]), rows top-down
+/// with no gap: what the kit's `Menu::show` drew (since SolidCraft 0.53 its own menus are lists
+/// of [`kit::Item`]s, and that helper is for its tests only).
+fn list_surface<R>(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    menu_surface(ui, |ui| {
+        let t = solidcraft_theme::Tokens::get();
+        ui.set_width((width - t.space_6 * 2.0 - 2.0).max(0.0));
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ui.with_layout(egui::Layout::top_down(egui::Align::Min), add).inner
+    })
+}
+
+/// The kit's menu surface around `add`: its menu frame on a `Surface::Popup` card, rules in its
+/// menu rule stroke ([`kit::Menu::separator_stroke`]).
+pub fn menu_surface<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let bounds = ui.max_rect();
+    kit::Container::new(ui.ctx(), kit::Surface::Popup)
+        .show_frame(ui, kit::Menu::frame(), bounds, |ui| {
+            ui.visuals_mut().widgets.noninteractive.bg_stroke = kit::Menu::separator_stroke(&solidcraft_theme::Tokens::get());
+            add(ui)
+        })
+        .inner
+}
+
+/// As [`menu`], for content that draws its own surface ([`menu_surface`]: the workspace menu);
+/// clicks inside keep it open, so its rows close it themselves (or `ui.close()`).
 pub fn surface_popup<R>(
     app: &mut crate::ModelApp,
     ui: &Ui,
@@ -139,17 +163,6 @@ fn hang<R>(
         app.ui.menu = None;
     }
     Some(egui::InnerResponse { inner, response: shown.response })
-}
-
-/// The menu a right click on `response` opens: the kit's popup, [`MENU_W`] wide, for `add`'s rows.
-pub fn context_menu<R>(response: &egui::Response, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
-    kit::Menu::context(response, |ui| {
-        let t = solidcraft_theme::Tokens::get();
-        ui.set_width((MENU_W - t.space_6 * 2.0 - 2.0).max(0.0));
-        ui.spacing_mut().item_spacing.y = 0.0;
-        add(ui)
-    })
-    .map(|r| r.inner)
 }
 
 /// A menu's width.
@@ -313,12 +326,21 @@ mod tests {
             concat!("egui::Side", "Panel"),
             concat!("egui::TopBottom", "Panel"),
         ];
-        let mut bad = Vec::new();
-        for e in std::fs::read_dir(&dir).unwrap() {
-            let p = e.unwrap().path();
-            if p.extension().is_none_or(|x| x != "rs") {
-                continue;
+        fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    collect_rs_files(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
             }
+        }
+        let mut files = Vec::new();
+        collect_rs_files(&dir, &mut files);
+        files.sort();
+        let mut bad = Vec::new();
+        for p in files {
             let text = std::fs::read_to_string(&p).unwrap();
             // The app's code, not the tests that name what they look for.
             let code = text.split("#[cfg(test)]").next().unwrap_or_default();

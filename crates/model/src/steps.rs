@@ -19,6 +19,11 @@ pub const MAX_STEPS: usize = 1000;
 /// Most modes a frequency step extracts.
 pub const MAX_MODES: u32 = 100_000;
 
+/// The highest frequency a frequency or cavity step may name: below f64::MAX^¼ / (2π) (about
+/// 1.8e76 Hz), so (2π f)² stays below the square root of the largest f64, and k₀² = (2π f / c₀)²
+/// further still; a shift of that size times a matrix entry of the same range is finite.
+pub const MAX_HZ: f64 = 1e76;
+
 /// Most time increments an explicit dynamic step may ask for.
 pub const MAX_INCREMENTS: u64 = 1_000_000_000;
 
@@ -36,6 +41,17 @@ pub const MAX_FLUID_STEPS: u64 = 1_000_000_000;
 
 /// Most output frames a fluid step writes.
 pub const MAX_FLUID_FRAMES: u32 = 1000;
+
+fn one_point() -> u32 {
+    1
+}
+
+/// The most frequencies a driven step's sweep takes: each is a factorization of the model.
+pub const MAX_DRIVEN_POINTS: u32 = 10_000;
+
+fn second_order() -> u8 {
+    2
+}
 
 fn default_frames() -> u32 {
     10
@@ -77,7 +93,9 @@ pub enum Procedure {
     /// used only with `collision: "hrr"`). With `steady`, the run stops on its own once the flow stops changing ([`Steady`]); its
     /// length is then the most it may run. `turbulence` adds a subgrid eddy viscosity
     /// ([`Turbulence`]; none by default). `walls` is how the links into obstacles bounce back
-    /// ([`WallTreatment`], halfway by default).
+    /// ([`WallTreatment`], halfway by default). `inlet_ramp` raises the velocity faces from the initial field over that time
+    /// (none by default). `trace_bulk_one` relaxes the hybrid collision's density mode at the bulk rate 1
+    /// (off by default; `collision: "hrr"` only).
     Fluid {
         domain: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -100,6 +118,14 @@ pub enum Procedure {
         steady: Option<Steady>,
         #[serde(default, skip_serializing_if = "WallTreatment::is_halfway")]
         walls: WallTreatment,
+        /// The time over which every velocity face of the domain rises from the initial field to its velocity, as
+        /// ½ (1 − cos(π t / T)); none: the faces hold their velocities from the first step.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inlet_ramp: Option<f64>,
+        /// The hybrid collision's trace relaxation (`collision: "hrr"` only; off by default): the non-equilibrium density mode relaxed
+        /// at the bulk rate ω_b = 1 in every cell. See docs/manual/fluid/collision.md, "Trace relaxation".
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        trace_bulk_one: bool,
     },
     /// Heat conduction: the steady temperature field, or its history over time when `transient`
     /// is given. Temperature boundary conditions and heat loads (flux, convection, sources)
@@ -107,6 +133,34 @@ pub enum Procedure {
     HeatTransfer {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         transient: Option<Transient>,
+    },
+    /// The resonant modes of an electromagnetic cavity: the lowest `modes` frequencies at which
+    /// curl (1/μᵣ) curl E = k₀² εᵣ E has a field that vanishes tangentially on the perfect
+    /// conductors (k₀ = 2π f / c₀), optionally only those between `min_hz` and `max_hz`, on
+    /// Nédélec edge elements of `order` 1 or 2 (docs/rfc/0001-electromagnetics.md §3.3). The
+    /// elements are tetrahedra; every material in use has electromagnetic properties.
+    Cavity {
+        modes: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_hz: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_hz: Option<f64>,
+        #[serde(default = "second_order")]
+        order: u8,
+    },
+    /// The electromagnetic response to the modes its waveguide ports send in: at `points`
+    /// frequencies spaced evenly from `start_hz` to `stop_hz`, the field with
+    /// curl (1/μᵣ) curl E − k₀² εᵣ E = 0 inside, each port driven in turn and the others matched,
+    /// and the S-matrix of the ports, on Nédélec edge elements of `order` 1 or 2
+    /// (docs/rfc/0001-phase3-driven.md). The elements are tetrahedra; every material in use has
+    /// electromagnetic properties.
+    Driven {
+        start_hz: f64,
+        stop_hz: f64,
+        #[serde(default = "one_point")]
+        points: u32,
+        #[serde(default = "second_order")]
+        order: u8,
     },
     /// Steady heat conduction and the static equilibrium of the thermal strains it causes,
     /// together: every boundary condition and load of the step acts.
@@ -172,15 +226,28 @@ pub enum WallTreatment {
     /// curved walls second order in position. The box's own walls stay halfway (they lie
     /// halfway), and heat keeps its halfway walls.
     Interpolated,
+    /// [`WallTreatment::Interpolated`] with the quadratic form of the same scheme: the
+    /// characteristic is read from three nodes in line (the quadratic interpolation of Bouzidi et al. 2001,
+    /// checked here against continuity at q = ½ and a parabola) where the flow has them, from two elsewhere. The measured
+    /// flow rates of a channel turned against the grid are in
+    /// `docs/manual/fluid/boundary-conditions.md`. Walls at rest only: a
+    /// link on a moving wall keeps the linear form.
+    InterpolatedQuadratic,
 }
 
 impl WallTreatment {
-    /// `halfway` or `interpolated`, as written in the model.
+    /// `halfway`, `interpolated` or `interpolated_quadratic`, as written in the model.
     pub fn name(self) -> &'static str {
         match self {
             WallTreatment::Halfway => "halfway",
             WallTreatment::Interpolated => "interpolated",
+            WallTreatment::InterpolatedQuadratic => "interpolated_quadratic",
         }
+    }
+
+    /// Whether links into obstacles bounce back where the surface crosses them, in either form.
+    pub fn is_interpolated(self) -> bool {
+        matches!(self, WallTreatment::Interpolated | WallTreatment::InterpolatedQuadratic)
     }
 
     pub fn is_halfway(&self) -> bool {
@@ -293,28 +360,45 @@ pub enum Turbulence {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         wall_model: Option<WallModel>,
     },
+    /// The Spalart–Allmaras one-equation model (P. R. Spalart, S. R. Allmaras, La Recherche
+    /// Aérospatiale 1994(1):5–21), in the negative form of Allmaras, Johnson and Spalart (ICCFD7,
+    /// 2012): a Reynolds-averaged eddy viscosity ν_t = ν̃ f_v1 from a transported ν̃. It replaces
+    /// a subgrid model, never adds to one. `inflow_ratio` is ν̃/ν at inflows and in the initial
+    /// field (3 by default, as NASA's Turbulence Modeling Resource recommends).
+    /// `prandtl` and `wall_model` as for Smagorinsky's model.
+    SpalartAllmaras {
+        #[serde(default = "default_turbulent_prandtl")]
+        prandtl: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wall_model: Option<WallModel>,
+        #[serde(default = "default_sa_inflow_ratio")]
+        inflow_ratio: f64,
+    },
 }
 
 impl Turbulence {
-    /// `smagorinsky` or `vreman`, as written in the model.
+    /// `smagorinsky`, `vreman` or `spalart_allmaras`, as written in the model.
     pub fn name(self) -> &'static str {
         match self {
             Turbulence::Smagorinsky { .. } => "smagorinsky",
             Turbulence::Vreman { .. } => "vreman",
+            Turbulence::SpalartAllmaras { .. } => "spalart_allmaras",
         }
     }
 
-    /// The model's constant (Smagorinsky's C, or Vreman's Smagorinsky-equivalent C_s).
-    pub fn constant(self) -> f64 {
+    /// A subgrid model's constant (Smagorinsky's C, or Vreman's Smagorinsky-equivalent C_s);
+    /// none for the Spalart–Allmaras model.
+    pub fn constant(self) -> Option<f64> {
         match self {
-            Turbulence::Smagorinsky { constant, .. } | Turbulence::Vreman { constant, .. } => constant,
+            Turbulence::Smagorinsky { constant, .. } | Turbulence::Vreman { constant, .. } => Some(constant),
+            Turbulence::SpalartAllmaras { .. } => None,
         }
     }
 
     /// The turbulent Prandtl number of the heat diffusivity ν_t / Pr_t.
     pub fn prandtl(self) -> f64 {
         match self {
-            Turbulence::Smagorinsky { prandtl, .. } | Turbulence::Vreman { prandtl, .. } => prandtl,
+            Turbulence::Smagorinsky { prandtl, .. } | Turbulence::Vreman { prandtl, .. } | Turbulence::SpalartAllmaras { prandtl, .. } => prandtl,
         }
     }
 
@@ -322,14 +406,16 @@ impl Turbulence {
     pub fn van_driest(self) -> Option<f64> {
         match self {
             Turbulence::Smagorinsky { van_driest, .. } => van_driest,
-            Turbulence::Vreman { .. } => None,
+            Turbulence::Vreman { .. } | Turbulence::SpalartAllmaras { .. } => None,
         }
     }
 
     /// The wall model of the fluid cells next to no-slip walls.
     pub fn wall_model(self) -> Option<WallModel> {
         match self {
-            Turbulence::Smagorinsky { wall_model, .. } | Turbulence::Vreman { wall_model, .. } => wall_model,
+            Turbulence::Smagorinsky { wall_model, .. } | Turbulence::Vreman { wall_model, .. } | Turbulence::SpalartAllmaras { wall_model, .. } => {
+                wall_model
+            }
         }
     }
 }
@@ -351,6 +437,23 @@ pub enum WallModel {
     /// algorithm and validation using turbulent channel flow*, Fluid Dyn. Res. 53:045506, 2021,
     /// doi:10.1088/1873-7005/ac1782).
     SpaldingBounce,
+    /// Han, Ooka and Kikumoto's on-node wall ([`WallModel::SpaldingBounce`]) with the wall law of
+    /// the Spalart–Allmaras model itself in place of Spalding's: the stress is the one of the mean
+    /// velocity the model produces in a layer of constant total stress, u⁺(y⁺) = ∫ dy⁺ / (1 + κ y⁺
+    /// f_v1(κ y⁺)) with the model's κ 0.41 and c_v1 7.1, and the first interior node's ν̃ is
+    /// κ u_τ y, the model's exact solution there (P. R. Spalart, S. R. Allmaras, *A one-equation
+    /// turbulence model for aerodynamic flows*, AIAA-92-0439, 1992, eqs. 7–9 and the section "Near-wall
+    /// region, finite Reynolds number"; La Recherche Aérospatiale 1994(1):5–21). Only
+    /// with `spalart_allmaras` turbulence; where it runs is `spalding_bounce`'s.
+    SpalartAllmarasBounce,
+    /// [`WallModel::SpaldingBounce`]'s wall with Spalding's law read at the node four cells from the wall instead
+    /// of the first, and Malaspinas and Sagaut's mixing-length eddy viscosity (J. Comput. Phys. 275:25–40, 2014,
+    /// eqs. 57–58, κ 0.384, A⁺ 26) in place of the subgrid model on the three rows below it. Reading the law
+    /// away from the first cells follows Kawai & Larsson (Phys. Fluids 24:015105, 2012, §III.B), who ask
+    /// for a sample away from the wall's first cells (§III) and a matching height of about 0.1δ (§III.B). Four cells
+    /// is our choice for the first; it satisfies the second only from about 40 cells per δ (0.25δ, 0.167δ and 0.125δ
+    /// at 16, 24 and 32).
+    SpaldingBounceMatched,
     /// Our halfway variant of a wall-function bounce, not Han, Ooka and Kikumoto's scheme: a
     /// plane no-slip box face at rest lies halfway along the links and reflects its populations
     /// specularly (no drag of its own), and after streaming each wall cell gives the face the
@@ -362,8 +465,19 @@ pub enum WallModel {
     SpaldingBounceHalfway,
 }
 
+impl WallModel {
+    /// Whether it is Han, Ooka and Kikumoto's on-node wall (with either law).
+    pub fn is_on_node(self) -> bool {
+        matches!(self, WallModel::SpaldingBounce | WallModel::SpaldingBounceMatched | WallModel::SpalartAllmarasBounce)
+    }
+}
+
 fn default_turbulent_prandtl() -> f64 {
     0.9
+}
+
+fn default_sa_inflow_ratio() -> f64 {
+    3.0
 }
 
 /// Most quantities a steady-state rule monitors besides the residual.
@@ -1106,6 +1220,8 @@ impl Procedure {
             Procedure::CoupledTemperatureDisplacement {} => "coupled_temperature_displacement",
             Procedure::Fluid { .. } => "fluid",
             Procedure::NonlinearStatic(_) => "nonlinear_static",
+            Procedure::Cavity { .. } => "cavity",
+            Procedure::Driven { .. } => "driven",
         }
     }
 
@@ -1120,7 +1236,12 @@ impl Procedure {
     /// Whether the procedure solves for the motion of the solids (not pure heat transfer or
     /// fluid flow).
     pub fn is_structural(&self) -> bool {
-        !matches!(self, Procedure::HeatTransfer { .. } | Procedure::Fluid { .. })
+        !matches!(self, Procedure::HeatTransfer { .. } | Procedure::Fluid { .. } | Procedure::Cavity { .. } | Procedure::Driven { .. })
+    }
+
+    /// Whether the procedure solves for the electric field.
+    pub fn is_electromagnetic(&self) -> bool {
+        matches!(self, Procedure::Cavity { .. } | Procedure::Driven { .. })
     }
 
     /// Whether the procedure solves for temperatures.
@@ -1149,7 +1270,7 @@ impl Procedure {
         if let Procedure::NonlinearStatic(n) = self {
             return n.validate();
         }
-        if let Procedure::Fluid { end_time, steps, time_step, frames, magic, sigma, ref steady, .. } = *self {
+        if let Procedure::Fluid { end_time, steps, time_step, frames, magic, sigma, ref steady, inlet_ramp, .. } = *self {
             if let Some(st) = steady {
                 st.validate()?;
             }
@@ -1163,6 +1284,9 @@ impl Procedure {
             }
             if let Some(dt) = time_step {
                 crate::positive("time step", dt)?;
+            }
+            if let Some(t) = inlet_ramp {
+                crate::positive("the inlet ramp time", t)?;
             }
             if !(1..=MAX_FLUID_FRAMES).contains(&frames) {
                 return Err(Error::Invalid(format!("a fluid step writes 1 to {MAX_FLUID_FRAMES} frames, got {frames}")));
@@ -1187,13 +1311,34 @@ impl Procedure {
                 finite("buckling shift", s)?;
             }
         }
-        if let Procedure::Frequency { modes, min_hz, max_hz } = *self {
+        if let Procedure::Driven { start_hz, stop_hz, points, .. } = *self {
+            for f in [start_hz, stop_hz] {
+                if !(finite("frequency", f)? > 0.0 && f <= MAX_HZ) {
+                    return Err(Error::Invalid(format!("a driven step's frequencies are above 0 and at most {MAX_HZ:e} Hz, got {f}")));
+                }
+            }
+            if !(1..=MAX_DRIVEN_POINTS).contains(&points) {
+                return Err(Error::Invalid(format!("a driven step takes 1 to {MAX_DRIVEN_POINTS} frequencies, got {points}")));
+            }
+            if start_hz > stop_hz || (points > 1 && start_hz == stop_hz) {
+                return Err(Error::Invalid(format!("the frequency sweep {start_hz}..{stop_hz} with {points} points is empty or reversed")));
+            }
+        }
+        if let Procedure::Cavity { order, .. } | Procedure::Driven { order, .. } = *self
+            && !(1..=2).contains(&order)
+        {
+            return Err(Error::Invalid(format!("edge elements are of order 1 or 2, got {order}")));
+        }
+        if let Procedure::Frequency { modes, min_hz, max_hz } | Procedure::Cavity { modes, min_hz, max_hz, .. } = *self {
             if !(1..=MAX_MODES).contains(&modes) {
-                return Err(Error::Invalid(format!("a frequency step extracts 1 to {MAX_MODES} modes, got {modes}")));
+                return Err(Error::Invalid(format!("a {} step extracts 1 to {MAX_MODES} modes, got {modes}", self.name())));
             }
             for f in [min_hz, max_hz].into_iter().flatten() {
                 if finite("frequency", f)? < 0.0 {
                     return Err(Error::Invalid(format!("frequencies are not negative, got {f}")));
+                }
+                if f > MAX_HZ {
+                    return Err(Error::Invalid(format!("frequencies are at most {MAX_HZ:e} Hz, got {f}")));
                 }
             }
             if let (Some(lo), Some(hi)) = (min_hz, max_hz)
@@ -1214,6 +1359,7 @@ impl Procedure {
             // Velocity, pressure and wall forces, always.
             Procedure::Fluid { .. } => BTreeSet::new(),
             Procedure::HeatTransfer { .. } => [OutputVariable::Temperature, OutputVariable::HeatFlux].into_iter().collect(),
+            Procedure::Cavity { .. } | Procedure::Driven { .. } => [OutputVariable::ElectricField].into_iter().collect(),
             Procedure::CoupledTemperatureDisplacement {} => {
                 OutputVariable::ALL.into_iter().chain([OutputVariable::Temperature, OutputVariable::HeatFlux]).collect()
             }
@@ -1235,6 +1381,8 @@ pub enum OutputVariable {
     Temperature,
     /// Heat flux at the integration points (heat transfer).
     HeatFlux,
+    /// The electric field of each mode (electromagnetic steps).
+    ElectricField,
 }
 
 impl OutputVariable {
@@ -1251,6 +1399,16 @@ impl OutputVariable {
             OutputVariable::Strain => "strain",
             OutputVariable::Temperature => "temperature",
             OutputVariable::HeatFlux => "heat_flux",
+            OutputVariable::ElectricField => "electric_field",
+        }
+    }
+
+    /// Whether a step of `procedure` computes it.
+    pub fn computed_by(self, procedure: &Procedure) -> bool {
+        match self {
+            OutputVariable::Temperature | OutputVariable::HeatFlux => procedure.is_thermal(),
+            OutputVariable::ElectricField => procedure.is_electromagnetic(),
+            _ => procedure.is_structural(),
         }
     }
 
@@ -1490,6 +1648,78 @@ fn switch(active: &mut BTreeSet<String>, name: &str, on: bool) {
 mod tests {
     use super::*;
     use crate::{BoundaryCondition, Set, Target};
+
+    #[test]
+    fn a_frequency_range_is_bounded() {
+        let cavity = |min_hz, max_hz| Procedure::Cavity { modes: 3, min_hz, max_hz, order: 1 };
+        let frequency = |min_hz, max_hz| Procedure::Frequency { modes: 3, min_hz, max_hz };
+        for p in [cavity(Some(1e9), Some(MAX_HZ)), frequency(None, Some(MAX_HZ))] {
+            assert!(p.validate().is_ok(), "{p:?}");
+        }
+        // 6.4e161 Hz makes k₀² overflow.
+        for p in [cavity(Some(6.4e161), None), cavity(None, Some(2.0 * MAX_HZ)), frequency(Some(1e300), None)] {
+            assert!(matches!(p.validate(), Err(Error::Invalid(_))), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn a_driven_sweep_is_bounded() {
+        let driven = |start_hz, stop_hz, points, order| Procedure::Driven { start_hz, stop_hz, points, order };
+        for p in [driven(1e9, 1e9, 1, 1), driven(1e9, 2e9, 11, 2), driven(1e9, MAX_HZ, MAX_DRIVEN_POINTS, 2)] {
+            assert!(p.validate().is_ok(), "{p:?}");
+        }
+        for p in [
+            driven(0.0, 1e9, 3, 2),
+            driven(-1.0, 1e9, 3, 2),
+            driven(1e9, f64::NAN, 3, 2),
+            driven(1e9, 2.0 * MAX_HZ, 3, 2),
+            driven(2e9, 1e9, 3, 2),
+            driven(1e9, 1e9, 3, 2),
+            driven(1e9, 2e9, 0, 2),
+            driven(1e9, 2e9, MAX_DRIVEN_POINTS + 1, 2),
+            driven(1e9, 2e9, 3, 3),
+        ] {
+            assert!(matches!(p.validate(), Err(Error::Invalid(_))), "{p:?}");
+        }
+        assert!(driven(1e9, 2e9, 3, 2).is_electromagnetic() && !driven(1e9, 2e9, 3, 2).is_structural());
+    }
+
+    #[test]
+    fn a_waveguide_port_is_a_numbered_set_of_faces() {
+        let port = |target: Target, port| BoundaryCondition::WaveguidePort { target, port };
+        assert!(port(Target::Set("in".into()), 1).validate().is_ok());
+        assert!(port(Target::Set("in".into()), crate::MAX_PORTS).validate().is_ok());
+        for bad in
+            [port(Target::Set("in".into()), 0), port(Target::Set("in".into()), crate::MAX_PORTS + 1), port(Target::ReferencePoint("RP".into()), 1)]
+        {
+            assert!(bad.validate().is_err(), "{bad:?}");
+        }
+        assert!(port(Target::Set("in".into()), 1).is_electromagnetic());
+    }
+
+    #[test]
+    fn an_inlet_ramp_is_a_positive_finite_time() {
+        let fluid = |inlet_ramp| Procedure::Fluid {
+            domain: "Flow".into(),
+            end_time: Some(1.0),
+            steps: None,
+            time_step: None,
+            frames: 1,
+            magic: None,
+            sigma: None,
+            collision: None,
+            turbulence: None,
+            steady: None,
+            walls: WallTreatment::Halfway,
+            inlet_ramp,
+            trace_bulk_one: false,
+        };
+        assert!(fluid(None).validate().is_ok());
+        assert!(fluid(Some(2.0)).validate().is_ok());
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(fluid(Some(bad)).validate().is_err(), "the inlet ramp {bad} was accepted");
+        }
+    }
 
     #[test]
     fn steps_keep_order_and_an_explicit_table() {

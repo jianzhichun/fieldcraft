@@ -36,6 +36,11 @@ pub struct Frame {
     /// otherwise).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fill: Vec<f32>,
+    /// The density of every cell (kg/m³) when the result carries one: a compressible flow read
+    /// from another solver. Empty otherwise: the fluid's reference density
+    /// ([`crate::PortProperties::density`]) holds in every cell.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub density: Vec<f32>,
     /// The total fluid mass (density times volume): with a free surface the liquid's.
     pub mass: f64,
 }
@@ -64,6 +69,20 @@ pub struct ZoneHistory {
     pub pressure: Vec<f64>,
     /// A fan's pressure rise from its curve at that time (empty for a porous zone).
     pub fan_rise: Vec<f64>,
+    /// Its share of one zone of the whole model: ½ per symmetry plane it reaches, else 1.
+    #[serde(default = "whole", skip_serializing_if = "is_whole")]
+    pub share: f64,
+}
+
+/// A share of one part of the whole model: 1 for a part clear of every symmetry plane (and in
+/// results saved before symmetry planes).
+fn whole() -> f64 {
+    1.0
+}
+
+/// Whether a saved part can omit its default share of one.
+fn is_whole(share: &f64) -> bool {
+    *share == 1.0
 }
 
 /// The liquid's extent and volume over time, with a free surface (one entry per
@@ -95,8 +114,12 @@ pub struct SolidResult {
     pub body: String,
     /// Its cells (grid indices), in cell order.
     pub cells: Vec<u32>,
-    /// The heat it generates (model units).
+    /// The heat it generates in the box (model units): its power times `power_share`.
     pub power: f64,
+    /// Its share of one body of the whole model, which its entered power is for: ½ per symmetry
+    /// plane it reaches (it continues across the plane as its mirror image), else 1.
+    #[serde(default = "whole", skip_serializing_if = "is_whole")]
+    pub power_share: f64,
     /// The factor its heat capacity was scaled by for a steady state (1 otherwise).
     pub capacity_scale: f64,
     /// The highest temperature it may reach (kelvin), when the model gives one.
@@ -165,9 +188,12 @@ pub struct FluidStats {
     /// results encoding skips it (none when read back), so results saved before it read unchanged.
     #[serde(skip)]
     pub shear_dependent_tau: Option<ShearDependentTau>,
-    /// The characteristic velocity (model units), its lattice value and its lattice Mach number.
+    /// The characteristic velocity (model units) and its lattice value.
     pub velocity: f64,
     pub lattice_velocity: f64,
+    /// A Mach number, and which one it is. A lattice run holds its characteristic velocity's
+    /// lattice Mach number (an estimate). A case read back from OpenFOAM has no lattice, so it holds
+    /// the largest physical Mach number U/c over the cells read (c the local speed of sound).
     pub mach: f64,
     /// Fluid cells times steps.
     pub cell_updates: u64,
@@ -389,6 +415,29 @@ pub fn solve_fluid_checkpointed(
     run_checkpointed(&setup, &mut flow, limits, Some(store))
 }
 
+/// Advance `steps` (at least 1) to a step whose wall forces are sampled, and return the forces of the step before
+/// it (`None` when no step came before: the very first step of a run). A wall's force near τ⁺ = ½ alternates step
+/// by step (the non-equilibrium stress at a bounce-back wall relaxes by 1 − ω → −1), so a sample is the mean of two
+/// consecutive steps (A. J. C. Ladd, J. Fluid Mech. 271:285–309, 1994).
+fn advance_to_force_sample(flow: &mut dyn Backend, steps: u64) -> Result<Option<Vec<[f64; 3]>>> {
+    if steps > 1 {
+        flow.advance(steps - 1)?;
+    }
+    let before = if flow.steps_done() > 0 { Some(flow.forces()?) } else { None };
+    flow.advance(1)?;
+    Ok(before)
+}
+
+/// The mean of the forces of two consecutive steps; the last step's alone when there is no step before it.
+/// The two readings come from one backend, so they have one entry per wall: a mismatch is an error.
+fn two_step_forces(before: Option<Vec<[f64; 3]>>, last: Vec<[f64; 3]>) -> Result<Vec<[f64; 3]>> {
+    let Some(before) = before else { return Ok(last) };
+    if before.len() != last.len() {
+        return Err(Error::Invalid(format!("wall forces of two steps differ in count ({} and {})", before.len(), last.len())));
+    }
+    Ok(last.iter().zip(&before).map(|(l, p)| [0, 1, 2].map(|a| 0.5 * (l[a] + p[a]))).collect())
+}
+
 fn frame(setup: &Setup, flow: &mut dyn Backend, step: u64, validity: &mut crate::validity::Sampler) -> Result<Frame> {
     let n = setup.grid.len();
     let mut velocity = Vec::new();
@@ -429,7 +478,7 @@ fn frame(setup: &Setup, flow: &mut dyn Backend, step: u64, validity: &mut crate:
         }
     }
     let mass = flow.mass()? * setup.density * setup.grid.spacing.powi(3);
-    Ok(Frame { time: step as f64 * setup.time_step, step, velocity, pressure, temperature, fill, mass })
+    Ok(Frame { time: step as f64 * setup.time_step, step, velocity, pressure, temperature, fill, density: Vec::new(), mass })
 }
 
 /// Run a prepared flow (fresh from [`Flow::new`], possibly with its own initial state, on any
@@ -450,6 +499,9 @@ fn run_checkpointed(
 ) -> Result<FluidResult> {
     if store.is_some() && setup.domain.has_baffles() {
         return Err(Error::Invalid("baffles do not support checkpoint/resume yet".into()));
+    }
+    if let Some((face, _)) = setup.domain.characteristic_outlet().filter(|_| store.is_some()) {
+        return Err(Error::Invalid(format!("not supported yet: a checkpoint of a characteristic outflow (box face {})", face.name())));
     }
     let checkpoint_every = store.as_ref().map_or(0, |s| s.every());
     if store.is_some() && (checkpoint_every == 0 || flow.name() != "cpu") {
@@ -474,7 +526,7 @@ fn run_checkpointed(
     let mut zones: Vec<ZoneHistory> = setup
         .zones
         .iter()
-        .map(|z| ZoneHistory { name: z.name.clone(), fan: z.is_fan(), flow: Vec::new(), pressure: Vec::new(), fan_rise: Vec::new() })
+        .map(|z| ZoneHistory { name: z.name.clone(), fan: z.is_fan(), flow: Vec::new(), pressure: Vec::new(), fan_rise: Vec::new(), share: z.share })
         .collect();
     let (qs, ps) = (setup.volume_flow_scale(), setup.pressure_scale());
     let mut surface: Option<SurfaceHistory> = setup.surface.as_ref().map(|_| SurfaceHistory::default());
@@ -497,7 +549,9 @@ fn run_checkpointed(
     fieldcraft_model::progress::stage("Fluid steps", Some(total as f64), "");
     let mut monitor = Monitor::new(setup, flow)?;
     if let Some(m) = monitor.as_mut() {
-        m.sample_observed(setup, flow, 0, Some(&mut validity))?;
+        // Before the first step: the backend's initial wall forces (no step has been taken).
+        let initial = flow.forces()?;
+        m.sample_observed(setup, flow, 0, Some(&mut validity), &initial)?;
     }
     let mut sound = true;
     let mut k = 0u64;
@@ -544,7 +598,10 @@ fn run_checkpointed(
         if let Some(period) = k.checked_div(checkpoint_every) {
             next = next.min((period + 1).saturating_mul(checkpoint_every));
         }
-        match (flow.advance(next - k), monitor.as_mut()) {
+        let force_sample = next.is_multiple_of(every) || next == total || monitor.as_ref().is_some_and(|m| m.samples_at(next));
+        let mut before = None;
+        let advanced = if force_sample { advance_to_force_sample(flow, next - k).map(|b| before = b) } else { flow.advance(next - k) };
+        match (advanced, monitor.as_mut()) {
             (Ok(()), _) => {}
             (Err(Error::Unstable(e)), Some(m)) => {
                 if store.is_some() {
@@ -572,9 +629,12 @@ fn run_checkpointed(
         if k.is_multiple_of(64) || k == total {
             fieldcraft_model::progress::count(k as f64);
         }
+        let sampled = if force_sample { Some(two_step_forces(before, flow.forces()?)?) } else { None };
         if k.is_multiple_of(every) || k == total {
             history_times.push(k as f64 * setup.time_step);
-            for (h, f) in forces.iter_mut().zip(flow.forces()?) {
+            // The force sample of this step (read with the chunk: `force_sample` holds at every history sample).
+            let wall_forces = sampled.as_deref().ok_or_else(|| Error::Invalid("a history sample without its wall forces".into()))?;
+            for (h, f) in forces.iter_mut().zip(wall_forces) {
                 h.push(f.map(|c| c * fs));
             }
             if !zones.is_empty() {
@@ -604,13 +664,16 @@ fn run_checkpointed(
         }
         if let Some(m) = monitor.as_mut()
             && m.samples_at(k)
-            && let Some(reason) = m.sample_observed(setup, flow, k, Some(&mut validity))?
         {
-            sound = reason != StopReason::Diverged;
-            if sound && out_frames.last().is_some_and(|f| f.step != k) {
-                out_frames.push(frame(setup, flow, k, &mut validity)?);
+            // A monitor sample is a force sample (see `force_sample`): its wall forces were read with the chunk.
+            let forces = sampled.as_deref().ok_or_else(|| Error::Invalid("a monitor sample without its wall forces".into()))?;
+            if let Some(reason) = m.sample_observed(setup, flow, k, Some(&mut validity), forces)? {
+                sound = reason != StopReason::Diverged;
+                if sound && out_frames.last().is_some_and(|f| f.step != k) {
+                    out_frames.push(frame(setup, flow, k, &mut validity)?);
+                }
+                finished = true;
             }
-            finished = true;
         }
         if sound
             && let Some(s) = store.as_mut()
@@ -674,6 +737,12 @@ fn run_checkpointed(
     if let (Some(clamps), Some(r)) = (flow.viscosity_clamps(), &setup.rheology) {
         warnings.extend(clamps.warning(flow.fluid_cells(), r.tau));
     }
+    let held = flow.characteristic_held();
+    if held > 0 {
+        warnings.push(format!(
+            "the characteristic outlet did not absorb in {held} cell updates: there its balance was not finite and positive (check the run for divergence) or the cell has no fluid cell inside it (an obstacle in the outlet's inner layer)"
+        ));
+    }
     for body in flow.empty_obstacles() {
         warnings.push(format!("obstacle `{body}` covers no cell centre: it is smaller than the spacing or outside the box"));
     }
@@ -684,6 +753,15 @@ fn run_checkpointed(
             w.halfway() + w.interpolated,
             w.no_second_node,
             w.no_crossing
+        ));
+    }
+    if let Some(w) = flow.wall_links().filter(|w| w.linear() > 0) {
+        warnings.push(format!(
+            "quadratic interpolated walls: {} of {} interpolated wall links kept the linear form ({} on a moving wall, which the quadratic form has no term for, {} without the fluid cells in line it reads)",
+            w.linear(),
+            w.interpolated,
+            w.linear_moving_wall,
+            w.linear_too_few_nodes
         ));
     }
     if flow.name() != "cpu" {
@@ -725,7 +803,8 @@ fn run_checkpointed(
             radiated: if s.radiation.is_some() { radiated.get(k).cloned().unwrap_or_default() } else { Vec::new() },
             body: s.body.clone(),
             cells: flow.conducting().get(k).cloned().unwrap_or_default(),
-            power: s.power * hs,
+            power: s.power * hs * flow.power_share().get(k).copied().unwrap_or(1.0),
+            power_share: flow.power_share().get(k).copied().unwrap_or(1.0),
             capacity_scale: s.capacity_scale,
             limit: s.limit,
         })
@@ -733,6 +812,20 @@ fn run_checkpointed(
     let forces: Vec<_> =
         flow.groups().iter().zip(forces).map(|(g, force)| ForceHistory { name: g.name.clone(), body: g.body.clone(), force }).collect();
     let validity = crate::validity::Report::new(validity.samples, validity.every, every, &forces)?;
+    // The setup's Mach number is an estimate from the characteristic velocity; the sampled fields
+    // give the true largest speed over every fluid cell, open layers included.
+    if let Some(peak) = validity.peak_mach()
+        && peak.mach_max > crate::setup::MACH_WARNING
+    {
+        warnings.push(format!(
+            "the largest local Mach number over the fluid cells is {:.3} (lattice speed {:.3}), above {:.1}: the compressibility error, of order Ma² ≈ {:.0}%, is visible; the setup estimated {:.3} from the characteristic velocity; lower the time step",
+            peak.mach_max,
+            peak.mach_max * crate::lattice::CS2.sqrt(),
+            crate::setup::MACH_WARNING,
+            100.0 * peak.mach_max * peak.mach_max,
+            setup.mach
+        ));
+    }
     if validity.within_study_envelope == Some(false) {
         warnings.push("sampled fields exceed the proposed low-Mach study envelope (density departure 0.02, local Mach 0.2); execution completion does not establish validity".into());
     }

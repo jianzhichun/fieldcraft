@@ -16,12 +16,13 @@
 pub mod abaqus;
 pub mod lsdyna;
 pub mod nastran;
+pub mod openfoam;
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use fieldcraft_model::nodal::edge_pressure;
 use fieldcraft_model::units::{DisplaySystem, Preset};
-use fieldcraft_model::{BoundaryCondition, Diagnostic, Load, Model, Resolved, ResolvedDirection};
+use fieldcraft_model::{BoundaryCondition, Coupling, CouplingKind, Diagnostic, Load, Model, Resolved, ResolvedDirection};
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum Error {
@@ -33,6 +34,9 @@ pub enum Error {
     Model(#[from] fieldcraft_model::Error),
     #[error("limit reached: {0}")]
     Limit(String),
+    /// A file of another program's format that does not read as that format (named).
+    #[error("reading {format}: {message}")]
+    Read { format: &'static str, message: String },
     /// Invalid or unsupported input data, at its original one-based physical line.
     #[error("Abaqus input line {line}: {message}")]
     Parse { line: usize, message: String },
@@ -148,6 +152,8 @@ pub(crate) fn unsupported(format: &'static str, items: BTreeSet<String>) -> Resu
 /// Heat transfer in a model, which no writer expresses yet: heat transfer and coupled
 /// temperature–displacement steps, temperature boundary conditions, heat loads, temperature
 /// fields and initial (temperature or stress) fields. Thermal material properties alone are left out of the decks (nothing uses them).
+/// Electromagnetics, which no deck format describes: its steps, perfect conductors and the
+/// materials with electromagnetic properties.
 pub(crate) fn thermal_items(model: &Model) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for step in model.steps().iter().filter(|s| s.procedure.is_thermal()) {
@@ -155,6 +161,18 @@ pub(crate) fn thermal_items(model: &Model) -> BTreeSet<String> {
     }
     for name in model.boundary_conditions().iter().filter(|(_, b)| b.is_thermal()).map(|(n, _)| n) {
         out.insert(format!("boundary condition `{name}`: prescribed temperatures (not written to decks yet)"));
+    }
+    // Electromagnetic steps and their conductors: none of the structural deck formats
+    // describes them.
+    for step in model.steps().iter().filter(|s| s.procedure.is_electromagnetic()) {
+        out.insert(format!("step `{}`: {} steps (no deck format describes them)", step.name, step.procedure.name()));
+    }
+    for name in model.boundary_conditions().iter().filter(|(_, b)| b.is_electromagnetic()).map(|(n, _)| n) {
+        out.insert(format!("boundary condition `{name}`: conductors (no deck format describes them)"));
+    }
+    // A material's permittivity and permeability too: left out, a deck would drop them unsaid.
+    for name in model.materials().iter().filter(|(_, m)| m.electromagnetic.is_some()).map(|(n, _)| n) {
+        out.insert(format!("material `{name}`: electromagnetic properties (no deck format describes them)"));
     }
     for (name, load) in model.loads().iter().filter(|(_, l)| l.is_thermal() || matches!(l, Load::Temperature { .. })) {
         out.insert(format!("load `{name}`: {} loads (not written to decks yet)", load.kind()));
@@ -239,7 +257,8 @@ const ON_PLANE: f64 = 1e-9; // unit-factors: relative to the equation's terms
 
 /// The equations of the inclined symmetry conditions `names` (others are skipped), node by node
 /// in label order: n · u = 0 and, at a node in `rotating`, t₁ · θ = 0 and t₂ · θ = 0 for the
-/// plane's in-plane axes ([`fieldcraft_model::Symmetry`]). The rows of one node (several planes
+/// plane's in-plane axes ([`fieldcraft_model::Symmetry`]); in a 2D model only the Z component
+/// of those axes (a node there turns about Z alone). The rows of one node (several planes
 /// meet at an edge) are reduced against each other, so each has a dependent degree of freedom
 /// of its own: the largest coefficient among those `held` says are free. A row of held degrees
 /// of freedom only is left out when their values satisfy it; otherwise it is a problem, as is a
@@ -252,6 +271,7 @@ pub(crate) fn symmetry_equations<'a>(
     held: impl Fn(u32, u8) -> Held,
     problems: &mut BTreeSet<String>,
 ) -> Vec<Equation> {
+    let planar = r.is_planar();
     let mut rows: BTreeMap<u32, Vec<(&str, [f64; 6])>> = BTreeMap::new();
     let mut seen = BTreeSet::new();
     for name in names {
@@ -264,8 +284,14 @@ pub(crate) fn symmetry_equations<'a>(
             let at = rows.entry(node).or_default();
             at.push((name, [n[0], n[1], n[2], 0.0, 0.0, 0.0]));
             if rotating.contains(&node) || target.reference_point().is_some() {
-                at.push((name, [0.0, 0.0, 0.0, t1[0], t1[1], t1[2]]));
-                at.push((name, [0.0, 0.0, 0.0, t2[0], t2[1], t2[2]]));
+                // A 2D model's node has no rotation about X or Y (a planar beam's is about Z),
+                // so only the Z component of an in-plane axis holds anything.
+                let keep = |t: [f64; 3]| [0.0, 0.0, 0.0, if planar { 0.0 } else { t[0] }, if planar { 0.0 } else { t[1] }, t[2]];
+                for t in [t1, t2] {
+                    if keep(t).iter().any(|c| *c != 0.0) {
+                        at.push((name, keep(t)));
+                    }
+                }
             }
         }
     }
@@ -336,6 +362,44 @@ pub(crate) fn axis_dof(d: ResolvedDirection) -> Option<u8> {
             (n.iter().filter(|c| **c != 0.0).count() == 1).then_some(axis as u8 + 1)
         }
     }
+}
+
+/// What a deck says where a distributing coupling carries nodal weights: comment lines, each
+/// short enough for a Nastran line (80 columns with its `$ `).
+pub(crate) const NODAL_WEIGHTS: [&str; 2] = [
+    "nodal weights w = integral of N dA over the set's faces, negative at",
+    "quadratic corners; a moment spreads slightly differently than in FieldCraft",
+];
+
+/// The weight of each node of a distributing coupling's set, in the set's node order, when the
+/// set has element faces: w_i = ∫ N_i dA over them, the consistent nodal loads of a unit
+/// traction (Zienkiewicz, Taylor & Zhu 2013, §6.6), which is how FieldCraft spreads a force on
+/// the reference point. `None` for a kinematic coupling and for a set of nodes only (points,
+/// weighted equally). A weight of exactly zero is left out: the node has no term, and LS-DYNA
+/// reads a zero weight as its default of one.
+pub(crate) fn coupling_weights(model: &Model, r: &Resolved, name: &str, c: &Coupling) -> Result<Option<Vec<(u32, f64)>>> {
+    if c.kind != CouplingKind::Distributing {
+        return Ok(None);
+    }
+    let Some(set) = r.sets.get(&c.set).filter(|s| !s.faces.is_empty()) else { return Ok(None) };
+    let weights = model.surface_weights(&set.faces)?;
+    let area: f64 = weights.values().sum();
+    if !(area > 0.0 && area.is_finite()) {
+        return Err(Error::Model(fieldcraft_model::Error::Invalid(format!("coupling `{name}`: the faces of set `{}` have no area", c.set))));
+    }
+    let mut out = Vec::with_capacity(set.nodes.len());
+    for n in &set.nodes {
+        let Some(&w) = weights.get(n) else {
+            return Err(Error::Model(fieldcraft_model::Error::Invalid(format!(
+                "coupling `{name}`: node {n} of set `{}` is on none of the set's element faces, so the coupling's surface does not reach it (a set with element faces, such as a body's, couples through its faces); couple a set of the faces only, or of nodes only",
+                c.set
+            ))));
+        };
+        if w != 0.0 {
+            out.push((*n, w));
+        }
+    }
+    Ok(Some(out))
 }
 
 /// `base`, or `base-2`, `base-3`, … : the first that is not in `taken` (compared without case),

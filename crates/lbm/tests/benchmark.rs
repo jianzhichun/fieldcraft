@@ -21,7 +21,7 @@ fn schafer_turek_2d1(dx: f64, time_step: Option<f64>, collision: Collision) -> (
     let (h, l, d, um, nu) = (0.41, 2.2, 0.1, 0.3, 1e-3);
     let mut dom = domain([0.0; 3], [l, h, dx], dx);
     dom.faces.x_min = FaceCondition::Velocity { velocity: [um, 0.0, 0.0], profile: Profile::Parabolic };
-    dom.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Uniform };
+    dom.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Uniform, sigma: None };
     dom.faces.z_min = FaceCondition::Periodic {};
     dom.faces.z_max = FaceCondition::Periodic {};
     dom.obstacles = vec!["Cylinder".into()];
@@ -38,6 +38,8 @@ fn schafer_turek_2d1(dx: f64, time_step: Option<f64>, collision: Collision) -> (
         turbulence: None,
         steady: None,
         walls: Default::default(),
+        inlet_ramp: None,
+        trace_bulk_one: false,
     };
     let m = model(1.0, nu, dom, procedure);
     let r = solve_fluid(&m, None, std::slice::from_ref(&cyl), &Limits::default()).unwrap();
@@ -97,7 +99,7 @@ fn schafer_turek_2d2(cells: f64, lattice: f64, end_time: f64, window: f64, colli
     let dx = d / cells;
     let mut dom = domain([0.0; 3], [l, h, dx], dx);
     dom.faces.x_min = FaceCondition::Velocity { velocity: [um, 0.0, 0.0], profile: Profile::Parabolic };
-    dom.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Uniform };
+    dom.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Uniform, sigma: None };
     dom.faces.z_min = FaceCondition::Periodic {};
     dom.faces.z_max = FaceCondition::Periodic {};
     dom.initial_velocity = [2.0 / 3.0 * um, 0.0, 0.0];
@@ -115,6 +117,8 @@ fn schafer_turek_2d2(cells: f64, lattice: f64, end_time: f64, window: f64, colli
         turbulence: None,
         steady: None,
         walls: Default::default(),
+        inlet_ramp: None,
+        trace_bulk_one: false,
     };
     let m = model(1.0, nu, dom, procedure);
     let r = solve_fluid(&m, None, std::slice::from_ref(&cyl), &Limits::default()).unwrap();
@@ -184,6 +188,8 @@ fn lid_driven_cavity_re100(n: usize, collision: Collision) -> (f64, f64) {
         turbulence: None,
         steady: None,
         walls: Default::default(),
+        inlet_ramp: None,
+        trace_bulk_one: false,
     };
     let r = solve_fluid(&model(1.0, 0.01, d, procedure), None, &[], &Limits::default()).unwrap();
     let last = r.frames.last().unwrap();

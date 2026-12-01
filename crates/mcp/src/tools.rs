@@ -165,14 +165,14 @@ pub fn tool_definitions() -> Vec<Value> {
             "open",
             "Open a file",
             "Open by extension: a .fieldcraft model (file.open: replaces the model; its design and meshes open again), a \
-             SolidCraft design .solidcraft (geometry.open: its bodies become the geometry; `model` \"keep\", the default, \
+             SolidCraft design or CAD file (STEP, IGES, FreeCAD, Rhino) (geometry.open: its bodies become the geometry; `model` \"keep\", the default, \
              keeps the mesh and definitions for a reopen after an edit, \"new\" starts a new model; the reply's `related` \
-             and `stale` say what no longer resolves on another part) or a face-tagged .3mf mesh (geometry.import.mesh: \
-             added as a surface).",
+             and `stale` say what no longer resolves on another part) or a triangle mesh (3MF, STL, OBJ, PLY, glTF) (geometry.import.mesh: \
+             added as a surface), or a .msh orphan mesh (mesh.import.orphan).",
             obj(
                 json!({
-                    "path": string("Path to a .fieldcraft, .solidcraft or .3mf file"),
-                    "model": {"type": "string", "enum": ["keep", "new"], "description": "For a .solidcraft design: keep the current model (default) or start a new one"},
+                    "path": string("Path to a .fieldcraft model, a SolidCraft design, a CAD file (STEP, IGES, FreeCAD, Rhino), a triangle mesh (3MF, STL, OBJ, PLY, glTF), or a .msh orphan mesh"),
+                    "model": {"type": "string", "enum": ["keep", "new"], "description": "For a design or CAD file: keep the current model (default) or start a new one"},
                 }),
                 &["path"],
             ),
@@ -314,7 +314,8 @@ pub fn tool_definitions() -> Vec<Value> {
              clamped to ±90) at `target` (default: the centre of mass of the model drawn, so a sequence of yaws orbits \
              it), from `distance` (in the display units' length, as `target`), or with `fit` the targeted bodies filling the frame; without either, \
              from the distance that keeps the whole model in view from every side. A camera given moves the app's too. \
-             `section` cuts the mesh (headless).",
+             `section` cuts the model by a plane normal to an axis, its near half taken away and the cut capped (headless; \
+             `execute view.section` sets a plane of any direction for the app and every picture).",
             obj(
                 json!({
                     "view": {"type": "string", "enum": VIEWS, "description": "Standard view (default: keep the current one; headless starts at iso)"},
@@ -340,7 +341,7 @@ pub fn tool_definitions() -> Vec<Value> {
                         },
                         "required": ["yaw", "pitch"],
                     },
-                    "section": string("Cut the mesh normal to an axis, as fieldcraft-cli snapshot --section: x, y, z (at the middle) or AXIS=VALUE (y=2.5); headless only"),
+                    "section": string("Cut the model by a plane normal to an axis, as fieldcraft-cli snapshot --section: x, y, z (at the middle of the mesh) or AXIS=VALUE (y=2.5); the half nearer the camera is taken away and the cut closed (the mesh sliced, a contour's field on the plane, bodies capped); headless only"),
                     "source": {"type": "string", "enum": ["window", "model"], "description": "window = the app's window, model = a model render"},
                     "width": integer("Width in pixels (window: points), 16 to 4096"),
                     "height": integer("Height in pixels (window: points), 16 to 4096"),
@@ -504,17 +505,13 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
         "check_model" => b.execute("model.check", json!({})),
         "open" => {
             let path = str_arg(a, "path").ok_or("`path` is required")?;
-            let ext = Path::new(path).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
-            let command = match ext.as_deref() {
-                Some("fieldcraft") => "file.open",
-                Some("solidcraft") => "geometry.open",
-                Some("3mf") => "geometry.import.mesh",
-                _ => return Err("open: a .fieldcraft model, a .solidcraft design or a .3mf mesh".into()),
-            };
+            let kind = fieldcraft_engine::OpenFileKind::of(path)
+                .ok_or("open: expected a .fieldcraft model, a SolidCraft design, a CAD file (STEP, IGES, FreeCAD, Rhino), a triangle mesh (3MF, STL, OBJ, PLY, glTF) or a .msh orphan mesh")?;
+            let command = kind.command();
             let mut params = json!({"path": path});
             if let Some(model) = a.get("model").filter(|m| !m.is_null()) {
-                if command != "geometry.open" {
-                    return Err("open: `model` applies to a .solidcraft design only".into());
+                if kind != fieldcraft_engine::OpenFileKind::Design {
+                    return Err("open: `model` applies to designs and CAD files only".into());
                 }
                 params["model"] = model.clone();
             }

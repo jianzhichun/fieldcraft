@@ -44,6 +44,7 @@ pub(crate) mod names;
 pub(crate) mod node_move;
 pub(crate) mod nodes;
 pub(crate) mod octree;
+pub(crate) mod openfoam;
 mod orphan;
 mod path;
 pub(crate) mod plan;
@@ -97,6 +98,8 @@ pub static ALL: &[CommandSpec] = &[
     view::SHOW,
     view::ISOLATE,
     view::SHOW_ALL,
+    view::SECTION,
+    view::STYLE,
     views::SAVE,
     views::RESTORE,
     views::DELETE,
@@ -224,6 +227,7 @@ pub static ALL: &[CommandSpec] = &[
     define::FLUID_BOUNDARY,
     define::FLUID_THERMAL_BOUNDARY,
     define::FLUID_COMPONENT_LIMIT,
+    define::FLUID_ABSORBING_LAYER,
     define::STEP_CREATE,
     define::STEP_EDIT,
     define::STEP_DELETE,
@@ -242,16 +246,20 @@ pub static ALL: &[CommandSpec] = &[
     edit::REDO,
     deck::WRITE,
     deck::READ,
+    openfoam::WRITE,
+    openfoam::read::READ,
     solve::RUN,
     solve::STATIC,
     solve::NONLINEAR,
     solve::FREQUENCY,
+    solve::CAVITY,
     solve::BUCKLE,
     solve::HEAT,
     solve::EXPLICIT,
     solve::HISTORY,
     solve::SETTINGS,
     solve::FLUID,
+    solve::OUTLET_REFLECTION,
     solve::PROBE,
     results::DEFORMED,
     results::CONTOUR,
@@ -353,8 +361,8 @@ fn path_param<'a>(p: &'a Value, key: &str) -> Result<&'a str> {
 
 /// A required path parameter naming a file (or folder) the command reads or writes: the path
 /// to use, checked against the session's [`Session::file_access`] (as given while unconfined;
-/// resolved, links followed, when confined). Every command that touches a file named by a
-/// parameter takes its path from here.
+/// resolved, links followed, when confined). A command that also needs the requested name
+/// can use [`path_param`] and [`Session::checked_path`] separately.
 pub(crate) fn file_param(s: &Session, p: &Value, key: &str, access: Access) -> Result<String> {
     s.checked_path(path_param(p, key)?, access)
 }

@@ -37,6 +37,12 @@ pub const MAX_CELLS_PER_SIDE: u64 = 1 << 20;
 
 /// How far the box extent may be from a whole number of spacings, relative to the spacing.
 const WHOLE_CELLS_TOLERANCE: f64 = 1e-6; // unit-factors: relative to the spacing
+/// How far off a fan's middle a symmetry plane may cut it, relative to its extent.
+const SYMMETRIC_CUT: f64 = 1e-9; // unit-factors: relative to the fan's extent
+/// How near a part's end may be to a symmetry plane and still be on it (it ends at the plane, so
+/// reaches it without crossing it), relative to the spacing: the round-off of coordinates the
+/// plane and the part were both built from.
+const ON_PLANE: f64 = 1e-6; // unit-factors: relative to the spacing
 
 /// A face of the domain box.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -119,7 +125,8 @@ pub enum Profile {
     /// The velocity times `4 s (1 − s)` across each direction of the face that ends at walls
     /// (not periodic), `s` from 0 to 1 across the box: fully developed laminar flow between
     /// plates (one such direction) or in a rectangular duct approximated by the product (two).
-    /// The given velocity is the peak.
+    /// The given velocity is the peak. A direction that ends at a symmetry plane is the half of
+    /// the whole model's: the profile peaks at the plane.
     Parabolic,
 }
 
@@ -134,6 +141,11 @@ pub enum FaceCondition {
     MovingWall { velocity: [f64; 3] },
     /// A frictionless wall: no flow through it, no shear.
     Slip {},
+    /// A symmetry plane: half of a symmetric model is solved, the box face its mirror plane. The
+    /// flow is the slip face's (no flow through it, no shear), and no heat crosses it, neither
+    /// in the fluid nor in a conducting solid it cuts: its thermal condition is adiabatic, always
+    /// ([`FluidDomain::symmetry_warnings`] lists the inputs that would break the symmetry).
+    Symmetry {},
     /// A velocity inlet (or outlet, if the velocity points out of the box).
     Velocity {
         velocity: [f64; 3],
@@ -146,6 +158,10 @@ pub enum FaceCondition {
         /// How the flow leaves through the face (default: uniform).
         #[serde(default, skip_serializing_if = "Outflow::is_uniform")]
         outflow: Outflow,
+        /// A characteristic outflow's relaxation σ, above 0 and at most 1 (left out:
+        /// [`Outflow::CHARACTERISTIC_SIGMA`]); refused with any other outflow.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sigma: Option<f64>,
     },
     /// What leaves through this face enters through the opposite one, which must be periodic too.
     Periodic {},
@@ -164,9 +180,17 @@ pub enum Outflow {
     /// tangential, is carried out from inside by a convective outflow condition. Where the flow
     /// comes back in, as the uniform outlet. For outlets that a wake or vortices reach.
     Convective,
+    /// As the uniform outlet, but partially non-reflecting: each cell's density and normal
+    /// velocity follow a characteristic balance, so an outgoing pressure wave leaves instead of
+    /// coming back, while the pressure relaxes towards the given one at a rate set by `sigma`.
+    /// For acoustic waves and start-up transients; CPU only, without checkpoints.
+    Characteristic,
 }
 
 impl Outflow {
+    /// A characteristic outflow's σ when the face gives none.
+    pub const CHARACTERISTIC_SIGMA: f64 = 0.25;
+
     pub fn is_uniform(&self) -> bool {
         *self == Outflow::Uniform
     }
@@ -183,21 +207,32 @@ impl Default for FaceCondition {
 }
 
 impl FaceCondition {
-    /// `wall`, `moving_wall`, `slip`, `velocity`, `pressure` or `periodic`.
+    /// `wall`, `moving_wall`, `slip`, `symmetry`, `velocity`, `pressure` or `periodic`.
     pub fn name(&self) -> &'static str {
         match self {
             FaceCondition::Wall {} => "wall",
             FaceCondition::MovingWall { .. } => "moving_wall",
             FaceCondition::Slip {} => "slip",
+            FaceCondition::Symmetry {} => "symmetry",
             FaceCondition::Velocity { .. } => "velocity",
             FaceCondition::Pressure { .. } => "pressure",
             FaceCondition::Periodic {} => "periodic",
         }
     }
 
+    /// Whether the flow slips along the face without crossing it: a slip face or a symmetry
+    /// plane.
+    pub fn is_slip(&self) -> bool {
+        matches!(self, FaceCondition::Slip {} | FaceCondition::Symmetry {})
+    }
+
+    pub fn is_symmetry(&self) -> bool {
+        matches!(self, FaceCondition::Symmetry {})
+    }
+
     fn validate(&self, face: BoxFace) -> Result<()> {
         match *self {
-            FaceCondition::Wall {} | FaceCondition::Slip {} | FaceCondition::Periodic {} => Ok(()),
+            FaceCondition::Wall {} | FaceCondition::Slip {} | FaceCondition::Symmetry {} | FaceCondition::Periodic {} => Ok(()),
             FaceCondition::MovingWall { velocity } => {
                 vector("wall velocity", velocity)?;
                 if velocity.get(face.axis()).is_some_and(|v| *v != 0.0) {
@@ -209,7 +244,18 @@ impl FaceCondition {
                 Ok(())
             }
             FaceCondition::Velocity { velocity, .. } => vector("inlet velocity", velocity).map(|_| ()),
-            FaceCondition::Pressure { pressure, .. } => finite("pressure", pressure).map(|_| ()),
+            FaceCondition::Pressure { pressure, outflow, sigma } => {
+                finite("pressure", pressure)?;
+                match (outflow, sigma) {
+                    (Outflow::Characteristic, Some(s)) if !(s > 0.0 && s <= 1.0) => {
+                        Err(Error::Invalid(format!("the characteristic outflow's sigma is {s}: give one above 0 and at most 1")))
+                    }
+                    (Outflow::Uniform | Outflow::Convective, Some(_)) => Err(Error::Invalid(
+                        "sigma belongs to a characteristic outflow only: give `\"outflow\": \"characteristic\"` or leave sigma out".into(),
+                    )),
+                    _ => Ok(()),
+                }
+            }
         }
     }
 }
@@ -706,6 +752,23 @@ pub enum FluidBoundary {
     Surface(GeometryRef),
 }
 
+/// An absorbing layer inside the box next to one open face (a velocity or pressure face): within `width` of the
+/// face the flow is pulled toward the face's target state, so waves leave instead of coming back (Xu & Sagaut,
+/// J. Comput. Phys. 245:14, 2013). The cells inside it are not physical flow.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AbsorbingLayer {
+    pub face: BoxFace,
+    /// The layer's thickness from the face into the box: a whole number of spacings.
+    pub width: f64,
+    /// The fraction of a wave's amplitude the layer may send back, above 0 and below 1.
+    pub reflection: f64,
+    /// The velocity the layer pulls toward at a pressure face (the far-field velocity); required there, refused at a
+    /// velocity face, whose layer pulls toward the face's own velocity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_velocity: Option<[f64; 3]>,
+}
+
 /// A fluid domain.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -751,10 +814,24 @@ pub struct FluidDomain {
     /// box full of one fluid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub free_surface: Option<FreeSurface>,
+    /// Absorbing layers next to open faces, at most one per face ([`AbsorbingLayer`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<AbsorbingLayer>,
 }
 
 fn is_zero(v: &[f64; 3]) -> bool {
     v.iter().all(|c| *c == 0.0)
+}
+
+/// An absorbing layer's thickness in whole cells: a whole number of spacings (within the box's tolerance), at least one.
+fn whole_layer_cells(spacing: f64, width: f64) -> Result<u64> {
+    let h = positive("spacing", spacing)?;
+    let cells = finite("the layer's width", width)? / h;
+    let whole = cells.round();
+    if !(whole >= 1.0 && whole <= MAX_CELLS_PER_SIDE as f64) || (cells - whole).abs() > WHOLE_CELLS_TOLERANCE * whole.max(1.0) {
+        return Err(Error::Invalid(format!("the width {width} must be a whole number of spacings {h}, at least one")));
+    }
+    Ok(whole as u64)
 }
 
 fn vector(what: &str, v: [f64; 3]) -> Result<[f64; 3]> {
@@ -765,9 +842,81 @@ fn vector(what: &str, v: [f64; 3]) -> Result<[f64; 3]> {
 }
 
 impl FluidDomain {
+    /// The checks of the absorbing layers: one per face, on a velocity or pressure face, a whole number of spacings
+    /// wide and no wider than the box along the axis together with the opposite face's layer, a reflection between 0
+    /// and 1, and a reference velocity exactly where the face is a pressure face.
+    fn validate_layers(&self) -> Result<()> {
+        let n = self.cells()?;
+        for (i, l) in self.layers.iter().enumerate() {
+            let check = || -> Result<()> {
+                if self.layers.get(..i).is_some_and(|before| before.iter().any(|o| o.face == l.face)) {
+                    return Err(Error::Invalid("a face takes one absorbing layer".into()));
+                }
+                let condition = self.faces.get(l.face);
+                if !matches!(condition, FaceCondition::Velocity { .. } | FaceCondition::Pressure { .. }) {
+                    return Err(Error::Invalid(format!(
+                        "an absorbing layer goes on a velocity or pressure face; {} is {}",
+                        l.face.name(),
+                        condition.name()
+                    )));
+                }
+                let cells = whole_layer_cells(self.spacing, l.width)?;
+                let opposite = match self.layers.iter().find(|o| o.face == l.face.opposite()) {
+                    Some(o) => whole_layer_cells(self.spacing, o.width)?,
+                    None => 0,
+                };
+                let extent = n.get(l.face.axis()).copied().unwrap_or(0);
+                if cells + opposite > extent {
+                    return Err(Error::Invalid(format!(
+                        "the layers on {} and {} are {} cells together, wider than the box's {extent} cells along that axis",
+                        l.face.name(),
+                        l.face.opposite().name(),
+                        cells + opposite
+                    )));
+                }
+                if !(l.reflection > 0.0 && l.reflection < 1.0) {
+                    return Err(Error::Invalid(format!("reflection {} must be above 0 and below 1", l.reflection)));
+                }
+                match (condition, l.reference_velocity) {
+                    (FaceCondition::Pressure { .. }, Some(v)) => {
+                        vector("reference velocity", v)?;
+                    }
+                    (FaceCondition::Pressure { .. }, None) => {
+                        return Err(Error::Invalid(
+                            "a pressure face's layer needs a reference_velocity: the far-field velocity it pulls toward".into(),
+                        ));
+                    }
+                    (_, Some(_)) => {
+                        return Err(Error::Invalid(
+                            "a velocity face's layer pulls toward the face's own velocity; leave out reference_velocity".into(),
+                        ));
+                    }
+                    (_, None) => {}
+                }
+                Ok(())
+            };
+            check().map_err(|e| context("absorbing layer", l.face.name(), e))?;
+        }
+        Ok(())
+    }
+
     /// Whether thin walls divide the domain.
     pub fn has_baffles(&self) -> bool {
         !self.baffles.is_empty()
+    }
+
+    /// The first box face with a characteristic outflow and its σ (the default when it gives
+    /// none).
+    pub fn characteristic_outlet(&self) -> Option<(BoxFace, f64)> {
+        self.characteristic_outlets().next()
+    }
+
+    /// Every box face with a characteristic outflow and its σ.
+    pub fn characteristic_outlets(&self) -> impl Iterator<Item = (BoxFace, f64)> + '_ {
+        BoxFace::ALL.into_iter().filter_map(|f| match *self.faces.get(f) {
+            FaceCondition::Pressure { outflow: Outflow::Characteristic, sigma, .. } => Some((f, sigma.unwrap_or(Outflow::CHARACTERISTIC_SIGMA))),
+            _ => None,
+        })
     }
 
     /// The lattice face `position` lies on along `axis`, counted in cells from `min`: an
@@ -812,6 +961,93 @@ impl FluidDomain {
         self.thermal.iter().flat_map(|t| t.solids.iter())
     }
 
+    /// The box faces that are symmetry planes, in [`BoxFace::ALL`] order.
+    pub fn symmetry_planes(&self) -> impl Iterator<Item = BoxFace> + '_ {
+        BoxFace::ALL.into_iter().filter(|f| self.faces.get(*f).is_symmetry())
+    }
+
+    /// The coordinate of box face `face` along its axis.
+    pub fn face_at(&self, face: BoxFace) -> f64 {
+        if face.is_max() { self.max.get(face.axis()) } else { self.min.get(face.axis()) }.copied().unwrap_or(0.0)
+    }
+
+    /// Whether a part of the model spanning `lo..hi` along symmetry plane `plane`'s axis reaches
+    /// the plane: it ends at the plane or crosses it, from its geometry (where its cells fall
+    /// does not matter). Such a part is half of one part of the whole model, continued across the
+    /// plane as its mirror image; one short of the plane mirrors into a second part.
+    pub fn reaches_plane(&self, plane: BoxFace, lo: f64, hi: f64) -> bool {
+        let (at, tolerance) = (self.face_at(plane), ON_PLANE * self.spacing);
+        if plane.is_max() { hi >= at - tolerance } else { lo <= at + tolerance }
+    }
+
+    /// Whether symmetry plane `plane` cuts a part spanning `lo..hi` along its axis: the part
+    /// reaches past the plane on both sides (one that ends at it is not cut).
+    pub fn plane_cuts(&self, plane: BoxFace, lo: f64, hi: f64) -> bool {
+        let (at, tolerance) = (self.face_at(plane), ON_PLANE * self.spacing);
+        lo < at - tolerance && at + tolerance < hi
+    }
+
+    /// The inputs that are not symmetric about the domain's symmetry planes, one message each:
+    /// a body force, a buoyancy gravity or an initial velocity with a component normal to a
+    /// plane, a velocity inlet or moving wall on another face whose velocity crosses it, a fan it
+    /// cuts that blows through it or is cut off its middle. The solution of the half is then not
+    /// half of the whole model's.
+    /// (Obstacles are geometry the model does not hold: the fluid solve's setup warns about one
+    /// a plane cuts off its middle.)
+    pub fn symmetry_warnings(&self) -> Vec<String> {
+        let (mut out, mut off_middle) = (Vec::new(), Vec::new());
+        for plane in self.symmetry_planes() {
+            let a = plane.axis();
+            let normal = |v: [f64; 3]| v.get(a).is_some_and(|c| *c != 0.0);
+            let axis = ["x", "y", "z"].get(a).copied().unwrap_or("normal");
+            let mut warn = |what: String| {
+                out.push(format!(
+                    "symmetry plane {}: {what} has a {axis} component, normal to the plane, so the model is not symmetric about it",
+                    plane.name()
+                ))
+            };
+            if normal(self.acceleration) {
+                warn("the acceleration".into());
+            }
+            if normal(self.initial_velocity) {
+                warn("the initial velocity".into());
+            }
+            if let Some(t) = &self.thermal
+                && normal(t.gravity)
+            {
+                warn("the buoyancy's gravity".into());
+            }
+            for face in BoxFace::ALL.into_iter().filter(|f| f.axis() != a) {
+                match *self.faces.get(face) {
+                    FaceCondition::Velocity { velocity, .. } if normal(velocity) => warn(format!("the inlet velocity on {}", face.name())),
+                    FaceCondition::MovingWall { velocity } if normal(velocity) => warn(format!("the wall velocity on {}", face.name())),
+                    _ => {}
+                }
+            }
+            // A fan the plane cuts: its mirror image must be its part beyond the plane, and blow
+            // the same way. (One that ends at the plane is half of one fan; one short of it mirrors
+            // into a second fan.)
+            let at = self.face_at(plane);
+            for fan in &self.fans {
+                let (lo, hi) = (fan.min.get(a).copied().unwrap_or(0.0), fan.max.get(a).copied().unwrap_or(0.0));
+                if !self.plane_cuts(plane, lo, hi) {
+                    continue;
+                }
+                if fan.direction.axis_sign().0 == a {
+                    warn(format!("the direction of fan `{}`, which it cuts,", fan.name));
+                } else if ((at - lo) - (hi - at)).abs() > SYMMETRIC_CUT * (hi - lo) {
+                    off_middle.push(format!(
+                        "symmetry plane {}: it cuts fan `{}` off its middle, so the fan is not symmetric about it",
+                        plane.name(),
+                        fan.name
+                    ));
+                }
+            }
+            out.append(&mut off_middle);
+        }
+        out
+    }
+
     /// Check everything that does not need the rest of the model.
     pub fn validate(&self) -> Result<()> {
         for (what, v) in [("min", self.min), ("max", self.max), ("initial velocity", self.initial_velocity), ("acceleration", self.acceleration)] {
@@ -843,7 +1079,15 @@ impl FluidDomain {
         }
         if let Some(t) = &self.thermal {
             t.validate(&self.obstacles).map_err(|e| context("thermal", "settings", e))?;
+            if let Some(face) = self.symmetry_planes().find(|f| *t.faces.get(*f) != ThermalCondition::Adiabatic {}) {
+                return Err(Error::Invalid(format!(
+                    "box face {} is a symmetry plane, so no heat crosses it: its thermal condition is adiabatic, not {}",
+                    face.name(),
+                    t.faces.get(face).name()
+                )));
+            }
         }
+        self.validate_layers()?;
         if self.baffles.len() > MAX_BAFFLES {
             return Err(Error::Limit(format!("a fluid domain holds at most {MAX_BAFFLES} baffles")));
         }
@@ -903,7 +1147,6 @@ impl FluidDomain {
         Ok(())
     }
 
-    /// Set the condition on one boundary: a box face, or a named face of an obstacle, which
     /// Set one boundary's thermal condition (an adiabatic obstacle face removes its entry,
     /// adiabatic being the default). Needs the domain's thermal settings; the caller validates
     /// the result ([`Model::set_fluid_thermal_boundary`] does).
@@ -923,11 +1166,18 @@ impl FluidDomain {
         Ok(())
     }
 
+    /// Set the condition on one boundary: a box face, or a named face of an obstacle, which
     /// takes a wall or a moving wall (a wall there removes the entry, walls being the default).
-    /// The caller validates the result ([`Model::set_fluid_boundary`] does).
+    /// A symmetry plane sets the face's thermal condition too (adiabatic). The caller validates
+    /// the result ([`Model::set_fluid_boundary`] does).
     pub fn set_boundary(&mut self, at: FluidBoundary, condition: FaceCondition) -> Result<()> {
         match at {
-            FluidBoundary::Box(face) => *self.faces.get_mut(face) = condition,
+            FluidBoundary::Box(face) => {
+                *self.faces.get_mut(face) = condition;
+                if let (FaceCondition::Symmetry {}, Some(t)) = (condition, &mut self.thermal) {
+                    *t.faces.get_mut(face) = ThermalCondition::Adiabatic {};
+                }
+            }
             FluidBoundary::Surface(face) => {
                 let c = match condition {
                     FaceCondition::Wall {} => SurfaceCondition::Wall {},
@@ -1024,6 +1274,29 @@ impl Model {
         remove_existing(&mut self.fluid_domains, "fluid domain", name).map(|_| ())
     }
 
+    /// Set (with `Some`) or remove (with `None`) the absorbing layer on box face `face` of domain `name`.
+    pub fn set_absorbing_layer(&mut self, name: &str, face: BoxFace, layer: Option<AbsorbingLayer>) -> Result<()> {
+        let mut d = self.fluid_domains.get(name).cloned().ok_or_else(|| Error::NotFound(format!("fluid domain `{name}`")))?;
+        if let Some(l) = &layer
+            && l.face != face
+        {
+            return Err(context("fluid domain", name, Error::Invalid(format!("the absorbing layer is on {}, not {}", l.face.name(), face.name()))));
+        }
+        match (d.layers.iter().position(|l| l.face == face), layer) {
+            (Some(i), Some(l)) => {
+                if let Some(slot) = d.layers.get_mut(i) {
+                    *slot = l;
+                }
+            }
+            (Some(i), None) => {
+                d.layers.remove(i);
+            }
+            (None, Some(l)) => d.layers.push(l),
+            (None, None) => {}
+        }
+        self.replace_fluid_domain(name, d)
+    }
+
     /// Set the condition on one boundary of a domain.
     pub fn set_fluid_boundary(&mut self, name: &str, at: FluidBoundary, condition: FaceCondition) -> Result<()> {
         let mut d = self.fluid_domains.get(name).cloned().ok_or_else(|| Error::NotFound(format!("fluid domain `{name}`")))?;
@@ -1054,7 +1327,7 @@ mod tests {
             spacing: 0.5,
             faces: BoxFaces {
                 x_min: FaceCondition::Velocity { velocity: [1.0, 0.0, 0.0], profile: Profile::Parabolic },
-                x_max: FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Uniform },
+                x_max: FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Uniform, sigma: None },
                 z_min: FaceCondition::Periodic {},
                 z_max: FaceCondition::Periodic {},
                 ..BoxFaces::default()
@@ -1069,6 +1342,7 @@ mod tests {
             fans: vec![],
             baffles: vec![],
             free_surface: None,
+            layers: Vec::new(),
         }
     }
 
@@ -1327,7 +1601,7 @@ mod tests {
             bad(&|d| d.faces.z_max = FaceCondition::Wall {}),
             bad(&|d| d.faces.y_min = FaceCondition::MovingWall { velocity: [1.0, 1.0, 0.0] }),
             bad(&|d| d.faces.x_min = FaceCondition::Velocity { velocity: [f64::NAN, 0.0, 0.0], profile: Profile::Uniform }),
-            bad(&|d| d.faces.x_max = FaceCondition::Pressure { pressure: f64::INFINITY, outflow: Outflow::Convective }),
+            bad(&|d| d.faces.x_max = FaceCondition::Pressure { pressure: f64::INFINITY, outflow: Outflow::Convective, sigma: None }),
             bad(&|d| d.obstacles = vec!["A".into(), "A".into()]),
             bad(&|d| d.obstacles = vec![String::new()]),
             bad(&|d| d.surfaces = vec![SurfaceBoundary { face: GeometryRef::face("B", "f").unwrap(), condition: SurfaceCondition::Wall {} }]),
@@ -1360,6 +1634,8 @@ mod tests {
             turbulence: None,
             steady: None,
             walls: Default::default(),
+            inlet_ramp: None,
+            trace_bulk_one: false,
         };
         m.add_step(Step::new("Run", fluid.clone()), None).unwrap();
         assert!(matches!(m.remove_fluid_domain("Flow"), Err(Error::InUse(_))));
@@ -1407,6 +1683,8 @@ mod tests {
                     turbulence,
                     steady,
                     walls: Default::default(),
+                    inlet_ramp: None,
+                    trace_bulk_one: false,
                 },
                 other => other,
             };
@@ -1424,7 +1702,10 @@ mod tests {
         let turbulence = |t: serde_json::Value| serde_json::from_value::<crate::Turbulence>(t);
         let vreman = turbulence(serde_json::json!({"type": "vreman", "constant": 0.18})).unwrap();
         assert_eq!(vreman, crate::Turbulence::Vreman { constant: 0.18, prandtl: 0.9, wall_model: None });
-        assert_eq!((vreman.name(), vreman.constant(), vreman.prandtl(), vreman.van_driest(), vreman.wall_model()), ("vreman", 0.18, 0.9, None, None));
+        assert_eq!(
+            (vreman.name(), vreman.constant(), vreman.prandtl(), vreman.van_driest(), vreman.wall_model()),
+            ("vreman", Some(0.18), 0.9, None, None)
+        );
         let walled =
             turbulence(serde_json::json!({"type": "vreman", "constant": 0.17, "prandtl": 0.85, "wall_model": "spalding_bounce_halfway"})).unwrap();
         assert_eq!(walled.wall_model(), Some(crate::WallModel::SpaldingBounceHalfway));
@@ -1439,6 +1720,18 @@ mod tests {
             ("smagorinsky", Some(26.0), Some(crate::WallModel::Musker))
         );
         assert!(turbulence(serde_json::json!({"type": "smagorinsky", "constant": 0.1, "damping": 26})).is_err());
+        // Spalart–Allmaras: TMR's inflow ν̃/ν of 3 by default; unknown fields refused; written back the same way.
+        let sa = turbulence(serde_json::json!({"type": "spalart_allmaras"})).unwrap();
+        assert_eq!(sa, crate::Turbulence::SpalartAllmaras { prandtl: 0.9, wall_model: None, inflow_ratio: 3.0 });
+        assert_eq!((sa.name(), sa.constant(), sa.van_driest(), sa.wall_model()), ("spalart_allmaras", None, None, None));
+        let walled = turbulence(serde_json::json!({"type": "spalart_allmaras", "wall_model": "musker", "inflow_ratio": 5})).unwrap();
+        assert_eq!(walled, crate::Turbulence::SpalartAllmaras { prandtl: 0.9, wall_model: Some(crate::WallModel::Musker), inflow_ratio: 5.0 });
+        for t in [sa, walled] {
+            assert_eq!(serde_json::from_str::<crate::Turbulence>(&serde_json::to_string(&t).unwrap()).unwrap(), t);
+        }
+        assert!(turbulence(serde_json::json!({"type": "spalart_allmaras", "constant": 0.1})).is_err());
+        // Van Driest's damping is a subgrid model's: the Reynolds-averaged ν_t damps itself.
+        assert!(turbulence(serde_json::json!({"type": "spalart_allmaras", "van_driest": 26})).is_err());
         // The JSON form reads back to the same model, through the same checks.
         let text = serde_json::to_string(&m).unwrap();
         assert_eq!(serde_json::from_str::<Model>(&text).unwrap(), m);
@@ -1460,6 +1753,8 @@ mod tests {
                 turbulence: None,
                 steady: None,
                 walls: Default::default(),
+                inlet_ramp: None,
+                trace_bulk_one: false,
             },
             Procedure::Fluid {
                 domain: "Flow".into(),
@@ -1473,6 +1768,8 @@ mod tests {
                 turbulence: None,
                 steady: None,
                 walls: Default::default(),
+                inlet_ramp: None,
+                trace_bulk_one: false,
             },
             Procedure::Fluid {
                 domain: "Flow".into(),
@@ -1486,6 +1783,8 @@ mod tests {
                 turbulence: None,
                 steady: None,
                 walls: Default::default(),
+                inlet_ramp: None,
+                trace_bulk_one: false,
             },
             Procedure::Fluid {
                 domain: "Flow".into(),
@@ -1499,6 +1798,8 @@ mod tests {
                 turbulence: None,
                 steady: None,
                 walls: Default::default(),
+                inlet_ramp: None,
+                trace_bulk_one: false,
             },
             Procedure::Fluid {
                 domain: "Flow".into(),
@@ -1512,6 +1813,8 @@ mod tests {
                 turbulence: None,
                 steady: None,
                 walls: Default::default(),
+                inlet_ramp: None,
+                trace_bulk_one: false,
             },
             Procedure::Fluid {
                 domain: "Flow".into(),
@@ -1525,6 +1828,8 @@ mod tests {
                 turbulence: None,
                 steady: None,
                 walls: Default::default(),
+                inlet_ramp: None,
+                trace_bulk_one: false,
             },
             Procedure::Fluid {
                 domain: "Flow".into(),
@@ -1538,6 +1843,8 @@ mod tests {
                 turbulence: None,
                 steady: None,
                 walls: Default::default(),
+                inlet_ramp: None,
+                trace_bulk_one: false,
             },
             Procedure::Fluid {
                 domain: "Flow".into(),
@@ -1551,6 +1858,8 @@ mod tests {
                 turbulence: None,
                 steady: None,
                 walls: Default::default(),
+                inlet_ramp: None,
+                trace_bulk_one: false,
             },
             Procedure::Fluid {
                 domain: "Flow".into(),
@@ -1564,6 +1873,8 @@ mod tests {
                 turbulence: None,
                 steady: None,
                 walls: Default::default(),
+                inlet_ramp: None,
+                trace_bulk_one: false,
             },
         ] {
             assert!(m.add_step(Step::new("Bad", bad.clone()), None).is_err(), "{bad:?}");
@@ -1581,6 +1892,8 @@ mod tests {
             turbulence: None,
             steady: Some(st),
             walls: Default::default(),
+            inlet_ramp: None,
+            trace_bulk_one: false,
         };
         let rule = crate::Steady { monitors: vec![], tolerance: 1e-3, window: None, min_time: None, divergence: None, averaging: None };
         let monitored = crate::Steady {
@@ -1655,13 +1968,277 @@ mod tests {
         assert!(matches!(at, FluidBoundary::Surface(_)));
         assert!(serde_json::from_value::<FaceCondition>(serde_json::json!({"type": "wall", "velocity": [1, 0, 0]})).is_err());
         // A pressure face is uniform unless it says otherwise, and writes `outflow` only then.
-        let uniform = FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Uniform };
+        let uniform = FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Uniform, sigma: None };
         assert_eq!(serde_json::from_value::<FaceCondition>(serde_json::json!({"type": "pressure", "pressure": 0})).unwrap(), uniform);
         assert_eq!(serde_json::to_value(uniform).unwrap(), serde_json::json!({"type": "pressure", "pressure": 0.0}));
         let convective = serde_json::json!({"type": "pressure", "pressure": 0.0, "outflow": "convective"});
         let c: FaceCondition = serde_json::from_value(convective.clone()).unwrap();
-        assert_eq!(c, FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Convective });
+        assert_eq!(c, FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Convective, sigma: None });
         assert_eq!(serde_json::to_value(c).unwrap(), convective);
         assert!(serde_json::from_value::<FaceCondition>(serde_json::json!({"type": "pressure", "pressure": 0, "outflow": "sponge"})).is_err());
+    }
+
+    /// A symmetry plane is one choice: the slip flow and no heat through it, for the fluid and
+    /// the solids it cuts. Setting it makes the face adiabatic; a held temperature or a flux on
+    /// it is refused; obstacle faces cannot take it.
+    #[test]
+    fn a_symmetry_plane_sets_its_face_adiabatic_and_keeps_it() {
+        let mut m = Model::default();
+        let heat = crate::Thermal { conductivity: Some(Directional::Isotropic(0.6)), specific_heat: Some(4180.0), ..Default::default() };
+        m.add_material("Water", Material { thermal: Some(heat), ..water() }).unwrap();
+        let mut d = channel();
+        d.obstacles = vec!["Ball".into()];
+        let mut t = FluidThermal::default();
+        t.faces.y_max = ThermalCondition::Temperature { value: 350.0 };
+        d.thermal = Some(t);
+        m.add_fluid_domain("Flow", d).unwrap();
+        let sym = FaceCondition::Symmetry {};
+        m.set_fluid_boundary("Flow", FluidBoundary::Box(BoxFace::YMax), sym).unwrap();
+        let d = m.fluid_domain("Flow").unwrap();
+        assert_eq!((d.faces.y_max, d.thermal.as_ref().unwrap().faces.y_max), (sym, ThermalCondition::Adiabatic {}));
+        assert!(d.faces.y_max.is_slip() && FaceCondition::Slip {}.is_slip() && !FaceCondition::Wall {}.is_slip());
+        assert_eq!(d.symmetry_planes().collect::<Vec<_>>(), [BoxFace::YMax]);
+        let before = m.clone();
+        for held in [ThermalCondition::Temperature { value: 300.0 }, ThermalCondition::Flux { value: 10.0 }] {
+            let e = m.set_fluid_thermal_boundary("Flow", FluidBoundary::Box(BoxFace::YMax), held).unwrap_err().to_string();
+            assert!(e.contains("y_max is a symmetry plane"), "{e}");
+        }
+        let face = GeometryRef::face("Ball", "F1").unwrap();
+        assert!(m.set_fluid_boundary("Flow", FluidBoundary::Surface(face), sym).is_err(), "obstacle faces are walls");
+        assert_eq!(m, before);
+        let mut edited = m.fluid_domain("Flow").unwrap().clone();
+        edited.thermal.as_mut().unwrap().faces.y_max = ThermalCondition::Temperature { value: 300.0 };
+        assert!(m.replace_fluid_domain("Flow", edited).is_err(), "a whole domain is checked the same way");
+        assert_eq!(serde_json::to_value(sym).unwrap(), serde_json::json!({"type": "symmetry"}));
+        assert_eq!(serde_json::from_value::<FaceCondition>(serde_json::json!({"type": "symmetry"})).unwrap(), sym);
+    }
+
+    /// The inputs that break the symmetry about the plane are each named; tangential ones are not.
+    #[test]
+    fn inputs_that_cross_a_symmetry_plane_are_warned_about() {
+        let mut d = channel();
+        d.faces.y_max = FaceCondition::Symmetry {};
+        assert!(d.symmetry_warnings().is_empty(), "the channel is symmetric about y_max");
+        d.acceleration = [0.1, 0.0, 0.0];
+        d.initial_velocity = [1.0, 0.0, 0.5];
+        assert!(d.symmetry_warnings().is_empty(), "along the plane: symmetric");
+        d.acceleration = [0.0, -9.81, 0.0];
+        d.initial_velocity = [1.0, 0.2, 0.0];
+        d.faces.x_min = FaceCondition::Velocity { velocity: [1.0, 0.1, 0.0], profile: Profile::Uniform };
+        d.faces.y_min = FaceCondition::Velocity { velocity: [0.0, 1.0, 0.0], profile: Profile::Uniform };
+        let w = d.symmetry_warnings();
+        assert_eq!(w.len(), 3, "{w:?}");
+        for (w, what) in w.iter().zip(["the acceleration", "the initial velocity", "the inlet velocity on x_min"]) {
+            assert!(w.starts_with("symmetry plane y_max: ") && w.contains(what) && w.contains("y component"), "{w}");
+        }
+        // A model with such a domain reports them in its check, on the step.
+        let mut m = Model::default();
+        m.add_material("Water", water()).unwrap();
+        m.add_fluid_domain("Flow", d).unwrap();
+        m.add_step(
+            Step::new(
+                "Run",
+                Procedure::Fluid {
+                    domain: "Flow".into(),
+                    end_time: Some(1.0),
+                    steps: None,
+                    time_step: None,
+                    frames: 2,
+                    magic: None,
+                    sigma: None,
+                    collision: None,
+                    turbulence: None,
+                    steady: None,
+                    walls: Default::default(),
+                    inlet_ramp: None,
+                    trace_bulk_one: false,
+                },
+            ),
+            None,
+        )
+        .unwrap();
+        let found: Vec<_> = m.check().into_iter().filter(|c| c.message.starts_with("symmetry plane")).collect();
+        assert_eq!(found.len(), 3, "{found:?}");
+        assert!(found.iter().all(|c| c.severity == crate::Severity::Warning && c.subject == "step `Run`"), "{found:?}");
+    }
+
+    /// A fan is warned about where the plane cuts it blowing through it or off its middle; one
+    /// that blows toward the plane without reaching it mirrors into a second fan, which is fine.
+    #[test]
+    fn fans_are_warned_about_where_the_plane_cuts_them() {
+        use crate::fluid_zones::FanDirection;
+        let fan = |name: &str, min: [f64; 3], max: [f64; 3], direction| Fan {
+            name: name.into(),
+            min,
+            max,
+            direction,
+            curve: vec![[0.0, 10.0], [1.0, 0.0]],
+            relaxation: None,
+        };
+        let mut d = channel();
+        d.faces.y_max = FaceCondition::Symmetry {};
+        d.fans = vec![
+            fan("Toward", [4.0, 0.5, 0.0], [4.5, 1.5, 1.0], FanDirection::YPlus),
+            fan("Across", [6.0, 1.0, 0.0], [6.5, 3.0, 1.0], FanDirection::XPlus),
+            fan("Ending", [2.0, 1.0, 0.0], [2.5, 2.0, 1.0], FanDirection::XPlus),
+        ];
+        assert!(d.symmetry_warnings().is_empty(), "{:?}", d.symmetry_warnings());
+        d.fans.push(fan("Through", [4.0, 1.5, 0.0], [4.5, 2.5, 1.0], FanDirection::YPlus));
+        d.fans.push(fan("Lopsided", [8.0, 1.0, 0.0], [8.5, 2.5, 1.0], FanDirection::XPlus));
+        let w = d.symmetry_warnings();
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(w[0].starts_with("symmetry plane y_max: the direction of fan `Through`, which it cuts, has a y component"), "{}", w[0]);
+        assert!(w[1].starts_with("symmetry plane y_max: it cuts fan `Lopsided` off its middle"), "{}", w[1]);
+    }
+
+    /// A characteristic outflow writes its σ only when given; σ is refused outside (0, 1] and with
+    /// any other outflow; faces saved without it load as before.
+    #[test]
+    fn a_characteristic_outflow_carries_its_sigma() {
+        let json = serde_json::json!({"type": "pressure", "pressure": 0.0, "outflow": "characteristic", "sigma": 0.5});
+        let c: FaceCondition = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(c, FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Characteristic, sigma: Some(0.5) });
+        assert_eq!(serde_json::to_value(c).unwrap(), json);
+        let bare = serde_json::json!({"type": "pressure", "pressure": 0.0, "outflow": "characteristic"});
+        let c: FaceCondition = serde_json::from_value(bare.clone()).unwrap();
+        assert_eq!(serde_json::to_value(c).unwrap(), bare);
+
+        let mut d = channel();
+        assert_eq!(d.characteristic_outlet(), None);
+        d.faces.x_max = c;
+        d.validate().unwrap();
+        assert_eq!(d.characteristic_outlet(), Some((BoxFace::XMax, Outflow::CHARACTERISTIC_SIGMA)));
+        for sigma in [1e-9, 1.0] {
+            d.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Characteristic, sigma: Some(sigma) };
+            d.validate().unwrap();
+            assert_eq!(d.characteristic_outlet(), Some((BoxFace::XMax, sigma)));
+        }
+        for sigma in [0.0, -0.25, 1.0 + 1e-12, f64::NAN, f64::INFINITY] {
+            d.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Characteristic, sigma: Some(sigma) };
+            assert!(d.validate().unwrap_err().to_string().contains("above 0 and at most 1"), "{sigma}");
+        }
+        for outflow in [Outflow::Uniform, Outflow::Convective] {
+            d.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow, sigma: Some(0.25) };
+            assert!(d.validate().unwrap_err().to_string().contains("characteristic outflow only"), "{outflow:?}");
+        }
+        // Two faces are the solver's limit, not the model's.
+        d.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Characteristic, sigma: None };
+        d.faces.x_min = d.faces.x_max;
+        d.validate().unwrap();
+        assert_eq!(d.characteristic_outlets().count(), 2);
+
+        // A domain saved before the option loads to the same faces and writes the same JSON.
+        let saved = serde_json::to_value(channel()).unwrap();
+        assert!(saved["faces"]["x_max"].get("sigma").is_none() && saved["faces"]["x_max"].get("outflow").is_none());
+        let loaded: FluidDomain = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(loaded, channel());
+        assert_eq!(serde_json::to_value(loaded).unwrap(), saved);
+    }
+
+    fn layer(face: BoxFace, width: f64, reflection: f64, reference_velocity: Option<[f64; 3]>) -> AbsorbingLayer {
+        AbsorbingLayer { face, width, reflection, reference_velocity }
+    }
+
+    /// The channel with its material, so the domain is added to a model.
+    fn channel_model() -> Model {
+        let mut m = Model::default();
+        m.add_material("Water", water()).unwrap();
+        m.add_fluid_domain("Flow", channel()).unwrap();
+        m
+    }
+
+    #[test]
+    fn absorbing_layer_is_kept_on_an_open_face() {
+        let mut m = channel_model();
+        let outlet = layer(BoxFace::XMax, 1.0, 0.01, Some([1.0, 0.0, 0.0]));
+        m.set_absorbing_layer("Flow", BoxFace::XMax, Some(outlet.clone())).unwrap();
+        assert_eq!(m.fluid_domain("Flow").unwrap().layers, vec![outlet.clone()]);
+        // the inlet's layer pulls toward the inlet's own velocity: no reference velocity
+        let inlet = layer(BoxFace::XMin, 1.0, 0.01, None);
+        m.set_absorbing_layer("Flow", BoxFace::XMin, Some(inlet.clone())).unwrap();
+        assert_eq!(m.fluid_domain("Flow").unwrap().layers, vec![outlet.clone(), inlet.clone()]);
+        // setting a face again replaces its layer; `None` removes it
+        m.set_absorbing_layer("Flow", BoxFace::XMax, Some(layer(BoxFace::XMax, 2.0, 0.05, Some([1.0, 0.0, 0.0])))).unwrap();
+        assert_eq!(m.fluid_domain("Flow").unwrap().layers.len(), 2);
+        m.set_absorbing_layer("Flow", BoxFace::XMax, None).unwrap();
+        assert_eq!(m.fluid_domain("Flow").unwrap().layers, vec![layer(BoxFace::XMin, 1.0, 0.01, None)]);
+    }
+
+    #[test]
+    fn absorbing_layer_refuses_a_wall_face() {
+        let mut m = channel_model();
+        let e = m.set_absorbing_layer("Flow", BoxFace::YMin, Some(layer(BoxFace::YMin, 1.0, 0.01, None))).unwrap_err().to_string();
+        assert!(e.contains("y_min") && e.contains("velocity or pressure face"), "{e}");
+    }
+
+    #[test]
+    fn absorbing_layer_refuses_a_width_off_the_lattice_and_a_bad_reflection() {
+        let mut m = channel_model();
+        // spacing 0.5: 1.5 spacings is not a whole number of cells
+        assert!(m.set_absorbing_layer("Flow", BoxFace::XMin, Some(layer(BoxFace::XMin, 0.75, 0.01, None))).is_err());
+        assert!(m.set_absorbing_layer("Flow", BoxFace::XMin, Some(layer(BoxFace::XMin, 0.0, 0.01, None))).is_err());
+        assert!(m.set_absorbing_layer("Flow", BoxFace::XMin, Some(layer(BoxFace::XMin, f64::NAN, 0.01, None))).is_err());
+        for r in [0.0, 1.0, -0.1, f64::NAN] {
+            assert!(m.set_absorbing_layer("Flow", BoxFace::XMin, Some(layer(BoxFace::XMin, 1.0, r, None))).is_err(), "reflection {r}");
+        }
+        assert!(m.fluid_domain("Flow").unwrap().layers.is_empty());
+    }
+
+    #[test]
+    fn absorbing_layer_needs_a_reference_velocity_on_a_pressure_face_only() {
+        let mut m = channel_model();
+        let e = m.set_absorbing_layer("Flow", BoxFace::XMax, Some(layer(BoxFace::XMax, 1.0, 0.01, None))).unwrap_err().to_string();
+        assert!(e.contains("reference_velocity"), "{e}");
+        assert!(m.set_absorbing_layer("Flow", BoxFace::XMax, Some(layer(BoxFace::XMax, 1.0, 0.01, Some([f64::INFINITY, 0.0, 0.0])))).is_err());
+        let e = m.set_absorbing_layer("Flow", BoxFace::XMin, Some(layer(BoxFace::XMin, 1.0, 0.01, Some([1.0, 0.0, 0.0])))).unwrap_err().to_string();
+        assert!(e.contains("leave out reference_velocity"), "{e}");
+    }
+
+    #[test]
+    fn absorbing_layers_on_a_face_pair_must_fit_the_box() {
+        let mut m = channel_model();
+        // the box is 10 long: 6 + 5 = 11 is wider than the box along x
+        m.set_absorbing_layer("Flow", BoxFace::XMin, Some(layer(BoxFace::XMin, 6.0, 0.01, None))).unwrap();
+        let e = m.set_absorbing_layer("Flow", BoxFace::XMax, Some(layer(BoxFace::XMax, 5.0, 0.01, Some([1.0, 0.0, 0.0])))).unwrap_err().to_string();
+        assert!(e.contains("wider than the box"), "{e}");
+        m.set_absorbing_layer("Flow", BoxFace::XMax, Some(layer(BoxFace::XMax, 4.0, 0.01, Some([1.0, 0.0, 0.0])))).unwrap();
+    }
+
+    #[test]
+    fn a_face_takes_one_absorbing_layer() {
+        let mut d = channel();
+        let l = layer(BoxFace::XMin, 1.0, 0.01, None);
+        d.layers = vec![l.clone(), l];
+        let e = d.validate().unwrap_err().to_string();
+        assert!(e.contains("one absorbing layer"), "{e}");
+    }
+
+    #[test]
+    fn turning_a_layered_face_into_a_wall_is_refused() {
+        let mut m = channel_model();
+        m.set_absorbing_layer("Flow", BoxFace::XMax, Some(layer(BoxFace::XMax, 1.0, 0.01, Some([1.0, 0.0, 0.0])))).unwrap();
+        let e = m.set_fluid_boundary("Flow", FluidBoundary::Box(BoxFace::XMax), FaceCondition::Wall {}).unwrap_err().to_string();
+        assert!(e.contains("absorbing layer") && e.contains("x_max"), "{e}");
+        assert!(matches!(m.fluid_domain("Flow").unwrap().faces.x_max, FaceCondition::Pressure { .. }));
+    }
+
+    #[test]
+    fn a_set_layer_must_name_its_own_face() {
+        let mut m = channel_model();
+        assert!(m.set_absorbing_layer("Flow", BoxFace::XMax, Some(layer(BoxFace::XMin, 1.0, 0.01, None))).is_err());
+        assert!(m.set_absorbing_layer("Nope", BoxFace::XMin, None).is_err());
+    }
+
+    #[test]
+    fn absorbing_layers_round_trip_through_json() {
+        let mut d = channel();
+        d.layers = vec![layer(BoxFace::XMax, 1.0, 0.01, Some([1.0, 0.0, 0.0])), layer(BoxFace::XMin, 2.0, 0.05, None)];
+        let saved = serde_json::to_value(&d).unwrap();
+        assert_eq!(saved["layers"][0]["face"], "x_max");
+        assert_eq!(serde_json::from_value::<FluidDomain>(saved).unwrap(), d);
+        // a domain without layers writes no key, and one written before layers reads as none
+        let plain = serde_json::to_string(&channel()).unwrap();
+        assert!(!plain.contains("layers"), "{plain}");
+        assert!(serde_json::from_str::<AbsorbingLayer>(r#"{"face": "x_min", "width": 1.0, "reflection": 0.01, "extra": 1}"#).is_err());
     }
 }

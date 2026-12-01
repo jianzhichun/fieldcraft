@@ -29,6 +29,7 @@
 
 pub mod analysis;
 pub mod buckle;
+pub mod cavity;
 pub mod cholesky;
 pub mod constraints;
 pub mod contact;
@@ -39,6 +40,7 @@ pub mod ldlt;
 pub mod mass;
 pub mod nonlinear;
 pub mod ordering;
+pub mod scalar;
 pub mod sparse;
 pub mod system;
 pub mod tie;
@@ -47,7 +49,8 @@ pub use analysis::{
     ElementStress, FrequencyOptions, FrequencyResult, Location, MassKind, Mode, PointResult, StaticResult, Stats, StepResult, solve_frequency,
     solve_static,
 };
-pub use buckle::{Buckling, solve_buckle};
+pub use buckle::{Buckling, BucklingResult, solve_buckle};
+pub use cavity::{CavityMode, CavityResult, solve_cavity};
 pub use heat::{HeatResult, solve_heat};
 pub use nonlinear::solve_nonlinear;
 

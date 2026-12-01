@@ -201,6 +201,40 @@ fn the_check_names_what_is_missing() {
 }
 
 #[test]
+fn a_pipe_pressure_needs_pipes_with_a_bore() {
+    let mut m = Model::default();
+    m.set_node(1, [0.0; 3]).unwrap();
+    m.set_node(2, [1.0, 0.0, 0.0]).unwrap();
+    m.set_element(1, ElementKind::Beam2, vec![1, 2]).unwrap();
+    m.add_set("run", Set { elements: vec![1], ..Set::default() }).unwrap();
+    m.add_set("none", Set { nodes: vec![1], ..Set::default() }).unwrap();
+    m.add_material("Steel", Material { elastic: Some(Elastic::Isotropic { young: 210e9, poisson: 0.3 }), ..Material::default() }).unwrap();
+    let section = |profile| Section {
+        set: "run".into(),
+        material: "Steel".into(),
+        kind: SectionKind::Beam { profile, orientation: [0.0, 0.0, 1.0] },
+        formulation: Formulation::default(),
+    };
+    m.add_section("run", section(BeamProfile::Circle { radius: 0.02 })).unwrap();
+    m.add_load("steam", Load::PipePressure { set: "run".into(), internal: 1e6, external: 0.0 }).unwrap();
+    let refused = |m: &Model| {
+        let wanted = "elements 1 are not beams with a pipe profile that has a bore";
+        m.check().iter().any(|d| d.subject == "load `steam`" && d.message.contains(wanted))
+    };
+    assert!(refused(&m), "a solid circle");
+    m.replace_section("run", section(BeamProfile::Pipe { radius: 0.02, thickness: 0.02 })).unwrap();
+    assert!(refused(&m), "a pipe without a bore");
+    m.replace_section("run", section(BeamProfile::Pipe { radius: 0.02, thickness: 0.002 })).unwrap();
+    assert!(!refused(&m), "{:?}", m.check());
+    m.replace_load("steam", Load::PipePressure { set: "none".into(), internal: 1e6, external: 0.0 }).unwrap();
+    assert!(m.check().iter().any(|d| d.subject == "load `steam`" && d.message.contains("set `none` has no elements")));
+    assert!(m.add_load("air", Load::PipePressure { set: "nowhere".into(), internal: 1.0, external: 0.0 }).is_err(), "a missing set");
+    // Renaming the set follows into the load.
+    m.rename(rename::Kind::Set, "none", "anchor").unwrap();
+    assert_eq!(m.load("steam").and_then(Load::set), Some("anchor"));
+}
+
+#[test]
 fn the_check_names_output_a_step_will_not_write() {
     let text = |m: &Model| -> Vec<String> { m.check().iter().map(ToString::to_string).collect() };
     assert!(!text(&defined()).iter().any(|t| t.contains("output") || t.contains("does not compute")), "{:#?}", text(&defined()));
@@ -485,12 +519,12 @@ fn two_dimensional_models_resolve_edges_and_check_their_rules() {
     assert!((pull - 10.0 * 1.0 * 2.0).abs() < 1e-12, "{pull}");
     assert_eq!(r.nodal_loads["total"], vec![(3, [0.0, 3.0, 0.0]), (6, [0.0, 3.0, 0.0])]);
     // Axisymmetric: the right edge at r = 2 is a cylinder of area 2π·2·1.
-    let r = plate(SectionKind::Axisymmetric {}, 0.0).resolve().unwrap();
+    let r = plate(SectionKind::Axisymmetric { twist: false }, 0.0).resolve().unwrap();
     let pull: f64 = r.nodal_loads["pull"].iter().map(|(_, v)| v[0]).sum();
     assert!((pull - 10.0 * 4.0 * std::f64::consts::PI).abs() < 1e-9, "{pull}");
 
     let errors = |m: &Model| -> Vec<String> { m.check().into_iter().filter(|d| d.severity == Severity::Error).map(|d| d.to_string()).collect() };
-    assert!(errors(&plate(SectionKind::Axisymmetric {}, -1.0)).iter().any(|e| e.contains("negative x")));
+    assert!(errors(&plate(SectionKind::Axisymmetric { twist: false }, -1.0)).iter().any(|e| e.contains("negative x")));
     let mut m = plate(SectionKind::PlaneStrain { thickness: 1.0 }, 0.0);
     m.set_node(6, [2.0, 1.0, 0.5]).unwrap();
     m.set_element(1, ElementKind::Quad4, vec![1, 4, 5, 2]).unwrap();
@@ -558,4 +592,75 @@ fn display_resolves_what_is_on_the_mesh() {
     assert!(m.resolve_set("half").is_err());
     assert_eq!(m.resolve_set_partial("half").map(|r| r.nodes), Some(vec![1]));
     assert_eq!(m.resolve_set_partial("nope"), None);
+}
+
+#[test]
+fn axisymmetric_sections_with_twist_take_hoop_loads_and_torques() {
+    let twist = SectionKind::Axisymmetric { twist: true };
+    let plain = SectionKind::Axisymmetric { twist: false };
+    // Saved models without the flag read and write as before.
+    assert_eq!(serde_json::to_value(&plain).unwrap(), serde_json::json!({"type": "axisymmetric"}));
+    assert_eq!(serde_json::from_value::<SectionKind>(serde_json::json!({"type": "axisymmetric"})).unwrap(), plain);
+    assert_eq!(serde_json::from_value::<SectionKind>(serde_json::json!({"type": "axisymmetric", "twist": true})).unwrap(), twist);
+    assert!(twist.twist() && !plain.twist() && twist.is_planar() && twist.name() == "axisymmetric");
+
+    let errors = |m: &Model| -> Vec<String> { m.check().into_iter().filter(|d| d.severity == Severity::Error).map(|d| d.to_string()).collect() };
+    let pi = std::f64::consts::PI;
+    let mut m = plate(twist.clone(), 0.0);
+    // The end y = 1: element edges from the axis (node 4) to r = 2 (node 6).
+    m.add_set("top", Set { edges: vec![ElementEdge { element: 1, edge: 3 }, ElementEdge { element: 2, edge: 3 }], ..Set::default() }).unwrap();
+    m.add_load("hoop", Load::Traction { set: "right".into(), vector: [0.0, 0.0, 5.0] }).unwrap();
+    m.add_load("ring", Load::Force { target: Target::Set("right".into()), vector: [0.0, 0.0, 8.0], distribution: Distribution::Total }).unwrap();
+    m.add_load("rim", Load::Moment { target: Target::Set("right".into()), vector: [0.0, 12.0, 0.0], distribution: Distribution::Total }).unwrap();
+    m.add_load("end", Load::Moment { target: Target::Set("top".into()), vector: [0.0, 24.0, 0.0], distribution: Distribution::Total }).unwrap();
+    assert!(errors(&m).is_empty(), "{:#?}", errors(&m));
+    let r = m.resolve().unwrap();
+    assert!(r.twist);
+    // A hoop traction on the cylinder r = 2 of height 1: 5 · 2π · 2 · 1.
+    let hoop: f64 = r.nodal_loads["hoop"].iter().map(|(_, v)| v[2]).sum();
+    assert!((hoop - 20.0 * pi).abs() < 1e-9, "{hoop}");
+    // A ring force shared by the edge's weights: half on each node of an edge at one radius.
+    let ring = &r.nodal_loads["ring"];
+    assert_eq!(ring.iter().map(|(n, _)| *n).collect::<Vec<_>>(), vec![3, 6]);
+    assert!(ring.iter().all(|(_, v)| v[0] == 0.0 && v[1] == 0.0 && (v[2] - 4.0).abs() < 1e-12), "{ring:?}");
+    // A torque on a surface at one radius: equal ring torques.
+    let rim = &r.nodal_loads["rim"];
+    assert_eq!(rim.iter().map(|(n, _)| *n).collect::<Vec<_>>(), vec![3, 6]);
+    assert!(rim.iter().all(|(_, v)| v[0] == 0.0 && (v[1] - 6.0).abs() < 1e-12 && v[2] == 0.0), "{rim:?}");
+    // On the end, shear ∝ r (Saint-Venant): ring torques 24 · rᵢ qᵢ / Σ rⱼ qⱼ with qᵢ = ∫ Nᵢ r 2πr dr, that is 0, 7, 17.
+    let end = &r.nodal_loads["end"];
+    assert_eq!(end.iter().map(|(n, _)| *n).collect::<Vec<_>>(), vec![4, 5, 6]);
+    for ((_, v), want) in end.iter().zip([0.0, 7.0, 17.0]) {
+        assert!(v[0] == 0.0 && (v[1] - want).abs() < 1e-12 && v[2] == 0.0, "{end:?}");
+    }
+
+    // What a twist model refuses.
+    let mut m = plate(twist.clone(), 0.0);
+    m.add_set("axis", Set { nodes: vec![4, 5], ..Set::default() }).unwrap();
+    m.add_load("bent", Load::Moment { target: Target::Set("right".into()), vector: [1.0, 2.0, 0.0], distribution: Distribution::Total }).unwrap();
+    m.add_load("centre", Load::Moment { target: Target::Set("axis".into()), vector: [0.0, 2.0, 0.0], distribution: Distribution::Total }).unwrap();
+    m.add_load("each", Load::Moment { target: Target::Set("axis".into()), vector: [0.0, 2.0, 0.0], distribution: Distribution::PerNode }).unwrap();
+    m.add_load("body", Load::BodyForce { set: "all".into(), vector: [0.0, 0.0, 1.0] }).unwrap();
+    let e = errors(&m);
+    assert!(e.iter().any(|e| e.contains("load `bent`") && e.contains("torque about the Y axis")), "{e:#?}");
+    assert!(e.iter().any(|e| e.contains("load `centre`") && e.contains("on the axis")), "{e:#?}");
+    assert!(e.iter().any(|e| e.contains("load `each`") && e.contains("on the axis")), "{e:#?}");
+    assert!(e.iter().any(|e| e.contains("load `body`") && e.contains("Z component")), "{e:#?}");
+    assert!(!e.iter().any(|e| e.contains("no nodes with rotations")), "{e:#?}");
+
+    // Without twist nothing changes: no hoop loads, no torque on a set.
+    let mut m = plate(plain.clone(), 0.0);
+    m.add_load("ring", Load::Force { target: Target::Set("right".into()), vector: [0.0, 0.0, 8.0], distribution: Distribution::Total }).unwrap();
+    m.add_load("rim", Load::Moment { target: Target::Set("right".into()), vector: [0.0, 12.0, 0.0], distribution: Distribution::Total }).unwrap();
+    let e = errors(&m);
+    assert!(!m.resolve().is_ok_and(|r| r.twist));
+    assert!(e.iter().any(|e| e.contains("load `ring`") && e.contains("Z component")), "{e:#?}");
+    assert!(e.iter().any(|e| e.contains("load `rim`") && e.contains("no nodes with rotations")), "{e:#?}");
+
+    // Twist and no twist in one model.
+    let mut m = plate(twist.clone(), 0.0);
+    m.add_set("one", Set { elements: vec![1], ..Set::default() }).unwrap();
+    m.add_section("other", Section { set: "one".into(), material: "Steel".into(), kind: plain.clone(), formulation: Formulation::default() })
+        .unwrap();
+    assert!(errors(&m).iter().any(|e| e.contains("with and without twist")), "{:#?}", errors(&m));
 }

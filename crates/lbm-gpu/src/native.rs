@@ -22,10 +22,13 @@ const KIND_PULL: u32 = 0;
 const KIND_BOUNCE: u32 = 1;
 const KIND_REFLECT: u32 = 2;
 const KIND_OPEN: u32 = 3;
-/// Marks a link into a cell whose scalar populations the open boundary sets (see lbm.wgsl).
+/// Marks a link into a cell whose scalar populations the open boundary sets (see lbm.wgsl). This and the
+/// link flags below reach the shader as overrides, so each is written once.
 const RESET: u32 = 1 << 24;
 /// Marks a bounce link that interpolates where the obstacle's surface crosses it (see lbm.wgsl).
 const INTERP: u32 = 1 << 25;
+/// Marks an interpolated link that takes the quadratic form (see lbm.wgsl).
+const QUAD: u32 = 1 << 26;
 /// Floats per open cell in the outlet buffer (see lbm.wgsl).
 const OUTLET: usize = fieldcraft_lbm::memory::DEVICE_OUTLET_WORDS;
 /// The flag word of a boundary node of the on-node wall-function bounce: it streams, but it is not
@@ -85,11 +88,48 @@ const DEVICE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 /// How long a readback waits for its mapping callback before it polls the device again.
 const CALLBACK_WAIT: std::time::Duration = std::time::Duration::from_millis(10);
 
+/// Wait for the mapping callback itself, not just the submission: another thread may have
+/// collected the callback in its poll but not invoked it yet (#800). The polling closure keeps
+/// this wait testable without a GPU or a scheduler-dependent race.
+fn wait_for_readback(
+    rx: &std::sync::mpsc::Receiver<std::result::Result<(), wgpu::BufferAsyncError>>,
+    timeout: std::time::Duration,
+    mut poll: impl FnMut(std::time::Duration) -> Result<()>,
+) -> Result<()> {
+    let start = std::time::Instant::now();
+    let deadline = start + timeout;
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        poll(left)?;
+        match rx.recv_timeout(CALLBACK_WAIT.min(left)) {
+            Ok(mapped) => return mapped.map_err(gpu_error),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if std::time::Instant::now() < deadline => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                return Err(gpu_error(format!("the readback did not complete: mapping callback timed out after {} s", timeout.as_secs())));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(gpu_error(format!(
+                    "the readback did not complete: mapping callback disconnected after {:.3} s",
+                    start.elapsed().as_secs_f64()
+                )));
+            }
+        }
+    }
+}
+
 /// Seconds in a nanosecond: GPU timestamp periods are in nanoseconds (wgpu).
 const NANOSECOND: f64 = 1e-9; // unit-factors: wall-clock profiling time, not a model quantity
 
+/// How many workgroups a dispatch runs: a count known to the host, or the count the device left at a byte offset
+/// of the Spalart–Allmaras gate buffer (`sa_gate` in lbm.wgsl), read by an indirect dispatch.
+#[derive(Clone, Copy, Debug)]
+enum Groups {
+    Fixed((u32, u32)),
+    SaGate(u64),
+}
+
 /// A bounded chunk's dispatches, shared by the normal and timestamped paths.
-type Dispatch = (usize, &'static str, (u32, u32));
+type Dispatch = (usize, &'static str, Groups);
 
 /// A vector of `len` copies of `value`, or [`Error::Limit`] when memory runs out (the host
 /// arrays are sized by the grid: 16 M cells is over a gigabyte of populations).
@@ -191,6 +231,16 @@ pub struct GpuFlow {
     /// How long compiling the kernels took for this flow (zero when the process had compiled
     /// them on this device before).
     pipeline_seconds: f64,
+    /// The open-target buffer, its host copy at the full velocities, which open cells are velocity faces (the rows an
+    /// inlet ramp moves each step, see `write_ramp_targets`), the lattice velocity the ramp starts from, and the bytes
+    /// written each ramped step (kept, so the ramp allocates nothing per step).
+    open_targets: wgpu::Buffer,
+    open_host: Vec<f32>,
+    open_velocity: Vec<bool>,
+    inlet_from: [f64; 3],
+    open_bytes: Vec<u8>,
+    /// The steps over which the velocity faces rise from the initial field (0: none).
+    inlet_ramp_steps: u64,
     aa: bool,
     adapter: String,
     /// The kernels, shared with every flow on this device that uses the same variant.
@@ -210,6 +260,8 @@ pub struct GpuFlow {
     wall_bounce: bool,
     /// Whether they are the on-node bounce's boundary nodes (`bounce_sample`, `node_bounce`).
     on_node: bool,
+    /// Whether the Spalart–Allmaras model's own wall law runs on them (`sa_impose`).
+    sa_law: bool,
     /// Whether the collision takes the finite-difference velocity gradient (the hybrid collision,
     /// Vreman's model): `gradient_velocity` runs before it.
     gradients: bool,
@@ -223,6 +275,8 @@ pub struct GpuFlow {
     open_groups: (u32, u32),
     /// Whether a pressure face needs the preparatory outlet pass.
     prepare_outlets: bool,
+    /// TRT velocity-inlet reconstruction has staged residuals.
+    inlets: bool,
     group_count: usize,
     force_groups: (u32, u32),
     stats: wgpu::Buffer,
@@ -258,6 +312,146 @@ pub struct GpuFlow {
     weight_forces: Vec<[f64; 3]>,
     /// The conducting solids, when there are any.
     solid: Option<Solids>,
+    /// The Spalart–Allmaras model, when the flow has it, and its per-cell vorticity and wall
+    /// distance buffer.
+    sa: Option<SaDevice>,
+    sa_cells: Option<wgpu::Buffer>,
+}
+
+/// The Spalart–Allmaras model on the device (see `lbm.wgsl`): its ν̃ buffer, the gate of its sub-step passes and
+/// what its sub-stepping last did. The device chooses each sub-step's dt from that sub-step's largest coefficient
+/// sum, as `SaField::advance` does (`sa_plan`).
+struct SaDevice {
+    nu_tilde: wgpu::Buffer,
+    /// The workgroup counts of the gated passes (`sa_gate`): `sa_plan` writes them, indirect dispatches read them.
+    gate: wgpu::Buffer,
+    /// A fixed sub-step count ([`GpuFlow::fix_sa_substeps`]); none: as many as the monotone bound needs.
+    fixed: Option<u32>,
+    /// The last chunk's sub-stepping; none before the first chunk.
+    last: Option<SaChunk>,
+}
+
+/// What ν̃'s sub-stepping did in one chunk.
+#[derive(Clone, Copy, Debug)]
+struct SaChunk {
+    /// The most sub-steps one lattice step took.
+    substeps: u32,
+    /// The largest sub-step dt × coefficient sum (the monotone bound is 1).
+    bound: f64,
+}
+
+impl SaDevice {
+    /// The sub-step slots encoded per lattice step: the fixed count, or the most a lattice step may take.
+    fn slots(&self) -> u32 {
+        self.fixed.unwrap_or(SA_MAX_SUBSTEPS)
+    }
+}
+
+/// The Spalart–Allmaras sub-steps per lattice step, at most (`fieldcraft_lbm::sa::MAX_SUBSTEPS`).
+const SA_MAX_SUBSTEPS: u32 = fieldcraft_lbm::sa::MAX_SUBSTEPS;
+/// The most steps of the wall law's inversion on the device (lbm.wgsl, `sa_law_y_plus`): f32's mantissa bits. The
+/// residual y⁺u⁺(y⁺) − Re is convex (for c_v1 below 7.15; the model's is 7.1), so Newton's steps from the bracket's
+/// upper end come down on the root from above, and each cuts the distance to it by more than half (the residual's
+/// slope at that end is within 3 % of its slope at the root): 24 steps would reach the last of 24 bits by halving
+/// alone. It bounds the loop and is not reached (at most 8 evaluations for Re from 1e-8 to the largest it takes).
+const SA_LAW_STEPS: u32 = f32::MANTISSA_DIGITS;
+
+/// The largest Reynolds number U y / ν the wall law's inversion takes on the device: its y⁺ is at most Re, and
+/// (κ y⁺)³ (f_v1's) is finite in f32 below ∛f32::MAX / κ, so the kernel forms no infinity. The lattice's own values
+/// are below 1e5.
+fn sa_law_re_max() -> f64 {
+    f64::from(f32::MAX).cbrt() / fieldcraft_lbm::sa::KAPPA
+}
+/// `params.sa`'s byte offset in the uniforms, and the fixed sub-step count's within it (0: none).
+const SA_PARAMS: u64 = 192;
+const SA_FIXED: u64 = SA_PARAMS + 8;
+/// The words of the `stats` buffer (lbm.wgsl) and, among them, those of ν̃'s sub-stepping.
+const STATS_WORDS: usize = 16;
+const STAT_SA_MOST: usize = 4;
+const STAT_SA_NOT_FINITE: usize = 5;
+const STAT_SA_STOP: usize = 6;
+const STAT_SA_SUBSTEPS: usize = 7;
+const STAT_SA_BOUND: usize = 12;
+/// The byte offsets of the two gated passes' workgroup counts in `sa_gate` (three u32 each).
+const SA_GATE_RATE: u64 = 0;
+const SA_GATE_UPDATE: u64 = 12;
+
+/// The Spalart–Allmaras model's box-face kinds for `lbm.wgsl` (2 bits per face: 1 wall,
+/// 2 inflow, 3 open), checked against every fluid cell's faces on the CPU: the device's rule is a
+/// fluid neighbour, a boundary node of the on-node wall (a wall one cell away), a solid cell (a
+/// halfway wall) or, beyond a face that is not periodic, that face's one kind. A face it cannot
+/// reproduce (an inlet patch) is refused.
+fn sa_faces(flow: &Flow, field: &fieldcraft_lbm::sa::SaField) -> Result<u32> {
+    use fieldcraft_lbm::sa::Side;
+    let refuse = |what: String| {
+        Error::Invalid(format!("not supported yet: the Spalart–Allmaras model on the GPU with {what}; solve on the CPU (`backend: \"cpu\"`)"))
+    };
+    let grid = flow.grid();
+    let periodic = flow.periodic();
+    let edge = |p: [usize; 3], k: usize| {
+        let axis = k / 2;
+        let at = if k % 2 == 1 { p[axis] + 1 == grid.cells[axis] } else { p[axis] == 0 };
+        at && !periodic[axis]
+    };
+    let mut kinds = [None::<u32>; 6];
+    for (cell, sides) in field.sides().iter().enumerate() {
+        if !flow.is_fluid(cell) {
+            continue;
+        }
+        let p = grid.coords(cell);
+        for (k, side) in sides.iter().enumerate() {
+            if !edge(p, k) {
+                continue;
+            }
+            let kind = match side {
+                Side::Wall => 1,
+                Side::Inflow => 2,
+                Side::Open => 3,
+                other => return Err(refuse(format!("a box face whose cells meet {other:?}"))),
+            };
+            match kinds.get_mut(k) {
+                Some(slot @ None) => *slot = Some(kind),
+                Some(Some(prev)) if *prev != kind => return Err(refuse("two kinds of face on one box face (an inlet patch)".into())),
+                _ => {}
+            }
+        }
+    }
+    // The boundary nodes of the on-node wall, in cell order (lbm.wgsl, `sa_side`: flag NODE).
+    let nodes = flow.wall_nodes().map_or(&[][..], |n| n.nodes());
+    for (cell, sides) in field.sides().iter().enumerate() {
+        if !flow.is_fluid(cell) {
+            continue;
+        }
+        let p = grid.coords(cell);
+        for (k, side) in sides.iter().enumerate() {
+            let (axis, up) = (k / 2, k % 2 == 1);
+            let device = if edge(p, k) {
+                match kinds.get(k).copied().flatten() {
+                    Some(1) => Side::Wall,
+                    Some(2) => Side::Inflow,
+                    _ => Side::Open,
+                }
+            } else {
+                let n = grid.cells[axis];
+                let mut q = p;
+                q[axis] = if up { (p[axis] + 1) % n } else { (p[axis] + n - 1) % n };
+                let nb = grid.index(q);
+                if flow.is_fluid(nb) {
+                    Side::Cell(u32::try_from(nb).map_err(|_| Error::Limit("too many cells for the GPU solver".into()))?)
+                } else if nodes.binary_search_by_key(&nb, |w| w.cell as usize).is_ok() {
+                    Side::Node
+                } else {
+                    Side::Wall
+                }
+            };
+            if device != *side {
+                return Err(refuse(format!(
+                    "a face the device's neighbour rule does not reproduce (cell {cell}: {side:?}, the device's {device:?})"
+                )));
+            }
+        }
+    }
+    Ok(kinds.iter().enumerate().fold(0u32, |bits, (k, kind)| bits | kind.unwrap_or(3) << (2 * k)))
 }
 
 /// Van Driest's damping on the device (see `lbm.wgsl`, `damping`).
@@ -308,6 +502,8 @@ struct Solids {
     /// Their cells (grid indices) and each solid's cells.
     cells: Vec<u32>,
     by_solid: Vec<Vec<u32>>,
+    /// Each solid's share of its power generated in the box (the CPU's).
+    power_share: Vec<f64>,
     substeps: u32,
     cell_groups: (u32, u32),
     link_groups: (u32, u32),
@@ -328,6 +524,7 @@ struct SolidUpload {
     params: [u32; 4],
     cells: Vec<u32>,
     by_solid: Vec<Vec<u32>>,
+    power_share: Vec<f64>,
     substeps: u32,
 }
 
@@ -386,12 +583,13 @@ fn solid_data(solid: &fieldcraft_lbm::conduction::SolidHeat, t0: f64) -> Result<
         params: [u(m)?, u(k)?, 0, (1.0 / substeps as f32).to_bits()],
         cells: solid.cells.clone(),
         by_solid: solid.by_solid.clone(),
+        power_share: solid.power_share.clone(),
         substeps,
     })
 }
 
 /// The entry points of `lbm.wgsl` a flow dispatches.
-const KERNELS: [&str; 35] = [
+const KERNELS: [&str; 42] = [
     "clear_eddy",
     "gradient_velocity",
     "fan_partials",
@@ -407,6 +605,7 @@ const KERNELS: [&str; 35] = [
     "stream_links_exchange",
     "scatter_links",
     "outlet_convect",
+    "inlet_prepare",
     "open_boundaries",
     "link_forces",
     "wall_forces",
@@ -427,6 +626,12 @@ const KERNELS: [&str; 35] = [
     "solid_scatter",
     "solid_contrib",
     "solid_wall_heat",
+    "sa_prepare",
+    "sa_begin",
+    "sa_rate",
+    "sa_plan",
+    "sa_update",
+    "sa_impose",
 ];
 
 /// The bindings each kernel uses, read from the shader (naga's analysis of which globals an entry
@@ -501,6 +706,7 @@ fn check_storage_buffers(backend: wgpu::Backend, have: u32, need: u32) -> Result
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Variant {
     aa: bool,
+    inlets: bool,
     regularized: bool,
     mrt: bool,
     smagorinsky: bool,
@@ -513,10 +719,20 @@ struct Variant {
     hrr: bool,
     vreman: bool,
     dynamic: bool,
+    /// The hybrid collision's trace relaxation (`Flow::set_trace_bulk_one`).
+    trace_bulk: bool,
     /// Fans or porous zones.
     zones: bool,
     /// Interpolated wall links.
     interpolated: bool,
+    /// The Spalart–Allmaras model.
+    sa: bool,
+    /// Its own wall law on the on-node wall (`spalart_allmaras_bounce`).
+    sa_law: bool,
+    /// The matched on-node wall's layer rows per node (`LAYER_ROWS`; 0 without the matched wall).
+    layer_rows: u32,
+    /// Some of them take the quadratic form.
+    quadratic: bool,
 }
 
 /// A compiled kernel: its pipeline, its bind group's layout and the bindings in it.
@@ -528,10 +744,61 @@ struct Kernel {
 
 type Kernels = HashMap<&'static str, Kernel>;
 
+/// The values of `lbm.wgsl`'s override constants for `variant`: what every kernel of a flow is compiled with
+/// (the switches, and the physical constants taken from `fieldcraft_lbm` so the device and the CPU share one source).
+fn pipeline_constants(variant: Variant) -> Vec<(&'static str, f64)> {
+    let fieldcraft_lbm::sa_law::Factors { p: [p1, p2], q: [q1, q2], a: [a1, a2], b: [b1, b2] } = fieldcraft_lbm::sa_law::factors();
+    vec![
+        ("AA_MODE", if variant.aa { 1.0 } else { 0.0 }),
+        ("INLETS", if variant.inlets { 1.0 } else { 0.0 }),
+        ("REGULARIZED", if variant.regularized { 1.0 } else { 0.0 }),
+        ("MRT", if variant.mrt { 1.0 } else { 0.0 }),
+        ("SMAGORINSKY", if variant.smagorinsky { 1.0 } else { 0.0 }),
+        ("WALL_MODEL", if variant.wall_model { 1.0 } else { 0.0 }),
+        ("VAN_DRIEST", if variant.van_driest { 1.0 } else { 0.0 }),
+        ("WALL_BOUNCE", if variant.wall_bounce { 1.0 } else { 0.0 }),
+        ("ON_NODE", if variant.on_node { 1.0 } else { 0.0 }),
+        ("HRR", if variant.hrr { 1.0 } else { 0.0 }),
+        ("VREMAN", if variant.vreman { 1.0 } else { 0.0 }),
+        ("DYNAMIC", if variant.dynamic { 1.0 } else { 0.0 }),
+        ("TRACE_BULK", if variant.trace_bulk { 1.0 } else { 0.0 }),
+        ("ZONES", if variant.zones { 1.0 } else { 0.0 }),
+        ("INTERPOLATED", if variant.interpolated { 1.0 } else { 0.0 }),
+        ("SA", if variant.sa { 1.0 } else { 0.0 }),
+        ("SA_MAX_SUBSTEPS", f64::from(SA_MAX_SUBSTEPS)),
+        ("SA_LAW", if variant.sa_law { 1.0 } else { 0.0 }),
+        ("SA_KAPPA", fieldcraft_lbm::sa::KAPPA),
+        ("SA_CV1_3", fieldcraft_lbm::sa::C_V1.powi(3)),
+        ("NODE", f64::from(NODE)),
+        ("LAYER_ROWS", f64::from(variant.layer_rows)),
+        ("BOUNCE_KAPPA", fieldcraft_lbm::wall::BOUNCE_KAPPA),
+        ("BOUNCE_B", fieldcraft_lbm::wall::BOUNCE_B),
+        ("MIXING_KAPPA", fieldcraft_lbm::wall::MIXING_KAPPA),
+        ("MIXING_A_PLUS", fieldcraft_lbm::wall::MIXING_A_PLUS),
+        ("SPALDING_ITERATIONS", fieldcraft_lbm::wall::SPALDING_ITERATIONS as f64),
+        ("RESET", f64::from(RESET)),
+        ("INTERP", f64::from(INTERP)),
+        ("QUAD", f64::from(QUAD)),
+        ("SA_LAW_P1", p1),
+        ("SA_LAW_Q1", q1),
+        ("SA_LAW_A1", a1),
+        ("SA_LAW_B1", b1),
+        ("SA_LAW_P2", p2),
+        ("SA_LAW_Q2", q2),
+        ("SA_LAW_A2", a2),
+        ("SA_LAW_B2", b2),
+        ("SA_LAW_STEPS", f64::from(SA_LAW_STEPS)),
+        ("SA_LAW_RE_MAX", sa_law_re_max()),
+        ("QUADRATIC", if variant.quadratic { 1.0 } else { 0.0 }),
+        ("MAX_SPEED", MAX_LATTICE_SPEED),
+    ]
+}
+
 /// The kernels of `variant` on `device`, each with the layout of the bindings it uses.
 fn compile(device: &wgpu::Device, variant: Variant) -> Result<Kernels> {
     let module =
         device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("fieldcraft lbm"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
+    let constants = pipeline_constants(variant);
     let mut kernels = HashMap::with_capacity(KERNELS.len());
     for (name, bindings) in &reflection()?.kernels {
         let entries: Vec<wgpu::BindGroupLayoutEntry> = bindings
@@ -554,25 +821,7 @@ fn compile(device: &wgpu::Device, variant: Variant) -> Result<Kernels> {
             layout: Some(&pipeline_layout),
             module: &module,
             entry_point: Some(name),
-            compilation_options: wgpu::PipelineCompilationOptions {
-                constants: &[
-                    ("AA_MODE", if variant.aa { 1.0 } else { 0.0 }),
-                    ("REGULARIZED", if variant.regularized { 1.0 } else { 0.0 }),
-                    ("MRT", if variant.mrt { 1.0 } else { 0.0 }),
-                    ("SMAGORINSKY", if variant.smagorinsky { 1.0 } else { 0.0 }),
-                    ("WALL_MODEL", if variant.wall_model { 1.0 } else { 0.0 }),
-                    ("VAN_DRIEST", if variant.van_driest { 1.0 } else { 0.0 }),
-                    ("WALL_BOUNCE", if variant.wall_bounce { 1.0 } else { 0.0 }),
-                    ("ON_NODE", if variant.on_node { 1.0 } else { 0.0 }),
-                    ("HRR", if variant.hrr { 1.0 } else { 0.0 }),
-                    ("VREMAN", if variant.vreman { 1.0 } else { 0.0 }),
-                    ("DYNAMIC", if variant.dynamic { 1.0 } else { 0.0 }),
-                    ("ZONES", if variant.zones { 1.0 } else { 0.0 }),
-                    ("INTERPOLATED", if variant.interpolated { 1.0 } else { 0.0 }),
-                    ("MAX_SPEED", MAX_LATTICE_SPEED),
-                ],
-                ..Default::default()
-            },
+            compilation_options: wgpu::PipelineCompilationOptions { constants: &constants, ..Default::default() },
             cache: None,
         });
         kernels.insert(*name, Kernel { pipeline, layout, bindings: bindings.iter().map(|(b, _)| *b).collect() });
@@ -677,6 +926,15 @@ impl GpuFlow {
         if flow.has_baffles() {
             return Err(Error::Invalid("baffles are not supported on the GPU yet: solve on the CPU".into()));
         }
+        if flow.characteristic_outlet_cells() > 0 {
+            return Err(Error::Invalid("the characteristic outlet is not supported on the GPU yet: solve on the CPU".into()));
+        }
+        if flow.rheology().is_some_and(|r| r.table.is_some()) {
+            return Err(Error::Invalid(
+                "the GPU backend does not follow a temperature-dependent viscosity (a viscosity table) yet: solve on the CPU (`backend: \"cpu\"`)"
+                    .into(),
+            ));
+        }
         if let Some(r) = flow.rheology() {
             return Err(Error::Invalid(format!(
                 "the GPU backend does not step a shear-dependent viscosity yet (a {} fluid): solve on the CPU (`backend: \"cpu\"`)",
@@ -697,6 +955,26 @@ impl GpuFlow {
                 "radiation from conducting solids is not on the GPU backend yet: solve on the CPU (`backend: \"cpu\"`)".into(),
             ));
         }
+        let sa_faces = match flow.spalart_allmaras() {
+            None => None,
+            Some(field) => {
+                let refuse = |what: &str| {
+                    Err(Error::Invalid(format!(
+                        "not supported yet: the Spalart–Allmaras model on the GPU with {what}; solve on the CPU (`backend: \"cpu\"`)"
+                    )))
+                };
+                if flow.thermal().is_some() {
+                    return refuse("heat");
+                }
+                if flow.hybrid_sigma() == Some(fieldcraft_model::HrrSigma::Dynamic) {
+                    return refuse("the hybrid collision's dynamic σ");
+                }
+                if flow.sa_wall_distance().is_none_or(|d| d.len() != flow.grid().len()) {
+                    return refuse("no wall distance");
+                }
+                Some(sa_faces(flow, field)?)
+            }
+        };
         fieldcraft_model::progress::backend_diagnostic(fieldcraft_model::progress::BackendDiagnostic {
             phase: "selecting_adapter".into(),
             devices_opened: Some(DEVICES_OPENED.load(Ordering::Relaxed)),
@@ -711,10 +989,21 @@ impl GpuFlow {
             *flag = u32::from(flow.is_fluid(cell));
         }
         let zones = crate::zones::append(flow, &mut fluid_u32)?;
+        if sa_faces.is_some() && zones.zones > 0 {
+            return Err(Error::Invalid(
+                "not supported yet: the Spalart–Allmaras model on the GPU with fans or porous zones; solve on the CPU (`backend: \"cpu\"`)".into(),
+            ));
+        }
         let Some((adapter, tier)) = select::adapter(policy).map_err(gpu_error)? else {
-            return Err(Error::Backend(format!("{}=cpu: no GPU device; solve with `backend: \"cpu\"`", select::ENV)));
+            return Err(Error::NoDevice);
         };
         let info = adapter.get_info();
+        if sa_faces.is_some() && !adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::INDIRECT_EXECUTION) {
+            return Err(Error::Backend(
+                "this GPU's backend has no indirect dispatch, which the Spalart–Allmaras model's sub-steps need: solve with `backend: \"cpu\"`"
+                    .into(),
+            ));
+        }
         if let Some(progress) = fieldcraft_model::progress::current()
             && let Some(mut context) = progress.backend_diagnostic()
         {
@@ -825,15 +1114,33 @@ impl GpuFlow {
         // carries what the node took from the fluid (its link from outside the box along the
         // normal, an open placeholder with no exchange of its own).
         let mut node_links: Vec<(u32, u32)> = Vec::new();
+        // The matched wall's layer rows per node: its sample is MATCHING_ROWS cells out, and the rows between
+        // the interior node and the sample (rows 1 … rows − 1) relax with the mixing length.
+        let layer_rows = flow.wall_nodes().map_or(0, |n| n.rows().saturating_sub(1));
         if let Some(nodes) = flow.wall_nodes() {
             let links = flow.links();
-            for w in nodes.nodes() {
+            let [nx, ny, _] = flow.grid().cells;
+            let rows = nodes.rows();
+            for (node, w) in nodes.nodes().iter().enumerate() {
                 let (cell, axis) = (w.cell as usize, usize::from(w.axis).min(2));
                 let mut normal = [0i32; 3];
                 normal[axis] = i32::from(w.inward.signum());
                 let q = C.iter().position(|c| *c == normal).ok_or_else(|| Error::Invalid(format!("boundary node {cell} has no normal")))?;
                 if let Some(u) = fluid_u32.get_mut(cell) {
                     *u = NODE;
+                }
+                // The matched wall's layer cells, rows 1 … rows − 1 from the interior node (`layer_omega`):
+                // each flag word holds its slot + 1, slot = node · layer_rows + row − 1.
+                let stride = [1, nx, nx * ny][axis] as i64;
+                for row in 0..layer_rows {
+                    let slot = node * layer_rows + row;
+                    let flag = u32::try_from(slot + 1)
+                        .ok()
+                        .filter(|s| *s < 1 << 31)
+                        .ok_or_else(|| Error::Limit("too many layer cells for the GPU's flags".into()))?;
+                    let layer = w.interior as i64 + i64::from(w.inward) * row as i64 * stride;
+                    let word = usize::try_from(layer).ok().and_then(|c| fluid_u32.get_mut(c));
+                    *word.ok_or_else(|| Error::Invalid(format!("boundary node {cell} has no layer cells inside the box")))? = 1 | flag << 1;
                 }
                 let first = links.partition_point(|l| (l.cell as usize) < cell);
                 let link = links
@@ -845,7 +1152,7 @@ impl GpuFlow {
                     .and_then(|i| u32::try_from(first + i).ok())
                     .ok_or_else(|| Error::Invalid(format!("boundary node {cell} has no link from outside the box")))?;
                 wall_rows.extend(normal.map(|v| v as f32));
-                wall_rows.push(1.0);
+                wall_rows.push(rows as f32);
                 wall_rows.extend([0.0, 0.0, 0.0, f32::from_bits(w.interior)]);
                 wall_rows.extend([0.0; 4]);
                 wall_rows.extend([0.0, 0.0, 0.0, f32::from_bits(link)]);
@@ -853,16 +1160,23 @@ impl GpuFlow {
             }
         }
         let on_node = !node_links.is_empty();
+        // The model's own wall law: the nodes' stress from it, and ν̃ set at their interior nodes.
+        let sa_law = sa_faces.is_some() && flow.wall_nodes().is_some_and(|n| n.law() == fieldcraft_lbm::bounce::NodeLaw::SpalartAllmaras);
         let wall_count = wall_rows.len() / WALL_ROW;
 
         // The links, by cell, and the ones with a force by group.
         let links = flow.links();
-        let mut link_u = reserved(4 * links.len(), "links")?;
         // With interpolated walls, also each link's fraction and each group's wall velocity
         // (lbm.wgsl, `link_f`).
         let interpolations = flow.interpolations();
         let interpolated = !interpolations.is_empty();
+        let quadratic = interpolations.iter().any(|i| i.quadratic);
+        // Four words per link, then with quadratic links each one's third node, four to an entry
+        // (lbm.wgsl, `link_u`).
+        let next2_words = if quadratic { links.len().div_ceil(4) * 4 } else { 0 };
+        let mut link_u = reserved(4 * links.len() + next2_words, "links")?;
         let mut link_q = reserved(if interpolated { links.len() } else { 0 }, "link fractions")?;
+        let mut link_next2 = reserved(next2_words, "link third nodes")?;
         let mut link_f = reserved(if interpolated { 2 * links.len() + 4 * flow.groups().len() } else { links.len() }, "links")?;
         let mut by_group: Vec<(u32, u32)> = reserved(links.len(), "links by group")?;
         let group_count = flow.groups().len();
@@ -885,6 +1199,13 @@ impl GpuFlow {
             if interpolated {
                 link_q.push(frac as f32);
             }
+            let (quad, next2) = match link.rule {
+                Rule::Interpolated { slot, .. } => interpolations.get(slot as usize).map_or((false, 0), |i| (i.quadratic, i.next2)),
+                _ => (false, 0),
+            };
+            if quadratic {
+                link_next2.push(next2);
+            }
             // What the weights add to the link's exchange (see `link_forces`).
             let weight = match link.rule {
                 // The interpolated exchange's weights cancel in out − back, as the halfway one's.
@@ -902,7 +1223,8 @@ impl GpuFlow {
             }
             let reset = if thermal.is_some_and(|t| t.resets(link.cell)) { RESET } else { 0 };
             let interp = if matches!(link.rule, Rule::Interpolated { .. }) { INTERP } else { 0 };
-            link_u.extend_from_slice(&[u32::from(link.q) | (kind << 8) | (q2 << 16) | reset | interp, from, group, link.cell]);
+            let quad = if quad { QUAD } else { 0 };
+            link_u.extend_from_slice(&[u32::from(link.q) | (kind << 8) | (q2 << 16) | reset | interp | quad, from, group, link.cell]);
             link_f.push(du as f32);
         }
         if interpolated {
@@ -948,34 +1270,56 @@ impl GpuFlow {
         }
 
         // Pressure cells each have a slot in the outlet buffer: convective history and
-        // transient gathered populations for uniform-pressure extrapolation (see lbm.wgsl).
+        // transient gathered populations for uniform-pressure extrapolation; with TRT inlet
+        // reconstruction, velocity cells have one for their staged residuals (see lbm.wgsl).
         let open = flow.open_cells();
-        let mut open_u = reserved(4 * open.len(), "open cells")?;
-        let mut open_f = reserved(4 * open.len(), "open cells")?;
-        let outlet_words = outlet_words(open.iter().filter(|oc| !matches!(oc.target, Target::Velocity(_))).count(), cap)?;
+        let stencils = flow.inlet_stencils();
+        let inlets = !stencils.is_empty();
+        let inlet_ramp_steps = flow.inlet_ramp_steps();
+        if inlet_ramp_steps > 0 && flow.steps_done() > 0 {
+            return Err(Error::Invalid("not supported yet: the GPU takes an inlet ramp only from the flow's first step".into()));
+        }
+        let targets = flow.inlet_targets();
+        let pressure_count = targets.iter().filter(|t| !matches!(t, Target::Velocity(_))).count();
+        let open_words = open.len().checked_mul(if inlets { 16 } else { 4 }).ok_or_else(|| Error::Limit("too many GPU open cells".into()))?;
+        if (open_words as u64).checked_mul(4).is_none_or(|bytes| bytes > cap) {
+            return Err(Error::Limit("GPU boundary data exceeds the device's buffer limit".into()));
+        }
+        let mut open_u = reserved(open_words, "open cells")?;
+        let mut open_host = reserved(4 * open.len(), "open cells")?;
+        let mut open_velocity = Vec::with_capacity(open.len());
+        let outlet_words = outlet_words(if inlets { open.len() } else { pressure_count }, cap)?;
         let mut outlet = reserved(outlet_words, "outlet cells")?;
         let states = flow.outlets().states();
-        for (k, oc) in open.iter().enumerate() {
-            let (kind, target) = match oc.target {
+        for (k, (oc, full)) in open.iter().zip(&targets).enumerate() {
+            let (kind, target) = match *full {
                 Target::Velocity(u) => (0u32, [u[0] as f32, u[1] as f32, u[2] as f32]),
                 Target::Density(rho) => (1u32, [rho as f32, 0.0, 0.0]),
                 Target::Convective(rho) => (2u32, [rho as f32, 0.0, 0.0]),
             };
             let slot = u32::try_from(outlet.len() / OUTLET).map_err(|_| Error::Limit("too many open cells for the GPU solver".into()))?;
             open_u.extend_from_slice(&[oc.cell, oc.axis as u32, kind, slot]);
-            open_f.extend_from_slice(&[target[0], target[1], target[2], oc.inward as f32]);
-            if let Target::Convective(_) = oc.target {
+            open_host.extend_from_slice(&[target[0], target[1], target[2], oc.inward as f32]);
+            open_velocity.push(matches!(full, Target::Velocity(_)));
+            if let Target::Convective(_) = full {
                 let state = states.get(k).copied().unwrap_or_default();
                 let dirs = fieldcraft_lbm::outlet::unknowns(oc.axis, oc.inward);
                 outlet.extend(state.unknowns.iter().zip(dirs).map(|(v, q)| (v - W.get(q).copied().unwrap_or(0.0)) as f32));
                 outlet.push(state.speed as f32);
                 outlet.extend([0.0; OUTLET - UNKNOWN - 1]);
-            } else if matches!(oc.target, Target::Density(_)) {
-                // Transient pressure populations, gathered before any open cell is changed.
+            } else if inlets || matches!(oc.target, Target::Density(_)) {
+                // Transient pressure populations or inlet residuals, gathered before any open
+                // cell is changed.
                 outlet.extend([0.0; OUTLET]);
             }
         }
-        let prepare_outlets = !outlet.is_empty();
+        // Headers precede all stencils; every open-cell kernel can still index its header.
+        for stencil in stencils {
+            open_u.extend(stencil.inner);
+            open_u.extend(stencil.neighbours[0]);
+            open_u.extend(stencil.neighbours[1]);
+        }
+        let prepare_outlets = pressure_count > 0;
         let mut open_t = reserved(4 * open.len(), "open cell temperatures")?;
         for k in 0..open.len() {
             match thermal.and_then(|t| t.open().get(k)).copied().flatten() {
@@ -1085,6 +1429,7 @@ impl GpuFlow {
         let l_max = flow.grid().cells.iter().copied().min().unwrap_or(1) as f32;
         let les = [fixed_sigma as f32, flow.vreman() as f32, l_max, 0.0];
         let periodic = flow.periodic().map(u32::from);
+        let sa_inflow = flow.spalart_allmaras().map_or(0.0, |f| f.inflow());
         let params = [0u32, 1].map(|phase| {
             let mut bytes = params.clone();
             bytes.extend_from_slice(&bytes_u32(&[phase, zones.zones, zones.fans, zones.fan_table]));
@@ -1093,6 +1438,7 @@ impl GpuFlow {
             bytes.extend_from_slice(&bytes_u32(&wall_params));
             bytes.extend_from_slice(&bytes_f32(&les));
             bytes.extend_from_slice(&bytes_u32(&[periodic[0], periodic[1], periodic[2], 0]));
+            bytes.extend_from_slice(&bytes_u32(&[sa_faces.unwrap_or(0), (sa_inflow as f32).to_bits(), 0, 1]));
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("lbm params"),
                 contents: &bytes,
@@ -1128,17 +1474,42 @@ impl GpuFlow {
             Ok(())
         };
         upload(&pops[0], Q, &|q| fieldcraft_lbm::lattice::W.get(q).copied().unwrap_or(0.0), &|q, cell| flow.population(q, cell))?;
+        link_next2.resize(next2_words, 0);
+        link_u.extend_from_slice(&link_next2);
         let link_u = storage("lbm links", &bytes_u32(&link_u));
         let link_f = storage("lbm link du", &bytes_f32(&link_f));
         let open_u = storage("lbm open cells", &bytes_u32(&open_u));
-        let open_f = storage("lbm open targets", &bytes_f32(&open_f));
+        let open_f = storage("lbm open targets", &bytes_f32(&open_host));
         let outlet = storage("lbm outlet cells", &bytes_f32(&outlet));
         let moments = empty("lbm moments", 16 * n as u64);
         // With the hybrid collision or Vreman's model, every cell's velocity before the collision
         // (three f32 per cell) for the finite-difference gradient.
-        let gradients = hybrid.is_some() || flow.vreman() > 0.0;
+        let gradients = hybrid.is_some() || flow.vreman() > 0.0 || sa_faces.is_some();
         let velocity = empty("lbm gradient velocities", if gradients { 12 * n as u64 } else { 16 });
-        let stats = storage("lbm stats", &bytes_u32(&[0, 0, 0, 0]));
+        let stats = storage("lbm stats", &bytes_u32(&[0; STATS_WORDS]));
+        let (nu_tilde, sa_rates, sa_cell) = match (flow.spalart_allmaras(), flow.sa_wall_distance()) {
+            (Some(field), Some(distance)) if sa_faces.is_some() => {
+                let mut v = filled(n, 0.0f32, "Spalart–Allmaras ν̃")?;
+                for (out, x) in v.iter_mut().zip(field.nu_tilde()) {
+                    *out = *x as f32;
+                }
+                let nu_tilde = storage("lbm sa nu_tilde", &bytes_f32(&v));
+                drop(v);
+                let mut cell = filled(2 * n, 0.0f32, "Spalart–Allmaras wall distances")?;
+                for (out, d) in cell.as_chunks_mut::<2>().0.iter_mut().zip(distance) {
+                    out[1] = *d as f32;
+                }
+                let sa_cell = storage("lbm sa cells", &bytes_f32(&cell));
+                (nu_tilde, empty("lbm sa rates", 8 * n as u64), sa_cell)
+            }
+            _ => (empty("lbm sa nu_tilde", 16), empty("lbm sa rates", 16), empty("lbm sa cells", 16)),
+        };
+        // The gate of ν̃'s sub-step passes (lbm.wgsl, `sa_gate`): closed, then the cells' workgroup counts.
+        let sa_gate = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("lbm sa gate"),
+            contents: &bytes_u32(&[0, 0, 0, 0, 0, 0, cells.0, cells.1]),
+            usage: if sa_faces.is_some() { wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT } else { wgpu::BufferUsages::STORAGE },
+        });
         let contrib = empty("lbm link forces", 16 * links.len() as u64);
         let by_group = storage("lbm links by group", &bytes_u32(&by_group));
         let group_start = storage("lbm group start", &bytes_u32(&group_start));
@@ -1164,6 +1535,7 @@ impl GpuFlow {
 
         let (kernels, pipeline_seconds) = shared.kernels(Variant {
             aa,
+            inlets,
             regularized,
             mrt: flow.collision() == fieldcraft_model::Collision::Mrt,
             smagorinsky: flow.smagorinsky() > 0.0,
@@ -1174,8 +1546,13 @@ impl GpuFlow {
             hrr: hybrid.is_some(),
             vreman: flow.vreman() > 0.0,
             dynamic: hybrid == Some(HrrSigma::Dynamic),
+            trace_bulk: flow.trace_bulk_one() && flow.hybrid_sigma().is_some(),
             zones: zones.zones > 0,
             interpolated,
+            sa: sa_faces.is_some(),
+            sa_law,
+            layer_rows: u32::try_from(layer_rows).map_err(|_| Error::Limit("too many layer rows for the GPU solver".into()))?,
+            quadratic,
         })?;
         // Every binding's buffer in bind group k (the two differ in the phase and the A–B swap).
         let resource = |binding: u32, k: usize| -> Option<&wgpu::Buffer> {
@@ -1208,6 +1585,10 @@ impl GpuFlow {
                 25 => &velocity,
                 // The flags buffer again, writable, for `fan_update` alone (lbm.wgsl).
                 26 => &fluid_buf,
+                27 => &nu_tilde,
+                28 => &sa_rates,
+                29 => &sa_cell,
+                30 => &sa_gate,
                 _ => return None,
             })
         };
@@ -1237,6 +1618,12 @@ impl GpuFlow {
             queue: queue.clone(),
             kernel_times: profile.then(Default::default),
             pipeline_seconds,
+            open_targets: open_f,
+            open_host,
+            open_velocity,
+            inlet_from: flow.inlet_ramp_from(),
+            open_bytes: Vec::with_capacity(16 * open.len()),
+            inlet_ramp_steps,
             aa,
             adapter: adapter_name,
             kernels,
@@ -1249,6 +1636,7 @@ impl GpuFlow {
             wall_groups: if wall_count > 0 { Some(groups(wall_count)?) } else { None },
             wall_bounce: bounce,
             on_node,
+            sa_law,
             gradients,
             walls: walls_buf,
             wall_count,
@@ -1260,6 +1648,7 @@ impl GpuFlow {
             open_count: open.len(),
             open_groups,
             prepare_outlets,
+            inlets,
             group_count,
             force_groups,
             stats,
@@ -1289,11 +1678,68 @@ impl GpuFlow {
                     link_groups: groups(sd.params[1] as usize)?,
                     cells: sd.cells,
                     by_solid: sd.by_solid,
+                    power_share: sd.power_share,
                     substeps: sd.substeps,
                 }),
                 None => None,
             },
+            sa: sa_faces.map(|_| SaDevice { nu_tilde, gate: sa_gate, fixed: None, last: None }),
+            sa_cells: sa_faces.map(|_| sa_cell),
         })
+    }
+
+    /// With the Spalart–Allmaras model: take exactly `n` sub-steps of ν̃ per lattice step from now
+    /// on (1 to `fieldcraft_lbm::sa::MAX_SUBSTEPS`), as the CPU's [`Flow::set_sa_substeps`] does,
+    /// for parity with it; a sub-step
+    /// whose coefficients break the monotone bound then stops the run. `None`: as many as the bound needs again.
+    #[doc(hidden)]
+    pub fn fix_sa_substeps(&mut self, n: Option<u32>) -> Result<()> {
+        let Some(sa) = &mut self.sa else { return Err(Error::Invalid("the flow has no Spalart–Allmaras model".into())) };
+        if let Some(n) = n.filter(|n| !(1..=SA_MAX_SUBSTEPS).contains(n)) {
+            return Err(Error::Invalid(format!("Spalart–Allmaras: {n} sub-steps; give 1 to {SA_MAX_SUBSTEPS}")));
+        }
+        sa.fixed = n;
+        for p in &self.params {
+            self.queue.write_buffer(p, SA_FIXED, &n.unwrap_or(0).to_le_bytes());
+        }
+        Ok(())
+    }
+
+    /// With the Spalart–Allmaras model: whether its sources act (on by default); off, ν̃ is only
+    /// transported, as the CPU's [`Flow::set_sa_model`].
+    #[doc(hidden)]
+    pub fn set_sa_model(&mut self, on: bool) -> Result<()> {
+        if self.sa.is_none() {
+            return Err(Error::Invalid("the flow has no Spalart–Allmaras model".into()));
+        }
+        for p in &self.params {
+            self.queue.write_buffer(p, SA_PARAMS + 12, &u32::from(on).to_le_bytes());
+        }
+        Ok(())
+    }
+
+    /// With the Spalart–Allmaras model, the wall distance each cell holds on the device (lattice
+    /// units, uploaded once as f32).
+    pub fn sa_wall_distance(&self) -> Result<Option<Vec<f64>>> {
+        if self.sa.is_none() {
+            return Ok(None);
+        }
+        let Some(cells) = self.sa_cells.as_ref() else { return Ok(None) };
+        let v = self.read_f32(cells, 2 * self.n)?;
+        Ok(Some(v.as_chunks::<2>().0.iter().map(|c| f64::from(c[1])).collect()))
+    }
+
+    /// With the Spalart–Allmaras model, the most sub-steps one lattice step of the last chunk took (none before the
+    /// first chunk).
+    pub fn sa_substeps(&self) -> Option<u32> {
+        self.sa.as_ref().and_then(|s| s.last).map(|c| c.substeps)
+    }
+
+    /// With the Spalart–Allmaras model, the last chunk's largest sub-step dt × coefficient sum (the monotone bound is
+    /// 1); none before the first chunk.
+    #[doc(hidden)]
+    pub fn sa_bound(&self) -> Option<f64> {
+        self.sa.as_ref().and_then(|s| s.last).map(|c| c.bound)
     }
 
     /// The adapter's name.
@@ -1317,12 +1763,18 @@ impl GpuFlow {
         self.kernel_times.as_ref().map(|t| t.borrow().clone())
     }
 
-    fn dispatch(&self, pass: &mut wgpu::ComputePass<'_>, bind: usize, name: &str, (gx, gy): (u32, u32)) -> Result<()> {
+    fn dispatch(&self, pass: &mut wgpu::ComputePass<'_>, bind: usize, name: &str, groups: Groups) -> Result<()> {
         let kernel = self.kernels.get(name).ok_or_else(|| gpu_error(format!("no kernel {name}")))?;
         let group = self.bind.get(name).and_then(|b| b.get(bind)).ok_or_else(|| gpu_error(format!("no bind group for {name}")))?;
         pass.set_bind_group(0, group, &[]);
         pass.set_pipeline(&kernel.pipeline);
-        pass.dispatch_workgroups(gx, gy, 1);
+        match groups {
+            Groups::Fixed((gx, gy)) => pass.dispatch_workgroups(gx, gy, 1),
+            Groups::SaGate(offset) => {
+                let sa = self.sa.as_ref().ok_or_else(|| gpu_error(format!("{name}: no Spalart–Allmaras gate")))?;
+                pass.dispatch_workgroups_indirect(&sa.gate, offset);
+            }
+        }
         Ok(())
     }
 
@@ -1377,9 +1829,14 @@ impl GpuFlow {
         Ok(())
     }
 
-    /// Copy `size` bytes of `src` back to the host.
+    /// Copy `size` bytes of `src` back to the host (a copy is a multiple of the copy alignment and within the
+    /// source: a buffer of 3 floats gives its 12 bytes). Asking for more than the buffer holds is an error.
     fn read(&self, src: &wgpu::Buffer, size: u64) -> Result<Vec<u8>> {
-        let size = size.max(16);
+        let size =
+            readback_size(size, src.size()).ok_or_else(|| gpu_error(format!("a readback of {size} bytes from a buffer of {} bytes", src.size())))?;
+        if size == 0 {
+            return Ok(Vec::new());
+        }
         let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("lbm readback"),
             size,
@@ -1399,18 +1856,12 @@ impl GpuFlow {
         // callback and run it just after this poll returns (#800), so the callback is waited for
         // too, polling again until it has run. Each poll waits for this copy's submission only, not
         // for whatever another solve submitted since.
-        let deadline = std::time::Instant::now() + DEVICE_TIMEOUT;
-        loop {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            if let Err(e) = self.device.poll(wgpu::PollType::Wait { submission_index: Some(copied.clone()), timeout: Some(left) }) {
-                return Err(gpu_error(format!("the device did not answer within {} s: {e}", DEVICE_TIMEOUT.as_secs())));
-            }
-            match rx.recv_timeout(CALLBACK_WAIT.min(left)) {
-                Ok(mapped) => break mapped.map_err(gpu_error)?,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if std::time::Instant::now() < deadline => {}
-                Err(_) => return Err(gpu_error("the readback did not complete")),
-            }
-        }
+        wait_for_readback(&rx, DEVICE_TIMEOUT, |left| {
+            self.device
+                .poll(wgpu::PollType::Wait { submission_index: Some(copied.clone()), timeout: Some(left) })
+                .map(|_| ())
+                .map_err(|e| gpu_error(format!("the device did not answer within {} s: {e}", DEVICE_TIMEOUT.as_secs())))
+        })?;
         let bytes = slice.get_mapped_range().map_err(gpu_error)?.to_vec();
         staging.unmap();
         Ok(bytes)
@@ -1439,7 +1890,8 @@ impl GpuFlow {
 
     /// The wall model's last sample: each modelled wall cell's grid cell, its modelled velocity
     /// and relaxation rate (lattice units), in the order of [`fieldcraft_lbm::wall::Walls::wall_cells`]
-    /// that have a second cell. Empty without the wall model.
+    /// that have a second cell. Empty without the wall model. With a wall-function bounce: each row's sampled stress
+    /// and its friction velocity u_τ (the on-node bounce's rows in the order of its boundary nodes).
     pub fn wall_targets(&self) -> Result<Vec<([f64; 3], f64)>> {
         if self.wall_count == 0 {
             return Ok(Vec::new());
@@ -1472,7 +1924,7 @@ impl GpuFlow {
     }
     /// The moments of the current state into the moments buffer.
     fn compute_moments(&self) -> Result<()> {
-        self.submit("lbm moments", &[(self.current, "cell_moments", self.cells)])
+        self.submit("lbm moments", &[(self.current, "cell_moments", Groups::Fixed(self.cells))])
     }
 }
 
@@ -1481,75 +1933,114 @@ impl GpuFlow {
     /// solids' with their sub-steps).
     fn dispatches_per_step(&self) -> usize {
         let solid = self.solid.as_ref().map_or(0, |sd| 3 + sd.substeps as usize);
-        13 + solid + if self.zones.fans > 0 { 2 } else { 0 }
+        let sa = self.sa.as_ref().map_or(0, |s| 2 + 3 * s.slots() as usize + usize::from(self.sa_law));
+        13 + solid + sa + if self.zones.fans > 0 { 2 } else { 0 }
     }
 
     /// One submission of `steps` (≤ MAX_CHUNK) time steps, then the stability check.
+    /// Under an inlet ramp: the velocity faces' targets for the next step, u0 + r (u − u0) with u the full target, u0
+    /// the initial field's velocity and r the ramp's share (`fieldcraft_lbm::inlet::ramp`), written to the device before
+    /// that step; at a share of 1 the full target itself, as on the CPU.
+    fn write_ramp_targets(&mut self) {
+        let share = fieldcraft_lbm::inlet::ramp(self.steps_done + 1, self.inlet_ramp_steps);
+        self.open_bytes.clear();
+        for (row, &velocity) in self.open_host.as_chunks::<4>().0.iter().zip(&self.open_velocity) {
+            for (c, &full) in row.iter().enumerate() {
+                let value = if velocity && c < 3 && share < 1.0 {
+                    let from = self.inlet_from[c];
+                    (from + share * (f64::from(full) - from)) as f32
+                } else {
+                    full
+                };
+                self.open_bytes.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        self.queue.write_buffer(&self.open_targets, 0, &self.open_bytes);
+    }
+
     fn advance_chunk(&mut self, steps: u64) -> Result<()> {
-        self.queue.write_buffer(&self.stats, 0, &bytes_u32(&[0, 0, 0, 0]));
+        let sa_slots = self.sa.as_ref().map_or(0, SaDevice::slots);
+        self.queue.write_buffer(&self.stats, 0, &bytes_u32(&[0; STATS_WORDS]));
         let mut commands = Vec::with_capacity(self.dispatches_per_step() * steps as usize + 7);
         for step in 0..steps {
             // Each fan's flow from the populations and its previous push, then its rise moved
             // toward its curve, before anything else in the step reads the push (as on the CPU).
             if self.zones.fans > 0 {
                 if self.zones.fan_groups > 0 {
-                    commands.push((self.current, "fan_partials", self.fan_groups));
+                    commands.push((self.current, "fan_partials", Groups::Fixed(self.fan_groups)));
                 }
-                commands.push((self.current, "fan_update", (self.zones.fans, 1)));
+                commands.push((self.current, "fan_update", Groups::Fixed((self.zones.fans, 1))));
             }
             if step + 1 == steps {
-                commands.push((self.current, "clear_eddy", (1, 1)));
+                commands.push((self.current, "clear_eddy", Groups::Fixed((1, 1))));
             }
             if let Some(d) = &self.damping {
-                commands.push((self.current, "damping_refresh", d.groups));
+                commands.push((self.current, "damping_refresh", Groups::Fixed(d.groups)));
             }
             if let Some(groups) = self.wall_groups {
-                commands.push((self.current, if self.wall_bounce || self.on_node { "bounce_sample" } else { "wall_sample" }, groups));
+                commands.push((self.current, if self.wall_bounce || self.on_node { "bounce_sample" } else { "wall_sample" }, Groups::Fixed(groups)));
             }
             if self.gradients {
-                commands.push((self.current, "gradient_velocity", self.cells));
+                commands.push((self.current, "gradient_velocity", Groups::Fixed(self.cells)));
             }
-            commands.push((self.current, "collide", self.cells));
+            if sa_slots > 0 {
+                commands.push((self.current, "sa_prepare", Groups::Fixed(self.cells)));
+                commands.push((self.current, "sa_begin", Groups::Fixed((1, 1))));
+                // Each slot is one sub-step while the lattice step has time left; `sa_plan` closes the rest.
+                for _ in 0..sa_slots {
+                    commands.push((self.current, "sa_rate", Groups::SaGate(SA_GATE_RATE)));
+                    commands.push((self.current, "sa_plan", Groups::Fixed((1, 1))));
+                    commands.push((self.current, "sa_update", Groups::SaGate(SA_GATE_UPDATE)));
+                }
+                // The model's own wall law: ν̃ at the interior nodes, after its transport and before the collision.
+                if let Some(groups) = self.wall_groups.filter(|_| self.sa_law) {
+                    commands.push((self.current, "sa_impose", Groups::Fixed(groups)));
+                }
+            }
+            commands.push((self.current, "collide", Groups::Fixed(self.cells)));
             if let Some(groups) = self.wall_groups.filter(|_| self.on_node) {
-                commands.push((self.current, "node_bounce", groups));
+                commands.push((self.current, "node_bounce", Groups::Fixed(groups)));
             }
             if !self.aa {
-                commands.push((self.current, "stream", self.cells));
+                commands.push((self.current, "stream", Groups::Fixed(self.cells)));
             }
             if self.link_count > 0 {
                 // The last step's momentum exchange is the one read back.
                 let exchange = self.aa && step + 1 == steps;
-                commands.push((self.current, if exchange { "stream_links_exchange" } else { "stream_links" }, self.links_groups));
+                commands.push((self.current, if exchange { "stream_links_exchange" } else { "stream_links" }, Groups::Fixed(self.links_groups)));
                 if self.aa {
-                    commands.push((self.current, "scatter_links", self.links_groups));
+                    commands.push((self.current, "scatter_links", Groups::Fixed(self.links_groups)));
                 }
+            }
+            if self.inlets {
+                commands.push((self.current, "inlet_prepare", Groups::Fixed(self.open_groups)));
             }
             if self.prepare_outlets {
-                commands.push((self.current, "outlet_convect", self.open_groups));
+                commands.push((self.current, "outlet_convect", Groups::Fixed(self.open_groups)));
             }
             if self.open_count > 0 {
-                commands.push((self.current, "open_boundaries", self.open_groups));
+                commands.push((self.current, "open_boundaries", Groups::Fixed(self.open_groups)));
             }
             if self.thermal.is_some() {
-                commands.push((self.current, "collide_thermal", self.cells));
-                commands.push((self.current, "stream_thermal", self.cells));
+                commands.push((self.current, "collide_thermal", Groups::Fixed(self.cells)));
+                commands.push((self.current, "stream_thermal", Groups::Fixed(self.cells)));
                 if self.link_count > 0 {
-                    commands.push((self.current, "stream_links_thermal", self.links_groups));
+                    commands.push((self.current, "stream_links_thermal", Groups::Fixed(self.links_groups)));
                 }
                 if let Some(sd) = &self.solid {
-                    commands.push((self.current, "solid_ab", sd.cell_groups));
+                    commands.push((self.current, "solid_ab", Groups::Fixed(sd.cell_groups)));
                     for k in 0..sd.substeps {
-                        commands.push((self.current, if k % 2 == 0 { "solid_sub0" } else { "solid_sub1" }, sd.cell_groups));
+                        commands.push((self.current, if k % 2 == 0 { "solid_sub0" } else { "solid_sub1" }, Groups::Fixed(sd.cell_groups)));
                     }
                     if sd.substeps % 2 == 1 {
-                        commands.push((self.current, "solid_copy", sd.cell_groups));
+                        commands.push((self.current, "solid_copy", Groups::Fixed(sd.cell_groups)));
                     }
-                    commands.push((self.current, "solid_scatter", sd.link_groups));
+                    commands.push((self.current, "solid_scatter", Groups::Fixed(sd.link_groups)));
                 }
                 // After the interface, as on the CPU: an inlet holds its temperature on its
                 // links into a solid too, and an outlet copies its neighbour's final populations.
                 if self.open_count > 0 {
-                    commands.push((self.current, "open_thermal", self.open_groups));
+                    commands.push((self.current, "open_thermal", Groups::Fixed(self.open_groups)));
                 }
             }
             self.current ^= 1;
@@ -1557,25 +2048,25 @@ impl GpuFlow {
         // The momentum (and heat) exchange of the last step, from its post-collision
         // populations; with solids also without fluid links, for their heat into box faces.
         if (self.link_count > 0 || self.solid.is_some()) && self.group_count > 0 {
-            commands.push((self.current ^ 1, "link_forces", self.links_groups));
+            commands.push((self.current ^ 1, "link_forces", Groups::Fixed(self.links_groups)));
             if let Some(groups) = self.wall_groups {
-                commands.push((self.current ^ 1, "wall_forces", groups));
+                commands.push((self.current ^ 1, "wall_forces", Groups::Fixed(groups)));
             }
             if let Some(sd) = &self.solid {
-                commands.push((self.current ^ 1, "solid_contrib", sd.link_groups));
+                commands.push((self.current ^ 1, "solid_contrib", Groups::Fixed(sd.link_groups)));
             }
-            commands.push((self.current ^ 1, "group_forces", self.force_groups));
+            commands.push((self.current ^ 1, "group_forces", Groups::Fixed(self.force_groups)));
             if self.solid.is_some() {
-                commands.push((self.current ^ 1, "solid_wall_heat", (6, 1)));
+                commands.push((self.current ^ 1, "solid_wall_heat", Groups::Fixed((6, 1))));
             }
         }
         if self.thermal.is_some() {
-            commands.push((self.current, "thermal_check", self.cells));
+            commands.push((self.current, "thermal_check", Groups::Fixed(self.cells)));
         }
         self.submit("lbm steps", &commands)?;
         self.steps_done += steps;
         self.exchange_cache = None;
-        let stats = self.read(&self.stats, 16)?;
+        let stats = self.read(&self.stats, 4 * STATS_WORDS as u64)?;
         let word = |k: usize| stats.get(4 * k..4 * k + 4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes).unwrap_or(0);
         let max_u2 = f32::from_bits(word(0));
         if word(1) != 0 || !(f64::from(max_u2) <= MAX_LATTICE_SPEED * MAX_LATTICE_SPEED) {
@@ -1595,6 +2086,39 @@ impl GpuFlow {
         if self.nu0 > 0.0 {
             self.eddy_ratio = f64::from(f32::from_bits(word(3))) / self.nu0;
         }
+        if let Some(sa) = &mut self.sa {
+            // A ν̃ that stopped being finite comes first: the coefficients it spoils stop the sub-stepping next.
+            if word(STAT_SA_NOT_FINITE) != 0 {
+                return Err(Error::Unstable(format!("Spalart–Allmaras: ν̃ stopped being a finite number by time step {}", self.steps_done)));
+            }
+            let most = f64::from(f32::from_bits(word(STAT_SA_MOST)));
+            // The codes are lbm.wgsl's SA_STOP_COEFFICIENTS, SA_STOP_SUBSTEPS and SA_STOP_FIXED.
+            match word(STAT_SA_STOP) {
+                0 => {}
+                1 => {
+                    return Err(Error::Unstable(format!(
+                        "Spalart–Allmaras: ν̃'s transport coefficients are not finite (by time step {})",
+                        self.steps_done
+                    )));
+                }
+                2 => {
+                    return Err(Error::Unstable(format!(
+                        "Spalart–Allmaras: ν̃'s transport needs more than {SA_MAX_SUBSTEPS} sub-steps per lattice step: refine the grid or lower the inflow ν̃ (by time step {})",
+                        self.steps_done
+                    )));
+                }
+                3 => {
+                    return Err(Error::Unstable(format!(
+                        "Spalart–Allmaras: {} fixed sub-steps break ν̃'s monotone bound, which needs {} (by time step {})",
+                        sa.fixed.unwrap_or(0),
+                        most.ceil(),
+                        self.steps_done
+                    )));
+                }
+                code => return Err(gpu_error(format!("the Spalart–Allmaras sub-stepping stopped with an unknown code {code}"))),
+            }
+            sa.last = Some(SaChunk { substeps: word(STAT_SA_SUBSTEPS), bound: f64::from(f32::from_bits(word(STAT_SA_BOUND))) });
+        }
         Ok(())
     }
 }
@@ -1602,6 +2126,11 @@ impl GpuFlow {
 impl Backend for GpuFlow {
     fn eddy_viscosity_ratio(&self) -> f64 {
         self.eddy_ratio
+    }
+
+    fn nu_tilde(&mut self) -> Result<Option<Vec<f64>>> {
+        let Some(sa) = &self.sa else { return Ok(None) };
+        Ok(Some(self.read_f32(&sa.nu_tilde, self.n)?.into_iter().map(f64::from).collect()))
     }
 
     fn wall_y_plus(&self) -> Option<f64> {
@@ -1639,6 +2168,12 @@ impl Backend for GpuFlow {
             MAX_CHUNK
         };
         let mut left = steps;
+        // Under an inlet ramp each step up to its end, and the one past it (as on the CPU), is its own submission.
+        while left > 0 && self.inlet_ramp_steps > 0 && self.steps_done <= self.inlet_ramp_steps {
+            self.write_ramp_targets();
+            self.advance_chunk(1)?;
+            left -= 1;
+        }
         while left > 0 {
             let chunk = left.min(most);
             self.advance_chunk(chunk)?;
@@ -1655,7 +2190,7 @@ impl Backend for GpuFlow {
         self.compute_moments()?;
         // The wall model's cells at the velocity their reconstruction imposes (as the CPU's).
         if self.wall_count > 0 && self.steps_done > 0 {
-            self.submit("lbm wall moments", &[(self.current, "wall_moments", self.cells)])?;
+            self.submit("lbm wall moments", &[(self.current, "wall_moments", Groups::Fixed(self.cells))])?;
         }
         let m = self.read_f32(&self.moments, 4 * self.n)?;
         let density = m.as_chunks::<4>().0.iter().map(|v| f64::from(v[3])).collect();
@@ -1693,7 +2228,7 @@ impl Backend for GpuFlow {
 
     fn mass(&mut self) -> Result<f64> {
         self.compute_moments()?;
-        self.submit("lbm mass", &[(self.current, "mass", self.cells)])?;
+        self.submit("lbm mass", &[(self.current, "mass", Groups::Fixed(self.cells))])?;
         let partials = self.read_f32(&self.partials, self.partial_count)?;
         // Summed in a fixed order on the host, so the result is deterministic on this device.
         Ok(partials.iter().map(|v| f64::from(*v)).sum())
@@ -1711,7 +2246,7 @@ impl Backend for GpuFlow {
             self.queue.write_buffer(p, 148, &bytes_u32(&[axis]));
         }
         self.compute_moments()?;
-        self.submit("lbm mean velocity", &[(self.current, "mean_velocity", self.cells)])?;
+        self.submit("lbm mean velocity", &[(self.current, "mean_velocity", Groups::Fixed(self.cells))])?;
         let partials = self.read_f32(&self.partials, self.partial_count)?;
         // Summed in a fixed order on the host, so the result is deterministic on this device.
         Ok(partials.iter().map(|v| f64::from(*v)).sum::<f64>() / self.fluid_cells.max(1) as f64)
@@ -1723,7 +2258,7 @@ impl Backend for GpuFlow {
             return Ok(Vec::new());
         }
         self.compute_moments()?;
-        self.submit("lbm zone samples", &[(self.current, "zone_samples", (self.zones.zones, 1))])?;
+        self.submit("lbm zone samples", &[(self.current, "zone_samples", Groups::Fixed((self.zones.zones, 1)))])?;
         let samples = self.read_f32(&self.partials, 4 * count)?;
         Ok(samples
             .as_chunks::<4>()
@@ -1756,11 +2291,166 @@ impl Backend for GpuFlow {
     fn conducting(&self) -> &[Vec<u32>] {
         self.solid.as_ref().map_or(&[], |s| &s.by_solid)
     }
+
+    fn power_share(&self) -> &[f64] {
+        self.solid.as_ref().map_or(&[], |s| &s.power_share)
+    }
+}
+
+/// The bytes a readback of `size` bytes copies from a buffer of `source` bytes: `size` rounded up to the copy
+/// alignment (`wgpu::COPY_BUFFER_ALIGNMENT`), within the source (whose size is a multiple of it, so the rounding
+/// fits). `None` when more is asked than the buffer holds.
+fn readback_size(size: u64, source: u64) -> Option<u64> {
+    (size <= source).then(|| size.next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT).min(source))
 }
 
 #[cfg(test)]
 mod tests {
+    /// `lbm.wgsl` parses and validates with naga (wgpu's own front end and validator) with the override constants the
+    /// collision variants are compiled with (`pipeline_constants`, the same list the device gets), so a WGSL error
+    /// or an override left without a value shows up without a device.
+    #[test]
+    fn lbm_wgsl_validates_for_the_collision_variants() {
+        use super::{SHADER, Variant, pipeline_constants};
+        use wgpu::naga::{
+            back::{PipelineConstants, pipeline_constants::process_overrides},
+            front::wgsl,
+            valid::{Capabilities, ValidationFlags, Validator},
+        };
+        let validate = |variant: Variant| -> std::result::Result<(), String> {
+            let module = wgsl::parse_str(SHADER).map_err(|e| e.emit_to_string(SHADER))?;
+            let info = Validator::new(ValidationFlags::all(), Capabilities::all()).validate(&module).map_err(|e| format!("{e:?}"))?;
+            let mut constants = PipelineConstants::default();
+            for (k, v) in pipeline_constants(variant) {
+                constants.insert(k.to_string(), v);
+            }
+            let (module, _) = process_overrides(&module, &info, None, &constants).map_err(|e| format!("{e:?}"))?;
+            Validator::new(ValidationFlags::all(), Capabilities::all()).validate(&module).map_err(|e| format!("{e:?}"))?;
+            Ok(())
+        };
+        let plain = Variant {
+            aa: false,
+            inlets: false,
+            regularized: false,
+            mrt: false,
+            smagorinsky: false,
+            wall_model: false,
+            van_driest: false,
+            wall_bounce: false,
+            on_node: false,
+            hrr: false,
+            vreman: false,
+            dynamic: false,
+            trace_bulk: false,
+            zones: false,
+            interpolated: false,
+            sa: false,
+            sa_law: false,
+            layer_rows: 0,
+            quadratic: false,
+        };
+        let hybrid = Variant { regularized: true, hrr: true, ..plain };
+        let cases = [
+            ("defaults", plain),
+            ("hybrid", hybrid),
+            ("hybrid with the trace relaxation", Variant { trace_bulk: true, ..hybrid }),
+            ("hybrid at σ 1 (regularised kernel, HRR off) with the trace relaxation", Variant { regularized: true, trace_bulk: true, ..plain }),
+            ("hybrid, trace relaxation, dynamic σ", Variant { dynamic: true, vreman: true, trace_bulk: true, ..hybrid }),
+            ("hybrid, on-node wall and trace relaxation", Variant { on_node: true, trace_bulk: true, ..hybrid }),
+        ];
+        let failures: Vec<String> = cases.iter().filter_map(|(name, v)| validate(*v).err().map(|e| format!("{name}: {e}"))).collect();
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// A readback never copies past its source (a padding to 16 bytes overran a 3-float buffer, 12 bytes, and
+    /// wgpu's validation panicked), keeps the copy alignment, reads nothing from an empty buffer, and refuses to
+    /// read more than the buffer holds.
+    #[test]
+    fn a_readback_stays_within_its_source_and_its_alignment() {
+        use super::readback_size;
+        let align = wgpu::COPY_BUFFER_ALIGNMENT;
+        assert_eq!(readback_size(12, 12), Some(12));
+        assert_eq!(readback_size(0, 0), Some(0));
+        assert_eq!(readback_size(0, 64), Some(0));
+        for source in (0..=64).map(|k| k * align) {
+            for size in 0..=source + 2 * align {
+                match readback_size(size, source) {
+                    Some(got) => {
+                        assert!(size <= source && got >= size && got <= source && got.is_multiple_of(align), "size {size} of {source}: {got}")
+                    }
+                    None => assert!(size > source, "size {size} of {source}"),
+                }
+            }
+        }
+    }
+
     use super::*;
+
+    /// Reproduce the ownership window from #800 deterministically: the first poll returns
+    /// before another collector delivers the callback, and the next poll delivers it.
+    #[test]
+    fn readback_waits_for_a_callback_collected_by_another_poll() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut polls = 0;
+        wait_for_readback(&rx, std::time::Duration::from_secs(5), |_| {
+            polls += 1;
+            if polls == 2 {
+                tx.send(Ok(())).unwrap();
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(polls, 2);
+    }
+
+    #[test]
+    fn readback_reports_a_dropped_callback() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        drop(tx);
+        let error = wait_for_readback(&rx, DEVICE_TIMEOUT, |_| Ok(())).unwrap_err().to_string();
+        assert!(error.contains("disconnected"), "{error}");
+        assert!(!error.contains("timed out"), "{error}");
+    }
+
+    #[test]
+    fn readback_reports_callback_deadline_expiration() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut polls = 0;
+        let error = wait_for_readback(&rx, std::time::Duration::ZERO, |_| {
+            polls += 1;
+            Ok(())
+        })
+        .unwrap_err()
+        .to_string();
+        drop(tx);
+        assert_eq!(polls, 1);
+        assert!(error.contains("timed out"), "{error}");
+        assert!(!error.contains("disconnected"), "{error}");
+    }
+
+    #[test]
+    fn readback_preserves_mapping_errors() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Err(wgpu::BufferAsyncError)).unwrap();
+        let error = wait_for_readback(&rx, DEVICE_TIMEOUT, |_| Ok(())).unwrap_err();
+        assert_eq!(error, Error::Backend(format!("GPU: {}", wgpu::BufferAsyncError)));
+    }
+
+    #[test]
+    fn readback_preserves_poll_errors() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let expected = Error::Backend("GPU: controlled poll failure".into());
+        let error = wait_for_readback(&rx, DEVICE_TIMEOUT, |_| Err(expected.clone())).unwrap_err();
+        drop(tx);
+        assert_eq!(error, expected);
+    }
+
+    #[test]
+    fn readback_accepts_a_callback_ready_at_the_deadline() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Ok(())).unwrap();
+        wait_for_readback(&rx, std::time::Duration::ZERO, |_| Ok(())).unwrap();
+    }
 
     #[test]
     fn pressure_staging_refuses_oversized_buffers_before_allocation() {

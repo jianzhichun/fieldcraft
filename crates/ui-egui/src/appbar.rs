@@ -1,8 +1,8 @@
 //! The application bar: the window's title bar, drawn by the kit's application bar
 //! (`solidcraft_ui_kit::app_bar`) as SolidCraft's is: FieldCraft's mark and name, Home (the
 //! start page), File and its actions (save, undo, redo), a quick-access button (the theme), the
-//! model's document tab, Solve, Settings, Help, the community pills (Donate, Discord:
-//! [`crate::links`]), Report a bug and the version. The command search
+//! model's document tab, the community pills (Donate, Discord: [`crate::links`]), Settings, Help,
+//! Report a bug, the version, and Solve. The command search
 //! is at the end of the ribbon's tab row, SolidCraft's default place for it ([`crate::toolbar`]).
 //! The kit's window chrome (`solidcraft_ui_kit::window_chrome`, [`crate::titlebar`]) makes its
 //! empty space move the window and draws the caption buttons on Windows and Linux; macOS keeps
@@ -104,9 +104,10 @@ fn release_notes() -> String {
     format!("https://github.com/tangency-labs/fieldcraft/releases/tag/v{}", crate::VERSION)
 }
 
-/// Solve's label and icon: the kit's primary icon-label action.
-const SOLVE: &str = "Solve";
-const SOLVE_ICON: &str = "play";
+/// App-owned item identifiers shared between [`bar`] and [`fill_overflow_rows`].
+const QUICK_THEME_ID: &str = "quick:0";
+const OFFERED_ID: &str = "offered";
+const UPDATE_ID: &str = "update";
 
 pub fn app_bar(app: &mut ModelApp, ui: &mut egui::Ui) {
     let t = Tokens::get(app.ui.dark);
@@ -116,8 +117,11 @@ pub fn app_bar(app: &mut ModelApp, ui: &mut egui::Ui) {
     host.show_edge(ui, panel, host.edge_frame(t.app_bar), |ui| {
         let r = ui.max_rect();
         app.place("app_bar", r);
-        let chrome =
-            window_chrome::TitleBar { traffic_lights: app.integrated_titlebar && !fullscreen(ui.ctx()), caption_buttons: app.custom_titlebar };
+        let chrome = window_chrome::TitleBar {
+            traffic_lights: app.integrated_titlebar && !fullscreen(ui.ctx()),
+            caption_buttons: app.custom_titlebar,
+            hide_caption_buttons: false,
+        };
         let action = chrome.show(ui, r, |ui, content| bar(app, ui, r, content));
         if let Some(action) = action {
             crate::titlebar::run(app, ui.ctx(), action);
@@ -139,15 +143,15 @@ fn bar(app: &mut ModelApp, ui: &mut egui::Ui, r: Rect, content: Rect) {
     let version = (!app.embedded).then(|| app_bar::Version { text: &version_text, url: &url });
     let button = |id, icon, tip, enabled, wide_only| BarButton { id, icon, tip, enabled, narrow: true, wide_only };
     let chrome = |id, icon, tip| BarButton { id, icon, tip, enabled: true, narrow: false, wide_only: false };
-    let pills = if app.embedded { Vec::new() } else { crate::links::pills(&app.prefs, r.width() >= crate::links::PILL_LABEL_MIN) };
+    let pills = if app.embedded { Vec::new() } else { crate::links::pills(&app.prefs, true) };
     let data = app_bar::AppBar {
-        // The kit's default arrangement, with no movable items and no app control before Home;
-        // embedded, the same minus the community pills, Report a bug and the version.
+        // The kit's default arrangement, with no movable items; embedded, the same minus the
+        // community pills, Report a bug and the version.
         items: app.embedded.then_some(&*EMBEDDED_ITEMS),
         quick_ids: if app.embedded { EMBEDDED_QUICK } else { &[] },
-        leading: None,
         mark: &mark,
         name: "FieldZ",
+        leading: None,
         home: chrome("home", "home", crate::words::ts("Start: new, open, recent files and samples")),
         file: crate::words::ts("File"),
         file_open: app.ui.menu.as_deref() == Some("file"),
@@ -173,10 +177,10 @@ fn bar(app: &mut ModelApp, ui: &mut egui::Ui, r: Rect, content: Rect) {
         version,
         handles: HANDLES,
     };
-    // The room the offer span asks for: Solve and, when one is on offer, its Update pill, both with
-    // their labels; the kit shortens them to their icons when the bar is narrow.
-    let offers = app_bar::Offers { update: Some(offer_room(app, ui)), managed: None };
-    let out = app_bar::show_with_offers(ui, &data, r, content, offers);
+    // Solve lives in the Solve workspace's ribbon, not on the bar; the bar's offered slot holds the
+    // Update pill when there is one.
+    let offered = update_pill_label(app).map(|(full, _)| update_pill_width(ui, &full).ceil());
+    let mut out = app_bar::show_with_offers(ui, &data, r, content, app_bar::Offers { update: offered, managed: None });
     // The kit's buttons, where it published them this frame (`ui.inspect`'s layout).
     for region in
         ["app_bar:home", "app_bar:file", "app_bar:save", "app_bar:undo", "app_bar:redo", "app_bar:help", "app_bar:settings", "app_bar:report"]
@@ -191,6 +195,27 @@ fn bar(app: &mut ModelApp, ui: &mut egui::Ui, r: Rect, content: Rect) {
                 app.place(region, rect);
             }
         }
+    }
+    let cy = r.center().y;
+    // The quick-access button: the theme.
+    if let Some((first, _)) = out.quick {
+        let rect = Rect::from_center_size(pos2(first, cy), vec2(32.0, 32.0));
+        let (icon, tip) = if app.ui.dark { ("ui.sun", crate::words::ts("Light theme")) } else { ("ui.moon", crate::words::ts("Dark theme")) };
+        if quick_button(ui, "theme", icon, rect, tip) {
+            app.ui.dark = !app.ui.dark;
+        }
+        app.place("app_bar:theme", rect);
+    }
+    let offer = out.offer;
+    let (drawn_left, update_drawn) = if let Some(pill) = update_pill(app, ui, offer, out.offer_labeled) {
+        app.place("app_bar:update", pill);
+        (pill.left(), true)
+    } else {
+        (offer.right(), false)
+    };
+    fill_overflow_rows(app, &mut out.overflow_items, !update_drawn);
+    if let Some(action) = app_bar::overflow_menu(ui.ctx(), &out.overflow_items, out.overflow_button) {
+        out.actions.push(action);
     }
     for action in &out.actions {
         match action {
@@ -210,7 +235,7 @@ fn bar(app: &mut ModelApp, ui: &mut egui::Ui, r: Rect, content: Rect) {
                     let _ = app.run("edit.redo", json!({}));
                 }
                 "settings" => app.open_settings(),
-                _ => {}
+                other => log::warn!("unhandled app bar button action: {other}"),
             },
             BarAction::Help { .. } => app.toggle_menu("help"),
             BarAction::Report => app.report_bug(None),
@@ -221,39 +246,14 @@ fn bar(app: &mut ModelApp, ui: &mut egui::Ui, r: Rect, content: Rect) {
                 }
             }
             BarAction::HidePill { id } => app.hide_link(id),
-            // The bar has no app-owned control (`items: None`).
-            BarAction::App { .. } => {}
+            BarAction::App { id } => match id.as_str() {
+                QUICK_THEME_ID => app.ui.dark = !app.ui.dark,
+                OFFERED_ID | UPDATE_ID => app.toggle_menu("update"),
+                other => log::warn!("unhandled app bar app action: {other}"),
+            },
         }
     }
-    let cy = r.center().y;
-    // The quick-access button: the theme.
-    if let Some((first, _)) = out.quick {
-        let rect = Rect::from_center_size(pos2(first, cy), vec2(32.0, 32.0));
-        let (icon, tip) = if app.ui.dark { ("ui.sun", crate::words::ts("Light theme")) } else { ("ui.moon", crate::words::ts("Dark theme")) };
-        if quick_button(ui, "theme", icon, rect, tip) {
-            app.ui.dark = !app.ui.dark;
-        }
-        app.place("app_bar:theme", rect);
-    }
-    // An update on offer: SolidCraft's Update pill at the offer span's right end; Solve goes left
-    // of it.
-    let k = solidcraft_theme::Tokens::get();
-    let mut offer = out.offer;
-    if let Some(pill) = update_pill(app, ui, offer, out.offer_labeled) {
-        offer.max.x = pill.left() - 8.0;
-        app.place("app_bar:update", pill);
-    }
-    // Solve: right-aligned in the span the kit leaves for an offer pill.
-    let solve_w = kit::icon_label_width(ui, if out.offer_labeled { crate::words::ts(SOLVE) } else { "" }, Some(SOLVE_ICON), true);
-    let solve = Rect::from_center_size(pos2(offer.right() - solve_w / 2.0, cy), vec2(solve_w, k.control_height));
-    let drawn_left = if offer.width() >= solve_w {
-        solve_button(app, ui, solve, out.offer_labeled);
-        app.place("app_bar:solve", solve);
-        solve.left()
-    } else {
-        offer.right()
-    };
-    // The document tab ends before the pills, or before Solve when there are none.
+    // The document tab ends before the right cluster, or before the Update pill if it reaches left of it.
     let tabs_end = drawn_left.min(out.controls_left) - 8.0;
     document_tab(app, ui, r, out.tabs_start, tabs_end);
     let help_at = solidcraft_ui_registry::rect_of("app_bar:help").unwrap_or(r);
@@ -264,61 +264,87 @@ fn bar(app: &mut ModelApp, ui: &mut egui::Ui, r: Rect, content: Rect) {
     }
 }
 
-/// The Update pill's height and the room it leaves the document tab before it shortens its
-/// label (SolidCraft's `PILL_HEIGHT`, `update::TAB_ROOM`).
-const PILL_HEIGHT: f32 = 22.0;
-/// The Update pill's text start and right padding, past its mark.
-const PILL_TEXT_X: f32 = 29.0;
-const PILL_RIGHT_PAD: f32 = 11.0;
-const PILL_TAB_ROOM: f32 = 300.0;
-
-/// The room the offer span asks the kit for: Solve with its label, and the Update pill with its own
-/// when one is on offer, with the gap between them.
-fn offer_room(app: &mut ModelApp, ui: &mut egui::Ui) -> f32 {
-    let solve = kit::icon_label_width(ui, crate::words::ts(SOLVE), Some(SOLVE_ICON), true);
-    if app.embedded {
-        return solve;
+/// Fill labels, icons and availability for app-owned rows in the `More` overflow menu, ensuring
+/// Update appears there whenever it could not be painted on the bar.
+fn fill_overflow_rows(app: &ModelApp, rows: &mut Vec<app_bar::OverflowItem>, append_update: bool) {
+    let update_label = update_pill_label(app);
+    for row in rows.iter_mut() {
+        match row.id.as_str() {
+            QUICK_THEME_ID => {
+                let (icon, label) =
+                    if app.ui.dark { ("ui.sun", crate::words::ts("Light theme")) } else { ("ui.moon", crate::words::ts("Dark theme")) };
+                row.label = label.to_string();
+                row.icon = icon.to_string();
+                row.enabled = true;
+            }
+            OFFERED_ID | UPDATE_ID => {
+                if let Some((full, _)) = &update_label {
+                    row.label = full.clone();
+                } else {
+                    row.label = crate::words::owned("Update");
+                }
+                row.icon = crate::updates::UPDATE_ICON.to_string();
+                row.enabled = true;
+            }
+            other => {
+                if !other.starts_with("action:") && !other.starts_with("pill:") {
+                    log::warn!("unhandled app bar overflow item: {other}");
+                }
+            }
+        }
     }
-    update_pill_width(app, ui).map_or(solve, |pill| solve + 8.0 + pill)
+    if append_update
+        && let Some((full, _)) = update_label
+        && !rows.iter().any(|r| r.id == UPDATE_ID || r.id == OFFERED_ID)
+    {
+        rows.push(app_bar::OverflowItem {
+            id: UPDATE_ID.to_string(),
+            label: full,
+            icon: crate::updates::UPDATE_ICON.to_string(),
+            enabled: true,
+            action: BarAction::App { id: UPDATE_ID.to_string() },
+        });
+    }
 }
 
-/// The Update pill at its longest label, for the room the offer span asks for.
-fn update_pill_width(app: &mut ModelApp, ui: &mut egui::Ui) -> Option<f32> {
-    use crate::updates::Offer;
-    let offer = crate::updates::offer(app)?;
-    let label = match &offer {
-        Offer::Release(version) => crate::words::wfmt!("Update to {version}"),
-        Offer::Busy(_) => crate::words::ts("Update").to_string(),
-        Offer::Reload => crate::words::ts("Reload to update").to_string(),
-    };
-    let k = solidcraft_theme::Tokens::get();
-    let text = ui.painter().layout_no_wrap(label, FontId::proportional(k.font_label), k.app_bar_text).size().x;
-    Some(PILL_TEXT_X + text + PILL_RIGHT_PAD)
-}
+/// The Update pill's height (SolidCraft's `PILL_HEIGHT`).
+const PILL_HEIGHT: f32 = 22.0;
 
-/// SolidCraft's Update pill (`update::button`, `toolbar::offer_pill`): an accent pill at the right
-/// end of `span` reading "Update to X", or "Update" when the document tab would be squeezed, or
-/// its icon alone in a narrow bar. A click opens the update menu ([`crate::updates::offer_menu`]).
-/// None when nothing is on offer or there is no room.
-fn update_pill(app: &mut ModelApp, ui: &mut egui::Ui, span: Rect, labeled: bool) -> Option<Rect> {
+/// The Update pill's label and hover text; `None` when nothing is on offer, or in an embedded
+/// window, which has no Update offer (neither on the bar nor in its More menu).
+fn update_pill_label(app: &ModelApp) -> Option<(String, String)> {
     use crate::updates::Offer;
     if app.embedded {
         return None;
     }
     let offer = crate::updates::offer(app)?;
-    let (full, tip) = match &offer {
+    Some(match &offer {
         Offer::Release(version) => (crate::words::wfmt!("Update to {version}"), crate::words::wfmt!("FieldZ {version} is available")),
-        Offer::Busy(busy) => (crate::words::ts("Update").to_string(), busy.clone()),
-        Offer::Reload => (crate::words::ts("Reload to update").to_string(), crate::words::ts("A new version of FieldZ is available").to_string()),
-    };
+        Offer::Busy(busy) => (crate::words::owned("Update"), busy.clone()),
+        Offer::Reload => (crate::words::owned("Reload to update"), crate::words::owned("A new version of FieldZ is available")),
+    })
+}
+
+fn update_pill_width(ui: &egui::Ui, text: &str) -> f32 {
     let k = solidcraft_theme::Tokens::get();
     let font = FontId::proportional(k.font_label);
-    let (icon_x, text_x, right_pad) = (16.0, PILL_TEXT_X, PILL_RIGHT_PAD);
+    let (text_x, right_pad) = (29.0, 11.0);
+    text_x + ui.painter().layout_no_wrap(text.to_string(), font, k.app_bar_text).size().x + right_pad
+}
+
+/// SolidCraft's Update pill (`update::button`, `toolbar::offer_pill`): an accent pill at the right
+/// end of `span` reading "Update to X", or "Update", or its icon alone in a narrow bar. A click
+/// opens the update menu ([`crate::updates::offer_menu`]). None when nothing is on offer or there
+/// is no room.
+fn update_pill(app: &mut ModelApp, ui: &mut egui::Ui, span: Rect, labeled: bool) -> Option<Rect> {
+    let (full, tip) = update_pill_label(app)?;
+    let k = solidcraft_theme::Tokens::get();
+    let font = FontId::proportional(k.font_label);
+    let (icon_x, text_x) = (16.0, 29.0);
     let labels = [full.as_str(), crate::words::ts("Update")];
-    let label = labels.iter().enumerate().filter(|_| labeled).find_map(|(i, text)| {
-        let width = text_x + ui.painter().layout_no_wrap(text.to_string(), font.clone(), k.app_bar_text).size().x + right_pad;
-        let room = if i + 1 < labels.len() { span.width() - PILL_TAB_ROOM } else { span.width() };
-        (width <= room).then_some((*text, width))
+    let label = labels.iter().filter(|_| labeled).find_map(|text| {
+        let width = update_pill_width(ui, text);
+        (width <= span.width()).then_some((*text, width))
     });
     let width = label.map_or(PILL_HEIGHT + 4.0, |(_, w)| w);
     if width > span.width() {
@@ -354,27 +380,6 @@ fn quick_button(ui: &mut egui::Ui, key: &str, icon: &'static str, rect: Rect, ti
     resp.backing_on_hover_text(tip).clicked()
 }
 
-/// Solve: the one prominent action, the kit's primary icon-label button (with its label when
-/// `labeled`). It runs `solve.run`: greyed (the kit's disabled look) while the model misses what
-/// it needs, every missing piece listed in the tooltip.
-fn solve_button(app: &mut ModelApp, ui: &mut egui::Ui, solve: Rect, labeled: bool) {
-    let missing = app.unavailable("solve.run");
-    let can = missing.is_none() && app.busy().is_none();
-    let head = if missing.is_some() {
-        crate::words::ts("Solve: not ready yet (or try Home › Samples)")
-    } else {
-        crate::words::ts("Solve every step and show the results")
-    };
-    let tip = fieldcraft_engine::requirement::Unavailable::tip(head, missing.as_ref());
-    let mut slot = ui.new_child(egui::UiBuilder::new().max_rect(solve).id_salt("fc_solve").layout(egui::Layout::left_to_right(egui::Align::Center)));
-    let resp = kit::icon_label_action(&mut slot, if labeled { crate::words::ts(SOLVE) } else { "" }, Some(SOLVE_ICON), can, true);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, can, crate::words::ts(SOLVE)));
-    let resp = if can { resp.backing_on_hover_text(tip) } else { resp.backing_on_disabled_hover_text(tip) };
-    if resp.clicked() && can {
-        app.solve_all();
-    }
-}
-
 /// The model's document tab: the kit's tab strip (SolidCraft's `documents::tabs`) with the one
 /// tab a FieldCraft window holds, from the documents separator at `x0` up to `x1`. Its × closes
 /// the model and its + starts a new one: both are File › New (`file.new`), which asks first
@@ -394,9 +399,9 @@ fn document_tab(app: &mut ModelApp, ui: &mut egui::Ui, r: Rect, x0: f32, x1: f32
         }
     }
     let close_key = shortcut("W");
-    let menu = [app_bar::TabMenuRow::new("close", crate::words::ts("Close"), &close_key)];
+    let menu = [kit::Item::action("close", crate::words::ts("Close"), "").key(&close_key)];
     let mut strip = app_bar::TabStrip {
-        tabs: vec![app_bar::DocTab { name: &name, list_name: &name, dirty, place: &place, security: None, views: &[] }],
+        tabs: vec![app_bar::DocTab { name: &name, list_name: &name, dirty, place: &place, security: None, views: &[], collapsed: false }],
         selected: 0,
         shown_selected: (!app.start_shown()).then_some(0),
         pop_out: false,
@@ -410,11 +415,18 @@ fn document_tab(app: &mut ModelApp, ui: &mut egui::Ui, r: Rect, x0: f32, x1: f32
         new_tip: crate::words::ts("New model (File › New)"),
         id: egui::Id::unique("fc_document_tabs"),
         handles: TAB_HANDLES,
-        // One view a model, so no view tabs, switcher, layouts or tear-off.
         views_as_tabs: false,
         switcher_always: false,
         clear_view_tabs: false,
-        view_text: app_bar::ViewText::default(),
+        view_text: app_bar::ViewText {
+            close_view: "",
+            close_design: "",
+            new_view: "",
+            more: "",
+            switch_view: "",
+            collapse_views: "",
+            expand_views: "",
+        },
         view_menu: &[],
         view_right_row: "",
         view_rename_row: "",
@@ -464,8 +476,10 @@ const TAB_HANDLES: app_bar::TabHandles<'static> = app_bar::TabHandles {
     view: "document_view:",
     view_close: "document_view_close:",
     view_new: "document_view_new",
-    view_more: "document_views_more",
+    view_more: "document_view_more",
     switcher: "document_view_switcher",
+    view_collapse: "document_view_collapse",
+    file_drop: "document_file_drop",
 };
 
 /// The shortcut text with this platform's command key.
@@ -596,16 +610,13 @@ mod tests {
     }
 
     /// Left to right as in SolidCraft: Home, File, its actions, the theme, the document tab,
-    /// Settings, Help, Report a bug and Solve, where SolidCraft puts its Update pill, at the right
-    /// end; the left group starts after the traffic lights, and Solve and the right cluster stay
-    /// put.
+    /// Settings, Help, Report a bug; the left group starts after the traffic lights.
     #[test]
     fn the_title_bar_is_laid_out_as_solidcrafts() {
         let at = |m: &std::collections::BTreeMap<&'static str, Rect>, k: &str| m.get(k).copied().unwrap_or_else(|| panic!("{k} not drawn"));
         let windowed = regions(1400.0, true);
         let full = regions(1400.0, false);
         assert!((at(&windowed, "app_bar:home").left() - at(&full, "app_bar:home").left() - window_chrome::TRAFFIC_LIGHTS).abs() < 0.5);
-        assert_eq!(at(&windowed, "app_bar:solve"), at(&full, "app_bar:solve"));
         for m in [windowed, full] {
             let order = [
                 "app_bar:home",
@@ -618,20 +629,19 @@ mod tests {
                 "app_bar:settings",
                 "app_bar:help",
                 "app_bar:report",
-                "app_bar:solve",
             ];
             for pair in order.windows(2) {
                 let (a, b) = (at(&m, pair[0]), at(&m, pair[1]));
                 assert!(a.right() <= b.left() + 0.5, "{} {a:?} before {} {b:?}", pair[0], pair[1]);
             }
-            assert!(at(&m, "app_bar:solve").right() <= 1400.0 && at(&m, "app_bar:solve").left() > 700.0);
+            assert!(at(&m, "app_bar:report").right() < 1400.0 && at(&m, "app_bar:report").left() > 700.0);
         }
     }
 
-    /// An update on offer is SolidCraft's Update pill at the bar's right end, Solve left of it;
-    /// with none on offer there is no pill.
+    /// An update on offer is SolidCraft's Update pill at the right end of the offer span after
+    /// Settings and Report; with none on offer there is no pill.
     #[test]
-    fn an_update_on_offer_is_a_pill_before_settings() {
+    fn an_update_on_offer_is_a_pill_in_the_offer_span() {
         let draw = |reload: bool| {
             let mut app = ModelApp::new(Session::default());
             if reload {
@@ -648,8 +658,8 @@ mod tests {
         assert!(!draw(false).contains_key("app_bar:update"));
         let m = draw(true);
         let at = |k: &str| m.get(k).copied().unwrap_or_else(|| panic!("{k} not drawn"));
-        let (solve, update, settings) = (at("app_bar:solve"), at("app_bar:update"), at("app_bar:settings"));
-        assert!(settings.right() < solve.left() && solve.right() < update.left(), "{solve:?} {update:?} {settings:?}");
+        let (settings, report, update) = (at("app_bar:settings"), at("app_bar:report"), at("app_bar:update"));
+        assert!(settings.right() < report.left() && report.right() < update.left(), "{settings:?} {report:?} {update:?}");
     }
 
     /// The document tab is the kit's tab strip, as SolidCraft's: it starts just after the
@@ -664,16 +674,6 @@ mod tests {
         assert!(tab.center().x < 700.0, "left-aligned, not centred: {tab:?}");
         let new = solidcraft_ui_registry::handle_at("document_tab_new").unwrap_or_else(|| panic!("no + button"));
         assert!(new.x > tab.right() && new.x < tab.right() + 24.0, "+ at {new:?} after {tab:?}");
-    }
-
-    /// Solve is the kit's primary icon-label action, at the kit's control height (it was a
-    /// hand-painted 24 pt rect with its own fill, mark and label font).
-    #[test]
-    fn solve_is_the_kits_primary_action() {
-        let m = regions(1400.0, false);
-        let solve = m.get("app_bar:solve").copied().unwrap_or_else(|| panic!("Solve not drawn"));
-        let k = solidcraft_theme::Tokens::get();
-        assert!((solve.height() - k.control_height).abs() < 0.5, "{solve:?}");
     }
 
     /// One frame of the bar in a 1400 × 600 window with `events`, after the control channel's
@@ -712,8 +712,9 @@ mod tests {
         }
     }
 
-    /// Donate, then Discord, sit after the document tab and before Report a bug and Solve, as
-    /// SolidCraft's sit before its Update pill, each a capsule in its service's own colour (the kit's `app_bar::brand`), and `ui.inspect`'s layout names them.
+    /// Donate, then Discord, sit after the document tab and before Report a bug, each a
+    /// capsule in its service's own colour (the kit's `app_bar::brand`), and `ui.inspect`'s layout
+    /// names them.
     #[test]
     fn the_community_pills_sit_before_report_a_bug_in_their_own_colours() {
         let mut app = ModelApp::new(Session::default());
@@ -721,9 +722,9 @@ mod tests {
         frame(&mut app, &ctx, Vec::new());
         let out = frame(&mut app, &ctx, Vec::new());
         let (tab, donate, discord) = (region(&app, "document_tab"), region(&app, "app_bar:donate"), region(&app, "app_bar:discord"));
-        let (solve, report) = (region(&app, "app_bar:solve"), region(&app, "app_bar:report"));
-        for (a, b) in [(tab, donate), (donate, discord), (discord, report), (report, solve)] {
-            assert!(a.right() <= b.left(), "{a:?} before {b:?}: tab {tab:?} donate {donate:?} discord {discord:?} solve {solve:?} report {report:?}");
+        let report = region(&app, "app_bar:report");
+        for (a, b) in [(tab, donate), (donate, discord), (discord, report)] {
+            assert!(a.right() <= b.left(), "{a:?} before {b:?}: tab {tab:?} donate {donate:?} discord {discord:?} report {report:?}");
         }
         for (pill, fill) in [(donate, app_bar::brand::KOFI), (discord, app_bar::brand::DISCORD)] {
             let painted = out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == fill && r.rect.contains_rect(pill)));
@@ -783,7 +784,7 @@ mod tests {
             let at = region(&app, k).center();
             click(&mut app, &ctx, at);
         }
-        assert_eq!(*opened.borrow(), ["https://ko-fi.com/jyviko", "https://discord.gg/FtU4NQNVDH"]);
+        assert_eq!(*opened.borrow(), ["https://ko-fi.com/jyviko/tiers", "https://discord.gg/FtU4NQNVDH"]);
         for k in ["app_bar:donate", "app_bar:discord"] {
             let at = region(&app, k).center();
             let (tx, _rx) = std::sync::mpsc::channel();
@@ -812,5 +813,40 @@ mod tests {
         }
         let menu = app.layout.get("menu:help").copied().unwrap_or_else(|| panic!("Help menu not drawn"));
         assert!(menu.bottom() <= screen.bottom(), "{menu:?}");
+    }
+
+    /// In a narrow bar that hides items into `More`, clicking `More` opens the overflow menu and
+    /// choosing an app-owned control (such as the theme button) dispatches its action.
+    #[test]
+    fn narrow_bar_overflow_menu_runs_hidden_controls() {
+        let mut app = ModelApp::new(Session::default());
+        let start_dark = app.ui.dark;
+        let ctx = egui::Context::default();
+        let draw = |app: &mut ModelApp, events: Vec<egui::Event>| {
+            let mut raw =
+                egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(420.0, 600.0))), events, ..Default::default() };
+            app.raw_input_hook(&ctx, &mut raw);
+            app.layout.clear();
+            solidcraft_ui_registry::clear_handles();
+            let mut out = ctx.run_ui(raw, |ui| app_bar(app, ui));
+            out.textures_delta.clear();
+        };
+        let click_at = |app: &mut ModelApp, at: egui::Pos2| {
+            draw(app, vec![egui::Event::PointerMoved(at)]);
+            let button =
+                |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            draw(app, vec![egui::Event::PointerMoved(at), button(true), button(false)]);
+        };
+        draw(&mut app, Vec::new());
+        draw(&mut app, Vec::new());
+        let more = solidcraft_ui_registry::handle_at("appbar:overflow").unwrap_or_else(|| panic!("no appbar:overflow handle"));
+        click_at(&mut app, more);
+        // A menu just opened measures itself unseen first; its rows are where they stay a frame
+        // later (as the kit's own More menu test reads them).
+        draw(&mut app, Vec::new());
+        let theme_row =
+            solidcraft_ui_registry::handle_at("menu:appbar:overflow:quick:0").unwrap_or_else(|| panic!("no menu:appbar:overflow:quick:0 handle"));
+        click_at(&mut app, theme_row);
+        assert_ne!(app.ui.dark, start_dark, "clicking overflowed theme row should toggle dark mode");
     }
 }

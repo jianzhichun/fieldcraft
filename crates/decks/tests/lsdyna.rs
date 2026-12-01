@@ -345,6 +345,36 @@ fn beam_sections_carry_the_profile_properties_in_lsdyna_axes() {
     assert!((girder_si[1] / (girder[1] * 1e-12) - 1.0).abs() < 1e-12, "{girder_si:?}");
 }
 
+/// `m` with every beam section's profile replaced by a general profile of its properties.
+fn with_general_profiles(m: &Model) -> Model {
+    let mut out = m.clone();
+    for (name, s) in m.sections() {
+        let SectionKind::Beam { profile, orientation } = s.kind else { continue };
+        let p = profile.properties(0.3);
+        let general = BeamProfile::General { area: p.area, iy: p.iy, iz: p.iz, torsion: p.torsion, shear_y: p.shear_y, shear_z: p.shear_z };
+        out.replace_section(name, Section { kind: SectionKind::Beam { profile: general, orientation }, ..s.clone() }).unwrap();
+    }
+    out
+}
+
+/// A general profile is written as the resultant beam of the shape whose properties it carries:
+/// in SI, where writing changes no number, the frame of general profiles is the frame's deck byte
+/// for byte; in millimetres its properties pass through SI storage, and agree to rounding.
+#[test]
+fn general_profiles_give_the_shapes_resultant_beams() {
+    let shapes = common::si(&frame());
+    assert_eq!(lsdyna::write_si(&with_general_profiles(&shapes)).unwrap(), lsdyna::write_si(&shapes).unwrap());
+    let general = read(&lsdyna::write(&with_general_profiles(&frame())).unwrap().text);
+    let shape = read(&lsdyna::write(&frame()).unwrap().text);
+    assert_eq!(general.beam_sections.len(), 4);
+    for (name, (elform, card)) in &shape.beam_sections {
+        let (g_elform, g_card) = &general.beam_sections[name];
+        assert_eq!(g_elform, elform, "{name}");
+        assert!(card.iter().zip(g_card).all(|(a, b)| (a - b).abs() <= 1e-12 * a.abs()), "{name}: {card:?} {g_card:?}");
+    }
+    assert_eq!((general.elements, general.orientations), (shape.elements, shape.orientations));
+}
+
 // ---------------------------------------------------------------------------------------------
 // A minimal reader of our own output: nodes, elements and node sets.
 
@@ -758,6 +788,10 @@ fn what_lsdyna_cannot_take_is_named() {
     for (profile, what) in [
         (BeamProfile::I { height: 100.0, width: 50.0, web: 5.0, flange: 8.0 }, "its `i` profile's shear areas differ by direction"),
         (BeamProfile::Box { width: 40.0, height: 60.0, thickness: 3.0 }, "its `box` profile's shear areas differ by direction"),
+        (
+            BeamProfile::General { area: 100.0, iy: 1e4, iz: 2e4, torsion: 5e3, shear_y: 80.0, shear_z: 70.0 },
+            "its `general` profile's shear areas differ by direction",
+        ),
     ] {
         let mut m = frame();
         m.replace_section(
@@ -767,6 +801,18 @@ fn what_lsdyna_cannot_take_is_named() {
         .unwrap();
         unsupported(&m, &format!("section `girder`: {what}"));
     }
+    // The resultant beam always takes a shear area: no Euler–Bernoulli counterpart.
+    let mut m = frame();
+    let shear_rigid = Formulation { beam_theory: BeamTheory::EulerBernoulli, ..Formulation::default() };
+    let girder = beam(BeamProfile::Rectangle { width: 20.0, height: 60.0 });
+    m.replace_section("girder", Section { set: "girder".into(), material: "Steel".into(), kind: girder, formulation: shear_rigid }).unwrap();
+    unsupported(&m, "section `girder`: the Euler–Bernoulli beam theory has no LS-DYNA counterpart");
+    // Nor of a general profile: its properties give the shear areas the resultant beam takes.
+    let mut m = frame();
+    let p = BeamProfile::Rectangle { width: 20.0, height: 60.0 }.properties(0.3);
+    let general = BeamProfile::General { area: p.area, iy: p.iy, iz: p.iz, torsion: p.torsion, shear_y: p.shear_y, shear_z: p.shear_z };
+    m.replace_section("girder", Section { set: "girder".into(), material: "Steel".into(), kind: beam(general), formulation: shear_rigid }).unwrap();
+    unsupported(&m, "section `girder`: the Euler–Bernoulli beam theory has no LS-DYNA counterpart");
     let mut m = frame();
     let bilinear = Plastic::Bilinear { yield_stress: 250.0, hardening_modulus: 1000.0, hardening: Hardening::Isotropic };
     m.replace_material("Steel", Material { plastic: Some(bilinear), ..steel() }).unwrap();
@@ -931,4 +977,24 @@ fn nonlinear_static_steps() {
     // In a linear step the elastic constants are the whole of a hyperelastic material.
     m.replace_step(step("Bend", Procedure::Static {}, &["clamp"], &["tip_load"])).unwrap();
     assert!(lsdyna::write(&m).unwrap().text.contains("*MAT_ELASTIC_TITLE"));
+}
+
+#[test]
+fn a_distributing_coupling_on_faces_writes_a_card_per_node() {
+    let text = lsdyna::write_si(&solids()).unwrap().text;
+    let lines: Vec<&str> = text.lines().filter(|l| !l.starts_with('$')).collect();
+    let start = lines.iter().position(|l| *l == "*CONSTRAINED_INTERPOLATION").unwrap();
+    let body = &lines[start + 1..];
+    let field = |l: &str, i: usize| l.get(20 * i..).map(|s| s.get(..20).unwrap_or(s).trim().to_string()).unwrap_or_default();
+    // Card 1, then the cards of card 2 up to the next keyword.
+    assert_eq!(field(body[0], 4), "", "ITYP is blank: card 2 names nodes");
+    let next_keyword = body.iter().skip(1).position(|l| l.starts_with('*')).map_or(body.len(), |p| p + 1);
+    let cards: Vec<&str> = body[1..next_keyword].to_vec();
+    assert_eq!(cards.len(), 8, "{cards:?}");
+    assert!(cards.iter().all(|l| field(l, 1) == "123"), "{cards:?}");
+    let weights: Vec<f64> = cards.iter().map(|l| field(l, 2).parse::<f64>().unwrap()).collect();
+    // The lid is a unit hex20 face: the weights sum to its area, corners -1/12 and mid-sides 1/3.
+    assert!((weights.iter().sum::<f64>() - 1.0).abs() < 1e-12, "{weights:?}");
+    assert_eq!(weights.iter().filter(|w| (*w + 1.0 / 12.0).abs() < 1e-12).count(), 4, "{weights:?}");
+    assert_eq!(weights.iter().filter(|w| (*w - 1.0 / 3.0).abs() < 1e-12).count(), 4, "{weights:?}");
 }

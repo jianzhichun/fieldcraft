@@ -11,14 +11,58 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use fieldcraft_geometry::tagged_mesh;
-use fieldcraft_geometry::{Design, MAX_DESIGN_BYTES, open_design};
+use fieldcraft_geometry::triangles::read_surfaces;
+use fieldcraft_geometry::{Design, design_file_limit, open_design, open_geometry};
 use fieldcraft_io::{Geometry, ModelFile, SourceFile};
+use fieldcraft_model::units::Unit;
 use serde_json::{Value, json};
 
 use fieldcraft_io::roots::{Access, Roots};
 
 use super::{file_param, opt, req};
 use crate::{CommandKind, CommandSpec, EngineError, Result, Session, next_revision};
+
+/// What opening a file does with it, from its extension: geometry follows SolidCraft's format
+/// table ([`fieldcraft_geometry::formats`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenFileKind {
+    /// A `.fieldcraft` model replaces the session (`file.open`).
+    Model,
+    /// A SolidCraft design or B-rep CAD file (STEP, IGES; FreeCAD and Rhino in native builds)
+    /// becomes the geometry (`geometry.open`).
+    Design,
+    /// A triangle file (3MF, STL, OBJ, PLY, glTF) is added as surfaces (`geometry.import.mesh`).
+    Mesh,
+    /// A `.msh` orphan mesh replaces the mesh (`mesh.import.orphan`).
+    Orphan,
+}
+
+impl OpenFileKind {
+    /// The kind of a file by its extension (any case); `None` for a file FieldCraft does not open.
+    pub fn of(path: &str) -> Option<OpenFileKind> {
+        use fieldcraft_geometry::formats::{Source, source_of};
+        match source_of(path) {
+            Some(Source::Design | Source::Brep) => return Some(OpenFileKind::Design),
+            Some(Source::Triangles) => return Some(OpenFileKind::Mesh),
+            None => {}
+        }
+        match Path::new(path).extension()?.to_str()?.to_ascii_lowercase().as_str() {
+            "fieldcraft" => Some(OpenFileKind::Model),
+            "msh" => Some(OpenFileKind::Orphan),
+            _ => None,
+        }
+    }
+
+    /// The engine command that opens this kind of file.
+    pub fn command(self) -> &'static str {
+        match self {
+            OpenFileKind::Model => "file.open",
+            OpenFileKind::Design => "geometry.open",
+            OpenFileKind::Mesh => "geometry.import.mesh",
+            OpenFileKind::Orphan => "mesh.import.orphan",
+        }
+    }
+}
 
 pub const NEW: CommandSpec = CommandSpec {
     id: "file.new",
@@ -196,7 +240,7 @@ fn reopen<T>(
             return (None, kept);
         }
     };
-    let Ok(read) = SourceFile::of(path.clone(), &bytes) else { return (None, kept) };
+    let Ok(read) = SourceFile::of(path.clone(), &bytes).and_then(|r| r.with_unit(stored.unit().map(str::to_string))) else { return (None, kept) };
     if read.sha256() != stored.sha256() {
         warnings
             .push(format!("{what} `{path}` changed since the model was saved; sets follow geometry names, so remeshing brings the mesh up to date"));
@@ -305,8 +349,18 @@ impl Session {
         let mut model = file.model;
         let mut names = super::names::Report::default();
         if let Some(stored) = &file.geometry.design {
-            let (opened, source) = reopen("design", stored, base, roots, MAX_DESIGN_BYTES as u64, open_design, copy(stored), &mut warnings);
-            design = opened.and_then(|d| {
+            let (opened, source) = reopen(
+                "design",
+                stored,
+                base,
+                roots,
+                design_file_limit(stored.path()) as u64,
+                |bytes| open_geometry(stored.path(), bytes),
+                copy(stored),
+                &mut warnings,
+            );
+            design = opened.and_then(|(d, import_warnings)| {
+                warnings.extend(import_warnings);
                 match super::datum::partitioned(&d, &framed).and_then(|cut| super::names::reconcile(&mut model, Some(&mut framed), &d, cut)) {
                     Ok((cut, report)) => {
                         names = report;
@@ -331,8 +385,20 @@ impl Session {
         }
         let mut surfaces = Vec::new();
         for stored in &file.geometry.meshes {
-            let (opened, source) =
-                reopen("mesh", stored, base, roots, tagged_mesh::MAX_FILE_BYTES as u64, tagged_mesh::read_3mf, copy(stored), &mut warnings);
+            let (opened, source) = reopen(
+                "mesh",
+                stored,
+                base,
+                roots,
+                tagged_mesh::MAX_FILE_BYTES as u64,
+                |b| {
+                    let unit =
+                        stored.unit().map(Unit::parse).transpose().map_err(|e| fieldcraft_geometry::Error::Invalid(format!("its unit: {e}")))?;
+                    read_surfaces(stored.path(), b, unit.as_ref()).map(|read| read.surfaces)
+                },
+                copy(stored),
+                &mut warnings,
+            );
             surfaces.extend(opened.into_iter().flatten().map(Arc::new));
             sources.meshes.push(source.without_embedded());
         }
@@ -618,6 +684,128 @@ mod tests {
         assert!(s.model.materials().is_empty() && s.model.steps().is_empty() && s.design.is_none() && s.sample.is_none());
         assert!(!s.is_dirty(), "an empty model has nothing to save");
         assert!(s.execute("edit.undo", &json!({})).is_err(), "the undo history starts empty");
+    }
+
+    #[test]
+    fn step_source_reopens_from_disk_and_from_the_packed_model() {
+        let d = dir("step-roundtrip");
+        let path = d.join("pair.STP");
+        let model = d.join("pair.fieldcraft");
+        std::fs::write(&path, fieldcraft_geometry::sample::step_assembly(10.0).unwrap()).unwrap();
+        let mut s = Session::default();
+        s.execute("geometry.open", &json!({"path": path})).unwrap();
+        let before = s.execute("geometry.bodies", &json!({})).unwrap();
+        assert_eq!(before.as_array().unwrap().len(), 2);
+        let first = &s.design.as_ref().unwrap().bodies[0];
+        let set = json!({"name":"Contact", "geometry":[{"body":first.name, "face":first.faces()[0].name}]});
+        s.execute("model.set.create", &set).unwrap();
+        std::fs::write(&path, fieldcraft_geometry::sample::step_assembly(15.0).unwrap()).unwrap();
+        let updated = s.execute("geometry.open", &json!({"path":path,"model":"keep"})).unwrap();
+        assert_eq!(updated["stale"]["references"], json!([]), "{updated}");
+        assert_eq!(updated["stale"]["sets"], json!([]), "{updated}");
+        let revised = s.execute("geometry.bodies", &json!({})).unwrap();
+        assert_ne!(before, revised, "the second occurrence moved");
+        s.execute("file.save_as", &json!({"path":model, "geometry":"embed"})).unwrap();
+        for embedded in [false, true] {
+            if embedded {
+                std::fs::remove_file(&path).unwrap();
+            }
+            let mut t = Session::default();
+            let opened = t.execute("file.open", &json!({"path":model})).unwrap();
+            assert!(opened["design"].is_string(), "{opened}");
+            assert_eq!(t.execute("geometry.bodies", &json!({})).unwrap(), revised);
+            assert_eq!(t.model, s.model);
+        }
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn invalid_exchange_records_leave_the_open_design_intact() {
+        let d = dir("invalid-exchange");
+        let valid = fieldcraft_geometry::sample::step_assembly(10.0).unwrap();
+        let good = d.join("original.step");
+        std::fs::write(&good, &valid).unwrap();
+        let mut s = Session::default();
+        s.execute("geometry.open", &json!({"path":good})).unwrap();
+        let before = s.execute("geometry.bodies", &json!({})).unwrap();
+
+        // Keep the STEP header but truncate the data, or damage entity declarations in the complete file.
+        let first_entity = valid.iter().position(|b| *b == b'#').unwrap();
+        let mut bad_ids = valid.clone();
+        for line in bad_ids.split_mut(|b| *b == b'\n') {
+            if line.first() == Some(&b'#') {
+                line[0] = b'?';
+            }
+        }
+        // Keep the IGES parameter data but remove the directory section designators (column 73).
+        let mut bad_directory = fieldcraft_geometry::sample::iges_block().unwrap();
+        for line in bad_directory.split_mut(|b| *b == b'\n') {
+            if line.get(72) == Some(&b'D') {
+                line[72] = b'?';
+            }
+        }
+        for (name, bytes) in
+            [("truncated.step", &valid[..first_entity + 2]), ("mutated.stp", bad_ids.as_slice()), ("directory.iges", bad_directory.as_slice())]
+        {
+            let path = d.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            let error = s.execute("geometry.open", &json!({"path":path, "model":"new"})).unwrap_err().to_string();
+            assert!(error.contains("cannot open") && error.contains(name), "{error}");
+            assert_eq!(s.execute("geometry.bodies", &json!({})).unwrap(), before);
+        }
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn exchange_reader_and_visibility_warnings_reach_the_command_reply() {
+        let d = dir("exchange-warnings");
+        let path = d.join("hidden.step");
+        let mut text = String::from_utf8(fieldcraft_geometry::sample::step_assembly(10.0).unwrap()).unwrap();
+        let solid = text.lines().find(|l| l.contains("MANIFOLD_SOLID_BREP(")).unwrap();
+        let id = solid.split_once('=').unwrap().0.trim();
+        let next = text.lines().filter_map(|l| l.split_once('=')?.0.trim().strip_prefix('#')?.parse::<u64>().ok()).max().unwrap() + 1;
+        // The reader warns about the repeated definition and keeps the original geometry.
+        let records = format!("{solid}\n#{next}=INVISIBILITY(({id}));\n");
+        let end = text.rfind("ENDSEC;").unwrap();
+        text.insert_str(end, &records);
+        std::fs::write(&path, text).unwrap();
+        let mut s = Session::default();
+        let r = s.execute("geometry.open", &json!({"path":path})).unwrap();
+        let warnings: Vec<_> = r["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap()).collect();
+        assert!(warnings.iter().any(|w| w.contains("defined twice")), "{r}");
+        assert_eq!(r["bodies"], json!(["Insert", "Insert (2)"]));
+        for name in ["Insert", "Insert (2)"] {
+            assert!(warnings.iter().any(|w| w.contains(&format!("`{name}` is marked invisible"))), "{r}");
+        }
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confined_step_link_keeps_its_format_when_the_model_reopens() {
+        let d = dir("step-link").canonicalize().unwrap();
+        let target = d.join("geometry");
+        let link = d.join("pair.step");
+        let model = d.join("pair.fieldcraft");
+        std::fs::write(&target, fieldcraft_geometry::sample::step_assembly(10.0).unwrap()).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let roots = Roots::new(Some(&d), Some(&d)).unwrap();
+        let mut s = Session { file_access: roots.clone(), ..Session::default() };
+        let opened = s.execute("geometry.open", &json!({"path": link})).unwrap();
+        assert_eq!(opened["bodies"], json!(["Insert", "Insert (2)"]));
+        s.execute("file.save_as", &json!({"path": model, "geometry": "embed"})).unwrap();
+        let saved = fieldcraft_io::read(&std::fs::read(&model).unwrap()).unwrap();
+        assert_eq!(saved.geometry.design.as_ref().unwrap().path(), "pair.step");
+
+        let mut reopened = Session { file_access: roots, ..Session::default() };
+        let linked = reopened.execute("file.open", &json!({"path": model})).unwrap();
+        assert_eq!(linked["warnings"], json!([]));
+        let bodies = s.execute("geometry.bodies", &json!({})).unwrap();
+        assert_eq!(reopened.execute("geometry.bodies", &json!({})).unwrap(), bodies);
+        std::fs::remove_file(&link).unwrap();
+        reopened.execute("file.open", &json!({"path": model})).unwrap();
+        assert_eq!(reopened.execute("geometry.bodies", &json!({})).unwrap(), bodies);
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]
@@ -1442,6 +1630,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// A buckling step's result is a buckling result (#174): the solve's reply keeps its shape, its
+    /// modes plot as load factors, and it reopens from a file bit for bit, as a buckling result.
+    #[test]
+    fn buckling_results_reopen_as_buckling_results() {
+        use crate::results::Kind;
+        let d = dir("buckling");
+        let mut s = Session::default();
+        crate::cmd::solve::tests::cantilever(&mut s);
+        s.run_script(&json!([
+            {"command": "model.section.edit", "params": {"name": "bar", "set": "all", "material": "Mat", "kind": {"type": "solid"}, "formulation": {}}},
+            {"command": "model.load.create", "params": {"name": "compress", "type": "force", "target": {"set": "tip"}, "vector": [-1, 0, 0]}},
+            {"command": "model.step.create", "params": {"name": "Buckle", "procedure": {"type": "buckle", "modes": 2}, "boundary_conditions": ["clamp"], "loads": ["compress"]}},
+        ])).unwrap();
+        let reply = s.execute("solve.buckle", &json!({"step": "Buckle"})).unwrap();
+        let mut keys: Vec<&str> = reply.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["buckling", "dofs", "equations", "lanczos_vectors", "modes", "step", "warnings"], "{reply}");
+        let first = &reply["modes"][0];
+        assert_eq!(first["mode"], 1);
+        assert!(first["load_factor"].as_f64().is_some_and(|l| l > 0.0), "{reply}");
+        assert_eq!(first.as_object().map(|m| m.len()), Some(2), "{reply}");
+        assert!(reply["buckling"]["negative"].is_array(), "{reply}");
+        assert!(matches!(s.latest_result("Buckle").map(|(r, _)| r.kind()), Some(Kind::Buckling(_))));
+        let modes = s.execute("results.modes", &json!({"step": "Buckle", "mode": 1})).unwrap();
+        let xy = s.execute("results.xy", &json!({"step": "Buckle", "y": "load_factor"})).unwrap();
+        assert_eq!(xy["y"]["values"][0], first["load_factor"], "{xy}");
+        assert!(s.execute("results.xy", &json!({"step": "Buckle", "y": "frequency"})).is_err());
+        let probe = s.execute("solve.probe", &json!({"step": "Buckle", "nodes": [6], "mode": 1})).unwrap();
+
+        let path = d.join("column.fieldcraft");
+        s.execute("file.save_as", &json!({"path": path})).unwrap();
+        let mut t = Session::default();
+        let r = t.execute("file.open", &json!({"path": path})).unwrap();
+        assert_eq!(r["results"], json!([{"step": "Buckle", "stale": false}]), "{r}");
+        assert!(matches!(t.latest_result("Buckle").map(|(r, _)| r.kind()), Some(Kind::Buckling(_))));
+        assert_eq!(bits(&t, "Buckle"), bits(&s, "Buckle"));
+        assert_eq!(t.execute("results.modes", &json!({"step": "Buckle", "mode": 1})).unwrap(), modes);
+        assert_eq!(t.execute("results.xy", &json!({"step": "Buckle", "y": "load_factor"})).unwrap(), xy);
+        assert_eq!(t.execute("solve.probe", &json!({"step": "Buckle", "nodes": [6], "mode": 1})).unwrap(), probe);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// The results fixtures: files whose results.bin this version's encoding wrote, one per kind
     /// of result (crates/engine/tests/results/).
     fn results_fixtures() -> std::path::PathBuf {
@@ -1498,11 +1728,48 @@ mod tests {
         }
     }
 
+    /// A fluid frame's density is checked where a file is read: one value per cell, and positive
+    /// in every fluid cell (a solid cell's density is not read).
+    #[test]
+    fn a_saved_fluid_density_is_checked_on_read() {
+        use fieldcraft_io::results::{Solved, check};
+        let mut flow = crate::flow::tests::channel();
+        let n = flow.grid.len();
+        let fluid_cell = flow.solid.iter().position(|s| !s).unwrap();
+        let mut density = vec![1.0f32; n];
+        density[flow.solid.iter().position(|s| *s).unwrap()] = 0.0;
+        flow.frames.last_mut().unwrap().density = density.clone();
+        assert!(check(&Solved::Fluid(Box::new(flow.clone()))).is_ok());
+        flow.frames.last_mut().unwrap().density = density[1..].to_vec();
+        assert!(check(&Solved::Fluid(Box::new(flow.clone()))).is_err(), "one value short");
+        density[fluid_cell] = 0.0;
+        flow.frames.last_mut().unwrap().density = density;
+        assert!(check(&Solved::Fluid(Box::new(flow))).is_err(), "zero in a fluid cell");
+    }
+
+    /// What reading refuses is not written: a density that is infinite (a temperature near zero read
+    /// back from a case) makes `results::encode` refuse, so no file is saved that will not open.
+    #[test]
+    fn a_fluid_density_that_would_not_open_is_not_saved() {
+        use fieldcraft_io::results::{self, Solved, SolvedRef, StoredRef, check};
+        let mut flow = crate::flow::tests::channel();
+        let fluid_cell = flow.solid.iter().position(|s| !s).unwrap();
+        let mut density = vec![1.0f32; flow.grid.len()];
+        density[fluid_cell] = f32::INFINITY;
+        flow.frames.last_mut().unwrap().density = density;
+        assert!(check(&Solved::Fluid(Box::new(flow.clone()))).is_err());
+        let name = flow.step.clone();
+        let refused = results::encode(&[(name.as_str(), StoredRef { definition: [0; 32], result: SolvedRef::Fluid(&flow) })]);
+        assert!(refused.unwrap_err().to_string().contains("density"));
+        flow.frames.last_mut().unwrap().density[fluid_cell] = 1.0;
+        results::encode(&[(name.as_str(), StoredRef { definition: [0; 32], result: SolvedRef::Fluid(&flow) })]).unwrap();
+    }
+
     /// Older result encodings keep their model definitions and request a new solve.
     #[test]
     fn older_result_encodings_open_without_their_results() {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/results");
-        for encoding in ["MCRSLT01", "MCRSLT02", "MCRSLT03", "MCRSLT04"] {
+        for encoding in ["MCRSLT01", "MCRSLT02", "MCRSLT03", "MCRSLT04", "MCRSLT05"] {
             for (name, step) in [("cantilever", "Bend"), ("couette", "Shear"), ("impact", "Impact")] {
                 let bytes = std::fs::read(fixtures.join(encoding).join(format!("{name}.fieldcraft"))).unwrap();
                 let file = fieldcraft_io::read(&bytes).unwrap();
@@ -1565,5 +1832,39 @@ mod tests {
         assert!(e.contains("cannot embed"), "{e}");
         assert!(v.execute("file.save", &json!({"geometry": "zip"})).is_err());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The models FieldCraft 0.8.0 and 0.8.1 wrote (format 3, crates/io/tests/formats/v3) open
+    /// through the 3 → 4 step and say so, with their design, imported surface and results; saving
+    /// writes format 4 and keeps the format 3 file as it was.
+    #[test]
+    fn format_3_models_open_migrated() {
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../io/tests/formats/v3");
+        for release in ["0.8.0", "0.8.1"] {
+            let dir = std::env::temp_dir().join(format!("fieldcraft-format3-{release}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            for name in ["design-mesh-results.fieldcraft", "hollow-box.solidcraft", "probe.3mf"] {
+                std::fs::copy(fixtures.join(release).join(name), dir.join(name)).unwrap();
+            }
+            let path = dir.join("design-mesh-results.fieldcraft");
+            let original = std::fs::read(&path).unwrap();
+            let mut s = Session::default();
+            let r = s.execute("file.open", &json!({"path": path.to_str().unwrap()})).unwrap();
+            assert_eq!(r["migrated_from"], 3, "{release}: {r}");
+            // 0.8.x saved its results in the MCRSLT05 encoding; since MCRSLT06 they open as every
+            // older encoding does: the model kept, the results dropped (solve again), and a warning
+            // naming the encoding.
+            let warnings = r["warnings"].as_array().cloned().unwrap_or_default();
+            assert!(warnings.len() == 1 && warnings[0].as_str().is_some_and(|w| w.contains("MCRSLT05")), "{release}: {r}");
+            assert!(s.design.as_ref().is_some_and(|d| d.body("Case").is_some()), "{release}");
+            assert_eq!(s.surfaces.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Probe"], "{release}");
+            assert!(!s.model.elements().is_empty(), "{release}");
+            assert!(s.result_steps().next().is_none(), "{release}: the MCRSLT05 results are dropped");
+            assert_eq!(std::fs::read(&path).unwrap(), original, "{release}: opening writes nothing");
+            s.execute("file.save", &json!({})).unwrap();
+            assert_eq!(fieldcraft_io::fs::format_of_file(&path), Some(fieldcraft_io::FORMAT_VERSION), "{release}");
+            assert_eq!(std::fs::read(dir.join("design-mesh-results.v3.fieldcraft")).unwrap(), original, "{release}: the format 3 file is kept");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

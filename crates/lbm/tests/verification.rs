@@ -233,6 +233,8 @@ fn sphere_drag(r: f64, l: usize, steps: u64) -> (f64, f64) {
             turbulence: None,
             steady: None,
             walls: Default::default(),
+            inlet_ramp: None,
+            trace_bulk_one: false,
         },
     );
     let (setup, mut flow) = prepare(&m, std::slice::from_ref(&ball));
@@ -275,7 +277,7 @@ fn channel_with_a_parabolic_inlet_and_a_pressure_outlet_develops_poiseuille_flow
     let dx = h / n as f64;
     let mut d = domain([0.0; 3], [l, h, dx], dx);
     d.faces.x_min = FaceCondition::Velocity { velocity: [umax, 0.0, 0.0], profile: Profile::Parabolic };
-    d.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Uniform };
+    d.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Uniform, sigma: None };
     d.faces.z_min = PERIODIC;
     d.faces.z_max = PERIODIC;
     // τ = 0.6. The pressure drop changes the density along the channel by Δp / (ρ c_s²) in lattice
@@ -293,6 +295,8 @@ fn channel_with_a_parabolic_inlet_and_a_pressure_outlet_develops_poiseuille_flow
         turbulence: None,
         steady: None,
         walls: Default::default(),
+        inlet_ramp: None,
+        trace_bulk_one: false,
     };
     let m = model(1.0, nu, d, procedure);
     let r = solve_fluid(&m, Some("Run"), &[], &Limits::default()).unwrap();
@@ -332,8 +336,8 @@ fn pressure_driven_poiseuille_holds_its_end_pressures() {
     let dx = h / n as f64;
     let dp = 12.0 * nu * (2.0 / 3.0 * umax) * l / (h * h);
     let mut d = domain([0.0; 3], [l, h, dx], dx);
-    d.faces.x_min = FaceCondition::Pressure { pressure: dp, outflow: Outflow::Uniform };
-    d.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Uniform };
+    d.faces.x_min = FaceCondition::Pressure { pressure: dp, outflow: Outflow::Uniform, sigma: None };
+    d.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Uniform, sigma: None };
     d.faces.z_min = PERIODIC;
     d.faces.z_max = PERIODIC;
     let dt = 0.1 / 3.0 * dx * dx / nu;
@@ -347,6 +351,8 @@ fn pressure_driven_poiseuille_holds_its_end_pressures() {
         sigma: None,
         steady: None,
         walls: Default::default(),
+        inlet_ramp: None,
+        trace_bulk_one: false,
         collision: None,
         turbulence: None,
     };
@@ -378,7 +384,7 @@ fn a_short_channel_at_re_100_survives_backflow_at_the_outlet() {
     let (h, l, d, um, nu, dx) = (0.41, 0.3, 0.1, 1.5, 1e-3, 0.01);
     let mut dom = domain([0.0; 3], [l, h, dx], dx);
     dom.faces.x_min = FaceCondition::Velocity { velocity: [um, 0.0, 0.0], profile: Profile::Parabolic };
-    dom.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Uniform };
+    dom.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Uniform, sigma: None };
     dom.faces.z_min = PERIODIC;
     dom.faces.z_max = PERIODIC;
     dom.obstacles = vec!["Cylinder".into()];
@@ -393,6 +399,8 @@ fn a_short_channel_at_re_100_survives_backflow_at_the_outlet() {
         sigma: None,
         steady: None,
         walls: Default::default(),
+        inlet_ramp: None,
+        trace_bulk_one: false,
         collision: None,
         turbulence: None,
     };
@@ -416,7 +424,7 @@ fn a_wake_at_a_pressure_outlet_distorts_only_the_last_layer() {
     let (h, l, d, um, nu, dx) = (0.41, 0.4, 0.1, 0.3, 1e-3, 0.01);
     let mut dom = domain([0.0; 3], [l, h, dx], dx);
     dom.faces.x_min = FaceCondition::Velocity { velocity: [um, 0.0, 0.0], profile: Profile::Parabolic };
-    dom.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Uniform };
+    dom.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Uniform, sigma: None };
     dom.faces.z_min = PERIODIC;
     dom.faces.z_max = PERIODIC;
     dom.obstacles = vec!["Cylinder".into()];
@@ -431,6 +439,8 @@ fn a_wake_at_a_pressure_outlet_distorts_only_the_last_layer() {
         sigma: None,
         steady: None,
         walls: Default::default(),
+        inlet_ramp: None,
+        trace_bulk_one: false,
         collision: None,
         turbulence: None,
     };
@@ -460,7 +470,7 @@ fn the_memory_estimate_matches_what_a_run_allocates() {
     let channel = |heat: bool, sphere: bool, turbulence: bool| {
         let mut d = domain([0.0; 3], [3.0, 1.5, 1.5], 0.0625);
         d.faces.x_min = FaceCondition::Velocity { velocity: [0.05, 0.0, 0.0], profile: Profile::Uniform };
-        d.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Convective };
+        d.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Convective, sigma: None };
         let mut obstacles = Vec::new();
         if sphere {
             d.obstacles = vec!["Ball".into()];
@@ -520,8 +530,10 @@ fn the_memory_estimate_matches_what_a_run_allocates() {
         // The GPU backend's flow is prepared on the host and dropped before the steps.
         assert_eq!((gpu_on.setup - gpu_off.setup, gpu_on.state, gpu_on.device), (eddy, gpu_off.state, gpu_off.device), "heat {heat}");
         // Model off, to the byte (the 48 × 24 × 24 channel): state also reserves the
-        // maximum 14,448-byte validity sample payload independently of frame count.
-        let frozen = if heat { [14_201_856, 14_216_304, 1_658_880, 1_105_920] } else { [9_556_992, 9_571_440, 1_327_104, 884_736] };
+        // maximum 14,448-byte validity sample payload independently of frame count, setup
+        // 80 bytes per open row for TRT inlet stencils/scratch and the construction lookup (#820),
+        // and the CPU flow's shares of its 28,800 wall links in their groups' forces (691,200 bytes).
+        let frozen = if heat { [14_985_216, 14_999_664, 1_658_880, 1_105_920] } else { [10_340_352, 10_354_800, 1_327_104, 884_736] };
         assert_eq!([cpu_off.setup, cpu_off.state, cpu_off.frame_bytes, cpu_off.readback], frozen, "heat {heat}");
     }
     // The hybrid collision and Vreman's model hold each cell's velocity for the finite-difference
@@ -529,8 +541,9 @@ fn the_memory_estimate_matches_what_a_run_allocates() {
     // buffer smaller than the populations', nothing on the host.
     let with = |collision: fieldcraft_model::Collision, vreman: bool| {
         let mut d = domain([0.0; 3], [3.0, 1.5, 1.5], 0.0625);
-        d.faces.x_min = FaceCondition::Velocity { velocity: [0.05, 0.0, 0.0], profile: Profile::Uniform };
-        d.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Convective };
+        // Periodic x isolates gradient storage from the TRT-only inlet scratch.
+        d.faces.x_min = FaceCondition::Periodic {};
+        d.faces.x_max = FaceCondition::Periodic {};
         let mut p = fieldcraft_model::Procedure::Fluid {
             domain: "Flow".into(),
             end_time: Some(0.4),
@@ -543,6 +556,8 @@ fn the_memory_estimate_matches_what_a_run_allocates() {
             turbulence: None,
             steady: None,
             walls: Default::default(),
+            inlet_ramp: None,
+            trace_bulk_one: false,
         };
         if let (fieldcraft_model::Procedure::Fluid { turbulence: t, .. }, true) = (&mut p, vreman) {
             *t = Some(fieldcraft_model::Turbulence::Vreman { constant: 0.18, prandtl: 0.9, wall_model: None });
@@ -574,7 +589,7 @@ fn caps_refuse_with_what_to_change_and_raised_caps_fit_the_machine() {
     use fieldcraft_lbm::{Choice, Memory};
     let mut d = domain([0.0; 3], [4.0, 1.0, 0.25], 0.25);
     d.faces.x_min = FaceCondition::Velocity { velocity: [0.01, 0.0, 0.0], profile: Profile::Uniform };
-    d.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Uniform };
+    d.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Uniform, sigma: None };
     let m = model(1.0, 0.1, d, step(0.1, 0.01, None));
     let machine = Limits { max_memory: 64_000_000_000, ..Limits::default() };
     let setup = Setup::new(&m, None, &[], &machine).unwrap();
@@ -620,7 +635,7 @@ fn stability_limits_are_enforced_with_clear_errors() {
     let channel = |u: f64, dt: f64, nu: f64| {
         let mut d = domain([0.0; 3], [4.0, 1.0, 0.25], 0.25);
         d.faces.x_min = FaceCondition::Velocity { velocity: [u, 0.0, 0.0], profile: Profile::Uniform };
-        d.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Uniform };
+        d.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Uniform, sigma: None };
         model(1.0, nu, d, step(10.0 * dt, dt, None))
     };
     let limits = Limits::default();
@@ -656,7 +671,7 @@ fn stability_limits_are_enforced_with_clear_errors() {
 fn results_are_bit_for_bit_reproducible() {
     let mut d = domain([0.0; 3], [2.0, 1.0, 1.0], 0.125);
     d.faces.x_min = FaceCondition::Velocity { velocity: [0.1, 0.02, 0.0], profile: Profile::Parabolic };
-    d.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Uniform };
+    d.faces.x_max = FaceCondition::Pressure { pressure: 0.0, outflow: Outflow::Uniform, sigma: None };
     d.faces.z_max = FaceCondition::Slip {};
     d.obstacles = vec!["Ball".into()];
     let ball = obstacle("Ball", sphere([0.7, 0.5, 0.45], 0.2, 3), &["skin"]);
@@ -676,6 +691,8 @@ fn results_are_bit_for_bit_reproducible() {
             turbulence: None,
             steady: None,
             walls: Default::default(),
+            inlet_ramp: None,
+            trace_bulk_one: false,
         },
     );
     let a = solve_fluid(&m, None, std::slice::from_ref(&ball), &Limits::default()).unwrap();

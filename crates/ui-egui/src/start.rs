@@ -141,8 +141,8 @@ pub fn page(app: &mut ModelApp, ui: &mut egui::Ui) -> bool {
             app.place(region, r);
         }
     }
-    // Esc chooses Back. The kit's page binds Esc itself (`Back::escape`) but knows nothing of what
-    // the window draws over it, so it is off and the host chooses. It runs after the kit has
+    // Esc chooses Back. A stop-gap until the kit's start page binds Esc itself
+    // (solidcraft#17391); delete it then, or it takes the key first. It runs after the kit has
     // drawn, so the kit's open rail menu (a narrow window) takes Esc first, and only when nothing
     // of the window's (a prompt, a menu, the command search, Settings) was over the page as the
     // last frame ended: a menu drawn before the page this frame has already closed on this Esc.
@@ -199,7 +199,6 @@ fn contents<'a>(app: &'a ModelApp, ctx: &egui::Context, interactive: bool) -> Pa
             document: app.model_name().into(),
             shortcut: crate::words::ts("Esc").into(),
             chosen: Action::Back,
-            // Esc is the host's: it closes what is over the page first (below).
             escape: false,
         }),
         rail,
@@ -242,7 +241,7 @@ fn start<'a>(app: &'a ModelApp, ctx: &egui::Context) -> Start<'a, Action> {
             "start:tile:design",
             "open",
             crate::words::ts("Open design…"),
-            crate::words::ts("A SolidCraft design, to mesh and set up").into(),
+            crate::words::ts("SolidCraft, STEP or IGES geometry to mesh and set up").into(),
             false,
             Action::Open(Some(Kind::Design)),
         ),
@@ -270,7 +269,7 @@ fn start<'a>(app: &'a ModelApp, ctx: &egui::Context) -> Start<'a, Action> {
             title: s.label.into(),
             description: s.about.into(),
             icon: Icon::Kit(crate::samples::ICON),
-            thumbnail: crate::samples::thumbnail(ctx, s.name).map(|t| (t.id(), t.size_vec2())),
+            thumbnail: crate::samples::thumbnail(ctx, s.name),
             chosen: Action::Sample(s.name),
         })
         .collect();
@@ -291,7 +290,7 @@ fn recent_row(path: &str) -> Recent<'static, Action> {
     let folder = std::path::Path::new(path).parent().map(|p| p.display().to_string()).unwrap_or_default();
     let kind = match Kind::of(path) {
         Some(Kind::Model) => crate::words::ts("Model"),
-        Some(Kind::Design) => crate::words::ts("SolidCraft design"),
+        Some(Kind::Design) => crate::words::ts("CAD geometry"),
         Some(Kind::Mesh) => crate::words::ts("Tagged mesh"),
         Some(Kind::Orphan) => crate::words::ts("Orphan mesh"),
         None => "",

@@ -9,7 +9,7 @@ algorithms, where the obvious open-source implementations are GPL-family, must c
 
 ## Decision
 
-**Geometry: SolidCraft**, as git dependencies pinned by rev (`solidcraft-kernel`,
+**Geometry: SolidCraft**, as git dependencies pinned by commit (`solidcraft-kernel`,
 `solidcraft-geom`, `solidcraft-doc`, `solidcraft-io`; MIT OR Apache-2.0, built on the Apache-2.0
 truck crates until v0.30 and on solidcore, an Apache-2.0 Rust port of NVIDIA's SMLib, from
 v0.40, with its `solidcore-record` geometry records from the copy SolidCraft vendors). SolidCraft
@@ -19,7 +19,7 @@ exchange files (STEP, which SolidCraft's kernel already reads) can be added as s
 through the same crate. Only `fieldcraft-geometry` may depend on SolidCraft.
 
 **Desktop UI: SolidCraft's UI kit** (`solidcraft-ui-kit` and the `solidcraft-theme` token contract
-it draws from; same pinned rev, under the SolidCraft Brand and Interface Licence, see below).
+it draws from; same pinned commit, MIT OR Apache-2.0 from 615a4adc1f on, see below).
 *Decided 2026-11-10 (owner):* the desktop UI
 draws its windows, confirmations, menus, form rows, fields and buttons with the kit instead of
 FieldCraft's adapted copies of SolidCraft's widgets, so the two apps share one implementation and
@@ -28,22 +28,25 @@ SolidCraft's chrome) and keeps what is its own: the viewport, mesh, element, res
 colours. `fieldcraft-ui-egui` is the only crate that may use them (`cargo xtask layers`); it uses
 nothing else of SolidCraft's. The kit builds for `wasm32-unknown-unknown`, so the browser app keeps
 the same UI. craft-ui (storytold/craft-libs), used before for tabs, icon buttons and widget states,
-is no longer a dependency.
+is no longer a dependency. *Updated 2026-11-29 (owner approval, #1164):* `fieldcraft-ui-egui` may
+also use `solidcraft-panel-layout` (MIT OR Apache-2.0, same pinned commit) for workspace panel
+layout and persistence alongside `solidcraft-ui-kit::panel_runtime`.
 
-**SolidCraft's brand-licensed crates: used by written permission.** From SolidCraft 2874e78 on,
-`solidcraft-ui-kit`, `solidcraft-theme` and `solidcraft-look` are under the SolidCraft Brand and
-Interface Licence (each crate's `LICENSE`), not MIT or Apache-2.0: they are **not permissively
-licensed**, and §3a and §3b of that licence require the maintainers' written permission to link
-them from, or distribute them with, software that is not SolidCraft. *Permission requested
-2026-11-10* by FieldCraft's owner (GitHub `jyviko`) for FieldCraft to link these three crates and
-to distribute them as part of FieldCraft. *Approval* by SolidCraft's maintainer bherbruck is
-recorded by their approving review of the pull request that adds this section,
-https://github.com/tangency-labs/fieldcraft/pull/872; FieldCraft does not ship these crates without
-it. The permission covers those three crates only: any other SolidCraft crate under the brand
-licence needs its own permission, recorded here, before FieldCraft depends on it. `deny.toml` accepts the licence for exactly these three crates (a
-`LicenseRef-SolidCraft-Brand` clarification and exception each), never in its global allow list.
-FieldCraft does not use `solidcraft-look` yet: whether it draws SolidCraft's icons and themes or its
-own is still the owner's decision.
+**SolidCraft's UI code is MIT OR Apache-2.0; its brand artwork is used by written permission.**
+From SolidCraft 615a4adc1f (2026-11-26) on, `solidcraft-ui-kit`, `solidcraft-theme` and
+`solidcraft-icon-svg` are dual-licensed MIT OR Apache-2.0 like the rest of the workspace, so they
+need no permission and no `deny.toml` exception. The SolidCraft Brand and Interface Licence now
+covers only the SolidCraft name, logo, app icon, brand kit and the icon artwork (the SVG masters)
+shipped in `solidcraft-look`; `solidcraft-look`'s code is MIT OR Apache-2.0, and its licence
+expression names the brand and font parts (`(MIT OR Apache-2.0) AND LicenseRef-SolidCraft-Brand AND
+OFL-1.1`). The permission for that artwork: *requested 2026-11-10* by FieldCraft's owner (GitHub
+`jyviko`) for FieldCraft to link and distribute `solidcraft-look`, and *approved* by SolidCraft's
+maintainer bherbruck in https://github.com/tangency-labs/fieldcraft/pull/872. FieldCraft does not
+ship the brand artwork, name or logo without it. `deny.toml` accepts the brand licence for
+`solidcraft-look` only (a `LicenseRef-SolidCraft-Brand` clarification and exception), never in its
+global allow list; any other crate under that licence needs its own recorded permission before
+FieldCraft depends on it. FieldCraft does not use `solidcraft-look` yet: whether it draws
+SolidCraft's icons and themes or its own is still the owner's decision.
 
 **Meshing: our own**, implemented from published papers (`docs/meshing/literature.md`).
 Robust predicates follow Shewchuk's adaptive-precision arithmetic (the paper; his reference
@@ -73,6 +76,14 @@ parallelism task):* the factorization is now our own supernodal left-looking Cho
 1994), multithreaded with a fixed operation order (below). Its rounding differs from the old
 up-looking factor in the last digits; every oracle fixture stays within its band.
 
+**Complex scalars: `num-complex`** (MIT OR Apache-2.0). *Decided 2026-11-22 (RFC 0001 phase 1, #881):*
+the sparse matrix and the LDLᵀ factor are generic over a scalar trait, implemented for `f64` and
+`num_complex::Complex64`, for the complex-symmetric systems of a harmonic response (K − ω²M + iωC):
+every step transposes and never conjugates. `num-complex` is pure Rust with no `unsafe`, builds for
+wasm, and adds no reduction order of its own (sums stay in the fixed order of the f64 kernels).
+Rejected: a hand-written complex type (a second arithmetic to verify for no gain) and `faer` (see
+above).
+
 **Threads: rayon** (MIT OR Apache-2.0), in `fieldcraft-parallel` only (an L0 crate with no
 workspace dependencies; *decided 2026-10-13*). The solvers keep the bit-for-bit rule on any
 number of threads by construction: work is cut into blocks whose sizes are constants of the
@@ -98,6 +109,19 @@ alternatives were our own per-platform code (`/proc/meminfo` on Linux is plain R
 Windows need `sysctl` and `GlobalMemoryStatusEx` through FFI, which `unsafe_code = "forbid"`
 rules out) or a crate built on C code. Cost if this is wrong: the bound is a little off on some
 platform, and the remedy stays inside `fieldcraft_engine::machine`.
+
+**Installed fonts: fontdb** (MIT), in `fieldcraft-ui-egui` only, desktop builds (not the
+browser), without its `fontconfig` and `memmap` features (*decided 2026-11-25, #991*). A character none of the
+interface's faces has (a file, folder or body named in Japanese, Korean or Chinese) is drawn with
+an installed font that has it: the fonts are listed once on a thread, and an egui font provider
+answers each missing character (`crates/ui-egui/src/fonts.rs`, adapted from SolidCraft's). Shipping
+a CJK face costs several megabytes per script; eframe's `system_fonts` feature
+(`egui_system_font_provider`) does the same through the systems' own fallback but adds seven
+crates, and fontdb adds two (`fontdb`, `tinyvec`; ttf-parser and slotmap were already in the
+tree). Without fontconfig it reads the font folders, not fontconfig's settings. The characters a
+face has are read with skrifa, egui's own font reader (already in the tree), so a face is offered
+only for what egui will find in it. Cost if this
+is wrong: such text depends on the machine's fonts, and the remedy stays inside `fonts.rs`.
 
 **Allowed:** MIT, BSD-2/3, Apache-2.0, ISC, Zlib, Unicode, MPL-2.0 (as an unmodified dependency),
 CC0 and public domain.
@@ -143,7 +167,7 @@ models that come from ABC, GrabCAD or Siemens NX; HexMe's Gmsh-made models are a
 Thingi10K is not used either (owner decision 2026-10-13: authoring tools unrecorded). **The test
 corpus is our own:** parts built with SolidCraft (scripts or designs authored in SolidCraft,
 committed as their recipes so the geometry is regenerated, not stored) and analytic shapes.
-Recipes are SolidCraft command scripts run through `solidcraft-engine` (same pinned rev), a
+Recipes are SolidCraft command scripts run through `solidcraft-engine` (same pinned commit), a
 dependency of `fieldcraft-geometry` only behind its non-default `scripts` feature, which the test
 tooling (`fieldcraft-testkit`) enables; the shipped library opens designs without it.
 
@@ -158,10 +182,10 @@ docs/verification.md).
 
 - The tet and hex meshers are significant original work; the literature survey decides the
   order and the methods.
-- SolidCraft and FieldCraft move together: bumping the pinned rev bumps `solidcore-record` (from
+- SolidCraft and FieldCraft move together: bumping the pinned commit bumps `solidcore-record` (from
   SolidCraft's repository) and the repeated `[patch.crates-io]` entries in the same commit. The
   pin is a SolidCraft release tag's commit or, when FieldCraft needs a change not yet released, a
-  commit on SolidCraft's main branch,
+  commit on SolidCraft's main branch (owner exception 2026-11-27, bare commit until the next tag),
   and a scheduled check opens designs saved by SolidCraft's latest release, so a release that
   saves a design format the pin can't read is caught before users meet it
   (docs/architecture.md, "SolidCraft pin").

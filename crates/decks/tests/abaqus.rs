@@ -10,8 +10,9 @@ mod common;
 use common::{abaqus, lsdyna, nastran};
 use fieldcraft_decks::Error;
 use fieldcraft_model::{
-    BeamProfile, BoundaryCondition, Coupling, CouplingKind, Distribution, Dofs, Elastic, ElementFace, ElementKind, Formulation, Integration, Load,
-    Material, Model, OutputVariable, Procedure, ReferencePoint, Section, SectionKind, Set, Step, Symmetry, Target,
+    BeamProfile, BeamTheory, BoundaryCondition, Coupling, CouplingKind, Direction, Distribution, Dofs, Elastic, ElementFace, ElementKind,
+    Formulation, Integration, Load, Mass, Material, Model, OutputVariable, PointMass, Procedure, ReferencePoint, Section, SectionKind, Set, Spring,
+    Step, Symmetry, Target,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -128,6 +129,50 @@ fn frequency() -> Model {
     m
 }
 
+/// An L of two beams in the XZ plane: a column with an I profile and a girder with `girder`,
+/// clamped at the foot and loaded at the girder's free end.
+fn general_frame(girder: BeamProfile) -> Model {
+    let mut m = Model::default();
+    for (l, xyz) in [(1, [0.0, 0.0, 0.0]), (2, [0.0, 0.0, 1000.0]), (3, [1000.0, 0.0, 1000.0])] {
+        m.set_node(l, xyz).unwrap();
+    }
+    m.add_material("Steel", steel()).unwrap();
+    for (e, (name, nodes, profile)) in (1..).zip([("column", [1, 2], frame_i()), ("girder", [2, 3], girder)]) {
+        m.set_element(e, ElementKind::Beam2, nodes.to_vec()).unwrap();
+        m.add_set(name, elements([e])).unwrap();
+        let kind = SectionKind::Beam { profile, orientation: [0.0, 1.0, 0.0] };
+        m.add_section(name, Section { set: name.into(), material: "Steel".into(), kind, formulation: Formulation::default() }).unwrap();
+    }
+    m.add_set("foot", Set { nodes: vec![1], ..Set::default() }).unwrap();
+    m.add_set("end", Set { nodes: vec![3], ..Set::default() }).unwrap();
+    m.add_boundary_condition("clamp", BoundaryCondition::Fixed { target: Target::Set("foot".into()) }).unwrap();
+    m.add_load("push", Load::Force { target: Target::Set("end".into()), vector: [0.0, 500.0, -1000.0], distribution: Distribution::Total }).unwrap();
+    m.add_step(step("Load", Procedure::Static {}, &["clamp"], &["push"]), None).unwrap();
+    m
+}
+
+/// The general frame with a spring and a dashpot to the ground and a point mass at the girder's
+/// end: the discrete sets beside the per-section output requests.
+fn general_frame_spring() -> Model {
+    let mut m = general_frame(general_of(frame_i()));
+    let end = Target::Set("end".into());
+    m.add_spring("prop", Spring::Spring { first: end.clone(), second: None, direction: Direction::Dof(3), stiffness: 50.0 }).unwrap();
+    m.add_spring("damper", Spring::Dashpot { first: end.clone(), second: None, direction: Direction::Dof(2), coefficient: 0.5 }).unwrap();
+    m.add_mass("load", PointMass { target: end, mass: Some(Mass::Isotropic(0.002)), inertia: None }).unwrap();
+    m
+}
+
+/// The frame's I profile.
+fn frame_i() -> BeamProfile {
+    BeamProfile::I { height: 100.0, width: 50.0, web: 5.0, flange: 8.0 }
+}
+
+/// A general profile with the section properties of `shape` (in steel, ν 0.3).
+fn general_of(shape: BeamProfile) -> BeamProfile {
+    let p = shape.properties(0.3);
+    BeamProfile::General { area: p.area, iy: p.iy, iz: p.iz, torsion: p.torsion, shear_y: p.shear_y, shear_z: p.shear_z }
+}
+
 // ---------------------------------------------------------------------------------------------
 // A minimal reader of what the writer emits (full deck readers are a later milestone)
 
@@ -207,7 +252,13 @@ fn assert_lines_fit(deck: &str) {
 
 #[test]
 fn golden_decks() {
-    for (name, model) in [("cantilever", cantilever()), ("plate", plate()), ("frequency", frequency())] {
+    for (name, model) in [
+        ("cantilever", cantilever()),
+        ("plate", plate()),
+        ("frequency", frequency()),
+        ("general_frame", general_frame(general_of(frame_i()))),
+        ("general_frame_spring", general_frame_spring()),
+    ] {
         let deck = abaqus::write(&model).unwrap();
         assert_lines_fit(&deck);
         golden(name, &deck);
@@ -613,7 +664,11 @@ fn largest_labels_longest_numbers_and_names_fit_a_line() {
     )
     .unwrap();
     m.add_boundary_condition(&long, BoundaryCondition::Fixed { target: Target::Set(long.clone()) }).unwrap();
-    m.add_step(step(&long, Procedure::Frequency { modes: 100_000, min_hz: Some(ugly.abs()), max_hz: Some(1e300) }, &[&long], &[]), None).unwrap();
+    m.add_step(
+        step(&long, Procedure::Frequency { modes: 100_000, min_hz: Some(ugly.abs()), max_hz: Some(fieldcraft_model::MAX_HZ) }, &[&long], &[]),
+        None,
+    )
+    .unwrap();
     let deck = abaqus::write(&m).unwrap();
     assert_lines_fit(&deck);
     let p = read(&deck);
@@ -763,7 +818,7 @@ fn orthotropic_solids_beams_and_rods_are_written() {
     f.add_material("Steel", steel()).unwrap();
     let i = BeamProfile::I { height: 100.0, width: 50.0, web: 5.0, flange: 8.0 };
     let beam = SectionKind::Beam { profile: i, orientation: [0.0, 1.0, 0.0] };
-    f.add_section("b", Section { set: "beam".into(), material: "Steel".into(), kind: beam, formulation: Formulation::default() }).unwrap();
+    f.add_section("b", Section { set: "beam".into(), material: "Steel".into(), kind: beam.clone(), formulation: Formulation::default() }).unwrap();
     let rod = SectionKind::Rod { area: 50.0 };
     f.add_section("r", Section { set: "rod".into(), material: "Steel".into(), kind: rod, formulation: Formulation::default() }).unwrap();
     f.add_boundary_condition("pin", BoundaryCondition::Fixed { target: Target::Set("base".into()) }).unwrap();
@@ -778,6 +833,143 @@ fn orthotropic_solids_beams_and_rods_are_written() {
     ] {
         assert!(deck.contains(expected), "{expected}\n{deck}");
     }
+    // An Euler–Bernoulli section: the cubic beam, with the same profile.
+    let shear_rigid = Formulation { beam_theory: BeamTheory::EulerBernoulli, ..Formulation::default() };
+    f.replace_section("b", Section { set: "beam".into(), material: "Steel".into(), kind: beam.clone(), formulation: shear_rigid }).unwrap();
+    let deck = abaqus::write(&f).unwrap();
+    for expected in [
+        "*ELEMENT, TYPE=B33\n1, 1, 2\n",
+        "*BEAM SECTION, SECTION=I, ELSET=beam, MATERIAL=Steel\n50.0, 100.0, 50.0, 50.0, 8.0, 8.0, 5.0\n0.0, 1.0, 0.0\n",
+    ] {
+        assert!(deck.contains(expected), "{expected}\n{deck}");
+    }
+    assert!(!deck.contains("B31"), "{deck}");
+}
+
+/// Two pipes in line and a solid rod, clamped at node 1: element 1 a pipe of radii 45 and 50,
+/// element 2 one of 40 and 50, element 3 a circle; `steam` (10 inside) on elements 1 and 2,
+/// `sea` (2 inside, 3 around) on element 2, both active in the static step `Press`.
+fn pipes() -> Model {
+    let mut m = Model::default();
+    for (i, x) in [0.0, 1000.0, 2000.0, 3000.0].into_iter().enumerate() {
+        m.set_node(i as u32 + 1, [x, 0.0, 0.0]).unwrap();
+    }
+    m.add_material("Steel", steel()).unwrap();
+    let profiles = [
+        ("thin", BeamProfile::Pipe { radius: 50.0, thickness: 5.0 }),
+        ("thick", BeamProfile::Pipe { radius: 50.0, thickness: 10.0 }),
+        ("rod", BeamProfile::Circle { radius: 50.0 }),
+    ];
+    for (e, (name, profile)) in (1..).zip(profiles) {
+        m.set_element(e, ElementKind::Beam2, vec![e, e + 1]).unwrap();
+        m.add_set(name, elements([e])).unwrap();
+        let kind = SectionKind::Beam { profile, orientation: [0.0, 0.0, 1.0] };
+        m.add_section(name, Section { set: name.into(), material: "Steel".into(), kind, formulation: Formulation::default() }).unwrap();
+    }
+    m.add_set("line", elements([1, 2])).unwrap();
+    m.add_set("base", Set { nodes: vec![1], ..Set::default() }).unwrap();
+    m.add_boundary_condition("clamp", BoundaryCondition::Fixed { target: Target::Set("base".into()) }).unwrap();
+    m.add_load("steam", Load::PipePressure { set: "line".into(), internal: 10.0, external: 0.0 }).unwrap();
+    m.add_load("sea", Load::PipePressure { set: "thick".into(), internal: 2.0, external: 3.0 }).unwrap();
+    m.add_step(step("Press", Procedure::Static {}, &["clamp"], &["steam", "sea"]), None).unwrap();
+    m
+}
+
+#[test]
+fn pipes_under_pressure_are_pipe_elements_with_closed_end_pressures() {
+    let deck = abaqus::write(&pipes()).unwrap();
+    for expected in [
+        // The loaded pipes are PIPE31 with thick sections; the rod stays a beam.
+        "*ELEMENT, TYPE=PIPE31\n1, 1, 2\n2, 2, 3\n",
+        "*ELEMENT, TYPE=B31\n3, 3, 4\n",
+        "*BEAM SECTION, SECTION=THICK PIPE, ELSET=thin, MATERIAL=Steel\n50.0, 5.0\n0.0, 0.0, 1.0\n",
+        "*BEAM SECTION, SECTION=THICK PIPE, ELSET=thick, MATERIAL=Steel\n50.0, 10.0\n0.0, 0.0, 1.0\n",
+        "*BEAM SECTION, SECTION=CIRC, ELSET=rod, MATERIAL=Steel\n50.0\n",
+        // Per element: PI with the summed internal pressure and the bore's diameter, PE with
+        // the external one and the outer diameter.
+        "*DLOAD, OP=NEW\n1, PI, 10.0, 90.0\n2, PI, 12.0, 80.0\n2, PE, 3.0, 100.0\n",
+    ] {
+        assert!(deck.contains(expected), "{expected}\n{deck}");
+    }
+    assert_lines_fit(&deck);
+    // A pipe no pressure loads stays a beam with a thin pipe section.
+    let mut m = pipes();
+    m.set_load_active("Press", "steam", false).unwrap();
+    m.remove_load("steam").unwrap();
+    let deck = abaqus::write(&m).unwrap();
+    for expected in [
+        "*ELEMENT, TYPE=B31\n1, 1, 2\n3, 3, 4\n",
+        "*ELEMENT, TYPE=PIPE31\n2, 2, 3\n",
+        "*BEAM SECTION, SECTION=PIPE, ELSET=thin, MATERIAL=Steel\n50.0, 5.0\n",
+        "*DLOAD, OP=NEW\n2, PI, 2.0, 80.0\n2, PE, 3.0, 100.0\n",
+    ] {
+        assert!(deck.contains(expected), "{expected}\n{deck}");
+    }
+    // Nastran's and LS-DYNA's beams take no such pressure: refused by name.
+    for (format, what) in [("Nastran", nastran::write(&pipes())), ("LS-DYNA", lsdyna::write(&pipes()).map(|w| w.text))] {
+        match what {
+            Err(Error::Unsupported { what, .. }) => {
+                assert!(what.contains("load `steam`: a pipe pressure") && what.contains("load `sea`: a pipe pressure"), "{format}: {what}")
+            }
+            other => panic!("{format}: expected unsupported, got {other:?}"),
+        }
+    }
+}
+
+/// A general profile is a general beam section: its area, I11 (the model's I_y), I22 (its I_z)
+/// and J, the orientation, the material's E and G, and the shear stiffness of its shear areas.
+/// The element is the one an I with those properties gets: the same B31 on the same nodes.
+#[test]
+fn general_profiles_are_general_beam_sections() {
+    let p = frame_i().properties(0.3);
+    let deck = abaqus::write(&general_frame(general_of(frame_i()))).unwrap();
+    let lines: Vec<&str> = deck.lines().skip_while(|l| !l.starts_with("*BEAM GENERAL SECTION")).take(6).collect();
+    assert_eq!(lines[0], format!("*BEAM GENERAL SECTION, SECTION=GENERAL, ELSET=girder, DENSITY={}, POISSON=0.3", abaqus::number(7.85e-9).unwrap()));
+    let numbers = |line: &str| line.split(", ").map(|v| v.parse::<f64>().unwrap()).collect::<Vec<f64>>();
+    let close = |got: Vec<f64>, want: &[f64]| got.len() == want.len() && got.iter().zip(want).all(|(g, w)| (g - w).abs() <= 1e-12 * w.abs());
+    let g = 210_000.0 / 2.6;
+    assert!(close(numbers(lines[1]), &[p.area, p.iy, 0.0, p.iz, p.torsion]), "{}", lines[1]);
+    assert_eq!((lines[2], lines[3]), ("0.0, 1.0, 0.0", format!("210000.0, {}", abaqus::number(g).unwrap()).as_str()));
+    assert_eq!(lines[4], "*TRANSVERSE SHEAR STIFFNESS");
+    assert!(close(numbers(lines[5]), &[g * p.shear_z, g * p.shear_y]), "K23 along local 2, K13 along local 1: {}", lines[5]);
+    assert!(deck.contains("*BEAM SECTION, SECTION=I, ELSET=column, MATERIAL=Steel\n"), "the shape beside it");
+    let shape = abaqus::write(&general_frame(frame_i())).unwrap();
+    // Abaqus/Standard gives a general section's stress and strain only at section points, which
+    // its properties do not place: its set asks for section forces and strains, the I beside it
+    // for S and E, and a model without a general section keeps one request for all elements.
+    assert!(deck.contains("*ELEMENT OUTPUT, ELSET=column\nS, E\n*ELEMENT OUTPUT, ELSET=girder\nSF, SE\n"), "{deck}");
+    assert!(shape.contains("*ELEMENT OUTPUT\nS, E\n") && !shape.contains("ELSET=girder\nSF"), "{shape}");
+    assert_eq!(read(&deck).elements, read(&shape).elements);
+    assert_eq!(read(&deck).elsets, read(&shape).elsets);
+
+    // An Euler–Bernoulli general section is a B33 with the same properties, and no transverse
+    // shear stiffness: the cubic beam has no shear deformation to take it.
+    let mut m = general_frame(general_of(frame_i()));
+    let mut girder = m.section("girder").unwrap().clone();
+    girder.formulation = Formulation { beam_theory: BeamTheory::EulerBernoulli, ..Formulation::default() };
+    m.replace_section("girder", girder).unwrap();
+    let eb = abaqus::write(&m).unwrap();
+    assert!(eb.contains("*ELEMENT, TYPE=B33\n2, 2, 3\n") && eb.contains("*ELEMENT, TYPE=B31\n1, 1, 2\n"), "{eb}");
+    let general: Vec<&str> = eb.lines().skip_while(|l| !l.starts_with("*BEAM GENERAL SECTION")).take(5).collect();
+    assert_eq!(&general[..4], &lines[..4], "{eb}");
+    assert!(general[4].starts_with('*') && !eb.contains("*TRANSVERSE SHEAR STIFFNESS"), "{eb}");
+
+    // A general section takes E and G: an orthotropic material is refused, and so is a plastic
+    // one in a deck with nonlinear steps (the general section is linear elastic).
+    let mut m = general_frame(general_of(frame_i()));
+    let ply = Elastic::EngineeringConstants { young: [140e3, 10e3, 10e3], poisson: [0.3, 0.3, 0.4], shear: [5e3, 5e3, 3.8e3] };
+    m.replace_material("Steel", Material { elastic: Some(ply), ..steel() }).unwrap();
+    assert!(unsupported(&m).contains("section `girder`: a general beam profile of material `Steel`, which has no isotropic elastic constants"));
+    let mut m = general_frame(general_of(frame_i()));
+    let bilinear =
+        fieldcraft_model::Plastic::Bilinear { yield_stress: 250.0, hardening_modulus: 1000.0, hardening: fieldcraft_model::Hardening::Isotropic };
+    m.replace_material("Steel", Material { plastic: Some(bilinear), ..steel() }).unwrap();
+    abaqus::write(&m).unwrap();
+    m.replace_step(step("Load", Procedure::NonlinearStatic(fieldcraft_model::NonlinearStatic::default()), &["clamp"], &["push"])).unwrap();
+    assert!(
+        unsupported(&m)
+            .contains("section `girder`: a general beam profile of plastic or hyperelastic material `Steel` in a deck with nonlinear steps")
+    );
 }
 
 #[test]
@@ -954,4 +1146,47 @@ fn arc_length_steps() {
     let spherical = NonlinearStatic { arc_length: Some(ArcLength { constraint: ArcConstraint::Spherical, ..arc }), ..NonlinearStatic::default() };
     m.replace_step(step("Snap", Procedure::NonlinearStatic(spherical), &["clamp"], &["end"])).unwrap();
     assert!(abaqus::write(&m).is_err());
+}
+
+#[test]
+fn a_distributing_coupling_writes_nodal_weights_on_faces() {
+    let mut m = cantilever();
+    m.add_reference_point("Tip", ReferencePoint { xyz: [110.0, 5.0, 5.0], label: 0 }).unwrap();
+    m.add_coupling(
+        "tie",
+        Coupling { reference_node: None, reference_point: "Tip".into(), set: "tip".into(), kind: CouplingKind::Distributing, dofs: Dofs::all() },
+    )
+    .unwrap();
+    let text = abaqus::write(&m).unwrap();
+    // The tip face is 10 × 10 mm: each of its four corner nodes has a quarter of the area.
+    let block = text.split("*SURFACE, TYPE=NODE, NAME=tie-nodes\n").nth(1).unwrap();
+    let lines: Vec<&str> = block.lines().take_while(|l| !l.starts_with('*')).collect();
+    let weights: Vec<(u32, f64)> = lines
+        .iter()
+        .map(|l| {
+            let (node, w) = l.split_once(',').unwrap();
+            (node.trim().parse().unwrap(), w.trim().parse().unwrap())
+        })
+        .collect();
+    assert_eq!(weights.iter().map(|(n, _)| *n).collect::<Vec<_>>(), vec![17, 18, 19, 20]);
+    assert!(weights.iter().all(|(_, w)| (w - 25.0).abs() < 1e-12 * 25.0), "{weights:?}");
+
+    // A set of nodes only keeps the equal weights.
+    m.add_set("pins", Set { nodes: vec![17, 18, 19, 20], ..Set::default() }).unwrap();
+    m.replace_coupling(
+        "tie",
+        Coupling { reference_node: None, reference_point: "Tip".into(), set: "pins".into(), kind: CouplingKind::Distributing, dofs: Dofs::all() },
+    )
+    .unwrap();
+    assert!(abaqus::write(&m).unwrap().contains("NAME=tie-nodes\npins, 1.0\n"));
+
+    // A set with faces and a node on none of them is refused.
+    m.add_set("mixed", Set { faces: vec![ElementFace { element: 4, face: 4 }], nodes: vec![1], ..Set::default() }).unwrap();
+    m.replace_coupling(
+        "tie",
+        Coupling { reference_node: None, reference_point: "Tip".into(), set: "mixed".into(), kind: CouplingKind::Distributing, dofs: Dofs::all() },
+    )
+    .unwrap();
+    let err = abaqus::write(&m).unwrap_err().to_string();
+    assert!(err.contains("on none of the set's element faces"), "{err}");
 }

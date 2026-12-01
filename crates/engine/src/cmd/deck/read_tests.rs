@@ -414,7 +414,7 @@ fn perturbation_steps_read_element_pressures_gravity_and_general_beam_sections()
     assert!((mass["mass"][0].as_f64().unwrap() - m).abs() < 1e-12 * m, "{mass}");
     // The general section is read as given.
     let link = s.model.sections().values().find(|sec| matches!(sec.kind, fieldcraft_model::SectionKind::Beam { .. })).unwrap();
-    let fieldcraft_model::SectionKind::Beam { profile: fieldcraft_model::BeamProfile::General { area, iy, iz, torsion }, .. } = link.kind else {
+    let fieldcraft_model::SectionKind::Beam { profile: fieldcraft_model::BeamProfile::General { area, iy, iz, torsion, .. }, .. } = link.kind else {
         panic!()
     };
     for (got, want) in [(area, 13.63e-6), (iy, 14.79e-12), (iz, 14.79e-12), (torsion, 29.57e-12)] {
@@ -519,4 +519,46 @@ fn a_written_deck_with_layers_equations_and_pressure_fields_solves_the_same() {
     }
     let (_, got) = solve(&edges);
     same(&got, &want);
+}
+
+/// Element output asks section forces of general beam sections, which have no section points
+/// (Abaqus warns per element when stress is asked of them).
+#[test]
+fn element_output_asks_section_forces_of_general_beam_sections() {
+    let deck = concat!(
+        "*NODE\n1, 0., 0., 0.\n2, 100., 0., 0.\n3, 200., 0., 0.\n",
+        "*ELEMENT, TYPE=B31, ELSET=BAR\n1, 1, 2\n*ELEMENT, TYPE=B31, ELSET=ROD\n2, 2, 3\n",
+        "*MATERIAL, NAME=STEEL\n*ELASTIC\n210000., 0.3\n",
+        "*BEAM GENERAL SECTION, ELSET=BAR, MATERIAL=STEEL\n100., 833., 0., 833., 1400.\n0., 0., 1.\n",
+        "*BEAM SECTION, ELSET=ROD, MATERIAL=STEEL, SECTION=CIRC\n5.\n0., 0., 1.\n",
+        "*NSET, NSET=ROOT\n1\n*BOUNDARY\nROOT, ENCASTRE\n*STEP, NAME=LOAD\n*STATIC\n*CLOAD\n3, 2, -10.\n*END STEP\n",
+    );
+    let dir = folder();
+    let first = dir.join("beams.inp");
+    std::fs::write(&first, deck).unwrap();
+    let mut s = Session::default();
+    s.execute("deck.read", &json!({"format": "abaqus", "path": first, "units": "mm-t-s-N-MPa"})).unwrap();
+    let written = dir.join("beams-written.inp");
+    s.execute("deck.write", &json!({"format": "abaqus", "path": written, "units": "mm-t-s-N-MPa"})).unwrap();
+    let text = std::fs::read_to_string(&written).unwrap();
+    let rod = s
+        .model
+        .sections()
+        .values()
+        .find(|x| matches!(x.kind, fieldcraft_model::SectionKind::Beam { profile: fieldcraft_model::BeamProfile::Circle { .. }, .. }))
+        .unwrap()
+        .set
+        .clone();
+    let bar = s
+        .model
+        .sections()
+        .values()
+        .find(|x| matches!(x.kind, fieldcraft_model::SectionKind::Beam { profile: fieldcraft_model::BeamProfile::General { .. }, .. }))
+        .unwrap()
+        .set
+        .clone();
+    // Stress and strain where there are section points; section forces and strains on the
+    // general section, which has none.
+    assert!(text.contains(&format!("*ELEMENT OUTPUT, ELSET={rod}\nS, E\n")), "{text}");
+    assert!(text.contains(&format!("*ELEMENT OUTPUT, ELSET={bar}\nSF, SE\n")) && !text.contains("*ELEMENT OUTPUT\n"), "{text}");
 }

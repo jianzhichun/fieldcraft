@@ -77,18 +77,26 @@
 // as written. All its reads are post-collision values the gather takes before the scatter writes.
 // Its momentum exchange is Galilean invariant (Y. Wen et al., JCP 266:161, 2014), with the
 // group's wall velocity. `link_f` then holds per link its moving-wall term [0, L), its q
-// [L, 2L) and per group its wall velocity (4 floats each) from 2L.
+// [L, 2L) and per group its wall velocity (4 floats each) from 2L. With QUADRATIC, `link_u`
+// holds after its L links each link's third node, four to an entry (`link_u[L + l / 4][l % 4]`).
 //
 // Han, Ooka and Kikumoto's on-node wall-function bounce (fieldcraft_lbm::bounce, `ON_NODE`): the
 // outermost cell layer at each wall face is boundary nodes, the wall through their centres. They
 // stream like fluid cells but do not collide and are left out of the gradients, moments, mass
 // and mean velocity (`is_fluid`). Before the collision `bounce_sample` takes each node's stress
-// from Spalding's law at its interior node (one cell into the fluid, distance 1); after it
-// `node_bounce` runs eq. 14 on each node in place of a collision, with the AA addressing of a
-// collision (each node reads and writes only its own populations), and records the momentum the
-// node took, which `wall_forces` gives the node's box face.
+// from Spalding's law, or with SA_LAW the Spalart–Allmaras model's own, at its sample cell (its interior
+// node one cell into the fluid, distance 1; the matched wall's MATCHING_ROWS cells from the wall, `node_sample`),
+// and its layer cells relax with the mixing-length rates (`layer_omega`); after it `node_bounce` runs eq. 14
+// on each node in place of a collision, with the AA addressing of a collision (each node reads and writes only its own
+// populations), handing the fluid the stress less ½ρa and recording what the node took plus ½ρa
+// (ρ the sample's density, from its populations), which `wall_forces` gives the node's box face.
+//
+// Spalart–Allmaras (`SA`) f32 guards: r = ν̃/(S̃ κ² d²) only where the denominator is positive,
+// r⁶ and g⁶ by multiplication, pow only for the ^(1/6) of a positive argument.
 
 override AA_MODE: bool = true;
+// Staged TRT velocity-inlet trace and high-pass density residual.
+override INLETS: bool = false;
 // The recursive regularised collision instead of the two-relaxation-time one
 // (fieldcraft_lbm::regularized).
 override REGULARIZED: bool = false;
@@ -109,6 +117,9 @@ override WALL_BOUNCE: bool = false;
 override ON_NODE: bool = false;
 // Interpolated walls; likewise.
 override INTERPOLATED: bool = false;
+// Some interpolated links take the quadratic form (`link_u` then holds each link's third node
+// after the links); likewise.
+override QUADRATIC: bool = false;
 // The hybrid recursive regularised collision (fieldcraft_lbm::hrr, with REGULARIZED): its σ in
 // `params.les.x`; likewise.
 override HRR: bool = false;
@@ -116,8 +127,37 @@ override HRR: bool = false;
 override VREMAN: bool = false;
 // The hybrid collision's dynamic σ from the subgrid model's eddy viscosity (with HRR); likewise.
 override DYNAMIC: bool = false;
+// The hybrid collision's trace relaxation (Flow::set_trace_bulk_one): the non-equilibrium density mode is removed in every cell.
+override TRACE_BULK: bool = false;
 // Fans and porous zones (fieldcraft_lbm::flow's zone actions, data in `fluid`: zones.rs); likewise.
 override ZONES: bool = false;
+// The Spalart–Allmaras model (fieldcraft_lbm::sa): ν̃'s passes and its ν_t in the collision; likewise.
+override SA: bool = false;
+// The most ν̃ sub-steps one lattice step may take (fieldcraft_lbm::sa::MAX_SUBSTEPS).
+override SA_MAX_SUBSTEPS: u32 = 64u;
+// The model's von Karman constant κ and c_v1³ (fieldcraft_lbm::sa::{KAPPA, C_V1}, set by native.rs for every
+// pipeline: no default, so no value is written twice).
+override SA_KAPPA: f32;
+override SA_CV1_3: f32;
+// The Spalart–Allmaras model's own wall law on the on-node wall (`spalart_allmaras_bounce`,
+// fieldcraft_lbm::sa_law, with ON_NODE and SA): `bounce_sample` takes u_τ from it and `sa_impose`
+// sets ν̃ at the interior nodes; likewise.
+override SA_LAW: bool = false;
+// The law's two quadratic factors x² + p x + q and their partial fractions (A x + B)
+// (fieldcraft_lbm::sa_law::factors, set by native.rs for every pipeline: no value of the law is
+// written here, so none has a default).
+override SA_LAW_P1: f32;
+override SA_LAW_Q1: f32;
+override SA_LAW_A1: f32;
+override SA_LAW_B1: f32;
+override SA_LAW_P2: f32;
+override SA_LAW_Q2: f32;
+override SA_LAW_A2: f32;
+override SA_LAW_B2: f32;
+// The most steps of the law's inversion (native.rs, SA_LAW_STEPS) and the largest Reynolds number
+// U y / ν it takes (native.rs, `sa_law_re_max`: (κ y⁺)³ stays finite below it).
+override SA_LAW_STEPS: u32;
+override SA_LAW_RE_MAX: f32;
 // The largest lattice speed (fieldcraft_lbm::setup::MAX_LATTICE_SPEED): the cap of a convective
 // outlet's convection speed.
 override MAX_SPEED: f32 = 0.5;
@@ -132,10 +172,29 @@ const KIND_OPEN: u32 = 3u;
 // Set in a link's first word when its cell is an inlet or outlet cell, whose scalar populations
 // the open boundary sets after streaming: the heat the link gives never stays in the fluid, and
 // the wall heat leaves it out (fieldcraft_lbm::flow::ThermalState::resets).
-const RESET: u32 = 0x1000000u;
+// native.rs, RESET, sets it for every pipeline.
+override RESET: u32;
 // Set in a bounce link's first word when it interpolates where the surface crosses it (with
 // INTERPOLATED; its second word is the next fluid cell away from the wall).
-const INTERP: u32 = 0x2000000u;
+// native.rs, INTERP, sets it for every pipeline.
+override INTERP: u32;
+// Set with INTERP when the link takes the quadratic form (with QUADRATIC; fieldcraft_lbm::flow::
+// bouzidi_quadratic): `link_u[L + l / 4][l % 4]` is the cell two links further from the wall.
+// native.rs, QUAD, sets it for every pipeline.
+override QUAD: u32;
+// The flag word of a boundary node of the on-node bounce (native.rs, NODE, which sets it for every pipeline).
+override NODE: u32;
+// The matched on-node wall's layer rows per node (native.rs: MATCHING_ROWS − 1; 0 without the matched
+// wall). Layer cells relax with the mixing-length rate of their node's friction velocity (`layer_omega`).
+override LAYER_ROWS: u32;
+// Han et al.'s Kármán constant and intercept, the mixing-length layer's κ and A⁺ (Malaspinas and Sagaut's
+// 0.384 and 26), and Spalding's bisection cap: fieldcraft_lbm::wall's BOUNCE_KAPPA, BOUNCE_B, MIXING_KAPPA,
+// MIXING_A_PLUS and SPALDING_ITERATIONS, passed by native.rs as SA_KAPPA is.
+override BOUNCE_KAPPA: f32;
+override BOUNCE_B: f32;
+override MIXING_KAPPA: f32;
+override MIXING_A_PLUS: f32;
+override SPALDING_ITERATIONS: u32;
 
 struct Params {
     n: u32,
@@ -177,6 +236,11 @@ struct Params {
     // Whether each axis is periodic (xyz: 1 or 0), for the finite-difference gradient's
     // neighbours.
     periodic: vec4<u32>,
+    // The Spalart–Allmaras model: each box face's kind for ν̃ (x, 2 bits per face −x, +x, −y, +y,
+    // −z, +z: 1 wall, 2 inflow, 3 open), the inflow ν̃ (y, as f32 bits), a fixed sub-step count (z;
+    // 0: as many as the monotone bound needs), and whether the model's sources act (w: 1, or 0
+    // for the transport alone).
+    sa: vec4<u32>,
 };
 
 // Each kernel's bind group holds only the bindings it reaches (native.rs reads them from this
@@ -197,7 +261,8 @@ struct Params {
 // Per pressure cell (fieldcraft_lbm::outlet), OUTLET floats at its slot: its five unknown
 // populations after the last step (h, 0..5) and its convection speed (5), kept between steps;
 // this step's convected unknowns (6..11), the density shift (11) and whether it convects (12),
-// from `outlet_convect` for `open_boundaries`.
+// from `outlet_convect` for `open_boundaries`. With INLETS every velocity cell has a row too:
+// its staged density residual (14) and trace correction (15), from `inlet_prepare`.
 @group(0) @binding(4) var<storage, read_write> outlet: array<f32>;
 @group(0) @binding(6) var<storage, read> link_f: array<f32>;
 // Per open cell: (cell, axis, kind: 0 velocity / 1 density / 2 convective outlet, its slot in `outlet`) and (target xyz or density in x, inward sign in w).
@@ -206,7 +271,13 @@ struct Params {
 // Per cell: velocity (with the half force) and density, from the moments kernel.
 @group(0) @binding(9) var<storage, read_write> moments: array<vec4<f32>>;
 // [0]: the largest squared lattice speed of the chunk (as f32 bits); [1]: a density was not positive;
-// [2]: a temperature was not a number; [3]: the last step's largest eddy viscosity (f32 bits).
+// [2]: a temperature was not a number; [3]: the last step's largest eddy viscosity (f32 bits);
+// [4]: the chunk's largest ν̃ transport coefficient sum (f32 bits, `sa_plan`); [5]: a ν̃ was not
+// a finite number (`sa_update`); [6]: why ν̃'s sub-stepping stopped (0: it did not; SA_STOP_*);
+// [7]: the most sub-steps one lattice step of the chunk took; [8]: the current sub-step's largest
+// coefficient sum (f32 bits, `sa_rate`); [9]: the time left of the lattice step, [10]: the current
+// sub-step's dt (f32 bits); [11]: the sub-steps taken in the lattice step; [12]: the chunk's
+// largest dt × coefficient sum (f32 bits); [13] to [15]: unused.
 @group(0) @binding(10) var<storage, read_write> stats: array<atomic<u32>>;
 // Per link, the momentum it transferred to its group in the last step.
 @group(0) @binding(11) var<storage, read_write> contrib: array<vec4<f32>>;
@@ -235,7 +306,9 @@ struct Params {
 // distance to the wall (w); the wall's velocity (xyz) and the second cell's index (w, as bits);
 // the modelled velocity (xyz) and relaxation rate (w), written by `wall_sample`; the momentum the
 // last collision's reconstruction took from the cell (xyz, written by `collide`) and the index of
-// the cell's nearest wall link (w, as bits), whose group takes it in `wall_forces`.
+// the cell's nearest wall link (w, as bits), whose group takes it in `wall_forces`. The
+// wall-function bounces' rows hold instead, in the third row, the sampled stress (xyz) and its
+// friction velocity u_τ (w), from `bounce_sample`.
 @group(0) @binding(23) var<storage, read_write> walls: array<vec4<f32>>;
 // Van Driest's damping, d its wall cells: per wall cell its friction velocity, written by
 // `damping_refresh`, from 0 (first, so the host reads them back alone); per wall cell its unit
@@ -250,6 +323,16 @@ struct Params {
 @group(0) @binding(25) var<storage, read_write> velocity: array<f32>;
 // The flags buffer (`fluid`), writable, for `fan_update` alone.
 @group(0) @binding(26) var<storage, read_write> zones_rw: array<u32>;
+// The Spalart–Allmaras model: ν̃ per cell (0 outside the fluid); each cell's transport rate and
+// coefficient sum of the current sub-step (`sa_rate`); each cell's vorticity (x, `sa_prepare`)
+// and wall distance (y, from the host).
+@group(0) @binding(27) var<storage, read_write> nu_tilde: array<f32>;
+@group(0) @binding(28) var<storage, read_write> sa_rates: array<vec2<f32>>;
+@group(0) @binding(29) var<storage, read_write> sa_cell: array<vec2<f32>>;
+// The workgroup counts of ν̃'s gated passes, read by indirect dispatches: [0..3) `sa_rate`'s and
+// [3..6) `sa_update`'s (x, y, z), each the cells' counts or 0, written by `sa_begin` and `sa_plan`;
+// [6], [7] the cells' counts (x, y), from the host.
+@group(0) @binding(30) var<storage, read_write> sa_gate: array<u32>;
 
 var<workgroup> red: array<vec4<f32>, 256>;
 // The largest squared speed of a workgroup's cells (collide): one atomic per workgroup, not
@@ -458,7 +541,7 @@ fn collide(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg:
 }
 
 fn turbulent() -> bool {
-    return SMAGORINSKY || VREMAN;
+    return SMAGORINSKY || VREMAN || SA;
 }
 
 // The non-equilibrium flux P = Σ c c h − δρ c_s² I − ρ u u + ½ (u F + F u): its diagonal (xx, yy,
@@ -579,6 +662,86 @@ fn spalding_root(speed: f32, y: f32, nu: f32, kappa: f32, b: f32) -> f32 {
     return 0.0;
 }
 
+// ---- The Spalart–Allmaras model's own wall law (fieldcraft_lbm::sa_law, in f32) ----
+//
+// u⁺(y⁺) = F(κ y⁺) / κ, F the integral from 0 of (x³ + a) / (x⁴ + x³ + a), a = c_v1³, in closed
+// form: per quadratic factor x² + p x + q of the quartic, with its partial fraction (A x + B) and
+// d = √(4q − p²), ½ A ln((x² + p x + q) / q) + ((2B − A p) / d) (atan((2x + p) / d) − atan(p / d)).
+
+// ln(1 + s) as 2 atanh(t), t = s / (2 + s), by its series t + t³/3 + t⁵/5 + t⁷/7: WGSL has no
+// log1p and log(1 + s) loses s's digits. For the law's two factors and x < 1, s = x (x + p) / q
+// lies in (−0.27, 0.38), so |t| < 0.16 and the terms left out, from t⁹/9, are below 2⁻²⁴ of the sum.
+fn sa_law_log1p(s: f32) -> f32 {
+    let t = s / (2.0 + s);
+    let t2 = t * t;
+    return 2.0 * t * (1.0 + t2 * (1.0 / 3.0 + t2 * (1.0 / 5.0 + t2 * (1.0 / 7.0))));
+}
+
+// One factor's integral from 0 to x (sa_law::factor_integral). The two arctangents' difference is
+// atan2(2x / d, 1 + p (2x + p) / d²), the same angle without their cancellation at small x. The
+// logarithm below x = 1 is `sa_law_log1p`'s; from 1 it is 2 ln x + ln(1 + (p + q/x) / x) − ln q,
+// which never forms x².
+fn sa_law_factor(x: f32, p: f32, q: f32, a: f32, b: f32) -> f32 {
+    let d = sqrt(4.0 * q - p * p);
+    var l = 0.0;
+    if x < 1.0 {
+        l = sa_law_log1p(x * (x + p) / q);
+    } else {
+        l = 2.0 * log(x) + log(1.0 + (p + q / x) / x) - log(q);
+    }
+    return 0.5 * a * l + (2.0 * b - a * p) / d * atan2(2.0 * x / d, 1.0 + p * (2.0 * x + p) / (d * d));
+}
+
+// u⁺(y⁺) of the model's constant-stress layer (sa_law::u_plus); 0 at y⁺ ≤ 0 or for a number that
+// is not usable.
+fn sa_law_u_plus(yp: f32) -> f32 {
+    let x = SA_KAPPA * yp;
+    if !(x > 0.0) { return 0.0; }
+    return (sa_law_factor(x, SA_LAW_P1, SA_LAW_Q1, SA_LAW_A1, SA_LAW_B1) + sa_law_factor(x, SA_LAW_P2, SA_LAW_Q2, SA_LAW_A2, SA_LAW_B2)) / SA_KAPPA;
+}
+
+// The y⁺ with y⁺ u⁺(y⁺) = re (sa_law::y_plus_for_reynolds); 0 for a `re` that is not usable. The
+// root is between √re (u⁺ ≤ y⁺) and re / u⁺(√re) (u⁺ rises). g(y) = y u⁺(y) − re is convex, so
+// Newton's steps from the upper end come down on the root from above; each is taken when it lands
+// strictly inside the bracket, which then shrinks, and a bisection is taken when one does not. It
+// stops on a zero residual, on a Newton step that does not move y, or when the bracket holds no
+// number strictly inside. SA_LAW_STEPS bounds it and is not reached: a step cuts the distance to
+// the root by more than half.
+fn sa_law_y_plus(re: f32) -> f32 {
+    if !(re > 0.0 && re <= SA_LAW_RE_MAX) { return 0.0; }
+    var lo = sqrt(re);
+    let u_lo = sa_law_u_plus(lo);
+    if !(u_lo > 0.0) { return 0.0; }
+    var hi = re / u_lo;
+    var y = hi;
+    for (var i = 0u; i < SA_LAW_STEPS; i = i + 1u) {
+        let u = sa_law_u_plus(y);
+        let value = y * u - re;
+        if value > 0.0 { hi = y; } else if value < 0.0 { lo = y; } else { break; }
+        // d/dy (y u⁺) = u⁺ + y / (1 + ν_t⁺), ν_t⁺ = κ y⁺ f_v1(κ y⁺).
+        let x = SA_KAPPA * y;
+        let newton = y - value / (u + y / (1.0 + x * sa_fv1(x)));
+        if newton > lo && newton < hi {
+            y = newton;
+            continue;
+        }
+        if newton == y { break; }
+        let mid = 0.5 * (lo + hi);
+        if !(mid > lo && mid < hi) { break; }
+        y = mid;
+    }
+    if y > 0.0 { return y; }
+    return 0.0;
+}
+
+// The friction velocity of a flow of speed `speed` at distance `y` from the wall, from the model's
+// own law (sa_law::friction_velocity): u_τ with u_τ u⁺(y u_τ / ν) = U; 0 at rest or with a number
+// that is not usable.
+fn sa_law_friction(speed: f32, y: f32, nu: f32) -> f32 {
+    if !(speed > 0.0 && y > 0.0 && nu > 0.0) { return 0.0; }
+    return nu * sa_law_y_plus(speed * y / nu) / y;
+}
+
 // The wall-function bounce's shift of a population streamed in from the wall (fieldcraft_lbm::
 // flow::Flow::apply_stress): direction q into wall cell `cell` (flagged with its row) along its
 // normal plus one tangential axis a takes ½ τ_a c_a off, so the two such populations per axis take
@@ -591,10 +754,18 @@ fn bounce_shift(q: u32, cell: u32) -> f32 {
     return 0.5 * dot(walls[4u * (k - 1u) + 2u].xyz, vec3<f32>(d));
 }
 
+// The cell an on-node wall's law reads (fieldcraft_lbm::bounce::WallNode::sample): its interior node `interior`
+// moved `row0.w − 1` cells into the fluid along the inward normal `row0.xyz`, where row0.w is the sample's
+// distance in rows (1 for Han et al.'s interior node, MATCHING_ROWS for the matched wall).
+fn node_sample(row0: vec4<f32>, interior: u32) -> u32 {
+    let p = coords(interior) + vec3<i32>(round(row0.xyz)) * (i32(round(row0.w)) - 1);
+    return u32((p.z * i32(params.ny) + p.y) * i32(params.nx) + p.x);
+}
+
 // The wall-function bounce's sample before the collision (fieldcraft_lbm::wall::Walls::
 // sample_stress): wall cell k's stress ρ u_τ² along its own velocity parallel to its wall, u_τ
-// from Spalding's law with Han, Ooka and Kikumoto's constants (κ 0.41, B 5.5) at its distance;
-// into rows 2 and 3 (row 3 is what `wall_forces` gives the wall). Its rows: the unit normal into
+// from Spalding's law, or with SA_LAW from the Spalart–Allmaras model's own, at its distance; into row
+// 2 (with u_τ in w) and row 3 (row 3 is what `wall_forces` gives the wall). Its rows: the unit normal into
 // the fluid and the distance; the wall's velocity and the cell (as bits).
 @compute @workgroup_size(256)
 fn bounce_sample(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg: vec3<u32>) {
@@ -602,7 +773,8 @@ fn bounce_sample(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_i
     if !(WALL_BOUNCE || ON_NODE) || k >= params.wall.x { return; }
     let a = walls[4u * k];
     let b = walls[4u * k + 1u];
-    let cell = bitcast<u32>(b.w);
+    var cell = bitcast<u32>(b.w);
+    if ON_NODE { cell = node_sample(a, cell); }
     var xyz = vec3<i32>(0);
     if AA_MODE && params.phase.x == 1u { xyz = coords(cell); }
     var drho = 0.0;
@@ -614,26 +786,36 @@ fn bounce_sample(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_i
     }
     let rho = 1.0 + drho;
     var stress = vec3<f32>(0.0);
+    var friction = 0.0;
     if rho > 0.0 && rho < 1e30 {
         var u = (j + 0.5 * rho * acc_of(cell)) / rho;
         if ZONES { u = zone_motion(cell, rho, j).u; }
         let rel = u - b.xyz;
         let t = rel - dot(rel, a.xyz) * a.xyz;
         let speed = length(t);
-        let ut = spalding_root(speed, a.w, params.smag.w, 0.41, 5.5);
+        var ut = 0.0;
+        if SA_LAW {
+            ut = sa_law_friction(speed, a.w, params.smag.w);
+        } else {
+            ut = spalding_root(speed, a.w, params.smag.w, BOUNCE_KAPPA, BOUNCE_B);
+        }
         let scale = rho * ut * ut / speed;
-        if speed > 0.0 && scale < 1e30 { stress = scale * t; }
+        if speed > 0.0 && scale < 1e30 {
+            stress = scale * t;
+            friction = ut;
+        }
     }
-    walls[4u * k + 2u] = vec4<f32>(stress, 0.0);
+    walls[4u * k + 2u] = vec4<f32>(stress, friction);
     walls[4u * k + 3u] = vec4<f32>(stress, walls[4u * k + 3u].w);
 }
 
 // Han, Ooka and Kikumoto's on-node wall-function bounce (`spalding_bounce`, their eq. 14;
 // fieldcraft_lbm::bounce, whose notes state the scheme): boundary node k, after the collision of
 // the fluid cells, in place of its own collision. Its rows in `walls`: the unit normal into the
-// fluid and the distance 1; zero and its interior node (as bits), one cell into the fluid; the
-// stress `bounce_sample` took at the interior node (xyz); and the momentum the node took from the
-// fluid this step (xyz, written here) with the index of one of the node's links (w, as bits),
+// fluid and the distance `rows` (1 for spalding_bounce, MATCHING_ROWS for the matched wall); zero and its
+// interior node (as bits), one cell into the fluid; the stress `bounce_sample` took at the sample row (xyz);
+// and the momentum the node took from the
+// fluid this step plus its half-cell body force (xyz, written here), with the index of one of the node's links (w, as bits),
 // whose group (the node's box face) takes it in `wall_forces`. With n the inward normal and e1,
 // e2 the two axes along the wall, every population of the node is assigned explicitly (no loop
 // over the lattice directions that tests c_q: the NVIDIA GB10 driver, 580.159, miscompiles such
@@ -657,6 +839,16 @@ fn node_bounce(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id)
     for (var q = 0u; q < Q; q = q + 1u) {
         fq[q] = population(q, cell, xyz);
     }
+    // The node's half cell's body force, ½ ρ a (fieldcraft_lbm::bounce::WallNode::body): ρ the sample's
+    // density, 1 plus its deviations. The collision conserves mass, so these are the populations
+    // `bounce_sample` took the density from, and no row carries it.
+    let sample_cell = node_sample(walls[4u * k], interior);
+    let sxyz = coords(sample_cell);
+    var rho_s = 1.0;
+    for (var q = 0u; q < Q; q = q + 1u) {
+        rho_s = rho_s + population(q, sample_cell, sxyz);
+    }
+    let body = 0.5 * rho_s * acc_of(cell);
     // For the inward normal along +axis: the axis directions into (a_in) and out of (a_out) the
     // fluid; the diagonals into the fluid along +e (dp) and −e (dm), and their images into the
     // wall (mp = −n + e, mm = −n − e), for e1 (…1) and e2 (…2); the four wall-parallel pairs
@@ -732,8 +924,8 @@ fn node_bounce(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id)
         dm2 = mm2;
         mm2 = t4;
     }
-    let s1 = dot(stress, e1);
-    let s2 = dot(stress, e2);
+    let s1 = dot(stress - body, e1);
+    let s2 = dot(stress - body, e2);
     // Eq. 14: into the fluid.
     let o_in = fq[a_out];
     let o_p1 = fq[mp1] - 0.5 * s1;
@@ -765,7 +957,7 @@ fn node_bounce(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id)
     f[post_index(pc + 1u, cell, xyz)] = fq[pc];
     f[post_index(pd, cell, xyz)] = fq[pd + 1u];
     f[post_index(pd + 1u, cell, xyz)] = fq[pd];
-    walls[4u * k + 3u] = vec4<f32>(taken, walls[4u * k + 3u].w);
+    walls[4u * k + 3u] = vec4<f32>(taken + body, walls[4u * k + 3u].w);
 }
 
 // Van Driest's refresh (fieldcraft_lbm::wall::Walls::refresh): wall cell k's friction velocity
@@ -869,7 +1061,7 @@ fn wall_sample(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id)
             let m = musker(y_plus);
             let up = m.x;
             let dudy = ut * ut / nu * m.y;
-            let l = 0.384 * a.w * (1.0 - exp(-y_plus / 26.0));
+            let l = MIXING_KAPPA * a.w * (1.0 - exp(-y_plus / MIXING_A_PLUS));
             let nu_t = l * l * abs(dudy);
             let u1 = ut * up;
             if u1 < 1e30 && nu_t < 1e30 {
@@ -925,6 +1117,53 @@ fn wall_omega(cell: u32) -> f32 {
     return walls[4u * (k - 1u) + 2u].w;
 }
 
+// Spalding's slope du⁺/dy⁺ at y⁺ (fieldcraft_lbm::wall::spalding_u_plus): bisection on y⁺(u⁺), which rises
+// with u⁺ from 0. It stops when the bracket is 1e-6 of its upper end, about 8 f32 ulps (one ulp is 2⁻²³ ≈ 1.2e-7
+// of the value): the slope needs no more, and the CPU's 1e-14 is below f32's resolution. The cap is the CPU's
+// SPALDING_ITERATIONS: the bracket halves each step, so the cap is reached only at a bracket near 2⁻¹⁰⁰ of y⁺.
+fn spalding_slope(y_plus: f32) -> f32 {
+    var lo = 0.0;
+    var hi = y_plus;
+    for (var i = 0u; i < SPALDING_ITERATIONS; i = i + 1u) {
+        if hi - lo <= 1e-6 * hi { break; }
+        let mid = 0.5 * (lo + hi);
+        if spalding(mid, BOUNCE_KAPPA, BOUNCE_B).x < y_plus { lo = mid; } else { hi = mid; }
+    }
+    return 1.0 / spalding(0.5 * (lo + hi), BOUNCE_KAPPA, BOUNCE_B).y;
+}
+
+// The matched wall's mixing-length rate of the layer cell `row` cells from the wall for the node's friction
+// velocity `ut_in` (fieldcraft_lbm::bounce::mixing_rate, with the fluid's ν = params.smag.w); 0 when not finite.
+fn mixing_rate(ut_in: f32, row: u32) -> f32 {
+    let nu = params.smag.w;
+    let ut = select(0.0, ut_in, ut_in > 0.0 && ut_in < 1e30);
+    let y = f32(row);
+    let y_plus = y * ut / nu;
+    let dudy = ut * ut / nu * spalding_slope(y_plus);
+    let l = MIXING_KAPPA * y * (1.0 - exp(-y_plus / MIXING_A_PLUS));
+    let nu_t = l * l * dudy;
+    let rate = 1.0 / (3.0 * (nu + nu_t) + 0.5);
+    return select(0.0, rate, rate > 0.0 && rate < 1e30);
+}
+
+// The rate of a matched wall's layer cell from its node's last sample (its flag word holds slot + 1, with
+// slot = node · LAYER_ROWS + row − 1, native.rs); −1 for any other cell.
+fn layer_omega(cell: u32) -> f32 {
+    let s = fluid[cell] >> 1u;
+    // The divisor is clamped: with no layers (LAYER_ROWS 0) the pipeline still folds the division, and a
+    // division by a constant zero is refused when the kernels are created.
+    let layers = max(LAYER_ROWS, 1u);
+    if LAYER_ROWS == 0u || s == 0u { return -1.0; }
+    let slot = s - 1u;
+    return mixing_rate(walls[4u * (slot / layers) + 2u].w, slot % layers + 1u);
+}
+
+// The rate a cell relaxes with from its wall: the wall model's, or the matched wall's layer rate; −1 for none.
+fn own_omega(cell: u32) -> f32 {
+    if WALL_MODEL { return wall_omega(cell); }
+    return layer_omega(cell);
+}
+
 // The eddy viscosity of a cell relaxing at `w` (c_s² = ⅓), kept for the reply and, with heat, for
 // the scalar lattice.
 fn record_eddy(cell: u32, lid: u32, w: f32, u: vec3<f32>) {
@@ -951,6 +1190,12 @@ fn record_eddy_nu(cell: u32, lid: u32, nu_t: f32, u: vec3<f32>) {
 const NONE: u32 = 0xffffffffu;
 
 fn gradients() -> bool {
+    return HRR || VREMAN || SA;
+}
+
+// Whether the collision itself takes the gradient (the Spalart–Allmaras model's vorticity is
+// `sa_prepare`'s).
+fn collision_gradient() -> bool {
     return HRR || VREMAN;
 }
 
@@ -1075,6 +1320,377 @@ fn vreman_nu(g: Gradient) -> f32 {
     return 0.0;
 }
 
+// The explicit eddy viscosity of a cell: the Spalart–Allmaras model's ν̃ f_v1 or Vreman's.
+fn eddy_nu(cell: u32, g: Gradient) -> f32 {
+    // `sa_update` left it in `moments`' w (free without heat, which the model refuses on the
+    // device), so the collision binds no ν̃ buffer and stays within 8 storage buffers.
+    if SA { return moments[cell].w; }
+    return vreman_nu(g);
+}
+
+// ---- The Spalart–Allmaras model (fieldcraft_lbm::sa, in f32) ----
+
+const SA_CB1: f32 = 0.1355;
+const SA_SIGMA: f32 = 0.6666667;
+const SA_CB2: f32 = 0.622;
+const SA_CW2: f32 = 0.3;
+const SA_CW3_6: f32 = 64.0;
+const SA_CT3: f32 = 1.2;
+const SA_CT4: f32 = 0.5;
+const SA_CV2: f32 = 0.7;
+const SA_CV3: f32 = 0.9;
+const SA_CN1: f32 = 16.0;
+const SA_RMAX: f32 = 10.0;
+const SA_CELL: u32 = 0u;
+const SA_WALL: u32 = 1u;
+const SA_INFLOW: u32 = 2u;
+const SA_OPEN: u32 = 3u;
+// Not a box face's kind: a boundary node of the on-node wall across a face (sa::Side::Node).
+const SA_NODE: u32 = 4u;
+// stats words (see `stats`) and sa_gate offsets of ν̃'s sub-stepping.
+const SA_MOST: u32 = 4u;
+const SA_STOPPED: u32 = 6u;
+const SA_COUNT_MOST: u32 = 7u;
+const SA_SUB_MOST: u32 = 8u;
+const SA_REMAINING: u32 = 9u;
+const SA_DT: u32 = 10u;
+const SA_COUNT: u32 = 11u;
+const SA_BOUND: u32 = 12u;
+const SA_GATE_RATE: u32 = 0u;
+const SA_GATE_UPDATE: u32 = 3u;
+// Why the sub-stepping stopped: the coefficients are not finite; more than SA_MAX_SUBSTEPS
+// sub-steps; the fixed count breaks the monotone bound.
+const SA_STOP_COEFFICIENTS: u32 = 1u;
+const SA_STOP_SUBSTEPS: u32 = 2u;
+const SA_STOP_FIXED: u32 = 3u;
+
+fn sa_cw1() -> f32 {
+    return SA_CB1 / (SA_KAPPA * SA_KAPPA) + (1.0 + SA_CB2) / SA_SIGMA;
+}
+
+fn sa_fv1(chi: f32) -> f32 {
+    let c3 = chi * chi * chi;
+    return c3 / (c3 + SA_CV1_3);
+}
+
+fn sa_fv2(chi: f32) -> f32 {
+    return 1.0 - chi / (1.0 + chi * sa_fv1(chi));
+}
+
+fn sa_ft2(chi: f32) -> f32 {
+    return SA_CT3 * exp(-SA_CT4 * chi * chi);
+}
+
+fn sa_fn(chi: f32) -> f32 {
+    if chi >= 0.0 { return 1.0; }
+    let c3 = chi * chi * chi;
+    return (SA_CN1 + c3) / (SA_CN1 - c3);
+}
+
+// f_w(r), r in [0, R_MAX]: r⁶ ≤ 1e6 and g⁶ ≤ 7.3e32 stay within f32; pow only for the ^(1/6) of
+// a positive number.
+fn sa_fw(r: f32) -> f32 {
+    let r2 = r * r;
+    let g = r + SA_CW2 * (r2 * r2 * r2 - r);
+    let g2 = g * g;
+    return g * pow((1.0 + SA_CW3_6) / (g2 * g2 * g2 + SA_CW3_6), 1.0 / 6.0);
+}
+
+// ν_t = ν̃ f_v1(ν̃/ν), 0 where ν̃ is not above 0 or a number is not usable.
+fn sa_nu_t(v: f32, nu: f32) -> f32 {
+    if !(v > 0.0 && nu > 0.0) { return 0.0; }
+    let x = v * sa_fv1(v / nu);
+    if x > 0.0 && x < 1e30 { return x; }
+    return 0.0;
+}
+
+fn sa_diffusivity(v: f32, nu: f32) -> f32 {
+    if v >= 0.0 { return nu + v; }
+    return nu + v * sa_fn(v / nu);
+}
+
+// S̃ with Allmaras et al.'s limiter (Ω, d > 0; only for ν̃ ≥ 0, so Ω = 0 never meets S̄ < 0).
+fn sa_s_tilde(omega: f32, v: f32, nu: f32, d: f32) -> f32 {
+    let s_bar = v * sa_fv2(v / nu) / (SA_KAPPA * SA_KAPPA * d * d);
+    if s_bar >= -SA_CV2 * omega { return omega + s_bar; }
+    return omega + omega * (SA_CV2 * SA_CV2 * omega + SA_CV3 * s_bar) / ((SA_CV3 - 2.0 * SA_CV2) * omega - s_bar);
+}
+
+// P and D per unit ν̃, (p, k) with P = p ν̃ and D = k ν̃, never dividing by ν̃ (sa::coefficients);
+// z = 0 where an input is not usable.
+fn sa_coefficients(v: f32, nu: f32, omega: f32, d: f32) -> vec3<f32> {
+    if !(nu > 0.0 && d > 0.0 && omega >= 0.0 && abs(v) < 1e30 && omega < 1e30 && d < 1e30) { return vec3<f32>(0.0); }
+    var p = 0.0;
+    var k = 0.0;
+    if v >= 0.0 {
+        let ft2 = sa_ft2(v / nu);
+        let st = sa_s_tilde(omega, v, nu, d);
+        let den = st * SA_KAPPA * SA_KAPPA * d * d;
+        var r = SA_RMAX;
+        if den > 0.0 { r = min(v / den, SA_RMAX); }
+        p = SA_CB1 * (1.0 - ft2) * st;
+        k = (sa_cw1() * sa_fw(r) - SA_CB1 / (SA_KAPPA * SA_KAPPA) * ft2) * v / (d * d);
+    } else {
+        p = SA_CB1 * (1.0 - SA_CT3) * omega;
+        k = -sa_cw1() * v / (d * d);
+    }
+    if abs(p) < 1e30 && abs(k) < 1e30 { return vec3<f32>(p, k, 1.0); }
+    return vec3<f32>(0.0);
+}
+
+// Each fluid cell's vorticity |curl u| (sa::vorticity) from the finite-difference gradient, beside
+// its wall distance; 0 outside the fluid.
+@compute @workgroup_size(256)
+fn sa_prepare(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg: vec3<u32>) {
+    let cell = cell_of(lid, wg);
+    if !SA || cell >= params.n { return; }
+    var w = 0.0;
+    if is_fluid(cell) {
+        let g = fd_gradient(cell);
+        let wx = g.y.z - g.z.y;
+        let wy = g.z.x - g.x.z;
+        let wz = g.x.y - g.y.x;
+        w = sqrt(wx * wx + wy * wy + wz * wz);
+        if !(w < 1e30) { w = 0.0; }
+    }
+    sa_cell[cell] = vec2<f32>(w, sa_cell[cell].y);
+}
+
+// Open or close a gated pass: the cells' workgroup counts, or none.
+fn sa_set_gate(first: u32, open: bool) {
+    sa_gate[first] = select(0u, sa_gate[6], open);
+    sa_gate[first + 1u] = select(0u, sa_gate[7], open);
+    sa_gate[first + 2u] = select(0u, 1u, open);
+}
+
+// The start of a lattice step of ν̃ (SaField::substeps): all of it left, no sub-step taken, the
+// first rate pass open unless the sub-stepping has stopped.
+@compute @workgroup_size(1)
+fn sa_begin() {
+    if !SA { return; }
+    atomicStore(&stats[SA_REMAINING], bitcast<u32>(1.0));
+    atomicStore(&stats[SA_COUNT], 0u);
+    atomicStore(&stats[SA_SUB_MOST], 0u);
+    sa_set_gate(SA_GATE_RATE, atomicLoad(&stats[SA_STOPPED]) == 0u);
+    sa_set_gate(SA_GATE_UPDATE, false);
+}
+
+// One sub-step's dt from its largest coefficient sum, between `sa_rate` and `sa_update`
+// (SaField::substeps): parts = ceil(most · remaining), dt = remaining / parts, so dt · most ≤ 1
+// (the monotone bound); with a fixed count n, most ≤ n and parts = n − taken. In f32 the product
+// is rounded before the ceil and the quotient after it, so dt · most is verified, and one more
+// part taken where it is not below 1: then it is at most parts / (parts + 1) times (1 + 2⁻²⁴)³,
+// below 1 for every count to SA_MAX_SUBSTEPS. A lattice step that is complete, or a stop, closes
+// both gated passes; a stop stays for the chunk and the host reports it.
+@compute @workgroup_size(1)
+fn sa_plan() {
+    if !SA { return; }
+    let remaining = bitcast<f32>(atomicLoad(&stats[SA_REMAINING]));
+    if atomicLoad(&stats[SA_STOPPED]) != 0u || !(remaining > 0.0) {
+        sa_set_gate(SA_GATE_RATE, false);
+        sa_set_gate(SA_GATE_UPDATE, false);
+        return;
+    }
+    let bits = atomicLoad(&stats[SA_SUB_MOST]);
+    atomicStore(&stats[SA_SUB_MOST], 0u);
+    atomicMax(&stats[SA_MOST], bits);
+    let most = bitcast<f32>(bits);
+    let count = atomicLoad(&stats[SA_COUNT]);
+    let fixed = params.sa.z;
+    var stop = 0u;
+    var parts = 1.0;
+    // On the bit pattern: +inf is 0x7f800000, a NaN is above it (`sa_rate`), and a sum is never
+    // below 0 (−0 is 0x80000000).
+    if bits >= 0x7f800000u && bits != 0x80000000u {
+        stop = SA_STOP_COEFFICIENTS;
+    } else if most > f32(SA_MAX_SUBSTEPS) {
+        stop = SA_STOP_SUBSTEPS;
+    } else if fixed != 0u {
+        if most <= f32(fixed) { parts = f32(fixed - min(count, fixed)); } else { stop = SA_STOP_FIXED; }
+    } else {
+        parts = max(ceil(most * remaining), 1.0);
+    }
+    var dt = remaining;
+    if parts > 1.0 { dt = remaining / parts; }
+    if stop == 0u && fixed == 0u && !(dt * most < 1.0) {
+        parts = parts + 1.0;
+        dt = remaining / parts;
+    }
+    // The CPU refuses when time is left after SA_MAX_SUBSTEPS sub-steps: this would be the last.
+    if stop == 0u && parts > 1.0 && count + 1u >= SA_MAX_SUBSTEPS { stop = SA_STOP_SUBSTEPS; }
+    if stop != 0u {
+        atomicStore(&stats[SA_STOPPED], stop);
+        sa_set_gate(SA_GATE_RATE, false);
+        sa_set_gate(SA_GATE_UPDATE, false);
+        return;
+    }
+    var left = 0.0;
+    if parts > 1.0 { left = remaining - dt; }
+    atomicStore(&stats[SA_DT], bitcast<u32>(dt));
+    atomicMax(&stats[SA_BOUND], bitcast<u32>(dt * most));
+    atomicStore(&stats[SA_REMAINING], bitcast<u32>(left));
+    atomicStore(&stats[SA_COUNT], count + 1u);
+    atomicMax(&stats[SA_COUNT_MOST], count + 1u);
+    sa_set_gate(SA_GATE_UPDATE, true);
+    sa_set_gate(SA_GATE_RATE, left > 0.0);
+}
+
+// What lies across the face of the cell at `p` one step `d` along an axis (`face` its index,
+// 2 axis + up): (SA_CELL, the cell), (SA_WALL, 0) for a solid cell, (SA_NODE, 0) for a boundary node
+// of the on-node wall, or the box face's kind.
+fn sa_side(p: vec3<i32>, d: vec3<i32>, face: u32) -> vec2<u32> {
+    let size = vec3<i32>(i32(params.nx), i32(params.ny), i32(params.nz));
+    let periodic = params.periodic.xyz != vec3<u32>(0u);
+    let w = p + d;
+    if any(((w < vec3<i32>(0)) | (w >= size)) & !periodic) { return vec2<u32>((params.sa.x >> (2u * face)) & 3u, 0u); }
+    let cell = wrapped(w);
+    if !is_fluid(cell) {
+        if ON_NODE && fluid[cell] == NODE { return vec2<u32>(SA_NODE, 0u); }
+        return vec2<u32>(SA_WALL, 0u);
+    }
+    return vec2<u32>(SA_CELL, cell);
+}
+
+// One face of SaField::rate: the face value's contribution to the rate and the coefficient sum
+// (x, y, with z = 1 when the face has a value) and the slope per half spacing (w).
+fn sa_face(side: vec2<u32>, v: f32, uc: f32, axis: u32, sign: f32, nu: f32, eta_c: f32) -> vec4<f32> {
+    var face = 0.0;
+    var un = 0.0;
+    var d = 0.0;
+    var slope = 0.0;
+    var has = true;
+    switch side.x {
+        case 0u: {
+            let vn = nu_tilde[side.y];
+            un = 0.5 * (uc + velocity[axis * params.n + side.y]) * sign;
+            d = 0.5 * (eta_c + sa_diffusivity(vn, nu)) / SA_SIGMA;
+            slope = vn - v;
+            face = vn;
+        }
+        case 1u: {
+            slope = -2.0 * v;
+            d = 2.0 * nu / SA_SIGMA;
+        }
+        case 2u: {
+            let inflow = bitcast<f32>(params.sa.y);
+            slope = 2.0 * (inflow - v);
+            face = inflow;
+            un = uc * sign;
+            d = 2.0 * sa_diffusivity(inflow, nu) / SA_SIGMA;
+        }
+        case 4u: {
+            // SA_NODE: the on-node wall, ν̃ = 0 on the node one cell away, no flow through it.
+            slope = -v;
+            d = 0.5 * (eta_c + nu) / SA_SIGMA;
+        }
+        default: {
+            un = uc * sign;
+            has = false;
+        }
+    }
+    if !has { return vec4<f32>(0.0, 0.0, 0.0, 0.0); }
+    let upwind = max(-un, 0.0);
+    return vec4<f32>((upwind + d) * (face - v), upwind + d, 1.0, slope);
+}
+
+// The c_b2 term's squared gradient along one axis from its two faces' slopes.
+fn sa_grad2(m: vec4<f32>, p: vec4<f32>) -> f32 {
+    if m.z > 0.0 && p.z > 0.0 { return 0.5 * (m.w * m.w + p.w * p.w); }
+    if m.z > 0.0 { return m.w * m.w; }
+    if p.z > 0.0 { return p.w * p.w; }
+    return 0.0;
+}
+
+// Each fluid cell's explicit transport rate and coefficient sum from the old ν̃ (SaField::rate),
+// the six faces unrolled (no loop over directions: see `fd_neighbour`); the sub-step's largest sum to
+// stats[SA_SUB_MOST] (one atomic per workgroup).
+@compute @workgroup_size(256)
+fn sa_rate(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg: vec3<u32>) {
+    let cell = cell_of(lid, wg);
+    speed[lid] = 0.0;
+    if SA && cell < params.n {
+        var out = vec2<f32>(0.0);
+        if is_fluid(cell) {
+            let nu = params.smag.w;
+            let v = nu_tilde[cell];
+            let uc = velocity_of(cell);
+            let eta_c = sa_diffusivity(v, nu);
+            let p = coords(cell);
+            let xm = sa_face(sa_side(p, vec3<i32>(-1, 0, 0), 0u), v, uc.x, 0u, -1.0, nu, eta_c);
+            let xp = sa_face(sa_side(p, vec3<i32>(1, 0, 0), 1u), v, uc.x, 0u, 1.0, nu, eta_c);
+            let ym = sa_face(sa_side(p, vec3<i32>(0, -1, 0), 2u), v, uc.y, 1u, -1.0, nu, eta_c);
+            let yp = sa_face(sa_side(p, vec3<i32>(0, 1, 0), 3u), v, uc.y, 1u, 1.0, nu, eta_c);
+            let zm = sa_face(sa_side(p, vec3<i32>(0, 0, -1), 4u), v, uc.z, 2u, -1.0, nu, eta_c);
+            let zp = sa_face(sa_side(p, vec3<i32>(0, 0, 1), 5u), v, uc.z, 2u, 1.0, nu, eta_c);
+            var rate = xm.x + xp.x + ym.x + yp.x + zm.x + zp.x;
+            let coef = xm.y + xp.y + ym.y + yp.y + zm.y + zp.y;
+            rate = rate + SA_CB2 / SA_SIGMA * (sa_grad2(xm, xp) + sa_grad2(ym, yp) + sa_grad2(zm, zp));
+            out = vec2<f32>(rate, coef);
+            // A coefficient that is not a number shows as the largest bits (NaN above +inf).
+            speed[lid] = select(bitcast<f32>(0x7fc00000u), coef, coef == coef);
+        }
+        sa_rates[cell] = out;
+    }
+    workgroupBarrier();
+    for (var k = 128u; k > 0u; k = k >> 1u) {
+        if lid < k {
+            let a = speed[lid];
+            let b = speed[lid + k];
+            speed[lid] = select(max(a, b), a, a != a);
+            if b != b { speed[lid] = b; }
+        }
+        workgroupBarrier();
+    }
+    if lid == 0u && SA { atomicMax(&stats[SA_SUB_MOST], bitcast<u32>(speed[0])); }
+}
+
+// ν̃ after one sub-step dt (stats[SA_DT], from `sa_plan`): explicit transport, then the model's sources
+// point-implicitly in their division-free forms (SaField::update); a value that is not finite to
+// stats[5].
+@compute @workgroup_size(256)
+fn sa_update(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg: vec3<u32>) {
+    let cell = cell_of(lid, wg);
+    if !SA || cell >= params.n || !is_fluid(cell) { return; }
+    let dt = bitcast<f32>(atomicLoad(&stats[SA_DT]));
+    var v = nu_tilde[cell] + dt * sa_rates[cell].x;
+    let c = sa_cell[cell];
+    let s = sa_coefficients(v, params.smag.w, c.x, c.y);
+    if params.sa.w != 0u && s.z > 0.0 {
+        if v > 0.0 {
+            v = (v + dt * v * (max(s.x, 0.0) + max(-s.y, 0.0))) / (1.0 + dt * (max(s.y, 0.0) + max(-s.x, 0.0)));
+        } else if v < 0.0 {
+            v = v / (1.0 + dt * max(s.y - s.x, 0.0));
+        }
+    }
+    if !(abs(v) < 1e30) { atomicStore(&stats[5], 1u); }
+    nu_tilde[cell] = v;
+    moments[cell] = vec4<f32>(moments[cell].xyz, sa_nu_t(v, params.smag.w));
+}
+
+// The model's own wall law (fieldcraft_lbm::flow::Flow::advance_sa; Spalart & Allmaras 1994, §3),
+// after ν̃'s sub-steps and before the collision: ν̃ = κ u_τ d at the interior node of boundary node
+// k, with this step's u_τ (`bounce_sample`, row 2's w) and the interior node's wall distance d;
+// its ν_t into `moments`' w, where `sa_update` leaves every cell's for the collision. Not with the
+// sources off (the transport alone). A value that is not finite to stats[5]. Where two nodes share
+// an interior node (a box 3 cells across its walls) the max face's node sets it, as the CPU's
+// list in cell order does, and the min face's leaves it: one write per cell.
+@compute @workgroup_size(256)
+fn sa_impose(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg: vec3<u32>) {
+    let k = cell_of(lid, wg);
+    if !SA_LAW || k >= params.wall.x || params.sa.w == 0u { return; }
+    let n = vec3<i32>(round(walls[4u * k].xyz));
+    let cell = bitcast<u32>(walls[4u * k + 1u].w);
+    if n.x + n.y + n.z > 0 {
+        // The cell beyond the interior node, inside the box (it is at least 3 cells across).
+        let p = coords(cell) + n;
+        if fluid[u32((p.z * i32(params.ny) + p.y) * i32(params.nx) + p.x)] == NODE { return; }
+    }
+    let v = SA_KAPPA * walls[4u * k + 2u].w * sa_cell[cell].y;
+    if !(abs(v) < 1e30) { atomicStore(&stats[5], 1u); }
+    nu_tilde[cell] = v;
+    moments[cell] = vec4<f32>(moments[cell].xyz, sa_nu_t(v, params.smag.w));
+}
+
 // The rate of an explicit eddy viscosity, τ̄ = 3 (ν + ν_t) + ½.
 fn explicit_omega(nu_t: f32) -> f32 {
     return 1.0 / (1.0 / params.omega_plus + 3.0 * nu_t);
@@ -1149,7 +1765,7 @@ fn collide_cell(cell: u32, lid: u32) {
     let forced = forced();
     // The finite-difference gradient of the neighbours' velocities (zero without the models).
     var g = Gradient(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
-    if gradients() { g = fd_gradient(cell); }
+    if collision_gradient() { g = fd_gradient(cell); }
     if REGULARIZED {
         collide_regularized(cell, lid, xyz, &fq, drho, rho, u, force, forced, g);
         return;
@@ -1161,13 +1777,12 @@ fn collide_cell(cell: u32, lid: u32) {
     if turbulent() {
         // The cell's own rate: the wall model's, Smagorinsky's of its flux, or Vreman's explicit
         // one; with none (Vreman's ν_t = 0) the fluid's own rates below, exactly.
-        var wp = -1.0;
-        if WALL_MODEL { wp = wall_omega(cell); }
+        var wp = own_omega(cell);
         if !(wp > 0.0) {
             if SMAGORINSKY {
                 wp = smagorinsky_omega(flux(&fq, drho, rho, u, force, forced), rho, params.omega_plus, smagorinsky_c2(cell));
             } else {
-                let nu_t = vreman_nu(g);
+                let nu_t = eddy_nu(cell, g);
                 if nu_t > 0.0 { wp = explicit_omega(nu_t); }
             }
         }
@@ -1291,14 +1906,13 @@ fn mrt_row(k: u32, q: u32) -> f32 {
 fn collide_mrt(cell: u32, lid: u32, xyz: vec3<i32>, fq: ptr<function, array<f32, 19>>, drho: f32, rho: f32, u: vec3<f32>, force: vec3<f32>, forced: bool, g: Gradient) {
     var omega = params.omega_plus;
     if turbulent() {
-        var wall = -1.0;
-        if WALL_MODEL { wall = wall_omega(cell); }
+        let wall = own_omega(cell);
         if wall > 0.0 {
             omega = wall;
         } else if SMAGORINSKY {
             omega = smagorinsky_omega(flux(fq, drho, rho, u, force, forced), rho, omega, smagorinsky_c2(cell));
         } else {
-            let nu_t = vreman_nu(g);
+            let nu_t = eddy_nu(cell, g);
             if nu_t > 0.0 { omega = explicit_omega(nu_t); }
         }
         record_eddy(cell, lid, omega, u);
@@ -1383,8 +1997,7 @@ fn collide_regularized(cell: u32, lid: u32, xyz: vec3<i32>, fq: ptr<function, ar
     var sigma = 1.0;
     if HRR && !DYNAMIC { sigma = params.les.x; }
     if turbulent() {
-        var wall = -1.0;
-        if WALL_MODEL { wall = wall_omega(cell); }
+        let wall = own_omega(cell);
         if wall > 0.0 {
             omega = wall;
             record_eddy(cell, lid, omega, u);
@@ -1393,7 +2006,7 @@ fn collide_regularized(cell: u32, lid: u32, xyz: vec3<i32>, fq: ptr<function, ar
             if SMAGORINSKY {
                 nu_t = smagorinsky_nu(p, rho, omega, smagorinsky_c2(cell), flux_floor(drho, rho, u));
             } else {
-                nu_t = vreman_nu(g);
+                nu_t = eddy_nu(cell, g);
             }
             record_eddy_nu(cell, lid, nu_t, u);
             sigma = dynamic_sigma(g, nu_t);
@@ -1401,7 +2014,7 @@ fn collide_regularized(cell: u32, lid: u32, xyz: vec3<i32>, fq: ptr<function, ar
             if SMAGORINSKY {
                 omega = smagorinsky_omega(p, rho, omega, smagorinsky_c2(cell));
             } else {
-                let nu_t = vreman_nu(g);
+                let nu_t = eddy_nu(cell, g);
                 if nu_t > 0.0 { omega = explicit_omega(nu_t); }
             }
             record_eddy(cell, lid, omega, u);
@@ -1432,7 +2045,8 @@ fn collide_regularized(cell: u32, lid: u32, xyz: vec3<i32>, fq: ptr<function, ar
     // odd ones (orders 1 and 3, the force's first) change sign.
     var rest = w_of(0u) * (drho - 1.5 * rho * uu - relax * 1.5 * trace);
     if forced { rest = rest - 1.5 * w_of(0u) * uf; }
-    f[post_index(0u, cell, xyz)] = rest;
+    var out: array<f32, 19>;
+    out[0] = rest;
     for (var q = 1u; q < Q; q = q + 2u) {
         let c = vec3<f32>(c_of(q));
         let w = w_of(q);
@@ -1454,8 +2068,35 @@ fn collide_regularized(cell: u32, lid: u32, xyz: vec3<i32>, fq: ptr<function, ar
             even = even + 0.5 * w * (9.0 * cu * cf - 3.0 * uf);
             odd = odd + 1.5 * w * cf;
         }
-        f[post_index(q, cell, xyz)] = even + odd;
-        f[post_index(q + 1u, cell, xyz)] = even - odd;
+        out[q] = even + odd;
+        out[q + 1u] = even - odd;
+    }
+    // The trace relaxation: with h_q = c² − 1 and a = Σ out_q h_q − ρ u² − u·F (the deviations from the weights have Σ w h = 0; Guo's forcing
+    // keeps u·F of the trace at this rate), out_q −= 1.5 a w_q h_q; density and momentum are untouched.
+    if TRACE_BULK {
+        var a = -rho * uu;
+        if forced { a = a - uf; }
+        for (var q = 0u; q < Q; q = q + 1u) {
+            let cq = vec3<f32>(c_of(q));
+            a = a + out[q] * (dot(cq, cq) - 1.0);
+        }
+        for (var q = 0u; q < Q; q = q + 1u) {
+            let cq = vec3<f32>(c_of(q));
+            out[q] = out[q] - 1.5 * a * w_of(q) * (dot(cq, cq) - 1.0);
+        }
+    }
+    // The f32 rebuild keeps mass and momentum only to rounding, which beside walls has one sign every step;
+    // project back onto the exact budget, summing the defects as per-direction differences so small meets small.
+    var dm = 0.0;
+    var dj = vec3<f32>(0.0);
+    for (var q = 0u; q < Q; q = q + 1u) {
+        let d = (*fq)[q] - out[q];
+        dm = dm + d;
+        dj = dj + vec3<f32>(c_of(q)) * d;
+    }
+    if forced { dj = dj + force; }
+    for (var q = 0u; q < Q; q = q + 1u) {
+        f[post_index(q, cell, xyz)] = out[q] + w_of(q) * (dm + 3.0 * dot(vec3<f32>(c_of(q)), dj));
     }
 }
 
@@ -1669,6 +2310,111 @@ fn outlet_convect(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_
     }
 }
 
+// Geometry uses three vec4 words per open cell, after the open-cell headers.
+fn inlet_word(o: u32, word: u32) -> u32 {
+    return open_u[params.open + 3u * o + word / 4u][word % 4u];
+}
+fn inlet_weight(j: u32) -> f32 {
+    if j == 2u { return 10.0 / 16.0; }
+    if j == 1u || j == 3u { return 4.0 / 16.0; }
+    return -1.0 / 16.0;
+}
+
+// Snapshot the unfiltered density residual and non-equilibrium trace correction before any
+// boundary is written. The CPU derivation is in fieldcraft_lbm::inlet. All cells walk the
+// population loops (OPEN_CELLS_WALK_TOGETHER); inactive rows use their own cell as a safe source.
+@compute @workgroup_size(256)
+fn inlet_prepare(@builtin(local_invocation_index) lid: u32, @builtin(workgroup_id) wg: vec3<u32>) {
+    if !INLETS { return; }
+    let o = cell_of(lid, wg);
+    if o >= params.open { return; }
+    let ou = open_u[o];
+    let eligible = ou.z == 0u && inlet_word(o, 0u) != 0xffffffffu;
+    let cell = ou.x;
+    let inner1 = select(cell, inlet_word(o, 0u), eligible);
+    let inner2 = select(cell, inlet_word(o, 1u), eligible);
+    let xyz = aa_coords(cell);
+    let xyz1 = aa_coords(inner1);
+    let xyz2 = aa_coords(inner2);
+    let bare = select(vec3<f32>(0.0), open_f[o].xyz - 0.5 * acc_of(cell), ou.z == 0u);
+    let sign = open_f[o].w;
+    let un = sign * bare[ou.y];
+    var tangential = 0.0;
+    var outgoing = 0.0;
+    var d1 = 0.0;
+    var d2 = 0.0;
+    var j1 = vec3<f32>(0.0);
+    var j2 = vec3<f32>(0.0);
+    var t1 = 0.0;
+    var t2 = 0.0;
+    for (var q = 0u; q < Q; q = q + 1u) {
+        let c = vec3<f32>(c_of(q));
+        let own = streamed(q, cell, xyz);
+        let h1 = streamed(q, inner1, xyz1);
+        let h2 = streamed(q, inner2, xyz2);
+        let cn = c[ou.y] * sign;
+        if cn == 0.0 { tangential = tangential + own; }
+        else if cn < 0.0 { outgoing = outgoing + own; }
+        d1 = d1 + h1;
+        d2 = d2 + h2;
+        j1 = j1 + c * h1;
+        j2 = j2 + c * h2;
+        t1 = t1 + dot(c, c) * h1;
+        t2 = t2 + dot(c, c) * h2;
+    }
+    let drho = ((tangential + 2.0 * outgoing) + un) / (1.0 - un);
+    let rho = 1.0 + drho;
+    var trace = -drho - rho * dot(bare, bare);
+    for (var q = 0u; q < Q; q = q + 1u) {
+        let c = vec3<f32>(c_of(q));
+        var h = streamed(q, cell, xyz);
+        if is_unknown(q, ou.y, sign) {
+            h = streamed(opp(q), cell, xyz) + 6.0 * w_of(q) * rho * dot(c, bare);
+        }
+        trace = trace + dot(c, c) * h;
+    }
+    t1 = t1 - d1 - dot(j1, j1) / (1.0 + d1);
+    t2 = t2 - d2 - dot(j2, j2) / (1.0 + d2);
+    // Pressure rows belong to outlet_convect, which stages all 20 slots.
+    if ou.z == 0u {
+        let valid = eligible && 1.0 + d1 > 0.0 && 1.0 + d2 > 0.0;
+        outlet[ou.w * OUTLET + 14u] = select(0.0, 2.0 * d1 - d2 - drho, valid);
+        outlet[ou.w * OUTLET + 15u] = select(0.0, 2.0 * t1 - t2 - trace, valid);
+    }
+}
+
+// The filter reads immutable staged residuals, never a neighbouring boundary's new populations.
+fn inlet_apply(o: u32, cell: u32, xyz: vec3<i32>) {
+    if !INLETS { return; }
+    let ou = open_u[o];
+    let eligible = ou.z == 0u && inlet_word(o, 0u) != 0xffffffffu;
+    // Slots 14/15 of velocity rows are immutable through this dispatch; filter neighbours are
+    // velocity rows of the same face or the cell itself.
+    let base = ou.w * OUTLET + 14u;
+    var low = 0.0;
+    for (var b = 0u; b < 5u; b = b + 1u) {
+        let row = inlet_word(o, 7u + b);
+        var line = 0.0;
+        for (var a = 0u; a < 5u; a = a + 1u) {
+            let neighbour = open_u[inlet_word(row, 2u + a)];
+            let slot = neighbour.w * OUTLET + 14u;
+            line = line + inlet_weight(a) * outlet[slot];
+        }
+        low = low + inlet_weight(b) * line;
+    }
+    let density = outlet[base] - low;
+    let trace = outlet[base + 1u];
+    let bare = select(vec3<f32>(0.0), open_f[o].xyz - 0.5 * acc_of(cell), ou.z == 0u);
+    for (var q = 0u; q < Q; q = q + 1u) {
+        let c = vec3<f32>(c_of(q));
+        let cu = dot(c, bare);
+        let change = w_of(q) * (density * (1.0 + 3.0 * cu + 4.5 * cu * cu - 1.5 * dot(bare, bare))
+            + 1.5 * (dot(c, c) - 1.0) * trace);
+        let h = streamed(q, cell, xyz);
+        if eligible { store_streamed(q, cell, xyz, h + change); }
+    }
+}
+
 // Zou–He velocity and pressure boundaries on the streamed populations in g (Zou & He 1997;
 // Hecht & Harting 2010 for the D3Q19 transverse correction), and the second pass of the
 // convective outlet: where the flow leaves, the convected unknowns and every population shifted
@@ -1697,6 +2443,7 @@ fn open_boundaries(@builtin(local_invocation_index) lid: u32, @builtin(workgroup
     var extrapolates = false;
     if ou.z == 1u { extrapolates = outlet[base + 19u] > 0.5; }
     zou_he(o, select(ou.z, BACKFLOW_KIND, convective), cell, axis, sign, xyz, !convects && !extrapolates);
+    inlet_apply(o, cell, xyz);
     var k = 0u;
     var drho = 0.0;
     var jn = 0.0;
@@ -1750,6 +2497,11 @@ fn zou_he(o: u32, kind: u32, cell: u32, axis: u32, sign: f32, xyz: vec3<i32>, ap
         bare = ot.xyz - a_half;
         let un = sign * bare[axis];
         rho = (1.0 + (tangential + 2.0 * outgoing)) / (1.0 - un);
+        if INLETS && inlet_word(o, 0u) != 0xffffffffu {
+            // Match inlet_prepare exactly and retain the small density deviation before adding
+            // the reference density. Different rounding here biases the staged stress trace.
+            rho = 1.0 + ((tangential + 2.0 * outgoing) + un) / (1.0 - un);
+        }
     } else {
         rho = ot.x;
         let un = ((rho - 1.0) - (tangential + 2.0 * outgoing)) / rho;
@@ -1784,6 +2536,42 @@ fn zou_he(o: u32, kind: u32, cell: u32, axis: u32, sign: f32, xyz: vec3<i32>, ap
             }
         }
     }
+    // A velocity inlet under MRT keeps only the hydrodynamic part of its non-equilibrium
+    // (fieldcraft_lbm::flow::zou_he, `project`): Latt et al. 2008's regularised closure,
+    // f_q = f_q^eq + w_q / (2 c_s⁴) (c_q c_q − c_s² I) : Π^neq. The populations are deviations from
+    // the weights, so Σ f c c = Σ h c c + I/3 and Π^neq = Σ h c c − ρ u u − (ρ − 1) I/3.
+    if MRT && kind == 0u && closure {
+        var pi: array<f32, 9>;
+        for (var q = 0u; q < Q; q = q + 1u) {
+            let c = vec3<f32>(c_of(q));
+            let v = streamed(q, cell, xyz);
+            for (var a = 0u; a < 3u; a = a + 1u) {
+                for (var b = 0u; b < 3u; b = b + 1u) {
+                    pi[3u * a + b] = pi[3u * a + b] + v * c[a] * c[b];
+                }
+            }
+        }
+        for (var a = 0u; a < 3u; a = a + 1u) {
+            for (var b = 0u; b < 3u; b = b + 1u) {
+                var shift = 0.0;
+                if a == b { shift = (rho - 1.0) / 3.0; }
+                pi[3u * a + b] = pi[3u * a + b] - rho * bare[a] * bare[b] - shift;
+            }
+        }
+        let trace = pi[0] + pi[4] + pi[8];
+        let uu = dot(bare, bare);
+        for (var q = 0u; q < Q; q = q + 1u) {
+            let c = vec3<f32>(c_of(q));
+            var contracted = -trace / 3.0;
+            for (var a = 0u; a < 3u; a = a + 1u) {
+                for (var b = 0u; b < 3u; b = b + 1u) {
+                    contracted = contracted + c[a] * c[b] * pi[3u * a + b];
+                }
+            }
+            let cu = dot(c, bare);
+            store_streamed(q, cell, xyz, w_of(q) * ((rho - 1.0) + rho * (3.0 * cu + 4.5 * cu * cu - 1.5 * uu) + 4.5 * contracted));
+        }
+    }
 }
 
 // Whether bounce link `lu` interpolates (INTERPOLATED).
@@ -1798,6 +2586,14 @@ fn interpolated_back(l: u32, lu: vec4<u32>, q: u32, cell: u32) -> f32 {
     let frac = link_f[params.links + l];
     let out = post(opp(q), cell);
     let du = link_f[l];
+    if QUADRATIC && (lu.x & QUAD) != 0u {
+        // Lagrange interpolation on three nodes in line (walls at rest: no moving-wall term).
+        if frac < 0.5 {
+            let next2 = link_u[params.links + l / 4u][l % 4u];
+            return frac * (1.0 + 2.0 * frac) * out + (1.0 - 4.0 * frac * frac) * post(opp(q), lu.y) - frac * (1.0 - 2.0 * frac) * post(opp(q), next2);
+        }
+        return out / (frac * (2.0 * frac + 1.0)) + (2.0 * frac - 1.0) / frac * post(q, cell) - (2.0 * frac - 1.0) / (2.0 * frac + 1.0) * post(q, lu.y);
+    }
     if frac < 0.5 {
         return 2.0 * frac * out + (1.0 - 2.0 * frac) * post(opp(q), lu.y) + du;
     }

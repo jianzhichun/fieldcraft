@@ -22,6 +22,7 @@ pub mod logfile;
 pub mod machine;
 
 pub use cmd::analytic_surfaces;
+pub use cmd::file::OpenFileKind;
 pub use cmd::replace::{MESHERS, Replacement, replacement, thousands};
 pub use cmd::update::enable_checks as enable_update_checks;
 /// Write an output (a picture, an export) where a user named, never over a model or design.
@@ -254,9 +255,25 @@ pub fn find_command(id: &str) -> Option<&'static CommandSpec> {
     commands().iter().find(|c| c.id == id)
 }
 
+/// Parameters commands no longer take but still read, so a script written for the earlier
+/// command is refused with the reason rather than "has no parameter": (key, commands). The
+/// volume meshers' `surface`, an imported surface, is triangles without a B-rep (#1049).
+const RETIRED: &[(&str, &[&str])] =
+    &[("surface", &["mesh.tet.generate", "mesh.hex.generate", "mesh.hex.sweep", "mesh.hex.mapped", "mesh.hex.octree"])];
+
 /// Refuse a parameter the command does not take, naming the ones it does: a script that sets
-/// `deformed` on `results.contour` learns it belongs elsewhere instead of being ignored.
+/// `deformed` on `results.contour` learns it belongs elsewhere instead of being ignored. A
+/// [`RETIRED`] parameter is left to the command, which refuses it with the reason.
 fn check_keys(spec: &CommandSpec, params: &Value) -> Result<()> {
+    let retired = |key: &str| RETIRED.iter().any(|(k, ids)| *k == key && ids.contains(&spec.id));
+    let current;
+    let params = match params.as_object() {
+        Some(o) if o.keys().any(|k| retired(k)) => {
+            current = Value::Object(o.iter().filter(|(k, _)| !retired(k)).map(|(k, v)| (k.clone(), v.clone())).collect());
+            &current
+        }
+        _ => params,
+    };
     match spec.form.and_then(|form| schema::unknown_key(form, params)) {
         Some((key, accepted)) if accepted.is_empty() => Err(EngineError::Params(format!("{} takes no parameters (got `{key}`)", spec.id))),
         Some((key, accepted)) => Err(EngineError::Params(format!("{} has no parameter `{key}`; it takes {}", spec.id, accepted.join(", ")))),
@@ -373,6 +390,11 @@ pub struct Session {
     saved_results: u64,
     /// What the results display shows (`results.*`); `None` shows the model.
     pub results_view: Option<results::ResultsView>,
+    /// The section plane the viewport and pictures cut the model by (`view.section`, in metres);
+    /// `None` draws it whole.
+    pub section: Option<fieldcraft_render::section::Plane>,
+    /// How pictures draw the model (`view.style`): shaded with element edges by default.
+    pub style: view::Style,
     /// The default work caps of commands; a file replacing the session keeps them.
     pub limits: Limits,
     /// The folders commands may read and write files in (an automation client's roots,
@@ -801,7 +823,7 @@ impl Session {
     /// a view of the same step stays as it is (on mode 1 and the last frame if its own are gone).
     pub(crate) fn store_result(&mut self, result: StepResult) {
         match &mut self.results_view {
-            None => self.results_view = Some(results::ResultsView::for_result(&result)),
+            None => self.results_view = Some(results::ResultsView::for_result(&result, &self.model)),
             Some(v) if v.step == result.step() && results::displacements(&result, v.pick()).is_err() => {
                 v.mode = 1;
                 v.frame = None;
@@ -1074,6 +1096,7 @@ mod tests {
             json!({"name": "A", "set": "all", "material": "Steel", "kind": {"type": "plane_stress", "thickness": -1}}),
             json!({"name": "A", "set": "all", "material": "Steel", "kind": {"type": "plane_strain", "thickness": 1e308}}),
             json!({"name": "A", "set": "all", "material": "Steel", "kind": {"type": "axisymmetric", "axis": "x"}}),
+            json!({"name": "A", "set": "all", "material": "Steel", "kind": {"type": "axisymmetric", "twist": "yes"}}),
             json!({"name": "A", "type": "centrifugal", "angular_velocity": 1e300, "point": [0, 0, 0], "axis": [0, 1, 0]}),
             json!({"name": "A", "type": "centrifugal", "angular_velocity": 1, "point": [0, 0, 0], "axis": [0, 0, 0]}),
             json!({"name": "A", "edges": [{"element": u32::MAX, "edge": 0}]}),
@@ -1089,8 +1112,16 @@ mod tests {
             json!({"name": "RP", "xyz": [0, 0, 0], "label": 4294967295u64}),
             json!({"name": "A", "xyz": [0, 0, 0], "label": 1}),
             json!({"name": "A", "type": "body_force", "set": "all", "vector": [1, 2]}),
+            json!({"name": "A", "type": "pipe_pressure", "set": "all", "internal": 1e308, "external": -1e308}),
+            json!({"name": "A", "type": "pipe_pressure", "set": "all"}),
+            json!({"name": "A", "type": "pipe_pressure", "set": "all", "internal": "high"}),
             json!({"name": "A", "procedure": {"type": "frequency", "modes": 4294967295u64, "min_hz": -1}}),
             json!({"name": "A", "procedure": {"type": "frequency", "modes": 5}, "output": ["everything"], "before": 3}),
+            // Electromagnetics: 1/μᵣ of 5e-324 overflows, and so does k₀² at 6.4e161 Hz.
+            json!({"name": "A", "electromagnetic": {"permittivity": 1, "permeability": 5e-324}}),
+            json!({"name": "A", "electromagnetic": {"permittivity": 1e300, "permeability": -1}}),
+            json!({"name": "A", "procedure": {"type": "cavity", "modes": 3, "min_hz": 6.4e161}}),
+            json!({"name": "A", "procedure": {"type": "cavity", "modes": 3, "max_hz": 1e300, "order": 9}}),
             json!({"name": "Bend", "procedure": {"type": "static"}, "loads": "push"}),
             json!({"step": "Bend", "loads": ["nope"], "active": "yes"}),
             json!({"step": "Bend", "boundary_conditions": [], "loads": []}),
@@ -1119,6 +1150,10 @@ mod tests {
             json!({"domain": "A", "at": "x_mid", "condition": {"type": "wall"}}),
             json!({"domain": "A", "at": {"body": "B", "face": "f"}, "condition": {"type": "pressure", "pressure": 1e308}}),
             json!({"domain": null, "at": null, "condition": null}),
+            json!({"domain": "A", "at": "x_max", "condition": {"type": "pressure", "pressure": 0, "outflow": "characteristic", "sigma": 1e308}}),
+            json!({"domain": "A", "at": "x_max", "condition": {"type": "pressure", "pressure": 0, "outflow": "characteristic", "sigma": -0.0}}),
+            json!({"domain": "A", "at": "x_max", "condition": {"type": "pressure", "pressure": 0, "outflow": "characteristic", "sigma": "0.25 m"}}),
+            json!({"domain": "A", "at": "x_max", "condition": {"type": "pressure", "pressure": 0, "outflow": "uniform", "sigma": 1e-320}}),
             json!({"name": "A", "procedure": {"type": "fluid", "domain": "A", "steps": 1e300}}),
             json!({"name": "A", "procedure": {"type": "fluid", "domain": "A", "end_time": -1, "steps": 3}}),
             json!({"name": "Bend", "procedure": {"type": "fluid", "domain": "nope", "end_time": 1}}),
