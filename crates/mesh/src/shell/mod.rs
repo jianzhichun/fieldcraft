@@ -54,7 +54,7 @@ pub use mesher::{Criteria, Improvement, PlateReport, ShellMesh, ShellOptions, me
 pub use plates::{Outline, Unjoined};
 
 use crate::hex::layered::Frame;
-use crate::vec3::P;
+use crate::vec3::{P, add, cross, dot, norm, scale, sub};
 
 /// The most points all outlines of one complex may have together.
 pub const MAX_OUTLINE_POINTS: usize = 200_000;
@@ -68,14 +68,33 @@ pub fn seed_tolerance(chord: f64, diagonal: f64) -> f64 {
     4.0 * chord.max(0.0) + 16.0 * crate::hex::RELATIVE_TOLERANCE * diagonal
 }
 
-/// A planar region of the complex: loops of curve uses on one plane.
+/// A circular cylinder a plate may lie on (a bend's midsurface): a point of its axis, the axis's
+/// direction and the radius.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Cylinder {
+    pub origin: P,
+    pub axis: P,
+    pub radius: f64,
+}
+
+/// A plate's coordinates: its plane's, or its cylinder's unrolled (the arc length `radius · θ` from
+/// `e1` toward `e2`, then the distance along `axis` from `origin`). A cylinder is developable, so
+/// the planar meshers mesh it unrolled and the nodes go back onto it exactly.
+#[derive(Debug, Clone, Copy)]
+enum Chart {
+    Plane(Frame),
+    Cylinder { origin: P, axis: P, e1: P, e2: P, radius: f64 },
+}
+
+/// A region of the complex: loops of curve uses on one plane, or on one cylinder.
 #[derive(Debug, Clone)]
 pub struct Plate {
     /// The plate's name (an outline's name, a face's name).
     pub name: String,
     /// The B-rep face tag (from a surface) or the outline's index.
     pub tag: u32,
-    /// A point of its plane and its unit normal (the elements run counterclockwise about it).
+    /// A point of its plane and its unit normal (the elements run counterclockwise about it); on a
+    /// cylinder, a point of the plate and the normal there.
     pub point: [f64; 3],
     pub normal: [f64; 3],
     /// The outer loop, then the holes: `(curve, forward)` uses, the plate on the left of the
@@ -83,7 +102,7 @@ pub struct Plate {
     pub loops: Vec<Vec<(usize, bool)>>,
     /// Hard points on its plane, each with its index among all the complex's hard points.
     pub points: Vec<([f64; 3], usize)>,
-    frame: Frame,
+    chart: Chart,
 }
 
 /// A curve one or more plates are bounded by.
@@ -113,19 +132,124 @@ pub struct PlateComplex {
 impl Plate {
     fn new(name: String, tag: u32, point: P, normal: P, loops: Vec<Vec<(usize, bool)>>) -> Option<Plate> {
         let frame = Frame::translate(point, normal)?;
-        Some(Plate { name, tag, point, normal, loops, points: Vec::new(), frame })
+        Some(Plate { name, tag, point, normal, loops, points: Vec::new(), chart: Chart::Plane(frame) })
     }
 
-    /// Plane coordinates of a point.
+    /// A plate on a cylinder whose outer loop is `outer` (3D points on it): unrolled from the
+    /// middle of the loop's angular span (which must be less than a whole turn), the arc length
+    /// running so the loop is counterclockwise; the normal points outward from the axis when the
+    /// loop runs counterclockwise about it seen from outside, inward otherwise.
+    fn on_cylinder(name: String, tag: u32, c: Cylinder, outer: &[P], loops: Vec<Vec<(usize, bool)>>) -> Option<Plate> {
+        let l = norm(c.axis);
+        if !(l > 0.0 && c.radius > 0.0 && c.radius.is_finite()) {
+            return None;
+        }
+        let axis = scale(c.axis, 1.0 / l);
+        let radial = |p: P| {
+            let d = sub(p, c.origin);
+            let r = sub(d, scale(axis, dot(d, axis)));
+            let n = norm(r);
+            (n > 0.0).then(|| scale(r, 1.0 / n))
+        };
+        let mean = outer.iter().filter_map(|&p| radial(p)).fold([0.0; 3], add);
+        let m = norm(mean);
+        if !(m > TURN_SPREAD * outer.len() as f64) {
+            return None; // the loop wraps (nearly) all round
+        }
+        let e1 = scale(mean, 1.0 / m);
+        let mut chart = Chart::Cylinder { origin: c.origin, axis, e1, e2: cross(axis, e1), radius: c.radius };
+        let mut plate = Plate { name, tag, point: c.origin, normal: e1, loops, points: Vec::new(), chart };
+        let q: Vec<[f64; 2]> = outer.iter().map(|&p| plate.coords(p)).collect();
+        // No point may be more than half a turn from e1 (a span under a whole turn).
+        if q.iter().any(|x| x[0].abs() >= (std::f64::consts::PI - TURN_MARGIN) * c.radius) {
+            return None;
+        }
+        let area: f64 = (0..q.len()).map(|i| q[i][0] * q[(i + 1) % q.len()][1] - q[(i + 1) % q.len()][0] * q[i][1]).sum();
+        if area < 0.0 {
+            chart = Chart::Cylinder { origin: c.origin, axis, e1, e2: scale(cross(axis, e1), -1.0), radius: c.radius };
+            plate.chart = chart;
+        }
+        let n = q.len().max(1) as f64;
+        let centre = q.iter().fold([0.0; 2], |s, x| [s[0] + x[0] / n, s[1] + x[1] / n]);
+        plate.point = plate.point_at(centre);
+        plate.normal = plate.normal_at(centre);
+        Some(plate)
+    }
+
+    /// Plane (or unrolled cylinder) coordinates of a point.
     pub(crate) fn coords(&self, p: P) -> [f64; 2] {
-        self.frame.coords(p).0
+        match self.chart {
+            Chart::Plane(frame) => frame.coords(p).0,
+            Chart::Cylinder { origin, axis, e1, e2, radius } => {
+                let d = sub(p, origin);
+                let a = dot(d, axis);
+                [radius * libm::atan2(dot(d, e2), dot(d, e1)), a]
+            }
+        }
     }
 
-    /// The point of the plane at plane coordinates `q`.
+    /// The point of the plane (or cylinder) at coordinates `q`.
     pub(crate) fn point_at(&self, q: [f64; 2]) -> P {
-        self.frame.point(q, 0.0)
+        match self.chart {
+            Chart::Plane(frame) => frame.point(q, 0.0),
+            Chart::Cylinder { origin, axis, e1, e2, radius } => {
+                let t = q[0] / radius;
+                add(add(origin, scale(axis, q[1])), scale(add(scale(e1, libm::cos(t)), scale(e2, libm::sin(t))), radius))
+            }
+        }
+    }
+
+    /// The unit normal at coordinates `q` (the elements run counterclockwise about it).
+    pub(crate) fn normal_at(&self, q: [f64; 2]) -> P {
+        match self.chart {
+            Chart::Plane(_) => self.normal,
+            Chart::Cylinder { axis, e1, e2, radius, .. } => {
+                let t = q[0] / radius;
+                // ∂/∂s × ∂/∂a: the tangent turning from e1 toward e2, crossed with the axis.
+                cross(add(scale(e1, -libm::sin(t)), scale(e2, libm::cos(t))), axis)
+            }
+        }
+    }
+
+    /// How far a point lies off the plate's plane (or cylinder).
+    pub(crate) fn off_surface(&self, p: P) -> f64 {
+        match self.chart {
+            Chart::Plane(_) => dot(sub(p, self.point), self.normal).abs(),
+            Chart::Cylinder { origin, axis, radius, .. } => {
+                let d = sub(p, origin);
+                (norm(sub(d, scale(axis, dot(d, axis)))) - radius).abs()
+            }
+        }
+    }
+
+    /// The point of the plate's plane (or cylinder) nearest `p` (radially, on a cylinder).
+    pub(crate) fn onto(&self, p: P) -> P {
+        self.point_at(self.coords(p))
+    }
+
+    /// Whether it lies on a cylinder.
+    pub fn curved(&self) -> bool {
+        matches!(self.chart, Chart::Cylinder { .. })
     }
 }
+
+/// A size field read on a plate: its plane (or unrolled cylinder) coordinates taken to the 3D point.
+pub(crate) struct ChartField<'a> {
+    pub field: &'a dyn crate::size::SizeField,
+    pub plate: &'a Plate,
+}
+
+impl crate::size::SizeField for ChartField<'_> {
+    fn size(&self, p: [f64; 3]) -> f64 {
+        self.field.size(self.plate.point_at([p[0], p[1]]))
+    }
+}
+
+/// A loop round a cylinder whose radial directions sum to less than this fraction of its point
+/// count wraps (nearly) all round it.
+const TURN_SPREAD: f64 = 1e-3; // unit-factors: a fraction
+/// How close to half a turn either way from the middle of its span a cylinder plate may reach.
+const TURN_MARGIN: f64 = 1e-6; // unit-factors: radians
 
 impl ShellCurve {
     /// Whether it ends where it starts.
