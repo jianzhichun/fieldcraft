@@ -82,7 +82,7 @@ fn load(s: &mut Session, p: &Value) -> Result<Value> {
     let asks: Vec<Value> = rules
         .iter()
         .filter(|(_, (_, status, kind))| kind.as_deref() == Some("ask") && status == "approved")
-        .map(|(id, _)| json!({"id": id, "blocking": rule(id)["blocking"]}))
+        .map(|(id, _)| json!({"id": id, "blocking": rule(id)["value"]["blocking"]}))
         .collect();
     let reply = json!({
         "schema": caliber::SCHEMA, "id": text("id"), "version": text("version"), "status": text("status"), "customer": text("customer"),
