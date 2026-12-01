@@ -920,10 +920,15 @@ impl<'m> Deck<'m> {
             }
             let _ = writeln!(out, "{line}");
         }
+        // Each subcase keeps its step's own number when every written step has a distinct one
+        // (a deck read from Nastran), else they count from 1.
+        let own: Vec<u32> = self.subcases.iter().filter_map(|s| s.step.number).collect();
+        let keep = own.len() == self.subcases.len() && own.iter().collect::<BTreeSet<_>>().len() == own.len();
         for (i, sub) in self.subcases.iter().enumerate() {
+            let number = if keep { sub.step.number.unwrap_or_default() } else { u32::try_from(i + 1).unwrap_or(u32::MAX) };
             let title = sub.step.label.as_deref().unwrap_or(&sub.step.name);
-            hm_name(&mut out, "LOADSTEP", u32::try_from(i + 1).unwrap_or(u32::MAX), title);
-            let _ = writeln!(out, "SUBCASE {}", i + 1);
+            hm_name(&mut out, "LOADSTEP", number, title);
+            let _ = writeln!(out, "SUBCASE {number}");
             for key in ["SUBTITLE", "LABEL"] {
                 let line: String = format!("  {key} = {title}").chars().take(72).collect();
                 let _ = writeln!(out, "{line}");

@@ -1557,6 +1557,7 @@ pub fn read_limited(text: &str, preset: Preset, limits: Limits) -> Result<Read> 
         let name = if step_names.contains(&base) { format!("{base}_SUBCASE_{}", case.id) } else { base };
         step_names.insert(name.clone());
         let mut step = Step::new(name.clone(), Procedure::Static {});
+        step.number = Some(case.id);
         step.label = label.filter(|l| *l != name).map(|l| l.chars().filter(|c| !c.is_control()).take(fieldcraft_model::MAX_STEP_LABEL).collect());
         step.boundary_conditions.extend(permanent.iter().cloned());
         if let Some(sid) = case.spc {

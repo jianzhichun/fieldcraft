@@ -96,7 +96,7 @@ SUBCASE 1
   SPC = 1
   MPC = 4
   LOAD = 10
-SUBCASE 2
+SUBCASE 7
   LABEL = UP 3.7g
   SPC = 1
   MPC = 4
@@ -323,7 +323,12 @@ fn written_and_read_back_alike() {
     }
     assert_eq!(second.couplings().len(), 1);
     // the subcase's own title, written as its LABEL and HyperMesh load step, comes back
-    assert!(deck.contains("$HMNAME LOADSTEP               2\"UP 3.7g\"") && deck.contains("  LABEL = UP 3.7g"), "{deck}");
+    assert!(
+        deck.contains("$HMNAME LOADSTEP               7\"UP 3.7g\"") && deck.contains("SUBCASE 7\n") && deck.contains("  LABEL = UP 3.7g"),
+        "{deck}"
+    );
+    // the subcases keep their numbers
+    assert_eq!(second.steps().iter().map(|s| s.number).collect::<Vec<_>>(), vec![Some(1), Some(7)]);
     assert_eq!(second.steps()[1].label.as_deref(), Some("UP 3.7g"));
     assert_eq!(second.couplings().values().next().unwrap().component.as_deref(), Some("HINGE_RIGID"));
     // the names HyperMesh shows come back

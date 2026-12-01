@@ -1435,6 +1435,9 @@ pub struct Step {
     /// shows for it; the name stays the reference.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// The number its source gave it (a Nastran subcase's), which a writer keeps when it can.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<u32>,
 }
 
 /// Longest step label (a Nastran LABEL holds 65 characters).
@@ -1450,6 +1453,7 @@ impl Step {
             boundary_conditions: BTreeSet::new(),
             loads: BTreeSet::new(),
             label: None,
+            number: None,
         }
     }
 
