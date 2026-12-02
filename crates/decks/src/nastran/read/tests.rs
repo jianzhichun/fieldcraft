@@ -272,6 +272,11 @@ fn subcases_select_their_own_equations() {
     let second = read(&deck).model;
     let names = |m: &Model, i: usize| m.steps()[i].equations_off.iter().map(|n| m.equations()[n].terms[0].node).collect::<Vec<_>>();
     assert_eq!((names(&first, 0), names(&first, 1)), (names(&second, 0), names(&second, 1)));
+    // a run of the second case alone: only the equations in force in it
+    let alone = crate::nastran::write(&crate::with_steps(&first, &[first.steps()[1].name.clone()]).unwrap(), Preset::MmTonneS).unwrap();
+    let alone_model = read(&alone).model;
+    assert_eq!(alone_model.equations().len(), 1);
+    assert!(alone_model.equations().values().all(|e| e.terms[0].node != Some(3)) && !alone.contains("not in force"), "{alone}");
     // a subcase selecting no MPC set holds none
     let none = run.replacen("  MPC = 2\n  LOAD = 20", "  LOAD = 20", 1);
     let m = read(&none).model;
