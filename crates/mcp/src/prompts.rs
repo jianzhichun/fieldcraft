@@ -48,6 +48,13 @@ const PROMPTS: &[Prompt] = &[
         resources: &[],
     },
     Prompt {
+        name: "fieldcraft-caliber",
+        title: "FieldCraft caliber",
+        description: "Build a model by a customer's caliber: its rules step by step, the audit record, and the questions to stop and ask.",
+        text: include_str!("../../../skills/fieldcraft-caliber/SKILL.md"),
+        resources: &[],
+    },
+    Prompt {
         name: "fieldcraft-modelling",
         title: "FieldCraft modelling",
         description: "Choose and check a structural, heat or fluid model with the bundled modelling skill.",

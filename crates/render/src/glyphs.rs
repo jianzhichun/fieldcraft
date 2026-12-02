@@ -1634,7 +1634,14 @@ mod tests {
         m.add_reference_point("RP-1", ReferencePoint { xyz: [6.0, 0.5, 0.5], label: 0 }).unwrap();
         m.add_coupling(
             "Tie",
-            Coupling { reference_node: None, reference_point: "RP-1".into(), set: "tip".into(), kind: CouplingKind::Kinematic, dofs: Dofs::all() },
+            Coupling {
+                reference_node: None,
+                reference_point: "RP-1".into(),
+                set: "tip".into(),
+                kind: CouplingKind::Kinematic,
+                dofs: Dofs::all(),
+                component: None,
+            },
         )
         .unwrap();
         m.add_load("g", Load::Gravity { acceleration: [0.0, 0.0, -9810.0], set: None }).unwrap();

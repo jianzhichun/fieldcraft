@@ -989,8 +989,8 @@ impl Deck {
 
     fn heading(&mut self, units: Preset) {
         self.line("*HEADING");
-        self.line(&format!("FieldCraft model, units {}", units.label()));
-        self.comment(&format!("Written by FieldCraft in one consistent unit system: {}.", crate::units_in_words(units)));
+        self.line(&format!("Model, units {}", units.label()));
+        self.comment(&format!("In one consistent unit system: {}.", crate::units_in_words(units)));
     }
 
     fn nodes(&mut self, model: &Model) -> Result<()> {

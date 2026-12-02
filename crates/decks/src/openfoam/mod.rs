@@ -789,7 +789,7 @@ fn fields(d: &FluidDomain, density: f64, surfaces: &[Surface]) -> [(&'static str
 fn allrun(step: &str, solver: &str, processes: u32, set_fields: bool) -> String {
     let step: String = step.chars().filter(|c| !c.is_control()).collect();
     let mut s = format!(
-        "#!/bin/sh\n# FieldCraft fluid step `{step}` as an OpenFOAM case: mesh, solve, reconstruct.\n\
+        "#!/bin/sh\n# Fluid step `{step}` as an OpenFOAM case: mesh, solve, reconstruct.\n\
 # Run in this directory with OpenFOAM's environment. The ranks ({processes}) are those of\n\
 # system/decomposeParDict: write the case again to change them.\n\
 set -e\ncd \"$(dirname \"$0\")\"\n\

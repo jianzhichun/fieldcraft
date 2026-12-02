@@ -21,8 +21,8 @@ pub const WRITE: CommandSpec = CommandSpec {
 
 pub const READ: CommandSpec = CommandSpec {
     id: "deck.read",
-    label: "Read Abaqus Deck",
-    params: r#"{"format":"abaqus","path":"part.inp","units"?:"mm-t-s-N-MPa|m-kg-s-N-Pa|mm-kg-ms-kN-GPa|mm-g-ms-N-MPa|in-lbf-s-psi"} — replaces the model with a flat Abaqus deck's mesh, sets, element surfaces, elastic/density materials, sections and the linear history written by the current writer (static, frequency and buckling steps, boundary conditions and concentrated loads); input numbers use this consistent preset (default: the current display preset, ignoring overrides), then store SI; the reply states counts for nodes, elements by kind, sets, materials, sections, steps, boundary conditions and loads, plus units, unread keywords with original lines (first 100 and total count), and warnings. Unsupported history remains reported and is not stored; INCLUDE/parts/assemblies and unsupported physical variants are refused. Empty supported data is refused. Success clears old results/design/path/undo and is unsaved; errors leave the whole session intact."#,
+    label: "Read Solver Deck",
+    params: r#"{"format":"abaqus|nastran","path":"part.inp|run.bdf","units"?:"mm-t-s-N-MPa|m-kg-s-N-Pa|mm-kg-ms-kN-GPa|mm-g-ms-N-MPa|in-lbf-s-psi"} — replaces the model with a flat Abaqus deck's mesh, sets, element surfaces, elastic/density materials, sections and the linear history written by the current writer (static, frequency and buckling steps, boundary conditions and concentrated loads); input numbers use this consistent preset (default: the current display preset, ignoring overrides), then store SI; the reply states counts for nodes, elements by kind, sets, materials, sections, steps, boundary conditions and loads, plus units, unread keywords with original lines (first 100 and total count), and warnings. Unsupported history remains reported and is not stored; INCLUDE/parts/assemblies and unsupported physical variants are refused. Nastran (small, large or free fields): GRID, CQUAD4/CTRIA3 with PSHELL or PCOMP (MAT1, MAT8), CBEAM with PBEAML or PBEAM, RBE2, MPC/MPCADD, SPC1/SPC/SPCADD, GRAV, PLOAD4/PLOAD2, FORCE/MOMENT and LOAD, with one static step per SUBCASE (its LABEL the name; every subcase on one MPC set); other entries are reported unread, content that would change the answer (coordinate systems, offsets of beams, tapered sections) refused with its line. Empty supported data is refused. Success clears old results/design/path/undo and is unsaved; errors leave the whole session intact."#,
     form: Some(super::forms::DECK_READ),
     kind: CommandKind::Session,
     requires: &[],
@@ -31,8 +31,8 @@ pub const READ: CommandSpec = CommandSpec {
 
 fn read(s: &mut Session, p: &Value) -> Result<Value> {
     let format: &str = req(p, "format")?;
-    if format != "abaqus" {
-        return Err(EngineError::invalid("format", "only abaqus is supported by deck.read"));
+    if format != "abaqus" && format != "nastran" {
+        return Err(EngineError::invalid("format", "deck.read reads abaqus or nastran"));
     }
     let units = match opt::<String>(p, "units")? {
         Some(label) => fieldcraft_model::units::Preset::from_label(&label)
@@ -47,7 +47,11 @@ fn read(s: &mut Session, p: &Value) -> Result<Value> {
         elements: s.limits.max_import_elements,
         members: s.limits.max_import_members,
     };
-    let imported = fieldcraft_decks::abaqus::read_analysis_limited(text, units, limits)?;
+    let imported = if format == "nastran" {
+        fieldcraft_decks::nastran::read::read_limited(text, units, limits)?
+    } else {
+        fieldcraft_decks::abaqus::read_analysis_limited(text, units, limits)?
+    };
     let model = &imported.model;
     if model.nodes().is_empty()
         && model.elements().is_empty()
@@ -65,7 +69,7 @@ fn read(s: &mut Session, p: &Value) -> Result<Value> {
         *kinds.entry(element.kind.name()).or_default() += 1;
     }
     let unknown: Vec<Value> = imported.unknown.iter().map(|u| json!({"keyword":u.keyword,"line":u.line})).collect();
-    let reply = json!({"format":"abaqus","path":path,"units":units.label(),"nodes":model.nodes().len(),"elements":kinds,
+    let reply = json!({"format":format,"path":path,"units":units.label(),"nodes":model.nodes().len(),"elements":kinds,
         "sets":model.sets().len(),"materials":model.materials().len(),"sections":model.sections().len(),
         "couplings":model.couplings().len(),"equations":model.equations().len(),
         "steps":model.steps().len(),"boundary_conditions":model.boundary_conditions().len(),"loads":model.loads().len(),"unknown":unknown,

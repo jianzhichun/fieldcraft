@@ -14,6 +14,7 @@
 
 pub mod autosave;
 pub mod bug_report;
+pub mod caliber;
 pub mod catalogue;
 pub mod cmd;
 pub mod crash;
@@ -397,6 +398,9 @@ pub struct Session {
     pub style: view::Style,
     /// The default work caps of commands; a file replacing the session keeps them.
     pub limits: Limits,
+    /// The customer caliber the session works by (`caliber.load`): the approved version the
+    /// host handed over, checked against its schema.
+    pub caliber: Option<Arc<caliber::Caliber>>,
     /// The folders commands may read and write files in (an automation client's roots,
     /// docs/mcp.md); unconfined by default. A file replacing the session keeps them.
     pub file_access: fieldcraft_io::roots::Roots,
