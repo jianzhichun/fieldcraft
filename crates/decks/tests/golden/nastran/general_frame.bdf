@@ -19,6 +19,7 @@ BEGIN BULK
 PARAM       POST      -1
 PARAM    AUTOSPC     YES
 PARAM*            WTMASS              1.
+*
 $ nodes
 GRID*                  1                              0.              0.
 *                     0.
@@ -47,6 +48,7 @@ PBEAM*                 2               1           1220.1944026.66666667
 *                   YESA              1.           1220.1944026.66666667
 *       167541.666666667              0.          20900.
 *       .377049180327869.546448087431694
+*
 $ elements
 CBEAM*                 1               1               1               2
 *                 -1000.              0.              0.

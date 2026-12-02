@@ -919,7 +919,8 @@ pub static CATALOGUE: &[Capability] = &[
 /// the command line, scripts, the control channel and MCP still run them. The crash test is a
 /// developer's check of crash reporting, refused without `FIELDCRAFT_CRASH_TEST=1` and a crash
 /// with it (docs/crash-reports.md).
-pub static UNLISTED: &[&str] = &["diagnostics.crash_test"];
+// customer calibers have no entry of their own yet: an agent loads them (the FieldZ caliber tool)
+pub static UNLISTED: &[&str] = &["diagnostics.crash_test", "caliber.load", "caliber.metrics"];
 
 /// The catalogue entry with this id.
 pub fn find(id: &str) -> Option<&'static Capability> {

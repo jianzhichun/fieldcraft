@@ -19,6 +19,7 @@ BEGIN BULK
 PARAM       POST      -1
 PARAM    AUTOSPC     YES
 PARAM*            WTMASS              1.
+*
 $ nodes
 GRID*                  1                              0.              0.
 *                     0.
@@ -59,9 +60,13 @@ SPC1           1  123456       1       4       7
 $ loads
 $ load press: PLOAD4 2
 PLOAD4*                2               1           -0.01
+*
 PLOAD4*                2               2           -0.01
+*
 PLOAD4*                2               3           -0.01
+*
 PLOAD4*                2               4           -0.01
+*
 $ load weight: GRAV 3
 GRAV*                  3                              1.              0.
 *                     0.          -9810.
