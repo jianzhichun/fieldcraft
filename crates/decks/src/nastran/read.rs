@@ -22,7 +22,7 @@
 //! - `MAT1` (E with ν or G, ρ): isotropic; `MAT8` (E1, E2, ν12, G12, G1Z, G2Z, ρ): a lamina
 //!   (E3 = E2 and ν13 = ν23 = 0, which a shell never uses);
 //! - `RBE2`: kinematic coupling, its independent grid the reference node; `MPC` and `MPCADD`:
-//!   linear equations, which the model holds for every step, so every subcase selects one set;
+//!   linear equations, each in force in the steps whose subcase selects its set (MPCADD expanded);
 //! - `SPC1`, `SPC`, `SPCADD`: boundary conditions per subcase;
 //! - `GRAV`, `FORCE`, `MOMENT` (basic system), `PLOAD4` (uniform on a shell, along its normal)
 //!   and `PLOAD2`, combined by `LOAD` with its scale factors: the subcase's loads;
@@ -1393,30 +1393,25 @@ pub fn read_limited(text: &str, preset: Preset, limits: Limits) -> Result<Read> 
         out.model.add_coupling(&set, coupling).map_err(|e| error(*line, e.to_string()))?;
     }
 
-    // Equations: one MPC selection for the whole run.
-    let selected: BTreeSet<u32> = control.subcases.iter().filter_map(|c| c.mpc).collect();
-    if selected.len() > 1 {
-        let list: Vec<String> =
-            control.subcases.iter().map(|c| format!("SUBCASE {} MPC {}", c.id, c.mpc.map_or("none".into(), |m| m.to_string()))).collect();
-        return Err(error(
-            control.subcases[0].line,
-            format!(
-                "subcases select different MPC sets ({}): the model's equations hold in every step, so give each MPC set its own file",
-                list.join(", ")
-            ),
-        ));
-    }
-    if let Some(&sid) = selected.iter().next() {
-        if control.subcases.iter().any(|c| c.mpc.is_none()) {
-            return Err(error(control.subcases[0].line, format!("some subcases select MPC {sid} and some none: give each its own file")));
-        }
-        let ids = match b.mpcadd.get(&sid) {
+    // Equations, by MPC set (expanded through MPCADD): each set's entries read once, in the order
+    // the subcases first select them; a step has in force the equations of the set its subcase
+    // selects, and no others.
+    let expand = |sid: u32| -> Vec<u32> {
+        match b.mpcadd.get(&sid) {
             Some((ids, _)) => ids.clone(),
             None => vec![sid],
-        };
-        let mut count = 0;
-        for id in ids {
-            let rows = b.mpc.get(&id).ok_or_else(|| error(control.subcases[0].line, format!("MPC {id} is not defined")))?;
+        }
+    };
+    let mut mpc_names: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+    let mut count = 0;
+    for case in &control.subcases {
+        let Some(sid) = case.mpc else { continue };
+        for id in expand(sid) {
+            if mpc_names.contains_key(&id) {
+                continue;
+            }
+            let rows = b.mpc.get(&id).ok_or_else(|| error(case.line, format!("MPC {id} is not defined")))?;
+            let mut names = Vec::with_capacity(rows.len());
             for (terms, line) in rows {
                 let mut out_terms = Vec::with_capacity(terms.len());
                 for &(g, c, a) in terms {
@@ -1428,9 +1423,15 @@ pub fn read_limited(text: &str, preset: Preset, limits: Limits) -> Result<Read> 
                 count += 1;
                 let name = out.name(format!("MPC {id}-{count}"));
                 out.model.add_equation(&name, Equation { terms: out_terms }).map_err(|e| error(*line, e.to_string()))?;
+                names.push(name);
             }
+            mpc_names.insert(id, names);
         }
     }
+    let in_force = |mpc: Option<u32>| -> BTreeSet<&String> {
+        mpc.map(|sid| expand(sid).iter().filter_map(|id| mpc_names.get(id)).flatten().collect()).unwrap_or_default()
+    };
+    let mut equations_off: Vec<(String, Vec<String>)> = Vec::new();
 
     // Boundary conditions, by SPC set (expanded through SPCADD) and the grids' permanent ones.
     let mut permanent = Vec::new();
@@ -1572,7 +1573,17 @@ pub fn read_limited(text: &str, preset: Preset, limits: Limits) -> Result<Read> 
                 step.loads.extend(load_of(&mut out, li, scale, case.line)?);
             }
         }
+        let held = in_force(case.mpc);
+        let off: Vec<String> = mpc_names.values().flatten().filter(|n| !held.contains(n)).cloned().collect();
+        if !off.is_empty() {
+            equations_off.push((step.name.clone(), off));
+        }
         out.model.add_step(step, None).map_err(|e| error(case.line, e.to_string()))?;
+    }
+    for (step, off) in equations_off {
+        for e in off {
+            out.model.set_equation_active(&step, &e, false).map_err(|e| error(1, e.to_string()))?;
+        }
     }
 
     let mut unknown_all = control.unknown;

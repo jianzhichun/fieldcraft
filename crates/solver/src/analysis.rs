@@ -437,7 +437,7 @@ pub(crate) struct Setup<'a> {
 pub(crate) fn reduction(s: &Setup, values: bool, order: &[usize], budget: Budget, warnings: &mut Vec<String>) -> Result<Reduction> {
     let mut rows = coupling_rows(s.model, s.resolved, s.mesh)?;
     rows.extend(crate::tie::rows(s.model, s.resolved, s.mesh, warnings)?);
-    rows.extend(equation_rows(s.model, s.mesh)?);
+    rows.extend(equation_rows(s.model, s.mesh, s.step)?);
     // Reference point directions exist when a coupling, tie, equation or discrete element uses them.
     let used: std::collections::BTreeSet<usize> = rows.iter().flat_map(|r| r.terms.iter().map(|t| t.0)).chain(s.mesh.discrete.dofs()).collect();
     let node_dofs = s.mesh.layout.node_dofs();

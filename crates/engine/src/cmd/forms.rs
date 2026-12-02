@@ -1487,6 +1487,8 @@ pub const STEP_ACTIVATE: &[Field] = &[
     reference("step", "Step", C::Step).help("The step to change.").req(),
     references("boundary_conditions", "Boundary conditions", C::BoundaryCondition).help("The boundary conditions to switch on or off in the step."),
     references("loads", "Loads", C::Load).help("The loads to switch on or off in the step."),
+    references("equations", "Equations", C::Equation)
+        .help("The equations to put in or out of force in the step (every equation is in force unless switched off)."),
     flag("active", "Active").help("On: they act in the step. Off: they are switched off from it on.").def("true"),
 ];
 
@@ -3024,6 +3026,9 @@ pub const CALIBER_LOAD: &[Field] =
 /// caliber.metrics takes nothing.
 pub const CALIBER_METRICS: &[Field] = &[];
 
+pub const CALIBER_ASK: &[Field] = &[text("rule", "Rule")
+    .help("One stop-and-ask rule of the loaded caliber (stop_and_ask.<key>); without it, every approved one with a machine trigger.")];
+
 pub const DECK_READ: &[Field] = &[
     choice("format", "Format", &[("abaqus", "Abaqus input (.inp)"), ("nastran", "Nastran bulk data (.bdf, .dat, .nas)")])
         .help(
@@ -3643,7 +3648,7 @@ mod tests {
     const STATE: &[&str] = &[
         "open a design first",
         "update checks are off",
-        "`boundary_conditions` or `loads`",
+        "`boundary_conditions`, `loads` or `equations`",
         "give one of",
         "is not an explicit",
         "is neither an explicit dynamic nor a nonlinear static step",
@@ -3655,6 +3660,7 @@ mod tests {
         "no saved view",
         "material orientations belong to composite sections",
         "no render",
+        "no caliber is loaded",
     ];
 
     /// Fill top-level required names (a fresh one) and references (the first existing item).
