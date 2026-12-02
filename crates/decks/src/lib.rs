@@ -104,7 +104,8 @@ pub(crate) fn units_in_words(units: Preset) -> &'static str {
 }
 
 /// The model with only the named steps, in its own order. Definitions the dropped steps used
-/// stay (the check warns about the ones no step uses).
+/// stay (the check warns about the ones no step uses), except equations out of force in every
+/// step kept: they constrain nothing written (a run of the cases a lock-end equation is not in).
 pub fn with_steps(model: &Model, names: &[String]) -> Result<Model> {
     if names.is_empty() {
         return Err(Error::Model(fieldcraft_model::Error::Invalid("choose at least one step to write".into())));
@@ -117,6 +118,10 @@ pub fn with_steps(model: &Model, names: &[String]) -> Result<Model> {
     let dropped: Vec<String> = model.steps().iter().map(|s| s.name.clone()).filter(|s| !names.contains(s)).collect();
     for name in dropped {
         out.remove_step(&name)?;
+    }
+    let idle: Vec<String> = out.equations().keys().filter(|e| out.steps().iter().all(|s| s.equations_off.contains(*e))).cloned().collect();
+    for e in idle {
+        out.remove_equation(&e)?;
     }
     Ok(out)
 }
