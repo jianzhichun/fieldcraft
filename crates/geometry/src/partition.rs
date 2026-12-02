@@ -98,7 +98,7 @@ fn lexical(a: &[f64; 3], b: &[f64; 3], grid: f64) -> std::cmp::Ordering {
 }
 
 /// The grid positions are compared on: a millionth of the body's size.
-const POSITION_GRID: f64 = 1e-6;
+const POSITION_GRID: f64 = 1e-6; // unit-factors: relative to the body's size
 
 /// The plane of a cut, with its unit normal.
 fn plane_of(cut: &Cut) -> Result<(Plane, [f64; 3])> {
