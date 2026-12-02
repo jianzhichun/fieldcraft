@@ -14,11 +14,12 @@ const MAX_SPLITS: usize = 10_000;
 
 /// `outlines` with every plate split along the straight edges of other plates that lie on it;
 /// each piece keeps its plate's name.
-pub(crate) fn split_on_feet(outlines: &[Outline], tolerance: f64) -> Vec<Outline> {
+pub(crate) fn split_on_feet(outlines: &[Outline], tolerance: f64, min_width: f64) -> (Vec<Outline>, Vec<super::SkippedFoot>) {
     let mut plates: Vec<Outline> = outlines.to_vec();
+    let mut skipped: Vec<super::SkippedFoot> = Vec::new();
     // A bend's seam first: a panel a rolled plate's end lies on is split along the whole seam.
     if outlines.iter().any(|o| o.cylinder.is_some()) {
-        split_on_seams(&mut plates, outlines, tolerance);
+        split_on_seams(&mut plates, outlines, tolerance, min_width);
     }
     // The straight edges of every plate, as candidate feet.
     let feet: Vec<(usize, P, P)> = outlines
@@ -46,6 +47,16 @@ pub(crate) fn split_on_feet(outlines: &[Outline], tolerance: f64) -> Vec<Outline
                     continue;
                 }
                 let Some((first, second)) = split(plate, a, b, n, tolerance) else { continue };
+                // A sliver (a narrow strip, or a needle between two near-parallel lines) is not cut.
+                let width = piece_width(&first, n).min(piece_width(&second, n));
+                if width < min_width {
+                    let at = scale(add(a, b), 0.5);
+                    let by = outlines.get(owner).map(|o| o.name.clone()).unwrap_or_default();
+                    if !skipped.iter().any(|x| x.plate == plate.name && x.by == by && dist(x.at, at) <= tolerance) {
+                        skipped.push(super::SkippedFoot { plate: plate.name.clone(), by, at, width });
+                    }
+                    continue;
+                }
                 plates.splice(p..=p, [first, second]);
                 splits += 1;
                 changed = true;
@@ -71,7 +82,28 @@ pub(crate) fn split_on_feet(outlines: &[Outline], tolerance: f64) -> Vec<Outline
             x.name = b;
         }
     }
-    plates
+    (plates, skipped)
+}
+
+/// The average width of a piece: twice its area over its perimeter (a strip's width, half a
+/// needle's base).
+fn piece_width(o: &Outline, n: P) -> f64 {
+    let Some(outer) = o.loops.first() else { return 0.0 };
+    let m = outer.len();
+    if m < 3 {
+        return 0.0;
+    }
+    let c = outer[0];
+    let mut sum = [0.0; 3];
+    let mut perimeter = 0.0;
+    for k in 0..m {
+        let (p, q) = (outer[k], outer[(k + 1) % m]);
+        sum = add(sum, cross(sub(p, c), sub(q, c)));
+        perimeter += dist(p, q);
+    }
+    let holes: f64 = o.loops.iter().skip(1).map(|h| h.windows(2).map(|w| dist(w[0], w[1])).sum::<f64>()).sum();
+    let area = 0.5 * dot(sum, n).abs();
+    if perimeter + holes > 0.0 { 2.0 * area / (perimeter + holes) } else { 0.0 }
 }
 
 /// The most seam splits of one complex.
@@ -81,7 +113,7 @@ const MAX_SEAMS: usize = 1000;
 /// (inside it) make a graph; from each edge of a bend (a cylinder plate) the seam runs on both ways
 /// through it, the straightest way at a junction (else the way whose end is nearer the outline),
 /// to the plate's outline, or from a loose end straight on to it; the plate is split along it.
-fn split_on_seams(plates: &mut Vec<Outline>, outlines: &[Outline], tolerance: f64) {
+fn split_on_seams(plates: &mut Vec<Outline>, outlines: &[Outline], tolerance: f64, min_width: f64) {
     let mut splits = 0usize;
     let mut changed = true;
     while changed && splits < MAX_SEAMS {
@@ -95,6 +127,9 @@ fn split_on_seams(plates: &mut Vec<Outline>, outlines: &[Outline], tolerance: f6
             let Some(owner) = plate_owner(outlines, plates, p) else { continue };
             let Some(path) = seam(plate, c, n, outlines, owner, tolerance) else { continue };
             let Some((first, second)) = split_along(plate, &path, n, tolerance) else { continue };
+            if piece_width(&first, n).min(piece_width(&second, n)) < min_width {
+                continue;
+            }
             plates.splice(p..=p, [first, second]);
             splits += 1;
             changed = true;

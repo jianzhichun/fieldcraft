@@ -1084,6 +1084,30 @@ fn a_side_panel_following_a_rolled_plates_profile_joins_it_round_the_bend() {
 }
 
 #[test]
+fn a_foot_that_would_cut_a_sliver_is_skipped_and_reported() {
+    // A floor 300 × 200 with two walls standing on it 3 apart (x = 100 and 103): the second split
+    // would leave a 3 wide strip, under the 5 asked for, so it is not made and is listed.
+    let floor = outline("Floor", vec![vec![[0.0, 0.0, 0.0], [300.0, 0.0, 0.0], [300.0, 200.0, 0.0], [0.0, 200.0, 0.0]]]);
+    let wall = |x: f64, name: &str| outline(name, vec![vec![[x, 0.0, 0.0], [x, 200.0, 0.0], [x, 200.0, 50.0], [x, 0.0, 50.0]]]);
+    let (c, unjoined) = PlateComplex::from_outlines_with(&[floor, wall(100.0, "A"), wall(103.0, "B")], 1e-6, 5.0).unwrap();
+    assert_eq!(c.skipped_feet.len(), 1, "{:?}", c.skipped_feet);
+    assert!((c.skipped_feet[0].width - 3.0).abs() < 0.5, "{:?}", c.skipped_feet);
+    assert_eq!(c.plates.iter().filter(|p| p.name.starts_with("Floor")).count(), 2);
+    assert_eq!(unjoined.len(), 1, "the skipped foot is reported unjoined: {unjoined:?}");
+    // Without the guard both splits are made.
+    let (c, _) = PlateComplex::from_outlines(
+        &[
+            outline("Floor", vec![vec![[0.0, 0.0, 0.0], [300.0, 0.0, 0.0], [300.0, 200.0, 0.0], [0.0, 200.0, 0.0]]]),
+            wall(100.0, "A"),
+            wall(103.0, "B"),
+        ],
+        1e-6,
+    )
+    .unwrap();
+    assert_eq!(c.plates.iter().filter(|p| p.name.starts_with("Floor")).count(), 3);
+}
+
+#[test]
 fn a_section_of_two_regions_makes_two_plates() {
     use crate::shell::midsurface::{MidPlate, split_islands};
     let sq = |x0: f64, s: f64| vec![[x0, 0.0, 0.0], [x0 + s, 0.0, 0.0], [x0 + s, s, 0.0], [x0, s, 0.0]];

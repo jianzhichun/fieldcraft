@@ -45,6 +45,12 @@ impl PlateComplex {
     /// `tolerance` of its plane. Also returns the free edges that lie on another plate away from its
     /// boundary ([`Unjoined`]).
     pub fn from_outlines(outlines: &[Outline], tolerance: f64) -> Result<(PlateComplex, Vec<Unjoined>)> {
+        PlateComplex::from_outlines_with(outlines, tolerance, 0.0)
+    }
+
+    /// [`PlateComplex::from_outlines`], a plate not split along another's foot where a piece would
+    /// be narrower than `min_width` (listed in [`PlateComplex::skipped_feet`]).
+    pub fn from_outlines_with(outlines: &[Outline], tolerance: f64, min_width: f64) -> Result<(PlateComplex, Vec<Unjoined>)> {
         if !(tolerance > 0.0 && tolerance.is_finite()) {
             return Err(Error::invalid(message!["the tolerance must be a positive length, got ", message::length(tolerance)]));
         }
@@ -64,7 +70,7 @@ impl PlateComplex {
             return Err(Error::Invalid(format!("plate `{}` has a point that is not finite or beyond the model limit", o.name)));
         }
         // Plates another plate stands on are split along its foot ([`super::feet`]).
-        let split = super::feet::split_on_feet(outlines, tolerance);
+        let (split, skipped_feet) = super::feet::split_on_feet(outlines, tolerance, min_width);
         let outlines = split.as_slice();
         // Planes (a cylinder plate's points checked on its cylinder instead).
         let mut planes = Vec::with_capacity(outlines.len());
@@ -158,7 +164,7 @@ impl PlateComplex {
                 ShellCurve { points, ends, plates: c.plates, faces: Vec::new() }
             })
             .collect();
-        let complex = PlateComplex { plates, curves, vertices };
+        let complex = PlateComplex { plates, curves, vertices, skipped_feet };
         let unjoined = unjoined(&complex, outlines, tolerance);
         Ok((complex, unjoined))
     }

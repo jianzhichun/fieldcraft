@@ -127,6 +127,20 @@ pub struct PlateComplex {
     pub curves: Vec<ShellCurve>,
     /// The points where curves end.
     pub vertices: Vec<[f64; 3]>,
+    /// Splits along another plate's foot not made because a piece would be a sliver.
+    pub skipped_feet: Vec<SkippedFoot>,
+}
+
+/// A plate not split along another plate's foot: a piece would have been narrower than the least
+/// width asked for (its area over half its perimeter), so the two meet unjoined there.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SkippedFoot {
+    /// The plate that would have been split and the plate standing on it.
+    pub plate: String,
+    pub by: String,
+    /// The middle of the foot, and the narrower piece's width.
+    pub at: [f64; 3],
+    pub width: f64,
 }
 
 impl Plate {
