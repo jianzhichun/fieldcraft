@@ -133,9 +133,9 @@ fn mat_mul(a: &[[f64; 3]; 3], b: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
 
 /// The constraint rows of the model's linear equations, by name; each eliminates its first term's
 /// degree of freedom.
-pub fn equation_rows<'m>(model: &'m Model, mesh: &Mesh) -> Result<Vec<Row<'m>>> {
+pub fn equation_rows<'m>(model: &'m Model, mesh: &Mesh, step: &Step) -> Result<Vec<Row<'m>>> {
     let mut rows = Vec::with_capacity(model.equations().len());
-    for (name, e) in model.equations() {
+    for (name, e) in model.equations().iter().filter(|(n, _)| !step.equations_off.contains(*n)) {
         let mut terms = Vec::with_capacity(e.terms.len());
         // A zero coefficient (an input may list a rotation it does not use) asks for nothing.
         for t in e.terms.iter().filter(|t| t.coefficient != 0.0) {

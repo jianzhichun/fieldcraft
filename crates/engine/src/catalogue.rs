@@ -920,7 +920,7 @@ pub static CATALOGUE: &[Capability] = &[
 /// developer's check of crash reporting, refused without `FIELDCRAFT_CRASH_TEST=1` and a crash
 /// with it (docs/crash-reports.md).
 // customer calibers have no entry of their own yet: an agent loads them (the FieldZ caliber tool)
-pub static UNLISTED: &[&str] = &["diagnostics.crash_test", "caliber.load", "caliber.metrics"];
+pub static UNLISTED: &[&str] = &["diagnostics.crash_test", "caliber.load", "caliber.metrics", "caliber.ask"];
 
 /// The catalogue entry with this id.
 pub fn find(id: &str) -> Option<&'static Capability> {

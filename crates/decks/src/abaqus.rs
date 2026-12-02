@@ -438,6 +438,11 @@ fn elements_by_type<'m>(model: &'m Model, r: &Resolved, pressurised: &BTreeSet<&
 /// outside solids, distributing couplings with a free translation.
 fn check_expressible(model: &Model) -> Result<()> {
     let mut bad = BTreeSet::new();
+    for s in model.steps() {
+        for e in &s.equations_off {
+            bad.insert(format!("equation `{e}` is not in force in step `{}` (Abaqus equations hold in every step)", s.name));
+        }
+    }
     let namespaces: [(&str, Vec<&str>); 4] = [
         ("sets", model.sets().keys().map(String::as_str).collect()),
         ("materials", model.materials().keys().map(String::as_str).collect()),
