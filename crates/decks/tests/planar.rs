@@ -121,7 +121,7 @@ fn nastran_writes_plane_stress_membranes_and_refuses_the_rest() {
     let m = plate(SectionKind::PlaneStress { thickness: 2.0 }, ElementKind::Quad4, Formulation::default());
     let deck = nastran::write(&m).unwrap();
     // A membrane: the material on MID1 only.
-    assert!(deck.contains("PSHELL*                1               1              2.\n$"), "{deck}");
+    assert!(deck.contains("PSHELL*                1               1              2.\n*\n$"), "{deck}");
     assert!(deck.contains("CQUAD4         1       1       1       2       5       4"), "{deck}");
     // Every grid holds its out-of-plane degrees of freedom (PS on the continuation).
     let grids = deck.lines().filter(|l| l.starts_with("GRID")).count();

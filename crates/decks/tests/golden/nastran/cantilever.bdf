@@ -19,6 +19,7 @@ BEGIN BULK
 PARAM       POST      -1
 PARAM    AUTOSPC     YES
 PARAM*            WTMASS              1.
+*
 $ nodes
 GRID*                  1                              0.              0.
 *                     0.
