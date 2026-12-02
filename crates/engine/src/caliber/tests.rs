@@ -13,7 +13,7 @@ fn rule(id: &str, extra: Value) -> Value {
     r
 }
 
-fn sample() -> Value {
+pub(crate) fn sample() -> Value {
     json!({
         "schema": "fieldz.caliber/0.2",
         "meta": {

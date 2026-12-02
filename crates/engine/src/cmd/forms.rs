@@ -3026,6 +3026,9 @@ pub const CALIBER_LOAD: &[Field] =
 /// caliber.metrics takes nothing.
 pub const CALIBER_METRICS: &[Field] = &[];
 
+pub const CALIBER_ASK: &[Field] = &[text("rule", "Rule")
+    .help("One stop-and-ask rule of the loaded caliber (stop_and_ask.<key>); without it, every approved one with a machine trigger.")];
+
 pub const DECK_READ: &[Field] = &[
     choice("format", "Format", &[("abaqus", "Abaqus input (.inp)"), ("nastran", "Nastran bulk data (.bdf, .dat, .nas)")])
         .help(
@@ -3657,6 +3660,7 @@ mod tests {
         "no saved view",
         "material orientations belong to composite sections",
         "no render",
+        "no caliber is loaded",
     ];
 
     /// Fill top-level required names (a fresh one) and references (the first existing item).

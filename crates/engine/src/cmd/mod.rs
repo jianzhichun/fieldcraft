@@ -249,6 +249,7 @@ pub static ALL: &[CommandSpec] = &[
     deck::READ,
     caliber::LOAD,
     caliber::METRICS,
+    caliber::ASK,
     openfoam::WRITE,
     openfoam::read::READ,
     solve::RUN,
