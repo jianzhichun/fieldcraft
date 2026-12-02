@@ -249,14 +249,33 @@ fn what_would_change_the_answer_is_refused_with_its_line() {
     assert!(fails(tapered).contains("tapered"), "{}", fails(tapered));
     let modes = RUN.replace("SOL 101", "SOL 103");
     assert!(fails(&modes).contains("SOL 103"), "{}", fails(&modes));
-    let two_mpcs = RUN.replacen("MPC = 4", "MPC = 2", 1);
-    assert!(fails(&two_mpcs).contains("different MPC sets"), "{}", fails(&two_mpcs));
     let include = "INCLUDE 'mesh.bdf'\n";
     assert!(fails(include).contains("INCLUDE"), "{}", fails(include));
     let corners = "PLOAD4,1,1,.1,.2\n";
     assert!(fails(corners).contains("corner pressures differ"), "{}", fails(corners));
     let no_shear = "MAT8,9,.2,.2,.5,.1\n";
     assert!(fails(no_shear).contains("G1Z and G2Z"), "{}", fails(no_shear));
+}
+
+/// Subcases selecting different MPC sets: each set read once, a step holding the equations of
+/// the set its subcase selects (through MPCADD) and no others, and written and read back alike.
+#[test]
+fn subcases_select_their_own_equations() {
+    let run = RUN.replace("MPCADD,4,2\n", "MPCADD,4,2,3\nMPC,3,3,3,1.,5,3,-1.\n").replacen("  MPC = 4\n  LOAD = 20", "  MPC = 2\n  LOAD = 20", 1);
+    let off = |m: &Model| m.steps().iter().map(|s| s.equations_off.iter().cloned().collect::<Vec<_>>()).collect::<Vec<_>>();
+    let first = read(&run).model;
+    assert_eq!(first.equations().len(), 2);
+    let set3: Vec<String> = first.equations().iter().filter(|(_, e)| e.terms[0].node == Some(3)).map(|(n, _)| n.clone()).collect();
+    assert_eq!(off(&first), vec![vec![], set3.clone()]);
+    let deck = crate::nastran::write(&first, Preset::MmTonneS).unwrap();
+    assert!(deck.contains("not in force in"), "{deck}");
+    let second = read(&deck).model;
+    let names = |m: &Model, i: usize| m.steps()[i].equations_off.iter().map(|n| m.equations()[n].terms[0].node).collect::<Vec<_>>();
+    assert_eq!((names(&first, 0), names(&first, 1)), (names(&second, 0), names(&second, 1)));
+    // a subcase selecting no MPC set holds none
+    let none = run.replacen("  MPC = 2\n  LOAD = 20", "  LOAD = 20", 1);
+    let m = read(&none).model;
+    assert_eq!(m.steps()[1].equations_off.len(), 2);
 }
 
 /// What the reader takes, the writer writes and the reader takes again: the same shells, plies,
@@ -267,6 +286,15 @@ fn written_and_read_back_alike() {
     let deck = crate::nastran::write(&first, Preset::MmTonneS).unwrap();
     assert!(deck.starts_with("$ Nastran bulk data\n") && !deck.contains("FieldCraft"), "{}", &deck[..200]);
     assert!(deck.contains("PCOMP") && deck.contains("MAT8") && deck.contains("MPC") && deck.contains("PLOAD4"), "{deck}");
+    // HyperMesh's own form: a component with its property's id, name and type, the type (4 a
+    // shell's, 3 a beam's) also closing its $HMCOMP ID (another number there and HyperMesh 2026
+    // does not finish reading)
+    for l in deck.lines().filter(|l| l.starts_with("$HMCOMP ID")) {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        assert!(f.len() == 3 || (f.len() == 5 && matches!(f[4], "3" | "4")), "{l}");
+    }
+    assert!(deck.lines().any(|l| l.starts_with("$HMNAME COMP") && l.ends_with("\"Laminate_5\" 4")), "{deck}");
+    assert!(deck.lines().any(|l| l.starts_with("$HMNAME PROP") && l.ends_with("\"Laminate_5\" 4")), "{deck}");
     let again = read(&deck);
     let second = &again.model;
     assert_eq!(again.unknown_count, 0, "{:?}", again.unknown_all);

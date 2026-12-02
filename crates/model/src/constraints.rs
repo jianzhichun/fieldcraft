@@ -269,7 +269,11 @@ impl Model {
     }
 
     pub fn remove_equation(&mut self, name: &str) -> Result<()> {
-        remove_existing(&mut self.equations, "equation", name).map(|_| ())
+        remove_existing(&mut self.equations, "equation", name)?;
+        for s in &mut self.steps {
+            s.equations_off.remove(name);
+        }
+        Ok(())
     }
 }
 

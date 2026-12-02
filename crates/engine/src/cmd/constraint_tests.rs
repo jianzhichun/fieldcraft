@@ -39,6 +39,31 @@ fn tip_uz(s: &mut Session, node: u32) -> f64 {
     p["nodes"][0]["displacement"][2].as_f64().unwrap()
 }
 
+/// An equation switched off in one step: there the tips part, in the other they move together.
+#[test]
+fn an_equation_holds_only_in_the_steps_it_is_in_force_in() {
+    let mut s = twin_cantilevers(true, 100.0);
+    s.execute("model.step.create", &json!({"name": "Free", "procedure": {"type": "static"}, "boundary_conditions": ["clamp"], "loads": ["push"]}))
+        .unwrap();
+    let table = s.execute("model.step.activate", &json!({"step": "Free", "equations": ["tips"], "active": false})).unwrap();
+    assert_eq!(table["equations"]["tips"], json!(["Load"]), "{table}");
+    for step in ["Load", "Free"] {
+        s.execute("solve.static", &json!({"step": step})).unwrap();
+    }
+    let uz = |s: &mut Session, step: &str, node: u32| {
+        let p = s.execute("solve.probe", &json!({"step": step, "nodes": [node]})).unwrap();
+        p["nodes"][0]["displacement"][2].as_f64().unwrap()
+    };
+    let (tied, free, other) = (uz(&mut s, "Load", 11), uz(&mut s, "Free", 11), uz(&mut s, "Free", 111));
+    assert!((uz(&mut s, "Load", 111) - tied).abs() <= 1e-12 * tied.abs());
+    // alone the loaded tip carries all of it, twice the shared deflection; the other stays put
+    assert!((free - 2.0 * tied).abs() <= 1e-9 * free.abs(), "{free} against {tied}");
+    assert!(other.abs() <= 1e-12 * free.abs(), "{other}");
+    // removing the equation clears it from the steps
+    s.execute("model.equation.delete", &json!({"name": "tips"})).unwrap();
+    assert!(s.model.steps().iter().all(|st| st.equations_off.is_empty()));
+}
+
 #[test]
 fn an_equation_shares_a_load_between_two_cantilevers() {
     let mut tied = twin_cantilevers(true, 100.0);

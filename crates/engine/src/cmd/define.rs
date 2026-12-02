@@ -609,8 +609,12 @@ fn step_activate(s: &mut Session, p: &Value) -> Result<Value> {
     let active = opt(p, "active")?.unwrap_or(true);
     let bcs: Vec<&str> = opt(p, "boundary_conditions")?.unwrap_or_default();
     let loads: Vec<&str> = opt(p, "loads")?.unwrap_or_default();
-    if bcs.is_empty() && loads.is_empty() {
-        return Err(EngineError::Params("list `boundary_conditions` or `loads` to switch".into()));
+    let equations: Vec<&str> = opt(p, "equations")?.unwrap_or_default();
+    if bcs.is_empty() && loads.is_empty() && equations.is_empty() {
+        return Err(EngineError::Params("list `boundary_conditions`, `loads` or `equations` to switch".into()));
+    }
+    for e in &equations {
+        s.model.set_equation_active(step, e, active)?;
     }
     for b in &bcs {
         s.model.set_boundary_condition_active(step, b, active)?;
@@ -629,11 +633,23 @@ fn activity(m: &Model) -> Value {
     let bcs: serde_json::Map<String, Value> =
         m.boundary_conditions().keys().map(|n| (n.clone(), row(&|s| s.boundary_conditions.contains(n)))).collect();
     let loads: serde_json::Map<String, Value> = m.loads().keys().map(|n| (n.clone(), row(&|s| s.loads.contains(n)))).collect();
-    json!({
+    // only the equations not in force everywhere: the rest hold in every step
+    let equations: serde_json::Map<String, Value> = m
+        .equations()
+        .keys()
+        .filter(|n| m.steps().iter().any(|s| s.equations_off.contains(*n)))
+        .map(|n| (n.clone(), row(&|s| !s.equations_off.contains(n))))
+        .collect();
+    let mut out = json!({
         "steps": m.steps().iter().map(|s| json!({"name": s.name, "procedure": s.procedure.name()})).collect::<Vec<_>>(),
         "boundary_conditions": bcs,
         "loads": loads,
-    })
+    });
+    if !equations.is_empty() {
+        out["equations"] = Value::Object(equations);
+        out["other_equations"] = "in force in every step".into();
+    }
+    out
 }
 
 #[cfg(test)]

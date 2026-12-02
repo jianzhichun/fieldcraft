@@ -33,13 +33,13 @@ $ material Steel: MAT1 1
 MAT1*                  1         210000.                             0.3
 *                7.85E-9
 $ properties
-$HMNAME PROP                   1"column"
+$HMNAME PROP                   1"column" 3
 $ section column: PBEAML 1
 PBEAML*                1               1                               I
 *
 *                   100.             50.             50.              5.
 *                     8.              8.
-$HMNAME PROP                   2"girder"
+$HMNAME PROP                   2"girder" 3
 $ section girder: PBEAM 2
 PBEAM*                 2               1           1220.1944026.66666667
 *       167541.666666667              0.          20900.
