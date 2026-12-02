@@ -1,12 +1,14 @@
-$ Nastran bulk data written by FieldCraft
+$ Nastran bulk data
 $ units: mm-t-s-N-MPa
 $ in one consistent unit system: millimetre, tonne, second, newton, megapascal, degree Celsius; masses are masses (WTMASS 1.0)
 SOL 101
 CEND
-TITLE = FieldCraft model
+TITLE = model
 ECHO = NONE
+$HMNAME LOADSTEP               1"Bend"
 SUBCASE 1
   SUBTITLE = Bend
+  LABEL = Bend
   SPC = 1
   LOAD = 2
   DISPLACEMENT = ALL
@@ -51,10 +53,12 @@ GRID*                 15                              3.              1.
 GRID*                 16                              3.              1.
 *                     1.
 $ materials
+$HMNAME MAT                    1"Steel"
 $ material Steel: MAT1 1
 MAT1*                  1         210000.                             0.3
 *                7.85E-9
 $ properties
+$HMNAME PROP                   1"bar"
 $ section bar: PSOLID 1
 PSOLID         1       1             TWO            FULL
 $ elements

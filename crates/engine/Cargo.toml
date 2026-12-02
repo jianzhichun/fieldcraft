@@ -30,11 +30,13 @@ libm = { workspace = true }
 # app.update.check (docs/updates.md); the browser build has no update check.
 fieldcraft-update = { workspace = true }
 
+# A customer caliber asset is a zip (caliber.json + SKILL.md).
+zip = { workspace = true }
+
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 sysinfo = { workspace = true }
 
 [dev-dependencies]
 png = { workspace = true }
-zip = { workspace = true }
 # Integration tests make JSON params and read the crash journal (already a dependency).
 serde_json = { workspace = true }

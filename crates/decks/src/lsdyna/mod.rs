@@ -205,7 +205,7 @@ fn write_with(model: &Model, r: &Resolved, units: Preset) -> Result<Written> {
     let cases = if steps.len() > 1 { steps.len() } else { 0 };
 
     d.line("*KEYWORD long=y");
-    d.comment("Written by FieldCraft: implicit linear analysis, long format (20-column fields).");
+    d.comment("Implicit linear analysis, long format (20-column fields).");
     d.comment(&format!("Units: {} ({}, consistent).", units.label(), crate::units_in_words(units)));
     d.line("*CONTROL_UNITS");
     d.header(&["length", "time", "mass", "temp"]);
@@ -838,7 +838,7 @@ fn contacts(d: &mut Deck, model: &Model, plan: &Plan) -> Result<()> {
         let sid = |set: &str| plan.sets.get(set).copied().ok_or_else(|| broken(format!("contact `{name}`: set `{set}`")));
         d.comment(&format!("contact `{name}`"));
         if c.initial_penetration == InitialPenetration::Refuse {
-            d.comment("FieldCraft refuses nodes that start inside the other surface; LS-DYNA moves them out (as `adjust` does)");
+            d.comment("The model refuses nodes that start inside the other surface; LS-DYNA moves them out (as `adjust` does)");
         }
         match &c.surfaces {
             ContactSurfaces::Pair { main, secondary } => {
@@ -869,7 +869,7 @@ fn contacts(d: &mut Deck, model: &Model, plan: &Plan) -> Result<()> {
         let sid = |set: &str| plan.sets.get(set).copied().ok_or_else(|| broken(format!("tie `{name}`: set `{set}`")));
         d.comment(&format!("tie `{name}`"));
         if t.position_tolerance.is_some() {
-            d.comment("FieldCraft's position tolerance: LS-DYNA ties the nodes within its own search distance");
+            d.comment("The model's position tolerance: LS-DYNA ties the nodes within its own search distance");
         }
         d.line("*CONTACT_TIED_SURFACE_TO_SURFACE");
         d.header(&["surfa", "surfb", "surfatyp", "surfbtyp"]);

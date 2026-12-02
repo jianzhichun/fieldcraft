@@ -80,7 +80,14 @@ fn cantilever_modes() -> Model {
     m.add_reference_point("RP", ReferencePoint { xyz: [5.0, 0.5, 0.5], label: 0 }).unwrap();
     m.add_coupling(
         "pad",
-        Coupling { reference_node: None, reference_point: "RP".into(), set: "tip".into(), kind: CouplingKind::Kinematic, dofs: Dofs::all() },
+        Coupling {
+            reference_node: None,
+            reference_point: "RP".into(),
+            set: "tip".into(),
+            kind: CouplingKind::Kinematic,
+            dofs: Dofs::all(),
+            component: None,
+        },
     )
     .unwrap();
     m.add_load("twist", Load::Moment { target: Target::ReferencePoint("RP".into()), vector: [250.0, 0.0, 0.0], distribution: Distribution::Total })
@@ -175,7 +182,14 @@ fn solids() -> Model {
     m.add_reference_point("RP", ReferencePoint { xyz: [6.5, 0.5, 2.0], label: 0 }).unwrap();
     m.add_coupling(
         "spider",
-        Coupling { reference_node: None, reference_point: "RP".into(), set: "lid".into(), kind: CouplingKind::Distributing, dofs: Dofs::all() },
+        Coupling {
+            reference_node: None,
+            reference_point: "RP".into(),
+            set: "lid".into(),
+            kind: CouplingKind::Distributing,
+            dofs: Dofs::all(),
+            component: None,
+        },
     )
     .unwrap();
     m.add_boundary_condition("hold", BoundaryCondition::Fixed { target: Target::Set("base".into()) }).unwrap();
@@ -759,6 +773,7 @@ fn what_lsdyna_cannot_take_is_named() {
             set: "tip".into(),
             kind: CouplingKind::Kinematic,
             dofs: Dofs::try_from(vec![1, 2, 3]).unwrap(),
+            component: None,
         },
     )
     .unwrap();
