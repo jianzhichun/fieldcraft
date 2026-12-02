@@ -3017,6 +3017,13 @@ pub const DECK: &[Field] = &[
     .hint("the display system's"),
 ];
 
+/// caliber.load: the asset's file.
+pub const CALIBER_LOAD: &[Field] =
+    &[path("path", "Caliber", false).help("A customer's caliber: the asset's zip (caliber.json and SKILL.md) or its caliber.json.").req()];
+
+/// caliber.metrics takes nothing.
+pub const CALIBER_METRICS: &[Field] = &[];
+
 pub const DECK_READ: &[Field] = &[
     choice("format", "Format", &[("abaqus", "Abaqus input (.inp)"), ("nastran", "Nastran bulk data (.bdf, .dat, .nas)")])
         .help(
