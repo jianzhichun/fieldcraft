@@ -264,6 +264,13 @@ fn snap_onto_cylinders(complex: &PlateComplex, curve: &super::ShellCurve, pts: &
     }
 }
 
+/// A curve given more than this many times its goal divisions by the joint count solve (and at
+/// least [`BLOWUP_MIN`]) means its structured plates' sides contradict each other.
+const BLOWUP: f64 = 4.0;
+const BLOWUP_MIN: usize = 20;
+/// The most rounds of meshing such plates free and solving again.
+const MAX_BLOWUP_ROUNDS: usize = 4;
+
 /// How much farther off another plate a node may go when it is put on a cylinder, relative to the
 /// curve's length (rounding only).
 const SNAP_SLACK: f64 = 1e-9; // unit-factors: relative to the curve's length
@@ -339,6 +346,7 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
         .map(|(plate, &alone)| if quads && !alone { region::classify(&plane_loops(complex, plate)) } else { Scheme::Free })
         .collect();
     let mut retried = false;
+    let mut blowups = 0usize;
     let (counts, carried) = loop {
         let ties: Vec<[crate::seeds::Use; 2]> = complex
             .plates
@@ -381,7 +389,31 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
             }
         }
         match ia.solve() {
-            Ok(counts) => break (counts, carried),
+            Ok(counts) => {
+                // Structured plates whose sides are tied in a loop of near-contradictory equalities
+                // (strips whose opposite sides are split at different points) can only be met with
+                // counts far above their goals: those plates are meshed free instead, and the counts
+                // are chosen again.
+                let blown: Vec<usize> = (0..complex.curves.len())
+                    .filter(|&c| {
+                        let (Some(&n), Some(&(goal, _))) = (counts.get(c), goals.get(c)) else { return false };
+                        seed_of(c).is_none() && n >= BLOWUP_MIN && n as f64 > BLOWUP * goal.max(1.0)
+                    })
+                    .collect();
+                let mut demoted = false;
+                if !blown.is_empty() && blowups < MAX_BLOWUP_ROUNDS {
+                    for ((plate, scheme), &alone) in complex.plates.iter().zip(schemes.iter_mut()).zip(&standalone) {
+                        if !alone && *scheme != Scheme::Free && plate.loops.iter().flatten().any(|&(c, _)| blown.contains(&c)) {
+                            *scheme = Scheme::Free;
+                            demoted = true;
+                        }
+                    }
+                }
+                if !demoted {
+                    break (counts, carried);
+                }
+                blowups += 1;
+            }
             Err(e) => {
                 let mut demoted = false;
                 for ((plate, scheme), &alone) in complex.plates.iter().zip(schemes.iter_mut()).zip(&standalone) {

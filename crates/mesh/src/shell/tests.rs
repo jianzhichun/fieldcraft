@@ -1108,6 +1108,25 @@ fn a_foot_that_would_cut_a_sliver_is_skipped_and_reported() {
 }
 
 #[test]
+fn a_plate_in_a_frame_reaches_both_side_panels_and_the_front() {
+    use crate::shell::midsurface::{MidPlate, join_midplates};
+    // A shelf 25.4 thick (midplane z = 0) between two side panels and against a front panel, each
+    // a half thickness away (12.7): its edges reach all three, its front corners where two meet.
+    let mp = |name: &str, lp: Vec<[f64; 3]>| MidPlate { outline: outline(name, vec![lp]), thickness: 25.4, faces: [0, 0] };
+    let mut plates = vec![
+        mp("Shelf", vec![[0.0, 0.0, 0.0], [500.0, 0.0, 0.0], [500.0, 100.0, 0.0], [0.0, 100.0, 0.0]]),
+        mp("Left", vec![[-12.7, -50.0, -200.0], [-12.7, 300.0, -200.0], [-12.7, 300.0, 200.0], [-12.7, -50.0, 200.0]]),
+        mp("Right", vec![[512.7, -50.0, -200.0], [512.7, 300.0, -200.0], [512.7, 300.0, 200.0], [512.7, -50.0, 200.0]]),
+        mp("Front", vec![[-50.0, -12.7, -200.0], [550.0, -12.7, -200.0], [550.0, -12.7, 200.0], [-50.0, -12.7, 200.0]]),
+    ];
+    join_midplates(&mut plates, 0.75);
+    let lp = &plates[0].outline.loops[0];
+    let (x0, x1) = lp.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), p| (l.min(p[0]), h.max(p[0])));
+    let y0 = lp.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+    assert!((x0 + 12.7).abs() < 1e-9 && (x1 - 512.7).abs() < 1e-9 && (y0 + 12.7).abs() < 1e-9, "{lp:?}");
+}
+
+#[test]
 fn a_section_of_two_regions_makes_two_plates() {
     use crate::shell::midsurface::{MidPlate, split_islands};
     let sq = |x0: f64, s: f64| vec![[x0, 0.0, 0.0], [x0 + s, 0.0, 0.0], [x0 + s, s, 0.0], [x0, s, 0.0]];
