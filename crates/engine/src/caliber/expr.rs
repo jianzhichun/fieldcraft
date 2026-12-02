@@ -236,6 +236,63 @@ pub fn names(e: &Expr, out: &mut Vec<(Vec<String>, bool)>) {
     }
 }
 
+/// The value of an expression: numbers, texts and truth values; `name` gives a dotted name's
+/// value (`None`: unknown). Comparisons take two numbers (or two texts for `==` and `!=`), `and`,
+/// `or` and `not` truth values; `abs`, `min` and `max` numbers.
+pub fn eval(e: &Expr, name: &dyn Fn(&[String]) -> Option<serde_json::Value>) -> Result<serde_json::Value, String> {
+    use serde_json::Value;
+    let num = |v: &Value, at: &str| v.as_f64().ok_or_else(|| format!("{at}: `{v}` is not a number"));
+    let truth = |v: &Value, at: &str| v.as_bool().ok_or_else(|| format!("{at}: `{v}` is not true or false"));
+    let number = |x: f64| serde_json::Number::from_f64(x).map(Value::Number).ok_or_else(|| "a result that is not a finite number".to_string());
+    Ok(match e {
+        Expr::Number(v) => number(*v)?,
+        Expr::Text(t) => Value::String(t.clone()),
+        Expr::Name(n) => name(n).ok_or_else(|| format!("`{}` has no value", n.join(".")))?,
+        Expr::Call(f, args) => {
+            let vals = args.iter().map(|a| eval(a, name).and_then(|v| num(&v, f))).collect::<Result<Vec<f64>, String>>()?;
+            match (f.as_str(), vals.as_slice()) {
+                ("abs", [x]) => number(x.abs())?,
+                ("min", [_, ..]) => number(vals.iter().copied().fold(f64::INFINITY, f64::min))?,
+                ("max", [_, ..]) => number(vals.iter().copied().fold(f64::NEG_INFINITY, f64::max))?,
+                _ => return Err(format!("`{f}` with {} arguments is not evaluated", vals.len())),
+            }
+        }
+        Expr::Unary("not", a) => Value::Bool(!truth(&eval(a, name)?, "not")?),
+        Expr::Unary(_, a) => number(-num(&eval(a, name)?, "-")?)?,
+        Expr::Binary(op @ ("and" | "or"), a, b) => {
+            let x = truth(&eval(a, name)?, op)?;
+            // short-circuit: the other side may have no value where this one decides
+            if (*op == "and" && !x) || (*op == "or" && x) {
+                return Ok(Value::Bool(x));
+            }
+            Value::Bool(truth(&eval(b, name)?, op)?)
+        }
+        Expr::Binary(op, a, b) => {
+            let (x, y) = (eval(a, name)?, eval(b, name)?);
+            match (*op, &x, &y) {
+                ("==", Value::String(p), Value::String(q)) => Value::Bool(p == q),
+                ("!=", Value::String(p), Value::String(q)) => Value::Bool(p != q),
+                _ => {
+                    let (p, q) = (num(&x, op)?, num(&y, op)?);
+                    match *op {
+                        "==" => Value::Bool(p == q),
+                        "!=" => Value::Bool(p != q),
+                        "<" => Value::Bool(p < q),
+                        "<=" => Value::Bool(p <= q),
+                        ">" => Value::Bool(p > q),
+                        ">=" => Value::Bool(p >= q),
+                        "+" => number(p + q)?,
+                        "-" => number(p - q)?,
+                        "*" => number(p * q)?,
+                        "/" => number(p / q)?,
+                        _ => return Err(format!("`{op}` is not an operator")),
+                    }
+                }
+            }
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,5 +310,28 @@ mod tests {
         for bad in ["x = 1", "x[0]", "import os", "a and", "(a", "'open", "a.b()", "1 2", "a..b"] {
             assert!(parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn evaluated_as_written() {
+        use serde_json::{Value, json};
+        let env = |n: &[String]| -> Option<Value> {
+            match n.join(".").as_str() {
+                "end.side" => Some(json!("upper")),
+                "delta" => Some(json!(4.6)),
+                "g" => Some(json!(3.0)),
+                "params.lock_gap_factor" => Some(json!(1.5)),
+                _ => None,
+            }
+        };
+        let e = parse("((end.side == 'upper' and delta > 0) or (end.side == 'lower' and delta < 0)) and abs(delta) >= params.lock_gap_factor * g")
+            .unwrap();
+        assert_eq!(eval(&e, &env), Ok(json!(true)));
+        assert_eq!(eval(&parse("abs(-delta) < 1.5 * g").unwrap(), &env), Ok(json!(false)));
+        assert_eq!(eval(&parse("max(1, g, -2) - min(4, 2)").unwrap(), &env), Ok(json!(1.0)));
+        // the side not taken is not evaluated; a missing name elsewhere is an error
+        assert_eq!(eval(&parse("end.side == 'lower' and nothing > 0").unwrap(), &env), Ok(json!(false)));
+        assert!(eval(&parse("nothing > 0").unwrap(), &env).unwrap_err().contains("nothing"));
+        assert!(eval(&parse("end.side > 0").unwrap(), &env).is_err());
     }
 }

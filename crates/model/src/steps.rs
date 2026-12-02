@@ -1431,6 +1431,10 @@ pub struct Step {
     /// Loads active in this step.
     #[serde(default)]
     pub loads: BTreeSet<String>,
+    /// Equations not in force in this step; every other equation is (as a Nastran subcase
+    /// selects its MPC set).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub equations_off: BTreeSet<String>,
     /// The step's title as its source gave it (a Nastran subcase's LABEL), free text a writer
     /// shows for it; the name stays the reference.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1452,6 +1456,7 @@ impl Step {
             procedure,
             boundary_conditions: BTreeSet::new(),
             loads: BTreeSet::new(),
+            equations_off: BTreeSet::new(),
             label: None,
             number: None,
         }
@@ -1636,6 +1641,14 @@ impl Model {
     pub fn remove_step(&mut self, name: &str) -> Result<()> {
         let i = self.step_index(name)?;
         self.steps.remove(i);
+        Ok(())
+    }
+
+    /// Put an equation in or out of force in a step; every equation is in force in every step
+    /// unless switched off there.
+    pub fn set_equation_active(&mut self, step: &str, name: &str, active: bool) -> Result<()> {
+        require(&self.equations, "equation", name)?;
+        switch(&mut self.step_mut(step)?.equations_off, name, !active);
         Ok(())
     }
 

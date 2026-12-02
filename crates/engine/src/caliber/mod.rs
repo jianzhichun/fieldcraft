@@ -1062,4 +1062,4 @@ pub fn read(bytes: &[u8]) -> Result<(Value, String, Option<String>), String> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
