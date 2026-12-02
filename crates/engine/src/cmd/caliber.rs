@@ -107,16 +107,10 @@ fn row_of(columns: &[Value], row: &Value) -> Map<String, Value> {
     columns.iter().filter_map(Value::as_str).zip(row.as_array().into_iter().flatten()).map(|(c, v)| (c.to_string(), v.clone())).collect()
 }
 
-/// Metres in a unit of length a caliber may state.
+/// Metres in a caliber's unit of length (any length unit the units table knows).
 fn metres_per(unit: &str) -> Option<f64> {
-    Some(match unit {
-        "m" => 1.0,
-        "mm" => 1e-3,
-        "cm" => 1e-2,
-        "in" => 0.0254,
-        "ft" => 0.3048,
-        _ => return None,
-    })
+    use fieldcraft_model::units::{Quantity, Unit};
+    Quantity::Length.to_si(1.0, &Unit::parse(unit).ok()?).ok()
 }
 
 /// A node's six displacements (translations, then rotations) in a step's stored static result.
@@ -141,7 +135,7 @@ type Evaluated = (usize, Vec<Value>, Vec<Value>);
 fn evaluate(s: &Session, doc: &Value, v: &Value) -> std::result::Result<Evaluated, String> {
     let trigger = &v["trigger"];
     let unit = doc["meta"]["units"]["length"].as_str().unwrap_or("mm");
-    let per = metres_per(unit).ok_or_else(|| format!("the caliber's length unit `{unit}` is not m, mm, cm, in or ft"))?;
+    let per = metres_per(unit).ok_or_else(|| format!("the caliber's length unit `{unit}` is not a unit of length"))?;
     let measures = trigger["measures"].as_object().cloned().unwrap_or_default();
     for (n, m) in &measures {
         match (m.get("metric").and_then(Value::as_str), m.get("project"), m.get("expr")) {
