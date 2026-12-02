@@ -1431,12 +1431,30 @@ pub struct Step {
     /// Loads active in this step.
     #[serde(default)]
     pub loads: BTreeSet<String>,
+    /// The step's title as its source gave it (a Nastran subcase's LABEL), free text a writer
+    /// shows for it; the name stays the reference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// The number its source gave it (a Nastran subcase's), which a writer keeps when it can.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<u32>,
 }
+
+/// Longest step label (a Nastran LABEL holds 65 characters).
+pub const MAX_STEP_LABEL: usize = 72;
 
 impl Step {
     /// A step with the procedure's default output and nothing active.
     pub fn new(name: impl Into<String>, procedure: Procedure) -> Step {
-        Step { name: name.into(), output: procedure.default_output(), procedure, boundary_conditions: BTreeSet::new(), loads: BTreeSet::new() }
+        Step {
+            name: name.into(),
+            output: procedure.default_output(),
+            procedure,
+            boundary_conditions: BTreeSet::new(),
+            loads: BTreeSet::new(),
+            label: None,
+            number: None,
+        }
     }
 
     /// Change the procedure. Moving between a structural and a fluid procedure starts from the
@@ -1556,6 +1574,11 @@ impl Model {
     }
 
     fn check_step(&self, step: &Step) -> Result<()> {
+        if let Some(label) = &step.label
+            && (label.chars().count() > MAX_STEP_LABEL || label.chars().any(char::is_control))
+        {
+            return Err(Error::Invalid(format!("step `{}`: a label is one line of at most {MAX_STEP_LABEL} characters", step.name)));
+        }
         step.procedure.validate().map_err(|e| context("step", &step.name, e))?;
         for set in step.procedure.sets() {
             require(&self.sets, "set", set).map_err(|e| context("step", &step.name, e))?;

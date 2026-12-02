@@ -423,7 +423,7 @@ impl Quantities for FluidDomain {
 
 impl Quantities for Step {
     fn quantities(&mut self, f: &mut dyn FnMut(Q, &mut f64)) {
-        let Step { name: _, procedure, output: _, boundary_conditions: _, loads: _ } = self;
+        let Step { name: _, procedure, output: _, boundary_conditions: _, loads: _, label: _, number: _ } = self;
         match procedure {
             Procedure::Static {} | Procedure::CoupledTemperatureDisplacement {} => {}
             Procedure::Frequency { modes: _, min_hz, max_hz } | Procedure::Cavity { modes: _, min_hz, max_hz, order: _ } => {

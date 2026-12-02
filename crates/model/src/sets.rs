@@ -44,6 +44,10 @@ pub struct Set {
     pub faces: Vec<ElementFace>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edges: Vec<ElementEdge>,
+    /// An exclusive grouping of elements a pre-processor keeps (a HyperMesh component, a part),
+    /// so a writer that has one writes the set's elements together under its name.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub component: bool,
 }
 
 impl Set {

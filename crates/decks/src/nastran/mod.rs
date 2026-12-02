@@ -58,13 +58,14 @@
 //! The same model always gives the same bytes.
 
 mod card;
+pub mod read;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use fieldcraft_model::{
     BeamProfile, BeamProperties, BeamTheory, Coupling, CouplingKind, Dofs, Elastic, ElementKind, Formulation, Hardening, Integration, Load,
-    MAX_LABEL, Model, OutputVariable, Plastic, Procedure, Resolved, SectionKind, Step,
+    MAX_LABEL, MaterialAxis, Model, OrientationRule, OutputVariable, Plastic, Procedure, Resolved, SectionKind, Step,
 };
 
 use fieldcraft_model::units::Preset;
@@ -242,6 +243,13 @@ enum Property {
         mid: u32,
         area: f64,
     },
+    /// A layered shell: `PCOMP` with its plies (material, thickness, angle) bottom to top and the
+    /// bottom surface's distance `z0` from the grids; each element's material angle is in
+    /// `Deck::element_theta`.
+    Composite {
+        plies: Vec<(u32, f64, f64)>,
+        z0: f64,
+    },
     /// Plane stress: a shell with only a membrane material.
     Membrane {
         mid: u32,
@@ -289,6 +297,15 @@ struct Deck<'m> {
     spc_sets: Vec<(u32, Constraints)>,
     /// Multipoint constraint sets (inclined symmetry planes) by id.
     mpc_sets: Vec<(u32, Vec<crate::Equation>)>,
+    /// The model's equations, held in every subcase: their set id.
+    equations: Option<u32>,
+    /// Sets of multipoint constraint sets (`MPCADD`): a subcase's symmetry planes and the equations.
+    mpc_unions: Vec<(u32, Vec<u32>)>,
+    /// A layered shell element's material angle (degrees from its G1–G2 edge, about its normal).
+    element_theta: BTreeMap<u32, f64>,
+    /// A beam element's section orientation: beam sections that differ only in it share a property
+    /// (Nastran's orientation is each element's).
+    beam_orientation: BTreeMap<u32, [f64; 3]>,
     /// Load name → load set id.
     load_sids: BTreeMap<&'m str, u32>,
     /// Combinations: (id, load set ids).
@@ -342,6 +359,10 @@ impl<'m> Deck<'m> {
             dependent: BTreeMap::new(),
             spc_sets: Vec::new(),
             mpc_sets: Vec::new(),
+            equations: None,
+            mpc_unions: Vec::new(),
+            element_theta: BTreeMap::new(),
+            beam_orientation: BTreeMap::new(),
             load_sids: BTreeMap::new(),
             combinations: Vec::new(),
         }
@@ -353,6 +374,7 @@ impl<'m> Deck<'m> {
         self.plan_couplings()?;
         self.plan_discrete()?;
         self.plan_constraints()?;
+        self.plan_equations()?;
         self.plan_loads()?;
         self.problems.extend(crate::thermal_items(self.model));
         for name in self.model.contacts().keys() {
@@ -360,12 +382,6 @@ impl<'m> Deck<'m> {
         }
         for name in self.model.ties().keys() {
             self.problems.insert(format!("tie `{name}` (this writer does not write glued contact yet)"));
-        }
-        for name in self.model.equations().keys() {
-            self.problems.insert(format!("equation `{name}` (this writer does not write MPC yet)"));
-        }
-        for (name, _) in self.model.loads().iter().filter(|(_, l)| matches!(l, Load::PressureField { .. })) {
-            self.problems.insert(format!("load `{name}`: a pressure field (this writer does not write PLOAD4 per element yet)"));
         }
         for sub in &mut self.subcases {
             if matches!(sub.step.procedure, Procedure::Frequency { .. }) {
@@ -387,8 +403,13 @@ impl<'m> Deck<'m> {
                     u.shell = true
                 }
                 SectionKind::Beam { .. } | SectionKind::Rod { .. } => u.line = true,
-                // Refused in plan_sections: the plies' materials are not written.
                 SectionKind::Composite { .. } => {}
+            }
+            // A layered section's plies name their own materials (MAT1 or MAT8 of a PCOMP).
+            if let SectionKind::Composite { plies, .. } = &s.kind {
+                for ply in plies {
+                    uses.entry(ply.material.as_str()).or_default().shell = true;
+                }
             }
         }
         let mut next_mid = 1u32;
@@ -448,8 +469,33 @@ impl<'m> Deck<'m> {
             let elements = r.sets.get(&sec.set).map(|s| s.elements.as_slice()).unwrap_or_default();
             let kind_of = |e: u32| model.element(e).map(|el| el.kind);
             match sec.kind {
-                SectionKind::Composite { .. } => {
-                    self.problems.insert(format!("section `{sname}`: layered (composite) shells (this writer does not write PCOMP yet)"));
+                SectionKind::Composite { ref plies, offset, ref orientation } => {
+                    if sec.formulation.integration == Integration::Reduced {
+                        self.problems.insert(format!("section `{sname}`: reduced integration of shells (Nastran's shells have one formulation)"));
+                    }
+                    let mut out = Vec::with_capacity(plies.len());
+                    for ply in plies {
+                        let ids = self.materials.get(ply.material.as_str()).copied().unwrap_or_default();
+                        match ids.isotropic.or(ids.shell) {
+                            Some(mid) => out.push((mid, ply.thickness, ply.angle)),
+                            None => {
+                                self.problems.insert(format!("section `{sname}`: ply material `{}` has no elastic constants", ply.material));
+                            }
+                        }
+                    }
+                    if out.len() != plies.len() {
+                        continue;
+                    }
+                    // The nodes lie on the reference surface, `offset` thicknesses from the
+                    // mid-surface along the normal: the bottom surface is at -(offset + 1/2) T.
+                    let total: f64 = plies.iter().map(|p| p.thickness).sum();
+                    let z0 = -(offset + 0.5) * total;
+                    for &e in elements {
+                        if let Some(theta) = self.material_angle(e, orientation) {
+                            self.element_theta.insert(e, theta);
+                        }
+                    }
+                    self.add_property(sname, Property::Composite { plies: out, z0 }, elements.iter().copied())?;
                 }
                 SectionKind::Solid {} => {
                     let Some(mid) = ids.isotropic.or(ids.solid) else { continue };
@@ -509,7 +555,21 @@ impl<'m> Deck<'m> {
                             }
                         },
                     };
-                    self.add_property(sname, Property::Beam { mid, profile, orientation, shear_rigid }, elements.iter().copied())?;
+                    // A section split by orientation from another (`name_2`, `name_3`, … beside
+                    // `name`, as the Nastran reader names them) with the same profile is the same
+                    // property: Nastran keeps the orientation on each element.
+                    let base = split_base(sname);
+                    let same = self.properties.iter().position(|(n, p)| {
+                        split_base(n) == base
+                            && matches!(p, Property::Beam { mid: m, profile: pr, shear_rigid: sr, .. } if *m == mid && *pr == profile && *sr == shear_rigid)
+                    });
+                    match same.and_then(|i| u32::try_from(i + 1).ok()) {
+                        Some(pid) => elements.iter().for_each(|e| {
+                            self.element_pid.insert(*e, pid);
+                        }),
+                        None => self.add_property(sname, Property::Beam { mid, profile, orientation, shear_rigid }, elements.iter().copied())?,
+                    }
+                    self.beam_orientation.extend(elements.iter().map(|e| (*e, orientation)));
                 }
                 SectionKind::Rod { area } => {
                     if elements.iter().any(|e| kind_of(*e) == Some(ElementKind::Rod3)) {
@@ -548,6 +608,70 @@ impl<'m> Deck<'m> {
         let mut z = corners.iter().map(|n| self.model.node(*n).map(|n| n.xyz[2]));
         let first = z.next().flatten();
         first.is_some() && z.all(|v| v == first)
+    }
+
+    /// A shell element's material angle in degrees, as `THETA` measures it: from the G1–G2 edge to
+    /// the section's material 1 direction, about the element normal (the G1–G3 by G2–G4 diagonals
+    /// of a quadrilateral, G1–G2 by G1–G3 of a triangle), plus the section's rotation.
+    fn material_angle(&self, label: u32, axis: &MaterialAxis) -> Option<f64> {
+        let el = self.model.element(label)?;
+        let at = |i: usize| el.nodes.get(i).and_then(|n| self.model.node(*n)).map(|n| n.xyz);
+        let (a, b) = (at(0)?, at(1)?);
+        if axis.rule == OrientationRule::FirstEdge && !axis.elements.contains_key(&label) {
+            return Some(axis.rotation);
+        }
+        let sub = |p: [f64; 3], q: [f64; 3]| [p[0] - q[0], p[1] - q[1], p[2] - q[2]];
+        let cross = |p: [f64; 3], q: [f64; 3]| [p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2], p[0] * q[1] - p[1] * q[0]];
+        let dot = |p: [f64; 3], q: [f64; 3]| p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
+        let n = match el.kind.corner_count() {
+            4 => cross(sub(at(2)?, a), sub(at(3)?, b)),
+            _ => cross(sub(b, a), sub(at(2)?, a)),
+        };
+        let edge = sub(b, a);
+        let d = axis.direction(label, a, b);
+        // both projected onto the element's plane, the angle between them signed about n
+        let nn = dot(n, n);
+        if nn <= 0.0 {
+            return None;
+        }
+        let project = |v: [f64; 3]| {
+            let k = dot(v, n) / nn;
+            [v[0] - k * n[0], v[1] - k * n[1], v[2] - k * n[2]]
+        };
+        let (e, d) = (project(edge), project(d));
+        let angle = dot(cross(e, d), n).atan2(dot(e, d) * nn.sqrt()).to_degrees();
+        Some(angle + axis.rotation)
+    }
+
+    /// The model's equations: one `MPC` set every subcase selects, with its inclined symmetry
+    /// planes' set when it has one (`MPCADD`). The first term of each is its dependent degree of
+    /// freedom, which no coupling may make dependent too.
+    fn plan_equations(&mut self) -> Result<()> {
+        let model = self.model;
+        if model.equations().is_empty() {
+            return Ok(());
+        }
+        for (name, e) in model.equations() {
+            let Some(first) = e.terms.first() else { continue };
+            let node = first.node.or_else(|| first.reference_point.as_ref().and_then(|p| self.r.reference_point_nodes.get(p).copied()));
+            if let Some((dofs, coupling)) = node.and_then(|n| self.dependent.get(&n))
+                && dofs.contains(first.dof)
+            {
+                self.problems.insert(format!(
+                    "equation `{name}`: its first (dependent) degree of freedom is one coupling `{coupling}` already makes dependent"
+                ));
+            }
+        }
+        let sid = next_id(&mut self.next_sid)?;
+        self.equations = Some(sid);
+        for i in 0..self.subcases.len() {
+            let mpc = match self.subcases[i].mpc {
+                None => sid,
+                Some(planes) => intern(&mut self.mpc_unions, &mut self.next_sid, vec![planes, sid])?,
+            };
+            self.subcases[i].mpc = Some(mpc);
+        }
+        Ok(())
     }
 
     /// Rigid element ids and the degrees of freedom couplings make dependent.
@@ -769,14 +893,46 @@ impl<'m> Deck<'m> {
 
     fn emit(&self, units: Preset) -> Result<String> {
         let mut out = String::new();
-        out.push_str("$ Nastran bulk data written by FieldCraft\n");
+        out.push_str("$ Nastran bulk data\n");
         let _ = writeln!(out, "$ units: {}", units.label());
         let _ = writeln!(out, "$ in one consistent unit system: {}; masses are masses (WTMASS 1.0)", crate::units_in_words(units));
-        let _ = writeln!(out, "SOL {}\nCEND\nTITLE = FieldCraft model\nECHO = NONE", self.sol);
+        let _ = writeln!(out, "SOL {}\nCEND\nTITLE = model\nECHO = NONE", self.sol);
+        // The model's own sets of nodes that nothing uses: named sets (HyperMesh's `$HMSET`).
+        let named =
+            self.model.sets().iter().filter(|(n, s)| {
+                !s.component && s.elements.is_empty() && s.faces.is_empty() && s.edges.is_empty() && self.model.set_users(n).is_empty()
+            });
+        for (id, (name, _)) in (1u32..).zip(named) {
+            let nodes = self.r.sets.get(name).map(|s| s.nodes.as_slice()).unwrap_or_default();
+            if nodes.is_empty() {
+                continue;
+            }
+            let _ = writeln!(out, "$HMSET  {id:>8} {:>8} \"{name}\" 18", 1);
+            let _ = writeln!(out, "$HMSETTYPE{id:>8} \"regular\" 18");
+            let mut line = format!("SET {id} =");
+            for (k, n) in nodes.iter().enumerate() {
+                let item = format!(" {n}{}", if k + 1 < nodes.len() { "," } else { "" });
+                if line.len() + item.len() > 72 {
+                    let _ = writeln!(out, "{line}");
+                    line = "   ".to_string();
+                }
+                line.push_str(&item);
+            }
+            let _ = writeln!(out, "{line}");
+        }
+        // Each subcase keeps its step's own number when every written step has a distinct one
+        // (a deck read from Nastran), else they count from 1.
+        let own: Vec<u32> = self.subcases.iter().filter_map(|s| s.step.number).collect();
+        let keep = own.len() == self.subcases.len() && own.iter().collect::<BTreeSet<_>>().len() == own.len();
         for (i, sub) in self.subcases.iter().enumerate() {
-            let _ = writeln!(out, "SUBCASE {}", i + 1);
-            let title: String = format!("  SUBTITLE = {}", sub.step.name).chars().take(72).collect();
-            let _ = writeln!(out, "{title}");
+            let number = if keep { sub.step.number.unwrap_or_default() } else { u32::try_from(i + 1).unwrap_or(u32::MAX) };
+            let title = sub.step.label.as_deref().unwrap_or(&sub.step.name);
+            hm_name(&mut out, "LOADSTEP", number, title);
+            let _ = writeln!(out, "SUBCASE {number}");
+            for key in ["SUBTITLE", "LABEL"] {
+                let line: String = format!("  {key} = {title}").chars().take(72).collect();
+                let _ = writeln!(out, "{line}");
+            }
             for (key, sid) in [("SPC", sub.spc), ("MPC", sub.mpc), ("LOAD", sub.load), ("METHOD", sub.method)] {
                 if let Some(sid) = sid {
                     let _ = writeln!(out, "  {key} = {sid}");
@@ -865,9 +1021,11 @@ impl<'m> Deck<'m> {
             if let (Some(Elastic::EngineeringConstants { young: [e1, e2, _], poisson: [nu12, ..], shear: [g12, g13, g23] }), Some(mid)) =
                 (m.elastic, ids.shell)
             {
+                hm_name(out, "MAT", mid, name);
                 write_named(out, &format!("material {name}"), mid, Card::new("MAT8").int(mid).reals([e1, e2, nu12, g12, g13, g23]).opt(rho))?;
             }
             if let (Some(card), Some(mid)) = (card, ids.isotropic) {
+                hm_name(out, "MAT", mid, name);
                 write_named(out, &format!("material {name}"), mid, card)?;
                 if let (Some(plastic), Some(Elastic::Isotropic { young, .. })) = (&m.plastic, m.elastic) {
                     plasticity(out, name, mid, young, plastic, ids.table)?;
@@ -888,13 +1046,52 @@ impl<'m> Deck<'m> {
                 Property::Beam { mid, profile, .. } => beam_property(pid, *mid, *profile),
                 Property::Rod { mid, area } => Card::new("PROD").int(pid).int(*mid).real(*area),
                 Property::Membrane { mid, thickness, .. } => Card::new("PSHELL").int(pid).int(*mid).real(*thickness),
+                // PID Z0 NSM SB FT TREF GE LAM, then MIDi Ti THETAi SOUTi per ply.
+                Property::Composite { plies, z0 } => plies
+                    .iter()
+                    .fold(Card::new("PCOMP").int(pid).real(*z0).blank().blank().blank().blank().blank().blank(), |card, (mid, t, angle)| {
+                        card.int(*mid).real(*t).real(*angle).blank()
+                    }),
             };
+            hm_name(out, "PROP", pid, section);
             write_named(out, &format!("section {section}"), pid, card)?;
         }
 
         comment(out, "elements");
-        for (label, el) in self.model.elements() {
+        // Component sets (HyperMesh components) head their elements, in the order of their
+        // first element; elements of no component follow.
+        let mut groups: Vec<(u32, &str, Vec<u32>)> = Vec::new();
+        let mut placed: BTreeSet<u32> = BTreeSet::new();
+        let mut components: Vec<(&str, &[u32])> = self
+            .model
+            .sets()
+            .iter()
+            .filter(|(_, s)| s.component)
+            .map(|(n, _)| (n.as_str(), self.r.sets.get(n).map(|s| s.elements.as_slice()).unwrap_or_default()))
+            .collect();
+        components.sort_by_key(|(_, e)| e.first().copied());
+        for (name, elements) in components {
+            let own: Vec<u32> = elements.iter().copied().filter(|e| placed.insert(*e)).collect();
+            if !own.is_empty() {
+                groups.push((u32::try_from(groups.len() + 1).unwrap_or(u32::MAX), name, own));
+            }
+        }
+        let rest: Vec<u32> = self.model.elements().keys().copied().filter(|e| !placed.contains(e)).collect();
+        let mut order: Vec<(Option<(u32, &str)>, u32)> =
+            groups.iter().flat_map(|(id, name, els)| els.iter().map(move |e| (Some((*id, *name)), *e))).collect();
+        order.extend(rest.into_iter().map(|e| (None, e)));
+        let mut heading = None;
+        for (group, label) in &order {
+            let Some(el) = self.model.element(*label) else { continue };
             let Some(pid) = self.element_pid.get(label).copied() else { continue };
+            if let Some((id, name)) = group
+                && heading != Some(*id)
+            {
+                heading = Some(*id);
+                hm_name(out, "COMP", *id, name);
+                // HyperMesh: the component, its property and a colour
+                let _ = writeln!(out, "{:<10}{:>22}{:>8}{:>8}", "$HMCOMP ID", id, pid, 1 + id % 60);
+            }
             let Some((_, property)) = usize::try_from(pid).ok().and_then(|p| self.properties.get(p - 1)) else { continue };
             let name = match property {
                 Property::Beam { shear_rigid: Some(_), .. } => "CBAR",
@@ -902,12 +1099,18 @@ impl<'m> Deck<'m> {
             };
             let card = Card::new(name).int(*label).int(pid).ints(grids(el.kind, &el.nodes));
             let card = match property {
-                Property::Beam { orientation, .. } => card.reals(self.beam_vector(&el.nodes, *orientation)),
+                Property::Beam { orientation, .. } => {
+                    card.reals(self.beam_vector(&el.nodes, self.beam_orientation.get(label).copied().unwrap_or(*orientation)))
+                }
                 // CQUAD8 has four corner thicknesses before the material axes and the offset.
                 Property::Shell { offset, mcid, .. } if el.kind == ElementKind::Quad8 => card.blank().blank().blank().blank().opt(*mcid).opt(*offset),
                 Property::Shell { offset, mcid, .. } => card.opt(*mcid).opt(*offset),
                 Property::Membrane { mcid, .. } if el.kind == ElementKind::Quad8 => card.blank().blank().blank().blank().opt(*mcid),
                 Property::Membrane { mcid, .. } => card.opt(*mcid),
+                Property::Composite { .. } => {
+                    let theta = self.element_theta.get(label).copied().unwrap_or(0.0);
+                    if el.kind == ElementKind::Quad8 { card.blank().blank().blank().blank().real(theta) } else { card.real(theta) }
+                }
                 Property::Solid { .. } | Property::Rod { .. } => card,
             };
             card.write(out)?;
@@ -916,7 +1119,26 @@ impl<'m> Deck<'m> {
         if !self.rigid.is_empty() {
             comment(out, "couplings");
         }
-        for (eid, name, c) in &self.rigid {
+        // Rigid elements of a component together under it (an element component's id when the
+        // names agree), then the rest.
+        let mut component_ids: BTreeMap<&str, u32> = groups.iter().map(|(id, name, _)| (*name, *id)).collect();
+        let mut next_component = u32::try_from(groups.len()).unwrap_or(u32::MAX - 1) + 1;
+        let mut rigid: Vec<&(u32, &str, &Coupling)> = self.rigid.iter().collect();
+        rigid.sort_by_key(|(eid, _, c)| (c.component.is_none(), c.component.clone(), *eid));
+        let mut rigid_heading = None;
+        for (eid, name, c) in rigid {
+            if let Some(component) = c.component.as_deref() {
+                let id = *component_ids.entry(component).or_insert_with(|| {
+                    next_component += 1;
+                    next_component - 1
+                });
+                if rigid_heading != Some(id) {
+                    rigid_heading = Some(id);
+                    hm_name(out, "COMP", id, component);
+                    // a component of rigid elements: its id alone, as HyperMesh writes it
+                    let _ = writeln!(out, "{:<10}{:>22}", "$HMCOMP ID", id);
+                }
+            }
             let rp = c.reference_label(&self.r.reference_point_nodes).unwrap_or_default();
             let nodes = self.r.sets.get(&c.set).map(|s| s.nodes.as_slice()).unwrap_or_default();
             // RBE3 (Quick Reference Guide): after REFC, groups of WTi, Ci, Gi,j; a real opens a group.
@@ -1001,6 +1223,27 @@ impl<'m> Deck<'m> {
                 card.write(out)?;
             }
         }
+        if let Some(sid) = self.equations {
+            comment(out, &format!("equations, MPC {sid} (the first grid component of each is dependent)"));
+            for (name, e) in self.model.equations() {
+                comment(out, &format!("equation {name}"));
+                // SID, then (G, C, A) triples: two on the first line (its last field blank), two
+                // per continuation after a blank first field.
+                let mut card = Card::new("MPC").int(sid);
+                for (i, t) in e.terms.iter().enumerate() {
+                    if i % 2 == 0 && i > 0 {
+                        card = card.blank().blank();
+                    }
+                    let node =
+                        t.node.or_else(|| t.reference_point.as_ref().and_then(|p| self.r.reference_point_nodes.get(p).copied())).unwrap_or_default();
+                    card = card.int(node).int(i64::from(t.dof)).real(t.coefficient);
+                }
+                card.write(out)?;
+            }
+        }
+        for (sid, sets) in &self.mpc_unions {
+            Card::new("MPCADD").int(*sid).ints(sets.iter().copied()).write(out)?;
+        }
         Ok(())
     }
 
@@ -1026,8 +1269,13 @@ impl<'m> Deck<'m> {
                         entry(Card::new(card).int(*sid).int(*node).blank().real(1.0).reals(*v), out, &mut first)?;
                     }
                 }
-                // Refused before (plan).
-                Load::PressureField { .. } => {}
+                Load::PressureField { faces } => {
+                    for f in faces {
+                        if let Some(card) = self.pressure(*sid, f.face, f.magnitude) {
+                            entry(card, out, &mut first)?;
+                        }
+                    }
+                }
                 Load::Pressure { .. } if self.r.is_planar() => {
                     let forces = crate::edge_pressure_loads(self.model, self.r, [*name])?;
                     let mut by_node: BTreeMap<u32, [f64; 3]> = BTreeMap::new();
@@ -1183,6 +1431,23 @@ fn labels(nodes: &BTreeSet<u32>) -> String {
 }
 
 /// A comment line, at most 80 columns.
+/// A section's name without the `_<n>` a split from another adds.
+fn split_base(name: &str) -> &str {
+    match name.rsplit_once('_') {
+        Some((base, n)) if !base.is_empty() && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => base,
+        _ => name,
+    }
+}
+
+/// A HyperMesh name comment (`$HMNAME COMP`, `PROP`, `MAT`): the entity's id and name, as its
+/// exports write them, so HyperMesh shows the model's names.
+fn hm_name(out: &mut String, kind: &str, id: u32, name: &str) {
+    // the id ends in column 32
+    let head = format!("$HMNAME {kind}");
+    let width = 32usize.saturating_sub(head.len()).max(1);
+    let _ = writeln!(out, "{head}{id:>width$}\"{name}\"");
+}
+
 fn comment(out: &mut String, text: &str) {
     out.extend(format!("$ {text}").chars().take(80));
     out.push('\n');

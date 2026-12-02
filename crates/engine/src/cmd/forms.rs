@@ -3018,13 +3018,13 @@ pub const DECK: &[Field] = &[
 ];
 
 pub const DECK_READ: &[Field] = &[
-    choice("format", "Format", &[("abaqus", "Abaqus input (.inp)")])
-        .help("The Abaqus model-data and writer-linear-history input format to read.")
+    choice("format", "Format", &[("abaqus", "Abaqus input (.inp)"), ("nastran", "Nastran bulk data (.bdf, .dat, .nas)")])
+        .help(
+            "The input format to read: Abaqus model data and the writer's linear history, or a Nastran linear static run (SOL 101) and its subcases.",
+        )
         .req()
         .def("\"abaqus\""),
-    path("path", "Input deck", false)
-        .help("Abaqus model data plus writer linear history; replaces the current model only after a successful read.")
-        .req(),
+    path("path", "Input deck", false).help("The deck to read; replaces the current model only after a successful read.").req(),
     choice(
         "units",
         "Input units",

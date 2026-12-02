@@ -113,7 +113,14 @@ fn frequency() -> Model {
     m.add_reference_point("Tip", ReferencePoint { xyz: [110.0, 5.0, 5.0], label: 0 }).unwrap();
     m.add_coupling(
         "tie",
-        Coupling { reference_node: None, reference_point: "Tip".into(), set: "tip".into(), kind: CouplingKind::Kinematic, dofs: Dofs::all() },
+        Coupling {
+            reference_node: None,
+            reference_point: "Tip".into(),
+            set: "tip".into(),
+            kind: CouplingKind::Kinematic,
+            dofs: Dofs::all(),
+            component: None,
+        },
     )
     .unwrap();
     let rp = || Target::ReferencePoint("Tip".into());
@@ -660,7 +667,14 @@ fn largest_labels_longest_numbers_and_names_fit_a_line() {
     m.add_reference_point(&long, ReferencePoint { xyz: [ugly; 3], label: 0 }).unwrap();
     m.add_coupling(
         &long,
-        Coupling { reference_node: None, reference_point: long.clone(), set: long.clone(), kind: CouplingKind::Kinematic, dofs: Dofs::all() },
+        Coupling {
+            reference_node: None,
+            reference_point: long.clone(),
+            set: long.clone(),
+            kind: CouplingKind::Kinematic,
+            dofs: Dofs::all(),
+            component: None,
+        },
     )
     .unwrap();
     m.add_boundary_condition(&long, BoundaryCondition::Fixed { target: Target::Set(long.clone()) }).unwrap();
@@ -786,7 +800,14 @@ fn what_abaqus_cannot_express_is_named() {
     loose
         .replace_coupling(
             "tie",
-            Coupling { reference_node: None, reference_point: "Tip".into(), set: "tip".into(), kind: CouplingKind::Distributing, dofs },
+            Coupling {
+                reference_node: None,
+                reference_point: "Tip".into(),
+                set: "tip".into(),
+                kind: CouplingKind::Distributing,
+                dofs,
+                component: None,
+            },
         )
         .unwrap();
     assert!(unsupported(&loose).contains("coupling `tie`"));
@@ -1154,7 +1175,14 @@ fn a_distributing_coupling_writes_nodal_weights_on_faces() {
     m.add_reference_point("Tip", ReferencePoint { xyz: [110.0, 5.0, 5.0], label: 0 }).unwrap();
     m.add_coupling(
         "tie",
-        Coupling { reference_node: None, reference_point: "Tip".into(), set: "tip".into(), kind: CouplingKind::Distributing, dofs: Dofs::all() },
+        Coupling {
+            reference_node: None,
+            reference_point: "Tip".into(),
+            set: "tip".into(),
+            kind: CouplingKind::Distributing,
+            dofs: Dofs::all(),
+            component: None,
+        },
     )
     .unwrap();
     let text = abaqus::write(&m).unwrap();
@@ -1175,7 +1203,14 @@ fn a_distributing_coupling_writes_nodal_weights_on_faces() {
     m.add_set("pins", Set { nodes: vec![17, 18, 19, 20], ..Set::default() }).unwrap();
     m.replace_coupling(
         "tie",
-        Coupling { reference_node: None, reference_point: "Tip".into(), set: "pins".into(), kind: CouplingKind::Distributing, dofs: Dofs::all() },
+        Coupling {
+            reference_node: None,
+            reference_point: "Tip".into(),
+            set: "pins".into(),
+            kind: CouplingKind::Distributing,
+            dofs: Dofs::all(),
+            component: None,
+        },
     )
     .unwrap();
     assert!(abaqus::write(&m).unwrap().contains("NAME=tie-nodes\npins, 1.0\n"));
@@ -1184,7 +1219,14 @@ fn a_distributing_coupling_writes_nodal_weights_on_faces() {
     m.add_set("mixed", Set { faces: vec![ElementFace { element: 4, face: 4 }], nodes: vec![1], ..Set::default() }).unwrap();
     m.replace_coupling(
         "tie",
-        Coupling { reference_node: None, reference_point: "Tip".into(), set: "mixed".into(), kind: CouplingKind::Distributing, dofs: Dofs::all() },
+        Coupling {
+            reference_node: None,
+            reference_point: "Tip".into(),
+            set: "mixed".into(),
+            kind: CouplingKind::Distributing,
+            dofs: Dofs::all(),
+            component: None,
+        },
     )
     .unwrap();
     let err = abaqus::write(&m).unwrap_err().to_string();

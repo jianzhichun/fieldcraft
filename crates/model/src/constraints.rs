@@ -57,6 +57,10 @@ pub struct Coupling {
     /// The coupled degrees of freedom (all six by default).
     #[serde(default = "Dofs::all")]
     pub dofs: Dofs,
+    /// The pre-processor component the rigid element belongs to (a HyperMesh component), which a
+    /// writer that has components writes it under; a label only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub component: Option<String>,
 }
 
 impl Coupling {

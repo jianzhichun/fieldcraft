@@ -288,7 +288,14 @@ fn a_distributing_coupling_refuses_nodes_off_its_faces() {
     g.model
         .add_coupling(
             "End_coupling",
-            Coupling { reference_point: "End".into(), reference_node: None, set: "mixed".into(), kind: CouplingKind::Distributing, dofs },
+            Coupling {
+                reference_point: "End".into(),
+                reference_node: None,
+                set: "mixed".into(),
+                kind: CouplingKind::Distributing,
+                dofs,
+                component: None,
+            },
         )
         .unwrap();
     g.load("pull", force(rp("End"), [4.0, 0.0, 0.0]));
