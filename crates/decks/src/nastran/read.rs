@@ -54,7 +54,11 @@ const MAX_UNKNOWN_SHOWN: usize = crate::abaqus::read::MAX_UNKNOWN_SHOWN;
 const SHELL_POINTS: u32 = 5;
 const PLY_POINTS: u32 = 3;
 /// Relative difference within which two section values are the same (a uniform beam's ends).
-const SAME: f64 = 1e-9;
+const SAME: f64 = 1e-9; // unit-factors: relative, dimensionless
+/// How far a shell's bending ratio 12I/T³ may be from 1 and still be the plain plate's.
+const PLAIN_BENDING: f64 = 1e-6; // unit-factors: dimensionless ratio tolerance
+/// The grid a beam's z direction is rounded to, so last-bit noise does not split one section.
+const AXIS_GRID: f64 = 1e12; // unit-factors: components of a unit vector, dimensionless
 /// Relative rounding of a number printed to the seven or so digits a field holds.
 const PRINTED: f64 = 1e-5;
 
@@ -748,7 +752,7 @@ fn bulk(entries: &[Entry], limits: Limits) -> Result<Bulk> {
                     None => return Err(e.fail(format!("PSHELL {pid}: no MID2 (a membrane without bending) is not read"))),
                     Some(m) => return Err(e.fail(format!("PSHELL {pid}: MID2 {m} differs from MID1 {mid} (not read)"))),
                 }
-                if e.real(4, "12I/T**3")?.is_some_and(|r| (r - 1.0).abs() > 1e-6) {
+                if e.real(4, "12I/T**3")?.is_some_and(|r| (r - 1.0).abs() > PLAIN_BENDING) {
                     return Err(e.fail(format!("PSHELL {pid}: 12I/T³ {} is not read (1 only)", e.raw(4))));
                 }
                 match e.int(5, "MID3")? {
@@ -1246,7 +1250,7 @@ pub fn read_limited(text: &str, preset: Preset, limits: Limits) -> Result<Read> 
                 let x = unit(sub(corners[1], corners[0])).ok_or_else(|| error(rec.line, format!("CBEAM {eid}: its two grids coincide")))?;
                 let z = unit(cross(x, v)).ok_or_else(|| error(rec.line, format!("CBEAM {eid}: the orientation vector lies along the beam")))?;
                 // the same direction for every element of a section: rounded so last-bit noise does not split one
-                let z = z.map(|c| (c * 1e12).round() / 1e12 + 0.0);
+                let z = z.map(|c| (c * AXIS_GRID).round() / AXIS_GRID + 0.0);
                 beam_axis.insert(eid, z);
                 groups.entry(Group::Beam { pid: beam.pid, axis: z.map(f64::to_bits) }).or_default().push(eid);
             }
