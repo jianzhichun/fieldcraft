@@ -115,8 +115,8 @@ impl Card {
 
     /// Append the entry to `out`. Trailing blank fields are dropped, and so are trailing blanks on
     /// each line. A large-field entry is written in pairs of lines (a small line's eight fields), its
-    /// last line a lone `*` when the data ends on the first of a pair: some readers (HyperMesh)
-    /// wait for the pair's second line and hang on an entry of one large line.
+    /// last line a lone `*` when the data ends on the first of a pair, except a `PARAM`, always one
+    /// line: HyperMesh 2026 does not finish reading a deck with a `PARAM*` followed by a lone `*`.
     pub(crate) fn write(&self, out: &mut String) -> Result<()> {
         let large = self.fields.iter().any(|f| matches!(f, Field::Real(_)));
         let (width, per_line) = if large { (LARGE, 4) } else { (SMALL, 8) };
@@ -158,7 +158,7 @@ impl Card {
             first = false;
             written += 1;
             if lines.peek().is_none() {
-                if large && written % 2 == 1 {
+                if large && written % 2 == 1 && self.name != "PARAM" {
                     out.push_str("*\n");
                 }
                 return Ok(());

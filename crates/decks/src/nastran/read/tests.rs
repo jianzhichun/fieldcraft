@@ -300,6 +300,11 @@ fn written_and_read_back_alike() {
     }
     assert!(deck.lines().any(|l| l.starts_with("$HMNAME COMP") && l.ends_with("\"Laminate_5\" 4")), "{deck}");
     assert!(deck.lines().any(|l| l.starts_with("$HMNAME PROP") && l.ends_with("\"Laminate_5\" 4")), "{deck}");
+    // a PARAM is one line: HyperMesh 2026 hangs on a PARAM* followed by a lone *
+    let lines: Vec<&str> = deck.lines().collect();
+    for (i, l) in lines.iter().enumerate().filter(|(_, l)| l.starts_with("PARAM")) {
+        assert!(!lines.get(i + 1).is_some_and(|n| n.starts_with('*')), "{l}");
+    }
     let again = read(&deck);
     let second = &again.model;
     assert_eq!(again.unknown_count, 0, "{:?}", again.unknown_all);
