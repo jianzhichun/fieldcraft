@@ -114,7 +114,9 @@ impl Card {
     }
 
     /// Append the entry to `out`. Trailing blank fields are dropped, and so are trailing blanks on
-    /// each line.
+    /// each line. A large-field entry is written in pairs of lines (a small line's eight fields), its
+    /// last line a lone `*` when the data ends on the first of a pair: some readers (HyperMesh)
+    /// wait for the pair's second line and hang on an entry of one large line.
     pub(crate) fn write(&self, out: &mut String) -> Result<()> {
         let large = self.fields.iter().any(|f| matches!(f, Field::Real(_)));
         let (width, per_line) = if large { (LARGE, 4) } else { (SMALL, 8) };
@@ -122,6 +124,7 @@ impl Card {
         let too_wide = |text: &dyn std::fmt::Display| Error::Limit(format!("{}: `{text}` does not fit a {width}-column field", self.name));
         let mut lines = self.fields.get(..used).unwrap_or_default().chunks(per_line).peekable();
         let mut first = true;
+        let mut written = 0usize;
         loop {
             let start = out.len();
             if first {
@@ -153,7 +156,11 @@ impl Card {
             out.truncate(start + out.get(start..).map_or(0, |l| l.trim_end().len()));
             out.push('\n');
             first = false;
+            written += 1;
             if lines.peek().is_none() {
+                if large && written % 2 == 1 {
+                    out.push_str("*\n");
+                }
                 return Ok(());
             }
         }
@@ -330,8 +337,21 @@ CHEXA          1       2       3       4       5       6       7       8
 GRID*                  7                              1.            -2.5
 *       .333333333333333
 PSHELL*                1               2             0.5
+*
 ";
         assert_eq!(out, want);
+        // every large-field line opening an entry or a pair is followed by its pair's second line
+        let lines: Vec<&str> = out.lines().collect();
+        let mut i = 0;
+        while i < lines.len() {
+            let large = lines[i].split_whitespace().next().is_some_and(|h| h.ends_with('*'));
+            if large {
+                assert!(lines.get(i + 1).is_some_and(|l| l.starts_with('*')), "{out}");
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
         assert!(Card::new("X").int(123_456_789).write(&mut out).is_err(), "nine digits do not fit");
         assert!(Card::new("X").real(f64::NAN).write(&mut out).is_err());
     }

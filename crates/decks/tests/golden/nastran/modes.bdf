@@ -16,6 +16,7 @@ BEGIN BULK
 PARAM       POST      -1
 PARAM    AUTOSPC     YES
 PARAM*            WTMASS              1.
+*
 PARAM   COUPMASS       1
 $ nodes
 GRID*                 81                           -0.05            1.45
@@ -85,4 +86,5 @@ SPC1           1  123456      89      90      91      92      97      98
               99     100
 $ eigenvalue extraction
 EIGRL*                 2                           5000.               6
+*
 ENDDATA
