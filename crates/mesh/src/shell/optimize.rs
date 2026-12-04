@@ -596,7 +596,7 @@ pub fn optimize(mesh: &mut PlaneMesh, gate: &dyn Gate, lift: &dyn Fn(Q) -> P, op
             early |= !stalled;
         }
         if stalled && w.failing() > 0 {
-            w.joint_repair(opts.search_passes);
+            early |= w.joint_repair(opts.search_passes);
         }
         if opts.max_triangles > 0 {
             report.triangles = 2 * w.split(opts.max_triangles);

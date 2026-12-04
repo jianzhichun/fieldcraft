@@ -85,22 +85,24 @@ impl Patch {
         }
     }
 
-    fn repair(&self, w: &mut Work<'_>, iterations: usize) -> bool {
+    fn repair(&self, w: &mut Work<'_>, iterations: usize) -> (bool, bool) {
         let before = failures(w, &self.elements);
-        let improved = before.is_some_and(|count| count > 0 && self.iterate(w, iterations).is_some())
-            && failures(w, &self.elements).zip(before).is_some_and(|(after, before)| after < before);
+        let outcome = before.filter(|&count| count > 0).and_then(|_| self.iterate(w, iterations));
+        let improved = outcome.is_some() && failures(w, &self.elements).zip(before).is_some_and(|(after, before)| after < before);
         if !improved {
             for (&n, &p) in self.nodes.iter().zip(&self.origin) {
                 w.nodes[n as usize] = p;
             }
         }
-        improved
+        (improved, outcome.unwrap_or(false))
     }
 
-    fn iterate(&self, w: &mut Work<'_>, iterations: usize) -> Option<()> {
+    fn iterate(&self, w: &mut Work<'_>, iterations: usize) -> Option<bool> {
         let dims = self.nodes.len() * 2;
         let mut x = vec![0.0; dims];
+        let mut moving = false;
         for _ in 0..iterations.min(32) {
+            moving = false;
             if failures(w, &self.elements)? == 0 {
                 break;
             }
@@ -143,8 +145,9 @@ impl Patch {
                 self.place(w, &x);
                 break;
             }
+            moving = true;
         }
-        Some(())
+        Some(moving && failures(w, &self.elements)? > 0)
     }
 }
 
@@ -191,9 +194,9 @@ fn project(jacobian: &[Vec<f64>], values: &[f64], x: &[f64]) -> Option<Vec<f64>>
 }
 
 impl Work<'_> {
-    pub(super) fn joint_repair(&mut self, iterations: usize) {
+    pub(super) fn joint_repair(&mut self, iterations: usize) -> bool {
         if iterations == 0 {
-            return;
+            return false;
         }
         let free: Vec<u32> = (self.fixed..self.nodes.len()).map(|n| n as u32).filter(|&n| self.movable(n)).collect();
         let groups = if free.len() <= MAX_NODES {
@@ -218,15 +221,17 @@ impl Work<'_> {
                 .collect()
         };
         let mut tried = Vec::new();
+        let mut limited = false;
         for nodes in groups {
             if tried.contains(&nodes) {
                 continue;
             }
             tried.push(nodes.clone());
             if let Some(patch) = Patch::new(self, nodes) {
-                patch.repair(self, iterations);
+                limited |= patch.repair(self, iterations).1;
             }
         }
+        limited
     }
 }
 
@@ -306,7 +311,11 @@ mod tests {
             w.rebuild();
             let patch = Patch::new(&w, vec![10, 11]).unwrap();
             assert_eq!(patch.elements.len(), 6, "all incident neighbours participate");
-            assert!(!patch.repair(&mut w, 32));
+            if gate.finite {
+                assert_eq!(patch.repair(&mut w, 1), (false, true), "unfinished progress is reported even when the candidate is rolled back");
+                assert_eq!(w.nodes, m.nodes);
+            }
+            assert!(!patch.repair(&mut w, 32).0);
             assert_eq!(w.nodes, m.nodes);
         }
     }
