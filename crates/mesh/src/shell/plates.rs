@@ -300,8 +300,8 @@ impl Weld {
     }
 }
 
-/// Split every loop's segments at the vertices that lie on them (within `tolerance`, strictly
-/// between their ends), so plates that share part of an edge share those segments.
+/// Split boundary segments at foreign vertices within `tolerance`, strictly between their ends,
+/// choosing only the uniquely nearest segment of each plate so an acute corner cannot fold back.
 fn imprint(vertices: &[P], cycles: Vec<Vec<Vec<u32>>>, tolerance: f64) -> Result<Vec<Vec<Vec<u32>>>> {
     // Vertices sorted by x, for the range of each segment.
     let mut by_x: Vec<u32> = (0..vertices.len() as u32).collect();
@@ -311,12 +311,20 @@ fn imprint(vertices: &[P], cycles: Vec<Vec<Vec<u32>>>, tolerance: f64) -> Result
     let mut work = 0usize;
     let mut out = Vec::with_capacity(cycles.len());
     for loops in cycles {
-        let mut new_loops = Vec::with_capacity(loops.len());
-        for lp in loops {
-            let mut split = Vec::with_capacity(lp.len());
+        // A foreign point near an acute corner can reach both incident edges. Inserting it in
+        // both would fold the loop back along an edge; only its uniquely nearest edge receives it.
+        // A vertex already on this plate keeps its existing place in the boundary.
+        let own: std::collections::HashSet<u32> = loops.iter().flatten().copied().collect();
+        struct Projection {
+            edge: (usize, usize),
+            along: f64,
+            distance: f64,
+            unique: bool,
+        }
+        let mut nearest: BTreeMap<u32, Projection> = BTreeMap::new();
+        for (l, lp) in loops.iter().enumerate() {
             for k in 0..lp.len() {
-                let (a, b) = (at(&lp, k)?, at(&lp, k + 1)?);
-                split.push(a);
+                let (a, b) = (at(lp, k)?, at(lp, k + 1)?);
                 let (Some(&pa), Some(&pb)) = (vertices.get(a as usize), vertices.get(b as usize)) else {
                     return Err(Error::Failed("vertex index".into()));
                 };
@@ -327,7 +335,6 @@ fn imprint(vertices: &[P], cycles: Vec<Vec<Vec<u32>>>, tolerance: f64) -> Result
                 }
                 let (lo, hi) = (pa[0].min(pb[0]) - tolerance, pa[0].max(pb[0]) + tolerance);
                 let start = xs.partition_point(|&v| v < lo);
-                let mut on: Vec<(f64, u32)> = Vec::new();
                 for (&v, &vx) in by_x.iter().zip(&xs).skip(start) {
                     if vx > hi {
                         break;
@@ -336,7 +343,7 @@ fn imprint(vertices: &[P], cycles: Vec<Vec<Vec<u32>>>, tolerance: f64) -> Result
                     if work > MAX_IMPRINT_WORK {
                         return Err(Error::Limit("finding the plates' common edges takes too long; give fewer points".into()));
                     }
-                    if v == a || v == b {
+                    if own.contains(&v) {
                         continue;
                     }
                     let Some(&p) = vertices.get(v as usize) else { continue };
@@ -344,12 +351,36 @@ fn imprint(vertices: &[P], cycles: Vec<Vec<Vec<u32>>>, tolerance: f64) -> Result
                     if t <= 0.0 || t >= 1.0 {
                         continue;
                     }
-                    if dist(p, add(pa, scale(ab, t))) <= tolerance {
-                        on.push((t, v));
+                    let distance = dist(p, add(pa, scale(ab, t)));
+                    if distance > tolerance {
+                        continue;
+                    }
+                    match nearest.get_mut(&v) {
+                        Some(old) if distance < old.distance => *old = Projection { edge: (l, k), along: t, distance, unique: true },
+                        Some(old) if distance == old.distance => old.unique = false,
+                        Some(_) => {}
+                        None => {
+                            nearest.insert(v, Projection { edge: (l, k), along: t, distance, unique: true });
+                        }
                     }
                 }
-                on.sort_by(|p, q| p.0.total_cmp(&q.0).then(p.1.cmp(&q.1)));
-                split.extend(on.into_iter().map(|(_, v)| v));
+            }
+        }
+        let mut on: BTreeMap<(usize, usize), Vec<(f64, u32)>> = BTreeMap::new();
+        for (v, p) in nearest {
+            if p.unique {
+                on.entry(p.edge).or_default().push((p.along, v));
+            }
+        }
+        let mut new_loops = Vec::with_capacity(loops.len());
+        for (l, lp) in loops.into_iter().enumerate() {
+            let mut split = Vec::with_capacity(lp.len());
+            for (k, &a) in lp.iter().enumerate() {
+                split.push(a);
+                if let Some(mut points) = on.remove(&(l, k)) {
+                    points.sort_by(|p, q| p.0.total_cmp(&q.0).then(p.1.cmp(&q.1)));
+                    split.extend(points.into_iter().map(|(_, v)| v));
+                }
             }
             split.dedup();
             while split.len() > 1 && split.first() == split.last() {
@@ -534,4 +565,16 @@ fn winding(poly: &[[f64; 2]], q: [f64; 2]) -> bool {
         }
     }
     inside
+}
+
+#[cfg(test)]
+mod imprint_tests {
+    use super::*;
+
+    #[test]
+    fn an_equidistant_foreign_point_is_not_assigned_to_either_boundary() {
+        let vertices = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 0.15, 0.0], [0.0, 0.15, 0.0], [5.0, 0.075, 0.0]];
+        let cycles = vec![vec![vec![0, 1, 2, 3]]];
+        assert_eq!(imprint(&vertices, cycles.clone(), 0.1).unwrap(), cycles);
+    }
 }

@@ -155,6 +155,115 @@ fn a_floor_is_split_under_a_wall_standing_on_it() {
 }
 
 #[test]
+fn a_foreign_vertex_near_an_acute_tip_imprints_only_its_nearest_edge() {
+    let triangle = outline("Triangle", vec![vec![[0.0, 0.0, 0.0], [100.0, 0.0, 0.0], [100.0, 10.0, 0.0]]]);
+    let wall = outline("Wall", vec![vec![[0.6, 0.0, 0.0], [100.0, 0.0, 0.0], [100.0, 0.0, -20.0], [0.6, 0.0, -20.0]]]);
+    // The wall's first corner is within tolerance of both triangle edges, but is on only one.
+    let (c, unjoined) = PlateComplex::from_outlines(&[triangle, wall], 0.1).unwrap();
+    assert_eq!(c.plates.len(), 2);
+    assert!(unjoined.is_empty(), "{unjoined:?}");
+    let shared: Vec<_> = c.curves.iter().filter(|curve| curve.plates.len() == 2).collect();
+    assert_eq!(shared.len(), 1);
+    let length: f64 = shared[0].points.windows(2).map(|p| norm(sub(p[1], p[0]))).sum();
+    assert!((length - 99.4).abs() < 1e-9);
+}
+
+fn notched_floor(first_strip_width: f64) -> Outline {
+    outline(
+        "Floor",
+        vec![vec![
+            [0.0, 0.0, 0.0],
+            [100.0, 0.0, 0.0],
+            [100.0, 100.0, 0.0],
+            [70.0, 100.0, 0.0],
+            [70.0, 80.0, 0.0],
+            [60.0, 80.0, 0.0],
+            [60.0, 100.0, 0.0],
+            [30.0, 100.0, 0.0],
+            [30.0, 80.0, 0.0],
+            [first_strip_width, 80.0, 0.0],
+            [first_strip_width, 100.0, 0.0],
+            [0.0, 100.0, 0.0],
+        ]],
+    )
+}
+
+#[test]
+fn a_foot_joins_each_material_interval_of_a_notched_floor() {
+    // The same foot crosses three material intervals, separated by two open notches.
+    let floor = notched_floor(20.0);
+    let wall = outline("Wall", vec![vec![[0.0, 90.0, 0.0], [100.0, 90.0, 0.0], [100.0, 90.0, 30.0], [0.0, 90.0, 30.0]]]);
+    let (c, unjoined) = PlateComplex::from_outlines(&[floor, wall], 1e-6).unwrap();
+    assert!(unjoined.is_empty(), "all three material intervals must share the foot: {unjoined:?}");
+    assert_eq!(c.plates.len(), 5, "the floor becomes its lower region and three upper strips");
+    let shared: Vec<_> = c.curves.iter().filter(|curve| curve.plates.len() == 3).collect();
+    assert_eq!(shared.len(), 3);
+    let length: f64 = shared.iter().flat_map(|curve| curve.points.windows(2)).map(|p| norm(sub(p[1], p[0]))).sum();
+    assert!((length - 80.0).abs() < 1e-9, "no shared edge may bridge either notch");
+    let m = mesh_plates(&c, &UniformSize(10.0), &ShellOptions::default()).unwrap();
+    assert!((area(&m) - 12_600.0).abs() < 1e-8, "cutting must preserve the floor and wall area");
+}
+
+#[test]
+fn a_short_foot_leaves_remote_notched_floor_strips_uncut() {
+    let wall = outline("Wall", vec![vec![[35.0, 90.0, 0.0], [55.0, 90.0, 0.0], [55.0, 90.0, 30.0], [35.0, 90.0, 30.0]]]);
+    let (c, unjoined) = PlateComplex::from_outlines(&[notched_floor(20.0), wall], 1e-6).unwrap();
+    assert!(unjoined.is_empty(), "{unjoined:?}");
+    assert_eq!(c.plates.len(), 3, "only the contacted middle strip is split from the floor");
+    let shared: Vec<_> = c.curves.iter().filter(|curve| curve.plates.len() == 3).collect();
+    assert_eq!(shared.len(), 1);
+    assert!(shared[0].points.iter().all(|p| (35.0..=55.0).contains(&p[0])));
+}
+
+#[test]
+fn a_narrow_foot_interval_does_not_block_other_material_intervals() {
+    let wall = outline("Wall", vec![vec![[0.0, 90.0, 0.0], [100.0, 90.0, 0.0], [100.0, 90.0, 30.0], [0.0, 90.0, 30.0]]]);
+    // 2A/P is 1.67 for the first strip, and 7.5 for each wider strip.
+    let (c, _) = PlateComplex::from_outlines_with(&[notched_floor(2.0), wall], 1e-6, 5.0).unwrap();
+    assert_eq!(c.plates.len(), 4, "the narrow first strip stays attached; the other two still join");
+    assert!(!c.skipped_feet.is_empty());
+    let shared: Vec<_> = c.curves.iter().filter(|curve| curve.plates.len() == 3).collect();
+    assert_eq!(shared.len(), 2);
+    let length: f64 = shared.iter().flat_map(|curve| curve.points.windows(2)).map(|p| norm(sub(p[1], p[0]))).sum();
+    assert!((length - 60.0).abs() < 1e-9);
+}
+
+#[test]
+fn a_notched_foot_keeps_holes_and_hard_points_with_their_actual_piece() {
+    let mut floor = notched_floor(20.0);
+    floor.loops.extend([
+        vec![[8.0, 93.0, 0.0], [12.0, 93.0, 0.0], [12.0, 97.0, 0.0], [8.0, 97.0, 0.0]],
+        vec![[80.0, 93.0, 0.0], [84.0, 93.0, 0.0], [84.0, 97.0, 0.0], [80.0, 97.0, 0.0]],
+        vec![[42.0, 92.0, 0.0], [44.0, 92.0, 0.0], [44.0, 94.0, 0.0], [42.0, 94.0, 0.0]],
+    ]);
+    floor.points = vec![[5.0, 95.0, 0.0], [90.0, 95.0, 0.0], [45.0, 95.0, 0.0], [45.0, 50.0, 0.0]];
+    let wall = outline("Wall", vec![vec![[35.0, 90.0, 0.0], [55.0, 90.0, 0.0], [55.0, 90.0, 30.0], [35.0, 90.0, 30.0]]]);
+    let (pieces, skipped) = super::feet::split_on_feet(&[floor, wall], 1e-6, 0.0);
+    assert!(skipped.is_empty());
+    let floor: Vec<_> = pieces.iter().filter(|p| p.name.starts_with("Floor#")).collect();
+    assert_eq!(floor.len(), 2);
+    let middle = floor.iter().find(|p| p.points.contains(&[45.0, 95.0, 0.0])).unwrap();
+    assert_eq!(middle.loops.len(), 2, "only the middle hole belongs in the cut strip");
+    assert_eq!(middle.points, [[45.0, 95.0, 0.0]]);
+    let rest = floor.iter().find(|p| p.points.contains(&[45.0, 50.0, 0.0])).unwrap();
+    assert_eq!(rest.loops.len(), 3);
+    assert_eq!(rest.points.len(), 3);
+    let net_area = |o: &Outline| {
+        o.loops
+            .iter()
+            .enumerate()
+            .map(|(k, lp)| {
+                let twice: f64 = lp.iter().zip(lp.iter().cycle().skip(1)).take(lp.len()).map(|(p, q)| p[0] * q[1] - p[1] * q[0]).sum();
+                (if k == 0 { 1.0 } else { -1.0 }) * 0.5 * twice.abs()
+            })
+            .sum::<f64>()
+    };
+    assert!((net_area(middle) - 296.0).abs() < 1e-9);
+    assert!((net_area(rest) - 9268.0).abs() < 1e-9);
+    assert!(PlateComplex::from_outlines(&pieces, 1e-6).is_ok());
+}
+
+#[test]
 fn a_foot_whose_line_would_cross_a_hole_is_reported_unjoined() {
     let outlines = vec![
         outline(
