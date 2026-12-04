@@ -14,11 +14,12 @@ const MAX_SPLITS: usize = 10_000;
 
 /// `outlines` with every plate split along the straight edges of other plates that lie on it;
 /// each piece keeps its plate's name.
-pub(crate) fn split_on_feet(outlines: &[Outline], tolerance: f64) -> Vec<Outline> {
+pub(crate) fn split_on_feet(outlines: &[Outline], tolerance: f64, min_width: f64) -> (Vec<Outline>, Vec<super::SkippedFoot>) {
     let mut plates: Vec<Outline> = outlines.to_vec();
+    let mut skipped: Vec<super::SkippedFoot> = Vec::new();
     // A bend's seam first: a panel a rolled plate's end lies on is split along the whole seam.
     if outlines.iter().any(|o| o.cylinder.is_some()) {
-        split_on_seams(&mut plates, outlines, tolerance);
+        split_on_seams(&mut plates, outlines, tolerance, min_width);
     }
     // The straight edges of every plate, as candidate feet.
     let feet: Vec<(usize, P, P)> = outlines
@@ -45,7 +46,22 @@ pub(crate) fn split_on_feet(outlines: &[Outline], tolerance: f64) -> Vec<Outline
                 if dot(sub(a, c), n).abs() > tolerance || dot(sub(b, c), n).abs() > tolerance {
                     continue;
                 }
-                let Some((first, second)) = split(plate, a, b, n, tolerance) else { continue };
+                let Some(mut candidates) = split_candidates(plate, a, b, n, tolerance) else { continue };
+                let cut = candidates.find(|(first, second)| {
+                    // A sliver is not cut, but another material interval of the same foot may fit.
+                    let width = piece_width(first, n).min(piece_width(second, n));
+                    if width >= min_width {
+                        return true;
+                    }
+                    let at = scale(add(a, b), 0.5);
+                    let by = outlines.get(owner).map(|o| o.name.clone()).unwrap_or_default();
+                    if !skipped.iter().any(|x| x.plate == plate.name && x.by == by && dist(x.at, at) <= tolerance) {
+                        skipped.push(super::SkippedFoot { plate: plate.name.clone(), by, at, width });
+                    }
+                    false
+                });
+                drop(candidates);
+                let Some((first, second)) = cut else { continue };
                 plates.splice(p..=p, [first, second]);
                 splits += 1;
                 changed = true;
@@ -71,7 +87,28 @@ pub(crate) fn split_on_feet(outlines: &[Outline], tolerance: f64) -> Vec<Outline
             x.name = b;
         }
     }
-    plates
+    (plates, skipped)
+}
+
+/// The average width of a piece: twice its area over its perimeter (a strip's width, half a
+/// needle's base).
+fn piece_width(o: &Outline, n: P) -> f64 {
+    let Some(outer) = o.loops.first() else { return 0.0 };
+    let m = outer.len();
+    if m < 3 {
+        return 0.0;
+    }
+    let c = outer[0];
+    let mut sum = [0.0; 3];
+    let mut perimeter = 0.0;
+    for k in 0..m {
+        let (p, q) = (outer[k], outer[(k + 1) % m]);
+        sum = add(sum, cross(sub(p, c), sub(q, c)));
+        perimeter += dist(p, q);
+    }
+    let holes: f64 = o.loops.iter().skip(1).map(|h| h.windows(2).map(|w| dist(w[0], w[1])).sum::<f64>()).sum();
+    let area = 0.5 * dot(sum, n).abs();
+    if perimeter + holes > 0.0 { 2.0 * area / (perimeter + holes) } else { 0.0 }
 }
 
 /// The most seam splits of one complex.
@@ -81,7 +118,7 @@ const MAX_SEAMS: usize = 1000;
 /// (inside it) make a graph; from each edge of a bend (a cylinder plate) the seam runs on both ways
 /// through it, the straightest way at a junction (else the way whose end is nearer the outline),
 /// to the plate's outline, or from a loose end straight on to it; the plate is split along it.
-fn split_on_seams(plates: &mut Vec<Outline>, outlines: &[Outline], tolerance: f64) {
+fn split_on_seams(plates: &mut Vec<Outline>, outlines: &[Outline], tolerance: f64, min_width: f64) {
     let mut splits = 0usize;
     let mut changed = true;
     while changed && splits < MAX_SEAMS {
@@ -95,6 +132,9 @@ fn split_on_seams(plates: &mut Vec<Outline>, outlines: &[Outline], tolerance: f6
             let Some(owner) = plate_owner(outlines, plates, p) else { continue };
             let Some(path) = seam(plate, c, n, outlines, owner, tolerance) else { continue };
             let Some((first, second)) = split_along(plate, &path, n, tolerance) else { continue };
+            if piece_width(&first, n).min(piece_width(&second, n)) < min_width {
+                continue;
+            }
             plates.splice(p..=p, [first, second]);
             splits += 1;
             changed = true;
@@ -369,9 +409,10 @@ fn plane(o: &Outline) -> Option<(P, P)> {
     (l > 0.0).then(|| (c, scale(normal, 1.0 / l)))
 }
 
-/// The plate split along the line through `a` and `b` (on its plane), when the foot `ab` lies
-/// inside it, away from its outline, and the line crosses the outer loop exactly twice and no hole.
-fn split(plate: &Outline, a: P, b: P, n: P, tolerance: f64) -> Option<(Outline, Outline)> {
+/// Interior chords touched by the finite foot, in order along it, without crossing a hole.
+/// Each chord cuts two pieces; the caller repeats on the remaining pieces, so notches need no
+/// separate polygon-cutting mechanism.
+fn split_candidates(plate: &Outline, a: P, b: P, n: P, tolerance: f64) -> Option<impl Iterator<Item = (Outline, Outline)> + '_> {
     let outer = plate.loops.first()?;
     let d = sub(b, a);
     let len = norm(d);
@@ -382,14 +423,6 @@ fn split(plate: &Outline, a: P, b: P, n: P, tolerance: f64) -> Option<(Outline, 
     // The side of a point: its signed distance from the line in the plane.
     let w = cross(n, u);
     let side = |p: P| dot(sub(p, a), w);
-    // The foot's middle must lie inside the plate (not on its outline).
-    let mid = scale(add(a, b), 0.5);
-    if !inside(outer, mid, n) || plate.loops.iter().skip(1).any(|h| inside(h, mid, n)) {
-        return None;
-    }
-    if on_outline(outer, mid, tolerance) {
-        return None;
-    }
     // Holes must lie wholly on one side.
     for h in plate.loops.iter().skip(1) {
         let (lo, hi) = h.iter().map(|&p| side(p)).fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), s| (l.min(s), h.max(s)));
@@ -411,58 +444,69 @@ fn split(plate: &Outline, a: P, b: P, n: P, tolerance: f64) -> Option<(Outline, 
             cuts.push((k, add(p, scale(sub(q, p), t))));
         }
     }
-    let [(i, x), (j, y)] = cuts.as_slice() else { return None };
-    let (i, j, x, y) = (*i, *j, *x, *y);
-    if dist(x, y) <= tolerance {
-        return None;
-    }
-    // Two loops: x → outer[i+1..=j] → y, and y → outer[j+1..=i] → x (indices modulo m).
-    let walk = |from: usize, to: usize| -> Vec<P> {
-        let mut v = Vec::new();
-        let mut k = (from + 1) % m;
-        for _ in 0..m {
-            if let Some(&p) = outer.get(k) {
-                v.push(p);
+    let along = |p: P| dot(sub(p, a), u);
+    cuts.sort_by(|x, y| along(x.1).total_cmp(&along(y.1)));
+    cuts.dedup_by(|x, y| dist(x.1, y.1) <= tolerance);
+    let chords: Vec<_> = cuts
+        .windows(2)
+        .filter_map(|pair| {
+            let (x, y) = (pair[0].1, pair[1].1);
+            // Only the material intervals actually touched by the foot are cut, never a notch gap
+            // or a remote lobe reached by the infinite extension of an unrelated foot.
+            let overlap = along(y).min(len) - along(x).max(0.0);
+            let mid = scale(add(x, y), 0.5);
+            (overlap > tolerance && inside(outer, mid, n) && !on_outline(outer, mid, tolerance)).then_some((pair[0], pair[1]))
+        })
+        .collect();
+    Some(chords.into_iter().filter_map(move |((i, x), (j, y))| {
+        // Two loops: x → outer[i+1..=j] → y, and y → outer[j+1..=i] → x (indices modulo m).
+        let walk = |from: usize, to: usize| -> Vec<P> {
+            let mut v = Vec::new();
+            let mut k = (from + 1) % m;
+            for _ in 0..m {
+                if let Some(&p) = outer.get(k) {
+                    v.push(p);
+                }
+                if k == to {
+                    break;
+                }
+                k = (k + 1) % m;
             }
-            if k == to {
-                break;
+            v
+        };
+        let mut first = vec![x];
+        first.extend(walk(i, j));
+        first.push(y);
+        let mut second = vec![y];
+        second.extend(walk(j, i));
+        second.push(x);
+        for lp in [&mut first, &mut second] {
+            lp.dedup_by(|p, q| dist(*p, *q) <= tolerance);
+            while lp.len() > 1 && lp.first().zip(lp.last()).is_some_and(|(f, l)| dist(*f, *l) <= tolerance) {
+                lp.pop();
             }
-            k = (k + 1) % m;
         }
-        v
-    };
-    let mut first = vec![x];
-    first.extend(walk(i, j));
-    first.push(y);
-    let mut second = vec![y];
-    second.extend(walk(j, i));
-    second.push(x);
-    for lp in [&mut first, &mut second] {
-        lp.dedup_by(|p, q| dist(*p, *q) <= tolerance);
-        while lp.len() > 1 && lp.first().zip(lp.last()).is_some_and(|(f, l)| dist(*f, *l) <= tolerance) {
-            lp.pop();
+        if first.len() < 3 || second.len() < 3 {
+            return None;
         }
-    }
-    if first.len() < 3 || second.len() < 3 {
-        return None;
-    }
-    // Holes go with the piece on their side.
-    let mut a_loops = vec![first.clone()];
-    let mut b_loops = vec![second.clone()];
-    let side_first = first.iter().map(|&p| side(p)).find(|s| s.abs() > tolerance).unwrap_or(0.0);
-    for h in plate.loops.iter().skip(1) {
-        let s = h.first().map_or(0.0, |&p| side(p));
-        if (s > 0.0) == (side_first > 0.0) {
-            a_loops.push(h.clone());
-        } else {
-            b_loops.push(h.clone());
+        // With several line crossings, the other piece can occupy both half-planes. Assign holes
+        // and hard points by the actual polygon, not by their side of the infinite cutting line.
+        let first_has = |p: P| inside(&first, p, n);
+        let mut a_loops = vec![first.clone()];
+        let mut b_loops = vec![second];
+        for h in plate.loops.iter().skip(1) {
+            if h.first().is_some_and(|&p| first_has(p)) {
+                a_loops.push(h.clone());
+            } else {
+                b_loops.push(h.clone());
+            }
         }
-    }
-    let (pa, pb): (Vec<P>, Vec<P>) = plate.points.iter().partition(|&&p| (side(p) > 0.0) == (side_first > 0.0));
-    Some((
-        Outline { name: plate.name.clone(), loops: a_loops, points: pa, cylinder: None },
-        Outline { name: plate.name.clone(), loops: b_loops, points: pb, cylinder: None },
-    ))
+        let (pa, pb): (Vec<P>, Vec<P>) = plate.points.iter().partition(|&&p| first_has(p));
+        Some((
+            Outline { name: plate.name.clone(), loops: a_loops, points: pa, cylinder: None },
+            Outline { name: plate.name.clone(), loops: b_loops, points: pb, cylinder: None },
+        ))
+    }))
 }
 
 /// Whether `q` (on the polygon's plane, normal `n`) is inside it: the winding of the polygon round

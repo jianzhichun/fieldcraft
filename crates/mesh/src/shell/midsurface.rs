@@ -180,6 +180,43 @@ pub fn join_midplates(plates: &mut [MidPlate], reach: f64) {
     }
 }
 
+/// Moves that would slant an edge are not made: a point moving onto a plane whose neighbour, as far
+/// from that plane, does not land on it stays (until nothing changes).
+fn cancel_slants(lp: &[P], moves: &mut [Option<(usize, P)>], planes: &[Option<(P, P)>], originals: &[MidPlate]) {
+    let n = lp.len();
+    for _ in 0..=n {
+        let mut changed = false;
+        for i in 0..n {
+            let Some((b, q)) = moves.get(i).copied().flatten() else { continue };
+            let Some(other) = originals.get(b) else { continue };
+            // The plane it lands on: the plate's, or a bend's tangent plane where it lands on it.
+            let Some((pb, nb)) = planes.get(b).copied().flatten().or_else(|| {
+                let c = other.outline.cylinder?;
+                let ax = scale(c.axis, 1.0 / norm(c.axis).max(f64::MIN_POSITIVE));
+                let d = sub(q, c.origin);
+                let r = sub(d, scale(ax, dot(d, ax)));
+                let l = norm(r);
+                (l > 0.0).then(|| (q, scale(r, 1.0 / l)))
+            }) else {
+                continue;
+            };
+            let si = dot(sub(lp[i], pb), nb);
+            let stays = [(i + n - 1) % n, (i + 1) % n].into_iter().any(|j| {
+                let sj = dot(sub(lp[j], pb), nb);
+                let lands = moves.get(j).copied().flatten().is_some_and(|m| dot(sub(m.1, pb), nb).abs() <= SAME_OFFSET * other.thickness);
+                (si - sj).abs() <= SAME_OFFSET * other.thickness && !lands
+            });
+            if stays && let Some(m) = moves.get_mut(i) {
+                *m = None;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
 /// A bend's frame round its axis: the axis's point and direction, the radius, the directions of
 /// angle 0 and a quarter turn, the angles its outline spans and the axial span.
 struct BendSpan {
@@ -356,7 +393,8 @@ fn join_pass(plates: &mut [MidPlate], reach: f64) {
             (None, None) => continue,
         };
         let own = base(&originals[a].outline.name).to_string();
-        for lp in plate.outline.loops.iter_mut() {
+        for (loop_index, lp) in plate.outline.loops.iter_mut().enumerate() {
+            let outer_loop = loop_index == 0;
             // Each point's move (the plane it reaches and where it lands), and every move it has.
             let mut moves: Vec<Option<(usize, P)>> = Vec::with_capacity(lp.len());
             let mut options: Vec<Vec<(usize, P)>> = Vec::with_capacity(lp.len());
@@ -529,23 +567,55 @@ fn join_pass(plates: &mut [MidPlate], reach: f64) {
                     *slot = Some(m);
                 }
             }
-            loop {
-                let mut changed = false;
-                for i in 0..n {
-                    let Some((b, _)) = moves.get(i).copied().flatten() else { continue };
-                    let (Some(Some((pb, nb))), Some(other)) = (planes.get(b).copied(), originals.get(b)) else { continue };
-                    let si = dot(sub(lp[i], pb), nb);
-                    let stays = [(i + n - 1) % n, (i + 1) % n].into_iter().any(|j| {
-                        let sj = dot(sub(lp[j], pb), nb);
-                        (si - sj).abs() <= SAME_OFFSET * other.thickness && moves.get(j).copied().flatten().map(|m| m.0) != Some(b)
-                    });
-                    if stays && let Some(m) = moves.get_mut(i) {
-                        *m = None;
-                        changed = true;
-                    }
+            cancel_slants(lp, &mut moves, &planes, &originals);
+            // An outline left wholly in place by the above (every point's nearest plane disagreeing
+            // with its neighbours', as a shelf in a frame whose corners are as near the side panels
+            // as the front): its edges parallel to a plane both their ends can reach move onto it,
+            // a corner between two such edges to where their planes meet within its own plane.
+            // Holes stay as they are.
+            if outer_loop && moves.iter().all(Option::is_none) && options.iter().any(|o| !o.is_empty()) {
+                let parallel_to = |i: usize, j: usize, b: usize| -> bool {
+                    let (Some(Some((pb, nb))), Some(other)) = (planes.get(b).copied(), originals.get(b)) else { return false };
+                    (dot(sub(lp[i], pb), nb) - dot(sub(lp[j], pb), nb)).abs() <= SAME_OFFSET * other.thickness
+                };
+                let edge_plane: Vec<Option<usize>> = (0..n)
+                    .map(|i| {
+                        let j = (i + 1) % n;
+                        let (oi, oj) = (options.get(i)?, options.get(j)?);
+                        oi.iter().map(|x| x.0).find(|&b| oj.iter().any(|y| y.0 == b) && parallel_to(i, j, b))
+                    })
+                    .collect();
+                for (i, slot) in moves.iter_mut().enumerate() {
+                    let (Some(&e_in), Some(&e_out)) = (edge_plane.get((i + n - 1) % n), edge_plane.get(i)) else { continue };
+                    *slot = match (e_in, e_out) {
+                        (Some(b1), Some(b2)) if b1 != b2 => {
+                            let (Some(Some((p1, n1))), Some(Some((p2, n2)))) = (planes.get(b1).copied(), planes.get(b2).copied()) else { continue };
+                            solve3([na, n1, n2], [dot(na, lp[i]), dot(n1, p1), dot(n2, p2)]).map(|x| (b1, x)).filter(|&(_, x)| {
+                                let near = |b: usize| {
+                                    originals.get(b).is_some_and(|o| near_outline(&o.outline, x, o.thickness + plate_thickness_of(&originals, a)))
+                                };
+                                near(b1) && near(b2)
+                            })
+                        }
+                        (Some(b), _) | (None, Some(b)) => options.get(i).and_then(|o| o.iter().find(|x| x.0 == b).copied()),
+                        (None, None) => None,
+                    };
                 }
-                if !changed {
-                    break;
+                cancel_slants(lp, &mut moves, &planes, &originals);
+            }
+            // Every join path must preserve the plate, not only the edge fallback: the ordinary
+            // nearest-plane choices can move both long edges of a narrow strip onto one plane too.
+            // A cylinder's area is measured in its unrolled chart, not against a planar normal.
+            if outer_loop && moves.iter().any(Option::is_some) {
+                let moved: Vec<P> = lp.iter().zip(&moves).map(|(v, m)| m.map_or(*v, |x| x.1)).collect();
+                let (before, after) = match originals[a].outline.cylinder {
+                    Some(c) => (super::unrolled_area(&c, lp), super::unrolled_area(&c, &moved)),
+                    None => (area_about(lp, na), area_about(&moved, na)),
+                };
+                if !(after * before > 0.0 && after.abs() >= SQUEEZE * before.abs()) {
+                    for m in moves.iter_mut() {
+                        *m = None;
+                    }
                 }
             }
             for (v, m) in lp.iter_mut().zip(&moves) {
@@ -592,6 +662,9 @@ const SPIKE_SINE: f64 = 1e-6; // unit-factors: a sine
 
 /// A cylinder plate's ends reach only planes whose normal is within this cosine of its axis.
 const ACROSS_AXIS: f64 = 0.9;
+
+/// A plate's edges moved together onto the planes they reach keep at least this fraction of its area.
+const SQUEEZE: f64 = 0.5;
 
 /// Two points whose distances from a plane differ by less than this fraction of its plate's
 /// thickness are as far from it (the edge between them runs parallel to it).

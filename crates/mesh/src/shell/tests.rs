@@ -155,6 +155,115 @@ fn a_floor_is_split_under_a_wall_standing_on_it() {
 }
 
 #[test]
+fn a_foreign_vertex_near_an_acute_tip_imprints_only_its_nearest_edge() {
+    let triangle = outline("Triangle", vec![vec![[0.0, 0.0, 0.0], [100.0, 0.0, 0.0], [100.0, 10.0, 0.0]]]);
+    let wall = outline("Wall", vec![vec![[0.6, 0.0, 0.0], [100.0, 0.0, 0.0], [100.0, 0.0, -20.0], [0.6, 0.0, -20.0]]]);
+    // The wall's first corner is within tolerance of both triangle edges, but is on only one.
+    let (c, unjoined) = PlateComplex::from_outlines(&[triangle, wall], 0.1).unwrap();
+    assert_eq!(c.plates.len(), 2);
+    assert!(unjoined.is_empty(), "{unjoined:?}");
+    let shared: Vec<_> = c.curves.iter().filter(|curve| curve.plates.len() == 2).collect();
+    assert_eq!(shared.len(), 1);
+    let length: f64 = shared[0].points.windows(2).map(|p| norm(sub(p[1], p[0]))).sum();
+    assert!((length - 99.4).abs() < 1e-9);
+}
+
+fn notched_floor(first_strip_width: f64) -> Outline {
+    outline(
+        "Floor",
+        vec![vec![
+            [0.0, 0.0, 0.0],
+            [100.0, 0.0, 0.0],
+            [100.0, 100.0, 0.0],
+            [70.0, 100.0, 0.0],
+            [70.0, 80.0, 0.0],
+            [60.0, 80.0, 0.0],
+            [60.0, 100.0, 0.0],
+            [30.0, 100.0, 0.0],
+            [30.0, 80.0, 0.0],
+            [first_strip_width, 80.0, 0.0],
+            [first_strip_width, 100.0, 0.0],
+            [0.0, 100.0, 0.0],
+        ]],
+    )
+}
+
+#[test]
+fn a_foot_joins_each_material_interval_of_a_notched_floor() {
+    // The same foot crosses three material intervals, separated by two open notches.
+    let floor = notched_floor(20.0);
+    let wall = outline("Wall", vec![vec![[0.0, 90.0, 0.0], [100.0, 90.0, 0.0], [100.0, 90.0, 30.0], [0.0, 90.0, 30.0]]]);
+    let (c, unjoined) = PlateComplex::from_outlines(&[floor, wall], 1e-6).unwrap();
+    assert!(unjoined.is_empty(), "all three material intervals must share the foot: {unjoined:?}");
+    assert_eq!(c.plates.len(), 5, "the floor becomes its lower region and three upper strips");
+    let shared: Vec<_> = c.curves.iter().filter(|curve| curve.plates.len() == 3).collect();
+    assert_eq!(shared.len(), 3);
+    let length: f64 = shared.iter().flat_map(|curve| curve.points.windows(2)).map(|p| norm(sub(p[1], p[0]))).sum();
+    assert!((length - 80.0).abs() < 1e-9, "no shared edge may bridge either notch");
+    let m = mesh_plates(&c, &UniformSize(10.0), &ShellOptions::default()).unwrap();
+    assert!((area(&m) - 12_600.0).abs() < 1e-8, "cutting must preserve the floor and wall area");
+}
+
+#[test]
+fn a_short_foot_leaves_remote_notched_floor_strips_uncut() {
+    let wall = outline("Wall", vec![vec![[35.0, 90.0, 0.0], [55.0, 90.0, 0.0], [55.0, 90.0, 30.0], [35.0, 90.0, 30.0]]]);
+    let (c, unjoined) = PlateComplex::from_outlines(&[notched_floor(20.0), wall], 1e-6).unwrap();
+    assert!(unjoined.is_empty(), "{unjoined:?}");
+    assert_eq!(c.plates.len(), 3, "only the contacted middle strip is split from the floor");
+    let shared: Vec<_> = c.curves.iter().filter(|curve| curve.plates.len() == 3).collect();
+    assert_eq!(shared.len(), 1);
+    assert!(shared[0].points.iter().all(|p| (35.0..=55.0).contains(&p[0])));
+}
+
+#[test]
+fn a_narrow_foot_interval_does_not_block_other_material_intervals() {
+    let wall = outline("Wall", vec![vec![[0.0, 90.0, 0.0], [100.0, 90.0, 0.0], [100.0, 90.0, 30.0], [0.0, 90.0, 30.0]]]);
+    // 2A/P is 1.67 for the first strip, and 7.5 for each wider strip.
+    let (c, _) = PlateComplex::from_outlines_with(&[notched_floor(2.0), wall], 1e-6, 5.0).unwrap();
+    assert_eq!(c.plates.len(), 4, "the narrow first strip stays attached; the other two still join");
+    assert!(!c.skipped_feet.is_empty());
+    let shared: Vec<_> = c.curves.iter().filter(|curve| curve.plates.len() == 3).collect();
+    assert_eq!(shared.len(), 2);
+    let length: f64 = shared.iter().flat_map(|curve| curve.points.windows(2)).map(|p| norm(sub(p[1], p[0]))).sum();
+    assert!((length - 60.0).abs() < 1e-9);
+}
+
+#[test]
+fn a_notched_foot_keeps_holes_and_hard_points_with_their_actual_piece() {
+    let mut floor = notched_floor(20.0);
+    floor.loops.extend([
+        vec![[8.0, 93.0, 0.0], [12.0, 93.0, 0.0], [12.0, 97.0, 0.0], [8.0, 97.0, 0.0]],
+        vec![[80.0, 93.0, 0.0], [84.0, 93.0, 0.0], [84.0, 97.0, 0.0], [80.0, 97.0, 0.0]],
+        vec![[42.0, 92.0, 0.0], [44.0, 92.0, 0.0], [44.0, 94.0, 0.0], [42.0, 94.0, 0.0]],
+    ]);
+    floor.points = vec![[5.0, 95.0, 0.0], [90.0, 95.0, 0.0], [45.0, 95.0, 0.0], [45.0, 50.0, 0.0]];
+    let wall = outline("Wall", vec![vec![[35.0, 90.0, 0.0], [55.0, 90.0, 0.0], [55.0, 90.0, 30.0], [35.0, 90.0, 30.0]]]);
+    let (pieces, skipped) = super::feet::split_on_feet(&[floor, wall], 1e-6, 0.0);
+    assert!(skipped.is_empty());
+    let floor: Vec<_> = pieces.iter().filter(|p| p.name.starts_with("Floor#")).collect();
+    assert_eq!(floor.len(), 2);
+    let middle = floor.iter().find(|p| p.points.contains(&[45.0, 95.0, 0.0])).unwrap();
+    assert_eq!(middle.loops.len(), 2, "only the middle hole belongs in the cut strip");
+    assert_eq!(middle.points, [[45.0, 95.0, 0.0]]);
+    let rest = floor.iter().find(|p| p.points.contains(&[45.0, 50.0, 0.0])).unwrap();
+    assert_eq!(rest.loops.len(), 3);
+    assert_eq!(rest.points.len(), 3);
+    let net_area = |o: &Outline| {
+        o.loops
+            .iter()
+            .enumerate()
+            .map(|(k, lp)| {
+                let twice: f64 = lp.iter().zip(lp.iter().cycle().skip(1)).take(lp.len()).map(|(p, q)| p[0] * q[1] - p[1] * q[0]).sum();
+                (if k == 0 { 1.0 } else { -1.0 }) * 0.5 * twice.abs()
+            })
+            .sum::<f64>()
+    };
+    assert!((net_area(middle) - 296.0).abs() < 1e-9);
+    assert!((net_area(rest) - 9268.0).abs() < 1e-9);
+    assert!(PlateComplex::from_outlines(&pieces, 1e-6).is_ok());
+}
+
+#[test]
 fn a_foot_whose_line_would_cross_a_hole_is_reported_unjoined() {
     let outlines = vec![
         outline(
@@ -1084,6 +1193,77 @@ fn a_side_panel_following_a_rolled_plates_profile_joins_it_round_the_bend() {
 }
 
 #[test]
+fn a_foot_that_would_cut_a_sliver_is_skipped_and_reported() {
+    // A floor 300 × 200 with two walls standing on it 3 apart (x = 100 and 103): the second split
+    // would leave a 3 wide strip, under the 5 asked for, so it is not made and is listed.
+    let floor = outline("Floor", vec![vec![[0.0, 0.0, 0.0], [300.0, 0.0, 0.0], [300.0, 200.0, 0.0], [0.0, 200.0, 0.0]]]);
+    let wall = |x: f64, name: &str| outline(name, vec![vec![[x, 0.0, 0.0], [x, 200.0, 0.0], [x, 200.0, 50.0], [x, 0.0, 50.0]]]);
+    let (c, unjoined) = PlateComplex::from_outlines_with(&[floor, wall(100.0, "A"), wall(103.0, "B")], 1e-6, 5.0).unwrap();
+    assert_eq!(c.skipped_feet.len(), 1, "{:?}", c.skipped_feet);
+    assert!((c.skipped_feet[0].width - 3.0).abs() < 0.5, "{:?}", c.skipped_feet);
+    assert_eq!(c.plates.iter().filter(|p| p.name.starts_with("Floor")).count(), 2);
+    assert_eq!(unjoined.len(), 1, "the skipped foot is reported unjoined: {unjoined:?}");
+    // Without the guard both splits are made.
+    let (c, _) = PlateComplex::from_outlines(
+        &[
+            outline("Floor", vec![vec![[0.0, 0.0, 0.0], [300.0, 0.0, 0.0], [300.0, 200.0, 0.0], [0.0, 200.0, 0.0]]]),
+            wall(100.0, "A"),
+            wall(103.0, "B"),
+        ],
+        1e-6,
+    )
+    .unwrap();
+    assert_eq!(c.plates.iter().filter(|p| p.name.starts_with("Floor")).count(), 3);
+}
+
+#[test]
+fn a_plate_in_a_frame_reaches_both_side_panels_and_the_front() {
+    use crate::shell::midsurface::{MidPlate, join_midplates};
+    // A shelf 25.4 thick (midplane z = 0) between two side panels and against a front panel, each
+    // a half thickness away (12.7): its edges reach all three, its front corners where two meet.
+    let mp = |name: &str, lp: Vec<[f64; 3]>| MidPlate { outline: outline(name, vec![lp]), thickness: 25.4, faces: [0, 0] };
+    let mut plates = vec![
+        mp("Shelf", vec![[0.0, 0.0, 0.0], [500.0, 0.0, 0.0], [500.0, 100.0, 0.0], [0.0, 100.0, 0.0]]),
+        mp("Left", vec![[-12.7, -50.0, -200.0], [-12.7, 300.0, -200.0], [-12.7, 300.0, 200.0], [-12.7, -50.0, 200.0]]),
+        mp("Right", vec![[512.7, -50.0, -200.0], [512.7, 300.0, -200.0], [512.7, 300.0, 200.0], [512.7, -50.0, 200.0]]),
+        mp("Front", vec![[-50.0, -12.7, -200.0], [550.0, -12.7, -200.0], [550.0, -12.7, 200.0], [-50.0, -12.7, 200.0]]),
+    ];
+    join_midplates(&mut plates, 0.75);
+    let lp = &plates[0].outline.loops[0];
+    let (x0, x1) = lp.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), p| (l.min(p[0]), h.max(p[0])));
+    let y0 = lp.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+    assert!((x0 + 12.7).abs() < 1e-9 && (x1 - 512.7).abs() < 1e-9 && (y0 + 12.7).abs() < 1e-9, "{lp:?}");
+}
+
+#[test]
+fn a_nearest_plane_join_does_not_collapse_a_narrow_strip() {
+    use crate::shell::midsurface::{MidPlate, join_midplates};
+    let strip = outline("Strip", vec![vec![[0.0, 0.0, 0.0], [100.0, 0.0, 0.0], [100.0, 4.0, 0.0], [0.0, 4.0, 0.0]]]);
+    let original = strip.loops.clone();
+    let wall = outline("Wall", vec![vec![[-10.0, 2.0, -10.0], [110.0, 2.0, -10.0], [110.0, 2.0, 10.0], [-10.0, 2.0, 10.0]]]);
+    let mut plates = vec![MidPlate { outline: strip, thickness: 1.0, faces: [0, 1] }, MidPlate { outline: wall, thickness: 8.0, faces: [0, 1] }];
+    // Both long edges reach the same nearby plane, through the ordinary nearest-plane path,
+    // not through the fallback for an outline whose original choices were all cancelled.
+    join_midplates(&mut plates, 0.75);
+    assert_eq!(plates[0].outline.loops, original, "a join must not erase the strip");
+    assert!(PlateComplex::from_outlines(std::slice::from_ref(&plates[0].outline), 1e-6).is_ok());
+}
+
+#[test]
+fn a_nearest_plane_join_does_not_collapse_a_cylindrical_strip() {
+    use crate::shell::midsurface::{MidPlate, join_midplates};
+    let arc = |t: f64, z| [10.0 * t.cos(), 10.0 * t.sin(), z];
+    let mut strip = outline("Bend", vec![vec![arc(0.0, 0.0), arc(0.8, 0.0), arc(0.8, 4.0), arc(0.0, 4.0)]]);
+    strip.cylinder = Some(Cylinder { origin: [0.0; 3], axis: [0.0, 0.0, 1.0], radius: 10.0 });
+    let original = strip.loops.clone();
+    let wall = outline("Wall", vec![vec![[-20.0, -20.0, 2.0], [20.0, -20.0, 2.0], [20.0, 20.0, 2.0], [-20.0, 20.0, 2.0]]]);
+    let mut plates = vec![MidPlate { outline: strip, thickness: 1.0, faces: [0, 1] }, MidPlate { outline: wall, thickness: 8.0, faces: [0, 1] }];
+    join_midplates(&mut plates, 0.75);
+    assert_eq!(plates[0].outline.loops, original, "a join must preserve the bend's unrolled area");
+    assert!(PlateComplex::from_outlines(std::slice::from_ref(&plates[0].outline), 1e-6).is_ok());
+}
+
+#[test]
 fn a_section_of_two_regions_makes_two_plates() {
     use crate::shell::midsurface::{MidPlate, split_islands};
     let sq = |x0: f64, s: f64| vec![[x0, 0.0, 0.0], [x0 + s, 0.0, 0.0], [x0 + s, s, 0.0], [x0, s, 0.0]];
@@ -1152,4 +1332,108 @@ fn a_slit_narrower_than_the_equivalence_is_closed() {
     let closed = mesh_plates(&c, &UniformSize(1.25), &ShellOptions { equivalence: 0.1, ..ShellOptions::default() }).unwrap();
     assert!(closed.merged >= 4, "{}", closed.merged);
     assert_eq!(closed.nodes.len() + closed.merged, open.nodes.len());
+}
+
+mod pattern_search_precision {
+    use crate::quality::QualityProfile;
+    use crate::shell::mesher::PlateGate;
+    use crate::shell::optimize::{Gate, OptimizeOptions, PlaneMesh, Verdict, optimize};
+
+    fn star(offset: f64) -> PlaneMesh {
+        // Independently constructed symmetric four-quad star. At its centre all four
+        // Jacobians are just over 0.7; its acceptable basin is narrower than 0.015 h.
+        let a = 0.766;
+        PlaneMesh {
+            nodes: vec![[1.0, 0.0], [a, a], [0.0, 1.0], [-a, a], [-1.0, 0.0], [-a, -a], [0.0, -1.0], [a, -a], [offset, 0.0]],
+            quads: vec![[8, 0, 1, 2], [8, 2, 3, 4], [8, 4, 5, 6], [8, 6, 7, 0]],
+            tris: Vec::new(),
+            fixed: 8,
+        }
+    }
+
+    fn options() -> OptimizeOptions {
+        OptimizeOptions { smoothing_sweeps: 0, search_passes: 40, resplit_rounds: 0, max_triangles: 0 }
+    }
+
+    #[test]
+    fn a_fine_search_resolves_a_narrow_hm_gate_basin() {
+        let mut mesh = star(0.0015);
+        let boundary = mesh.nodes[..mesh.fixed].to_vec();
+        let r = optimize(&mut mesh, &PlateGate::Hm(QualityProfile::hm_4_9()), &|p| [p[0], p[1], 0.0], &options()).unwrap();
+        assert_eq!(r.failing_before, 2);
+        assert_eq!(r.failing_after, 0, "{r:?}");
+        assert_eq!(&mesh.nodes[..mesh.fixed], boundary.as_slice());
+        assert_eq!(mesh.quads.len(), 4);
+        assert!(mesh.tris.is_empty());
+    }
+
+    struct SumTradeoff;
+    impl Gate for SumTradeoff {
+        fn quad(&self, p: &[[f64; 3]; 4]) -> Verdict {
+            // The coarse stencil misses this small, continuous depression in summed
+            // violation. Entering it would reduce that sum but turn one failure into two.
+            let bump = (1.0 - ((p[0][0] - 0.005) / 0.005).abs()).max(0.0) * (1.0 - p[0][1].abs() / 0.005).max(0.0);
+            let v = if p[1][0] > 0.5 { 0.01 - 0.006 * bump } else if p[1][1] > 0.5 { 0.001 * bump } else { 0.0 };
+            Verdict { violation: v, margin: -v }
+        }
+        fn tri(&self, _: &[[f64; 3]; 3]) -> Verdict {
+            Verdict { violation: f64::INFINITY, margin: f64::NEG_INFINITY }
+        }
+    }
+
+    #[test]
+    fn a_fine_search_does_not_trade_one_failure_for_two() {
+        let mut mesh = star(0.0);
+        let before = mesh.clone();
+        let r = optimize(&mut mesh, &SumTradeoff, &|p| [p[0], p[1], 0.0], &options()).unwrap();
+        assert_eq!((r.failing_before, r.failing_after), (1, 1));
+        assert_eq!(mesh, before);
+    }
+
+    struct CountTradeoff;
+    impl Gate for CountTradeoff {
+        fn quad(&self, p: &[[f64; 3]; 4]) -> Verdict {
+            let x = p[0][0];
+            let v = if p[1][0] > 0.5 { 0.001 + 0.1 * x.max(0.0) } else if p[1][1] > 0.5 { (0.001 - 0.04 * x).max(0.0) } else { 0.0 };
+            Verdict { violation: v, margin: -v }
+        }
+        fn tri(&self, _: &[[f64; 3]; 3]) -> Verdict {
+            Verdict { violation: f64::INFINITY, margin: f64::NEG_INFINITY }
+        }
+    }
+
+    #[test]
+    fn passing_an_element_takes_priority_over_summed_shortfall() {
+        let mut mesh = star(0.0);
+        let boundary = mesh.nodes[..mesh.fixed].to_vec();
+        let r = optimize(&mut mesh, &CountTradeoff, &|p| [p[0], p[1], 0.0], &options()).unwrap();
+        assert_eq!((r.failing_before, r.failing_after), (2, 1));
+        let sum: f64 = mesh.quads.iter().map(|q| CountTradeoff.quad(&q.map(|n| [mesh.nodes[n as usize][0], mesh.nodes[n as usize][1], 0.0])).violation).sum();
+        assert!(sum > 0.002, "the passing candidate deliberately has a larger sum");
+        assert_eq!(&mesh.nodes[..mesh.fixed], boundary.as_slice());
+    }
+
+    struct InvalidShortcut;
+    impl Gate for InvalidShortcut {
+        fn quad(&self, p: &[[f64; 3]; 4]) -> Verdict {
+            let v = if p[0][1] > 0.025 { 0.0 } else { 1.0 };
+            Verdict { violation: v, margin: -v }
+        }
+        fn tri(&self, _: &[[f64; 3]; 3]) -> Verdict {
+            Verdict { violation: f64::INFINITY, margin: f64::NEG_INFINITY }
+        }
+    }
+
+    #[test]
+    fn an_invalid_star_cannot_win_by_having_fewer_failures() {
+        let mut mesh = star(0.0);
+        mesh.nodes[2][1] = 0.02;
+        mesh.nodes[6][1] = -0.02;
+        // Convexity confines the centre to |x| + 50 |y| < 1. Every trial
+        // the artificial gate would pass necessarily folds at least one cell.
+        let before = mesh.clone();
+        let r = optimize(&mut mesh, &InvalidShortcut, &|p| [p[0], p[1], 0.0], &options()).unwrap();
+        assert_eq!((r.failing_before, r.failing_after), (4, 4));
+        assert_eq!(mesh, before);
+    }
 }

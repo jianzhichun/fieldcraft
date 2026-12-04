@@ -5,8 +5,8 @@
 //! The gate ([`Gate`]) says, for one element, how far it is from passing the acceptance criteria
 //! (its violation, 0 when it passes) and how comfortably a passing element passes (its margin).
 //! Boundary nodes (on the plate's curves, shared with other plates) never move, so the mesh stays
-//! conforming. Four steps, each bounded and each accepting only changes that do not worsen the
-//! gate's measure around them:
+//! conforming. Four steps, each bounded. Smoothing reduces the summed violation; pattern search
+//! first reduces the number of failing elements, then their summed violation and worst margin:
 //!
 //! 1. **Gate-driven smoothing.** Interior nodes, coloured so that nodes of one colour share no
 //!    element, move towards the centroid of their neighbours (Laplacian smoothing, damped), a
@@ -35,6 +35,8 @@ use std::collections::BTreeMap;
 use crate::predicates::{Point2, Sign, orient2d};
 use crate::{Error, Result};
 
+mod joint;
+
 type Q = [f64; 2];
 type P = [f64; 3];
 
@@ -54,6 +56,33 @@ pub struct Verdict {
 pub trait Gate {
     fn quad(&self, p: &[P; 4]) -> Verdict;
     fn tri(&self, p: &[P; 3]) -> Verdict;
+    /// Optional signed, dimensionless constraints for joint repair. The length/order must
+    /// remain constant as corners move; nonnegative values must imply the gate passes.
+    /// Gates without this representation retain their existing single-node search.
+    fn quad_constraints(&self, _p: &[P; 4]) -> Option<Vec<f64>> {
+        None
+    }
+    fn tri_constraints(&self, _p: &[P; 3]) -> Option<Vec<f64>> {
+        None
+    }
+}
+
+impl Gate for crate::quality::QualityProfile {
+    fn quad(&self, p: &[P; 4]) -> Verdict {
+        let v = self.violation_quad(&crate::quality::hm_quad(p));
+        Verdict { violation: v, margin: -v }
+    }
+    fn tri(&self, p: &[P; 3]) -> Verdict {
+        let v = self.violation_tri(&crate::quality::hm_tri(p));
+        Verdict { violation: v, margin: -v }
+    }
+    fn quad_constraints(&self, p: &[P; 4]) -> Option<Vec<f64>> {
+        crate::quality::QualityProfile::quad_constraints(self, p)
+    }
+    fn tri_constraints(&self, p: &[P; 3]) -> Option<Vec<f64>> {
+        let t = crate::quality::hm_tri(p);
+        Some(vec![(t.min_angle - self.tri_angle_min) / self.tri_angle_min, (self.tri_angle_max - t.max_angle) / self.tri_angle_max])
+    }
 }
 
 /// A gate on corner angles and the ratio of the longest to the shortest edge: the shape limits
@@ -237,16 +266,22 @@ impl Work<'_> {
 
     /// (summed violation, worst margin) of the elements round node `n`.
     fn cost(&self, n: u32) -> (f64, f64) {
+        self.cost_and_failing(n).0
+    }
+
+    fn cost_and_failing(&self, n: u32) -> ((f64, f64), usize) {
         let mut v = 0.0;
         let mut m = f64::INFINITY;
+        let mut failing = 0;
         for &e in self.around.get(n as usize).map(Vec::as_slice).unwrap_or(&[]) {
             if let Some(el) = self.elements.get(e) {
                 let d = self.verdict(el);
                 v += d.violation;
                 m = m.min(d.margin);
+                failing += usize::from(d.violation > 0.0);
             }
         }
-        (v, m)
+        ((v, m), failing)
     }
 
     fn failing(&self) -> usize {
@@ -360,6 +395,9 @@ impl Work<'_> {
         ];
         /// Steps as fractions of the local edge length.
         const STEPS: [f64; 5] = [0.3, 0.15, 0.075, 0.035, 0.015];
+        // A near-threshold feasible basin can be narrower than the coarse stencil.
+        // Refine only a stalled, failing star, without adding failures to that star.
+        const FINE_STEPS: [f64; 4] = [0.0075, 0.0035, 0.0015, 0.00075];
         for _ in 0..passes {
             let mut nodes: Vec<u32> = Vec::new();
             for e in self.elements.iter().filter(|e| self.verdict(e).violation > 0.0) {
@@ -376,26 +414,38 @@ impl Work<'_> {
             }
             let mut improved = 0usize;
             for n in nodes {
-                let start = self.cost(n);
+                let (start, failing) = self.cost_and_failing(n);
                 let mut best = (start, self.position(n));
+                let mut best_failing = failing;
                 let h = self.local_length(n);
-                for s in STEPS {
-                    let base = best.1;
-                    for d in DIRS {
-                        let p = [base[0] + s * h * d[0], base[1] + s * h * d[1]];
-                        if let Some(slot) = self.nodes.get_mut(n as usize) {
-                            *slot = p;
-                        }
-                        let c = self.cost(n);
-                        if c.0 < best.0.0 || (c.0 == best.0.0 && c.1 > best.0.1) {
-                            best = (c, p);
-                        }
+                for (fine, steps) in [(false, STEPS.as_slice()), (true, FINE_STEPS.as_slice())] {
+                    if fine && (best.0 != start || best_failing != failing || failing == 0) {
+                        break;
                     }
-                    if let Some(slot) = self.nodes.get_mut(n as usize) {
-                        *slot = best.1;
+                    for &s in steps {
+                        let base = best.1;
+                        for d in DIRS {
+                            let p = [base[0] + s * h * d[0], base[1] + s * h * d[1]];
+                            if let Some(slot) = self.nodes.get_mut(n as usize) {
+                                *slot = p;
+                            }
+                            let (c, candidate_failing) = self.cost_and_failing(n);
+                            // Passing another element takes priority over reducing the summed
+                            // shortfall of elements that still fail. Invalid trials remain forbidden.
+                            if c.0.is_finite()
+                                && (candidate_failing < best_failing
+                                    || (candidate_failing == best_failing && (c.0 < best.0.0 || (c.0 == best.0.0 && c.1 > best.0.1))))
+                            {
+                                best = (c, p);
+                                best_failing = candidate_failing;
+                            }
+                        }
+                        if let Some(slot) = self.nodes.get_mut(n as usize) {
+                            *slot = best.1;
+                        }
                     }
                 }
-                if best.0 != start {
+                if best.0 != start || best_failing != failing {
                     improved += 1;
                 }
             }
@@ -535,13 +585,18 @@ pub fn optimize(mesh: &mut PlaneMesh, gate: &dyn Gate, lift: &dyn Fn(Q) -> P, op
     let mut report = OptimizeReport { failing_before: w.failing(), ..OptimizeReport::default() };
     if report.failing_before > 0 {
         let mut early = w.smooth(opts.smoothing_sweeps);
-        early |= w.search(opts.search_passes);
+        let mut stalled = !w.search(opts.search_passes);
+        early |= !stalled;
         let (resplits, more) = w.resplit(opts.resplit_rounds);
         report.resplits = resplits;
         early |= more;
         if resplits > 0 {
             early |= w.smooth(opts.smoothing_sweeps);
-            early |= w.search(opts.search_passes);
+            stalled = !w.search(opts.search_passes);
+            early |= !stalled;
+        }
+        if stalled && w.failing() > 0 {
+            early |= w.joint_repair(opts.search_passes);
         }
         if opts.max_triangles > 0 {
             report.triangles = 2 * w.split(opts.max_triangles);
