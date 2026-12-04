@@ -1127,6 +1127,34 @@ fn a_plate_in_a_frame_reaches_both_side_panels_and_the_front() {
 }
 
 #[test]
+fn a_nearest_plane_join_does_not_collapse_a_narrow_strip() {
+    use crate::shell::midsurface::{MidPlate, join_midplates};
+    let strip = outline("Strip", vec![vec![[0.0, 0.0, 0.0], [100.0, 0.0, 0.0], [100.0, 4.0, 0.0], [0.0, 4.0, 0.0]]]);
+    let original = strip.loops.clone();
+    let wall = outline("Wall", vec![vec![[-10.0, 2.0, -10.0], [110.0, 2.0, -10.0], [110.0, 2.0, 10.0], [-10.0, 2.0, 10.0]]]);
+    let mut plates = vec![MidPlate { outline: strip, thickness: 1.0, faces: [0, 1] }, MidPlate { outline: wall, thickness: 8.0, faces: [0, 1] }];
+    // Both long edges reach the same nearby plane, through the ordinary nearest-plane path,
+    // not through the fallback for an outline whose original choices were all cancelled.
+    join_midplates(&mut plates, 0.75);
+    assert_eq!(plates[0].outline.loops, original, "a join must not erase the strip");
+    assert!(PlateComplex::from_outlines(std::slice::from_ref(&plates[0].outline), 1e-6).is_ok());
+}
+
+#[test]
+fn a_nearest_plane_join_does_not_collapse_a_cylindrical_strip() {
+    use crate::shell::midsurface::{MidPlate, join_midplates};
+    let arc = |t: f64, z| [10.0 * t.cos(), 10.0 * t.sin(), z];
+    let mut strip = outline("Bend", vec![vec![arc(0.0, 0.0), arc(0.8, 0.0), arc(0.8, 4.0), arc(0.0, 4.0)]]);
+    strip.cylinder = Some(Cylinder { origin: [0.0; 3], axis: [0.0, 0.0, 1.0], radius: 10.0 });
+    let original = strip.loops.clone();
+    let wall = outline("Wall", vec![vec![[-20.0, -20.0, 2.0], [20.0, -20.0, 2.0], [20.0, 20.0, 2.0], [-20.0, 20.0, 2.0]]]);
+    let mut plates = vec![MidPlate { outline: strip, thickness: 1.0, faces: [0, 1] }, MidPlate { outline: wall, thickness: 8.0, faces: [0, 1] }];
+    join_midplates(&mut plates, 0.75);
+    assert_eq!(plates[0].outline.loops, original, "a join must preserve the bend's unrolled area");
+    assert!(PlateComplex::from_outlines(std::slice::from_ref(&plates[0].outline), 1e-6).is_ok());
+}
+
+#[test]
 fn a_section_of_two_regions_makes_two_plates() {
     use crate::shell::midsurface::{MidPlate, split_islands};
     let sq = |x0: f64, s: f64| vec![[x0, 0.0, 0.0], [x0 + s, 0.0, 0.0], [x0 + s, s, 0.0], [x0, s, 0.0]];

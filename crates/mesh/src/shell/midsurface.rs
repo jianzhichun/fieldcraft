@@ -602,10 +602,16 @@ fn join_pass(plates: &mut [MidPlate], reach: f64) {
                     };
                 }
                 cancel_slants(lp, &mut moves, &planes, &originals);
-                // Not where it would squeeze the outline (a narrow piece between two planes, both
-                // its long edges moving in): it keeps at least half its area, the same way round.
+            }
+            // Every join path must preserve the plate, not only the edge fallback: the ordinary
+            // nearest-plane choices can move both long edges of a narrow strip onto one plane too.
+            // A cylinder's area is measured in its unrolled chart, not against a planar normal.
+            if outer_loop && moves.iter().any(Option::is_some) {
                 let moved: Vec<P> = lp.iter().zip(&moves).map(|(v, m)| m.map_or(*v, |x| x.1)).collect();
-                let (before, after) = (area_about(lp, na), area_about(&moved, na));
+                let (before, after) = match originals[a].outline.cylinder {
+                    Some(c) => (super::unrolled_area(&c, lp), super::unrolled_area(&c, &moved)),
+                    None => (area_about(lp, na), area_about(&moved, na)),
+                };
                 if !(after * before > 0.0 && after.abs() >= SQUEEZE * before.abs()) {
                     for m in moves.iter_mut() {
                         *m = None;
