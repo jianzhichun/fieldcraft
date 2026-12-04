@@ -29,6 +29,19 @@ fn nastran_reals() {
     }
 }
 
+#[test]
+fn a_pbeam_rounded_at_the_disc_bound_keeps_its_numbers() {
+    let input =
+        "GRID,1,,0.,0.,0.\nGRID,2,,10.,0.,0.\nCBEAM,1,2,1,2,0.,1.,0.\nPBEAM,2,1,3.141593,.7853982,.7853982,0.,1.5707964\nMAT1,1,100000.,,.3\n";
+    let r = read(input);
+    let section = r.model.sections().values().next().unwrap();
+    let SectionKind::Beam { profile: BeamProfile::General { area, iy, iz, torsion, .. }, .. } = section.kind else { panic!("{section:?}") };
+    assert!((area - 3.141593e-6).abs() < 1e-20);
+    assert!((iy - 0.7853982e-12).abs() < 1e-26 && iy == iz);
+    assert!((torsion - 1.5707964e-12).abs() < 1e-26);
+    assert!(fails(&input.replace(".7853982", ".784").replace("1.5707964", "1.5")).contains("below A²/2π"));
+}
+
 /// The same two grids and a shell in small, large and free fields.
 #[test]
 fn small_large_and_free_fields_read_alike() {

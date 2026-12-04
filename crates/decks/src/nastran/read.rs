@@ -11,9 +11,12 @@
 //! What becomes the model (the inverse of [`super`]'s writing where both have an entry):
 //!
 //! - `GRID` (basic coordinates, `CP` and `CD` 0 or blank): nodes; `PS` a constraint in every step;
-//! - `CQUAD4`, `CTRIA3`: shells, `THETA` the material angle from the G1–G2 edge (`MCID` 0: the
-//!   basic X axis projected), `ZOFFS` the reference plane's offset; `CBEAM` (orientation vector
+//! - `CQUAD4`, `CTRIA3`: shells, `THETA` the material angle from the G1–G2 edge (`MCID`: the
+//!   referenced rectangular frame's X axis projected onto each shell; 0 is the basic frame),
+//!   `ZOFFS` the reference plane's offset; `CBEAM` (orientation vector
 //!   or `G0`, no offsets, pin flags or warping): beams;
+//! - `CORD2R`: rectangular material frames, including forward-referenced rectangular `RID`
+//!   chains. Other coordinate types and non-basic GRID/load coordinates remain unsupported;
 //! - `PSHELL` (one material for membrane, bending and transverse shear, 12I/T³ 1, TS/T 5/6): a
 //!   shell section, a lamina (`MAT8`) as one ply; `PCOMP` (`Z0`, plies `MID T THETA`, `LAM`
 //!   blank or `SYM`): a layered section; `PBEAML` (`BAR`, `ROD`, `TUBE`, `I`, `BOX`, uniform) and
@@ -29,7 +32,7 @@
 //! - `PARAM, WTMASS` scales the densities.
 //!
 //! Every other entry is reported unread with its line. Content of a read entry that would change
-//! the answer without a counterpart here (coordinate systems, tapered sections, offsets of beams,
+//! the answer without a counterpart here (non-rectangular coordinate references, tapered sections, offsets of beams,
 //! non-uniform or skew pressure) is refused with its line. Numbers have no units: the caller
 //! names the consistent preset they are in; the model stores SI.
 
@@ -44,6 +47,8 @@ use fieldcraft_model::{
 
 use crate::abaqus::{Limits, Read, Unknown};
 use crate::{Error, Result};
+
+mod coordinates;
 
 /// Largest file read, as for Abaqus input.
 pub const MAX_INPUT_BYTES: usize = crate::abaqus::read::MAX_INPUT_BYTES;
@@ -634,6 +639,7 @@ struct LoadSet {
 
 #[derive(Default)]
 struct Bulk {
+    coordinates: coordinates::Coordinates,
     grids: BTreeMap<u32, ([f64; 3], usize)>,
     permanent: BTreeMap<Vec<u8>, Vec<u32>>,
     elements: BTreeMap<u32, ElementRecord>,
@@ -667,6 +673,11 @@ fn bulk(entries: &[Entry], limits: Limits) -> Result<Bulk> {
     for (k, e) in entries.iter().enumerate() {
         check_work(k)?;
         match e.name.as_str() {
+            "CORD2R" => b.coordinates.insert(e)?,
+            "CORD2C" | "CORD2S" | "CORD1R" | "CORD1C" | "CORD1S" => {
+                b.coordinates.insert(e)?;
+                b.unknown.push(Unknown { keyword: e.name.clone(), line: e.line });
+            }
             "GRID" => {
                 let id = e.id(0, "grid id")?;
                 if e.int(1, "CP")?.is_some_and(|c| c != 0) {
@@ -1108,6 +1119,7 @@ fn bulk(entries: &[Entry], limits: Limits) -> Result<Bulk> {
             _ => b.unknown.push(Unknown { keyword: e.name.clone(), line: e.line }),
         }
     }
+    b.coordinates.resolve()?;
     Ok(b)
 }
 
@@ -1243,6 +1255,12 @@ pub fn read_limited(text: &str, preset: Preset, limits: Limits) -> Result<Read> 
         let corners = rec.nodes.iter().map(|&g| point(g, rec.line)).collect::<Result<Vec<_>>>()?;
         match &rec.data {
             ElementData::Shell(s) => {
+                // Even an isotropic PSHELL must not hide a bad non-basic material frame.
+                if let Theta::Mcid(cid) = s.theta
+                    && cid != 0
+                {
+                    coordinates::projected_axis(&b, cid, &corners, eid, rec.line)?;
+                }
                 groups.entry(Group::Shell { pid: s.pid, zoffs: s.zoffs.to_bits() }).or_default().push(eid);
             }
             ElementData::Beam(beam) => {
@@ -1640,23 +1658,14 @@ fn orientation(b: &Bulk, labels: &[u32]) -> Result<MaterialAxis> {
         let direction = match s.theta {
             Theta::Angle(t) if t.to_bits() == common.to_bits() => continue,
             Theta::Angle(t) => turned_edge(&corners, t - common),
-            Theta::Mcid(0) => {
-                // the basic X axis, turned back by the common angle the section adds
-                let x = [1.0, 0.0, 0.0];
-                let p = &corners;
-                let n = match p.as_slice() {
-                    [a, b2, c] => unit(cross(sub(*b2, *a), sub(*c, *a))),
-                    [a, b2, c, d] => unit(cross(sub(*c, *a), sub(*d, *b2))),
-                    _ => None,
-                };
-                n.and_then(|n| {
-                    let e = unit(sub(x, n.map(|c| c * dot(x, n))))?;
-                    let (sn, cs) = (-common).to_radians().sin_cos();
-                    let ne = cross(n, e);
-                    Some([e[0] * cs + ne[0] * sn, e[1] * cs + ne[1] * sn, e[2] * cs + ne[2] * sn])
-                })
+            Theta::Mcid(cid) => {
+                let (e, n) = coordinates::projected_axis(b, cid, &corners, l, rec.line)?;
+                // MaterialAxis rotates every element vector by `common` later; undo it here
+                // so mixed THETA entries do not rotate an MCID's actual projected direction.
+                let (sn, cs) = (-common).to_radians().sin_cos();
+                let ne = cross(n, e);
+                Some([e[0] * cs + ne[0] * sn, e[1] * cs + ne[1] * sn, e[2] * cs + ne[2] * sn])
             }
-            Theta::Mcid(m) => return Err(error(rec.line, format!("element {l}: material coordinate system MCID {m} is not read (THETA or MCID 0)"))),
         };
         let direction = direction.ok_or_else(|| error(rec.line, format!("element {l}: degenerate (no normal or first edge)")))?;
         elements.insert(l, direction);
@@ -1664,5 +1673,7 @@ fn orientation(b: &Bulk, labels: &[u32]) -> Result<MaterialAxis> {
     Ok(MaterialAxis { rule: OrientationRule::FirstEdge, axis: [1.0, 0.0, 0.0], rotation: common, elements })
 }
 
+#[cfg(test)]
+mod material_coordinates_tests;
 #[cfg(test)]
 mod tests;

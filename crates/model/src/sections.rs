@@ -194,6 +194,12 @@ const BOUND_ROUNDINGS: f64 = 3.0;
 /// the slack is `BOUND_ROUNDINGS` of them.
 const GENERAL_BOUND_SLACK: f64 = BOUND_ROUNDINGS * f64::EPSILON;
 
+/// Decimal-quantized area and bending inertias may put a circular section just below its
+/// geometric lower bound. Allow a sub-ppm deficit there only, without changing any stored
+/// property; e.g. A=3.141593 and Iy=Iz=0.7853982 are a disc rounded to seven significant digits.
+/// The shear-area and torsion upper bounds still use arithmetic roundoff alone.
+const GENERAL_POLAR_INPUT_SLACK: f64 = 5e-7; // unit-factors: relative, dimensionless input rounding
+
 /// Bounds every cross-section's properties obey, refused by name when a general profile breaks
 /// them:
 /// - a shear area is at most the area: with A_s = V² / ∫ τ² dA, the energy-equivalent shear
@@ -222,7 +228,7 @@ fn general_bounds(area: f64, iy: f64, iz: f64, torsion: f64, shear_y: f64, shear
         )));
     }
     let disc = area * area / (2.0 * std::f64::consts::PI);
-    if above(disc, polar) {
+    if disc > polar * (1.0 + GENERAL_POLAR_INPUT_SLACK + GENERAL_BOUND_SLACK) {
         return Err(Error::Invalid(format!(
             "a general profile's polar moment iy + iz ({polar}) is below A²/2π ({disc}), a disc's of the same area ({area}), the least any section has"
         )));
@@ -947,6 +953,24 @@ mod tests {
         assert!(general(disc.torsion, disc.iy).validate().is_ok());
         assert!(general(disc.torsion * 1.000_001, disc.iy).validate().is_err());
         assert!(general(disc.torsion * 0.5, disc.iy * 0.999_999).validate().is_err());
+    }
+
+    /// An analytic unit disc printed to seven significant digits, then expressed in different
+    /// length units. Keep the input properties; tolerate rounding, not a physically smaller I_p.
+    #[test]
+    fn a_decimal_rounded_disc_keeps_its_properties() {
+        for length in [1e-3_f64, 1.0, 1e3] {
+            let area = 3.141593 * length.powi(2);
+            let inertia = 0.7853982 * length.powi(4);
+            let profile = BeamProfile::General { area, iy: inertia, iz: inertia, torsion: 2.0 * inertia, shear_y: area, shear_z: area };
+            assert!(profile.validate().is_ok(), "{profile:?}");
+            let encoded = serde_json::to_string(&profile).unwrap();
+            let decoded: BeamProfile = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(profile, decoded, "no property is clamped to the bound");
+            assert!(decoded.validate().is_ok());
+            let impossible = BeamProfile::General { area, iy: 0.999 * inertia, iz: 0.999 * inertia, torsion: inertia, shear_y: area, shear_z: area };
+            assert!(impossible.validate().unwrap_err().to_string().contains("below A²/2π"));
+        }
     }
 
     #[test]
