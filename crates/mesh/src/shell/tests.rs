@@ -1389,4 +1389,51 @@ mod pattern_search_precision {
         assert_eq!((r.failing_before, r.failing_after), (1, 1));
         assert_eq!(mesh, before);
     }
+
+    struct CountTradeoff;
+    impl Gate for CountTradeoff {
+        fn quad(&self, p: &[[f64; 3]; 4]) -> Verdict {
+            let x = p[0][0];
+            let v = if p[1][0] > 0.5 { 0.001 + 0.1 * x.max(0.0) } else if p[1][1] > 0.5 { (0.001 - 0.04 * x).max(0.0) } else { 0.0 };
+            Verdict { violation: v, margin: -v }
+        }
+        fn tri(&self, _: &[[f64; 3]; 3]) -> Verdict {
+            Verdict { violation: f64::INFINITY, margin: f64::NEG_INFINITY }
+        }
+    }
+
+    #[test]
+    fn passing_an_element_takes_priority_over_summed_shortfall() {
+        let mut mesh = star(0.0);
+        let boundary = mesh.nodes[..mesh.fixed].to_vec();
+        let r = optimize(&mut mesh, &CountTradeoff, &|p| [p[0], p[1], 0.0], &options()).unwrap();
+        assert_eq!((r.failing_before, r.failing_after), (2, 1));
+        let sum: f64 = mesh.quads.iter().map(|q| CountTradeoff.quad(&q.map(|n| [mesh.nodes[n as usize][0], mesh.nodes[n as usize][1], 0.0])).violation).sum();
+        assert!(sum > 0.002, "the passing candidate deliberately has a larger sum");
+        assert_eq!(&mesh.nodes[..mesh.fixed], boundary.as_slice());
+    }
+
+    struct InvalidShortcut;
+    impl Gate for InvalidShortcut {
+        fn quad(&self, p: &[[f64; 3]; 4]) -> Verdict {
+            let v = if p[0][1] > 0.025 { 0.0 } else { 1.0 };
+            Verdict { violation: v, margin: -v }
+        }
+        fn tri(&self, _: &[[f64; 3]; 3]) -> Verdict {
+            Verdict { violation: f64::INFINITY, margin: f64::NEG_INFINITY }
+        }
+    }
+
+    #[test]
+    fn an_invalid_star_cannot_win_by_having_fewer_failures() {
+        let mut mesh = star(0.0);
+        mesh.nodes[2][1] = 0.02;
+        mesh.nodes[6][1] = -0.02;
+        // Convexity confines the centre to |x| + 50 |y| < 1. Every trial
+        // the artificial gate would pass necessarily folds at least one cell.
+        let before = mesh.clone();
+        let r = optimize(&mut mesh, &InvalidShortcut, &|p| [p[0], p[1], 0.0], &options()).unwrap();
+        assert_eq!((r.failing_before, r.failing_after), (4, 4));
+        assert_eq!(mesh, before);
+    }
 }

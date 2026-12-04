@@ -5,8 +5,8 @@
 //! The gate ([`Gate`]) says, for one element, how far it is from passing the acceptance criteria
 //! (its violation, 0 when it passes) and how comfortably a passing element passes (its margin).
 //! Boundary nodes (on the plate's curves, shared with other plates) never move, so the mesh stays
-//! conforming. Four steps, each bounded and each accepting only changes that do not worsen the
-//! gate's measure around them:
+//! conforming. Four steps, each bounded. Smoothing reduces the summed violation; pattern search
+//! first reduces the number of failing elements, then their summed violation and worst margin:
 //!
 //! 1. **Gate-driven smoothing.** Interior nodes, coloured so that nodes of one colour share no
 //!    element, move towards the centroid of their neighbours (Laplacian smoothing, damped), a
@@ -387,9 +387,10 @@ impl Work<'_> {
             for n in nodes {
                 let (start, failing) = self.cost_and_failing(n);
                 let mut best = (start, self.position(n));
+                let mut best_failing = failing;
                 let h = self.local_length(n);
                 for (fine, steps) in [(false, STEPS.as_slice()), (true, FINE_STEPS.as_slice())] {
-                    if fine && (best.0 != start || failing == 0) {
+                    if fine && (best.0 != start || best_failing != failing || failing == 0) {
                         break;
                     }
                     for &s in steps {
@@ -400,8 +401,14 @@ impl Work<'_> {
                                 *slot = p;
                             }
                             let (c, candidate_failing) = self.cost_and_failing(n);
-                            if (!fine || candidate_failing <= failing) && (c.0 < best.0.0 || (c.0 == best.0.0 && c.1 > best.0.1)) {
+                            // Passing another element takes priority over reducing the summed
+                            // shortfall of elements that still fail. Invalid trials remain forbidden.
+                            if c.0.is_finite()
+                                && (candidate_failing < best_failing
+                                    || (candidate_failing == best_failing && (c.0 < best.0.0 || (c.0 == best.0.0 && c.1 > best.0.1))))
+                            {
                                 best = (c, p);
+                                best_failing = candidate_failing;
                             }
                         }
                         if let Some(slot) = self.nodes.get_mut(n as usize) {
@@ -409,7 +416,7 @@ impl Work<'_> {
                         }
                     }
                 }
-                if best.0 != start {
+                if best.0 != start || best_failing != failing {
                     improved += 1;
                 }
             }
