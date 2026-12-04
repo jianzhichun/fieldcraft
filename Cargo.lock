@@ -2381,7 +2381,7 @@ dependencies = [
 
 [[package]]
 name = "fieldz-render-server"
-version = "0.8.1"
+version = "0.9.1"
 dependencies = [
  "egui",
  "egui-wgpu",
@@ -2391,7 +2391,7 @@ dependencies = [
  "fieldcraft-ui-egui",
  "image",
  "log",
- "pollster 1.0.1",
+ "pollster 1.0.3",
  "rayon",
  "serde",
  "serde_json",
