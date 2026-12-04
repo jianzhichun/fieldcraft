@@ -35,8 +35,8 @@ pub const OPEN: CommandSpec = CommandSpec {
 pub const BODIES: CommandSpec = CommandSpec {
     id: "geometry.bodies",
     label: "Bodies",
-    params: "{} — the open design's bodies: measures, persistent face names (by face index) and edges (persistent name `<face>|<face>`, `~k` when several separate the same faces, and length) and vertices (persistent name `<face>|<face>|<face>` after the faces that meet there, `~k` when several touch the same faces, and point)",
-    form: Some(&[]),
+    params: r#"{"body"?: "Body1" (default: every body)} — the open design's bodies: measures, persistent face names (by face index) and edges (persistent name `<face>|<face>`, `~k` when several separate the same faces, and length) and vertices (persistent name `<face>|<face>|<face>` after the faces that meet there, `~k` when several touch the same faces, and point). Always returns an array; a failed body's query names the body and fails, never silently omits it. `body` queries only that body, so another body's failure cannot block it"#,
+    form: Some(super::forms::BODIES),
     kind: CommandKind::Model,
     requires: &[], // No design is an answer too: no bodies.
     run: bodies,
@@ -212,13 +212,25 @@ fn fit(s: &Session, design: &Design) -> Fit {
     }
 }
 
-fn bodies(s: &mut Session, _: &Value) -> Result<Value> {
-    let Some(design) = &s.design else { return Ok(json!([])) };
-    let mut out = Vec::with_capacity(design.bodies.len());
-    for b in &design.bodies {
-        let m = b.measure()?;
-        let edges: Vec<Value> = b.edges()?.iter().map(|e| json!({"name": e.name, "length": e.length()})).collect();
-        let vertices: Vec<Value> = b.vertices()?.iter().map(|v| json!({"name": v.name, "point": v.point})).collect();
+fn bodies(s: &mut Session, p: &Value) -> Result<Value> {
+    let body = match p.get("body") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_str().ok_or_else(|| EngineError::param("body", ProblemKind::NotAName))?),
+    };
+    let Some(design) = &s.design else {
+        return if body.is_some() { Err(EngineError::Params("open a design first".into())) } else { Ok(json!([])) };
+    };
+    if let Some(name) = body
+        && !design.bodies.iter().any(|b| b.name == name)
+    {
+        return Err(EngineError::Params(format!("no body `{name}` in the open design")));
+    }
+    let mut out = Vec::with_capacity(if body.is_some() { 1 } else { design.bodies.len() });
+    for b in design.bodies.iter().filter(|b| body.is_none_or(|name| b.name == name)) {
+        let named = |e: fieldcraft_geometry::Error| EngineError::Context { context: format!("body `{}`", b.name), source: Box::new(e.into()) };
+        let m = b.measure().map_err(named)?;
+        let edges: Vec<Value> = b.edges().map_err(named)?.iter().map(|e| json!({"name": e.name, "length": e.length()})).collect();
+        let vertices: Vec<Value> = b.vertices().map_err(named)?.iter().map(|v| json!({"name": v.name, "point": v.point})).collect();
         out.push(json!({
             "name": b.name,
             "volume": m.volume,
@@ -634,6 +646,30 @@ pub(crate) mod tests {
 
     fn kinds(r: &Value) -> Vec<&str> {
         r["findings"].as_array().unwrap().iter().map(|f| f["kind"].as_str().unwrap()).collect()
+    }
+
+    #[test]
+    fn bodies_can_query_one_body_without_omitting_missing_names() {
+        let mut empty = Session::default();
+        assert_eq!(empty.execute("geometry.bodies", &json!({})).unwrap(), json!([]));
+        assert!(empty.execute("geometry.bodies", &json!({"body": "Base"})).is_err());
+        let (_dir, mut s) = design(json!([
+            {"command": "solid.box", "params": {"length": 40, "width": 20, "height": 10, "body_name": "Base"}},
+            {"command": "solid.box", "params": {"length": 10, "width": 10, "height": 5, "body_name": "Other"}},
+        ]));
+        let journal = s.journal.len();
+        let all = s.execute("geometry.bodies", &json!({})).unwrap();
+        assert_eq!(all.as_array().unwrap().len(), 2, "{all}");
+        for name in ["Base", "Other"] {
+            let one = s.execute("geometry.bodies", &json!({"body": name})).unwrap();
+            assert_eq!(one.as_array().unwrap().len(), 1, "{one}");
+            assert_eq!(one[0]["name"], name);
+            assert_eq!(&one[0], all.as_array().unwrap().iter().find(|b| b["name"] == name).unwrap());
+        }
+        let error = s.execute("geometry.bodies", &json!({"body": "Missing"})).unwrap_err().to_string();
+        assert!(error.contains("Missing"), "{error}");
+        assert!(s.execute("geometry.bodies", &json!({"body": 42})).is_err());
+        assert_eq!(s.journal.len(), journal, "queries must not change the model");
     }
 
     /// A design opened as a new model over a sample is untitled, not the sample; undo brings the
