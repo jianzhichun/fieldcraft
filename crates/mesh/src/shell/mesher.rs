@@ -52,20 +52,26 @@ impl Gate for PlateGate {
     fn quad(&self, p: &[P; 4]) -> super::optimize::Verdict {
         match self {
             PlateGate::Shape(g) => g.quad(p),
-            PlateGate::Hm(profile) => {
-                let q = crate::quality::hm_quad(p);
-                super::optimize::Verdict { violation: profile.violation_quad(&q), margin: -profile.violation_quad(&q) }
-            }
+            PlateGate::Hm(profile) => profile.quad(p),
         }
     }
 
     fn tri(&self, p: &[P; 3]) -> super::optimize::Verdict {
         match self {
             PlateGate::Shape(g) => g.tri(p),
-            PlateGate::Hm(profile) => {
-                let t = crate::quality::hm_tri(p);
-                super::optimize::Verdict { violation: profile.violation_tri(&t), margin: -profile.violation_tri(&t) }
-            }
+            PlateGate::Hm(profile) => profile.tri(p),
+        }
+    }
+    fn quad_constraints(&self, p: &[P; 4]) -> Option<Vec<f64>> {
+        match self {
+            PlateGate::Shape(_) => None,
+            PlateGate::Hm(profile) => Gate::quad_constraints(profile, p),
+        }
+    }
+    fn tri_constraints(&self, p: &[P; 3]) -> Option<Vec<f64>> {
+        match self {
+            PlateGate::Shape(_) => None,
+            PlateGate::Hm(profile) => profile.tri_constraints(p),
         }
     }
 }

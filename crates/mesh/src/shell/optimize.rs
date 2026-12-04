@@ -35,6 +35,8 @@ use std::collections::BTreeMap;
 use crate::predicates::{Point2, Sign, orient2d};
 use crate::{Error, Result};
 
+mod joint;
+
 type Q = [f64; 2];
 type P = [f64; 3];
 
@@ -54,6 +56,33 @@ pub struct Verdict {
 pub trait Gate {
     fn quad(&self, p: &[P; 4]) -> Verdict;
     fn tri(&self, p: &[P; 3]) -> Verdict;
+    /// Optional signed, dimensionless constraints for joint repair. The length/order must
+    /// remain constant as corners move; nonnegative values must imply the gate passes.
+    /// Gates without this representation retain their existing single-node search.
+    fn quad_constraints(&self, _p: &[P; 4]) -> Option<Vec<f64>> {
+        None
+    }
+    fn tri_constraints(&self, _p: &[P; 3]) -> Option<Vec<f64>> {
+        None
+    }
+}
+
+impl Gate for crate::quality::QualityProfile {
+    fn quad(&self, p: &[P; 4]) -> Verdict {
+        let v = self.violation_quad(&crate::quality::hm_quad(p));
+        Verdict { violation: v, margin: -v }
+    }
+    fn tri(&self, p: &[P; 3]) -> Verdict {
+        let v = self.violation_tri(&crate::quality::hm_tri(p));
+        Verdict { violation: v, margin: -v }
+    }
+    fn quad_constraints(&self, p: &[P; 4]) -> Option<Vec<f64>> {
+        crate::quality::QualityProfile::quad_constraints(self, p)
+    }
+    fn tri_constraints(&self, p: &[P; 3]) -> Option<Vec<f64>> {
+        let t = crate::quality::hm_tri(p);
+        Some(vec![(t.min_angle - self.tri_angle_min) / self.tri_angle_min, (self.tri_angle_max - t.max_angle) / self.tri_angle_max])
+    }
 }
 
 /// A gate on corner angles and the ratio of the longest to the shortest edge: the shape limits
@@ -556,13 +585,18 @@ pub fn optimize(mesh: &mut PlaneMesh, gate: &dyn Gate, lift: &dyn Fn(Q) -> P, op
     let mut report = OptimizeReport { failing_before: w.failing(), ..OptimizeReport::default() };
     if report.failing_before > 0 {
         let mut early = w.smooth(opts.smoothing_sweeps);
-        early |= w.search(opts.search_passes);
+        let mut stalled = !w.search(opts.search_passes);
+        early |= !stalled;
         let (resplits, more) = w.resplit(opts.resplit_rounds);
         report.resplits = resplits;
         early |= more;
         if resplits > 0 {
             early |= w.smooth(opts.smoothing_sweeps);
-            early |= w.search(opts.search_passes);
+            stalled = !w.search(opts.search_passes);
+            early |= !stalled;
+        }
+        if stalled && w.failing() > 0 {
+            w.joint_repair(opts.search_passes);
         }
         if opts.max_triangles > 0 {
             report.triangles = 2 * w.split(opts.max_triangles);

@@ -144,6 +144,12 @@ pub fn hm_quad(p: &[P; 4]) -> HmQuad {
 /// min / max of det J at the 2 × 2 Gauss points of the element projected onto its mean plane
 /// (the sum of the two triangle normals of the P0–P2 split); −1 when none is positive.
 fn planar_jacobian(p: &[P; 4]) -> f64 {
+    let dets = planar_determinants(p);
+    let max = dets.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if max > 0.0 { dets.iter().copied().fold(f64::INFINITY, f64::min) / max } else { -1.0 }
+}
+
+fn planar_determinants(p: &[P; 4]) -> Vec<f64> {
     let n1 = cross(sub(p[1], p[0]), sub(p[2], p[0]));
     let n2 = cross(sub(p[2], p[0]), sub(p[3], p[0]));
     let n = add(n1, n2);
@@ -169,8 +175,7 @@ fn planar_jacobian(p: &[P; 4]) -> f64 {
             j[0][0] * j[1][1] - j[0][1] * j[1][0]
         })
         .collect();
-    let max = dets.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    if max > 0.0 { dets.iter().copied().fold(f64::INFINITY, f64::min) / max } else { -1.0 }
+    dets
 }
 
 pub fn hm_tri(p: &[P; 3]) -> HmTri {
@@ -229,6 +234,29 @@ impl QualityProfile {
             length_min: 0.0075,
             length_max: 0.020,
         }
+    }
+
+    /// Signed constraints for a joint move; nonnegative means passing. Expanding the
+    /// Jacobian into all Gauss-point pairs avoids differentiating a switching min/max.
+    /// These inequalities are equivalent to the existing shape gates, not new limits.
+    pub(crate) fn quad_constraints(&self, p: &[P; 4]) -> Option<Vec<f64>> {
+        let q = hm_quad(p);
+        let dets = planar_determinants(p);
+        let mean = dets.iter().sum::<f64>() / 4.0;
+        if !mean.is_finite() || mean <= 0.0 || self.jacobian_min <= 0.0 {
+            return None;
+        }
+        let mut constraints: Vec<f64> =
+            dets.iter().flat_map(|a| dets.iter().map(move |b| (a - self.jacobian_min * b) / (self.jacobian_min * mean))).collect();
+        constraints.extend([
+            (self.aspect_max - q.aspect) / self.aspect_max,
+            (self.skew_max - q.skew) / self.skew_max,
+            (self.warp_max - q.warp) / self.warp_max,
+            (q.min_angle - self.quad_angle_min) / self.quad_angle_min,
+            (self.quad_angle_max - q.max_angle) / self.quad_angle_max,
+            (self.taper_max - q.taper) / self.taper_max,
+        ]);
+        Some(constraints)
     }
 
     fn quad_terms(&self, q: &HmQuad) -> [(&'static str, f64); 7] {
@@ -984,6 +1012,24 @@ mod tests {
                 ("max length", t.edge_max, r[8]),
             ] {
                 near(ours, theirs, what, i);
+            }
+        }
+    }
+
+    #[test]
+    fn joint_constraints_preserve_the_original_shape_gates_and_units() {
+        let profile = QualityProfile::hm_4_9();
+        for scale in [1e-3, 1.0, 1e3] {
+            for i in 1..8 {
+                for j in 1..8 {
+                    for z in [0.0, 0.17] {
+                        let p = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.4 + 0.173 * i as f64, 0.5 + 0.191 * j as f64, z], [0.0, 1.0, 0.0]]
+                            .map(|p| p.map(|v| v * scale));
+                        let constraints = profile.quad_constraints(&p).unwrap();
+                        assert_eq!(constraints.len(), 22);
+                        assert_eq!(constraints.iter().all(|v| *v >= 0.0), profile.violation_quad(&hm_quad(&p)) == 0.0, "{p:?}");
+                    }
+                }
             }
         }
     }
