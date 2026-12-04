@@ -221,7 +221,8 @@ fn cord2r_long_forward_chain_is_iterative() {
 
 #[test]
 fn written_cord2r_axes_read_back_with_each_actual_ply_direction() {
-    let first = read(&deck(FRAME, SHELLS, LAMINATE)).model;
+    let input = format!("SOL 101\nCEND\nSUBCASE 1\nSPC=1\nBEGIN BULK\n{}SPC1,1,123456,1,THRU,6\nENDDATA\n", deck(FRAME, SHELLS, LAMINATE));
+    let first = read(&input).model;
     let written = crate::nastran::write(&first, Preset::MmTonneS).unwrap();
     let second = read(&written);
     assert_eq!(second.unknown_count, 0, "{:?}", second.unknown_all);
