@@ -2900,7 +2900,8 @@ pub const MESH_PLAN_APPLY: &[Field] = &[
     text("name", "Save as").help("The name a plan given as an object is saved under.").hint("Plan-<body>"),
 ];
 pub const MESH_PLAN_DELETE: &[Field] = existing!("Mesh plan", C::MeshPlan);
-pub const BODIES: &[Field] = &[reference("body", "Body", C::Body).help("Query only this body, without measuring the other bodies.").hint("every body")];
+pub const BODIES: &[Field] =
+    &[reference("body", "Body", C::Body).help("Query only this body, without measuring the other bodies.").hint("every body")];
 pub const FEATURES: &[Field] = &[reference("body", "Body", C::Body).help("Only this body's features.").hint("every body")];
 pub const GEOMETRY_CHECK: &[Field] = &[
     reference("body", "Body", C::Body).help("The body to check; every body when empty.").hint("every body"),
