@@ -39,7 +39,7 @@ fn a_pbeam_rounded_at_the_disc_bound_keeps_its_numbers() {
     assert!((area - 3.141593e-6).abs() < 1e-20);
     assert!((iy - 0.7853982e-12).abs() < 1e-26 && iy == iz);
     assert!((torsion - 1.5707964e-12).abs() < 1e-26);
-    assert!(fails(&input.replace(".7853982", ".784")).contains("below A²/2π"));
+    assert!(fails(&input.replace(".7853982", ".784").replace("1.5707964", "1.5")).contains("below A²/2π"));
 }
 
 /// The same two grids and a shell in small, large and free fields.
