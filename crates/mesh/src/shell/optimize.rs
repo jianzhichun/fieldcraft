@@ -237,16 +237,22 @@ impl Work<'_> {
 
     /// (summed violation, worst margin) of the elements round node `n`.
     fn cost(&self, n: u32) -> (f64, f64) {
+        self.cost_and_failing(n).0
+    }
+
+    fn cost_and_failing(&self, n: u32) -> ((f64, f64), usize) {
         let mut v = 0.0;
         let mut m = f64::INFINITY;
+        let mut failing = 0;
         for &e in self.around.get(n as usize).map(Vec::as_slice).unwrap_or(&[]) {
             if let Some(el) = self.elements.get(e) {
                 let d = self.verdict(el);
                 v += d.violation;
                 m = m.min(d.margin);
+                failing += usize::from(d.violation > 0.0);
             }
         }
-        (v, m)
+        ((v, m), failing)
     }
 
     fn failing(&self) -> usize {
@@ -360,6 +366,9 @@ impl Work<'_> {
         ];
         /// Steps as fractions of the local edge length.
         const STEPS: [f64; 5] = [0.3, 0.15, 0.075, 0.035, 0.015];
+        // A near-threshold feasible basin can be narrower than the coarse stencil.
+        // Refine only a stalled, failing star, without adding failures to that star.
+        const FINE_STEPS: [f64; 4] = [0.0075, 0.0035, 0.0015, 0.00075];
         for _ in 0..passes {
             let mut nodes: Vec<u32> = Vec::new();
             for e in self.elements.iter().filter(|e| self.verdict(e).violation > 0.0) {
@@ -376,23 +385,28 @@ impl Work<'_> {
             }
             let mut improved = 0usize;
             for n in nodes {
-                let start = self.cost(n);
+                let (start, failing) = self.cost_and_failing(n);
                 let mut best = (start, self.position(n));
                 let h = self.local_length(n);
-                for s in STEPS {
-                    let base = best.1;
-                    for d in DIRS {
-                        let p = [base[0] + s * h * d[0], base[1] + s * h * d[1]];
-                        if let Some(slot) = self.nodes.get_mut(n as usize) {
-                            *slot = p;
-                        }
-                        let c = self.cost(n);
-                        if c.0 < best.0.0 || (c.0 == best.0.0 && c.1 > best.0.1) {
-                            best = (c, p);
-                        }
+                for (fine, steps) in [(false, STEPS.as_slice()), (true, FINE_STEPS.as_slice())] {
+                    if fine && (best.0 != start || failing == 0) {
+                        break;
                     }
-                    if let Some(slot) = self.nodes.get_mut(n as usize) {
-                        *slot = best.1;
+                    for &s in steps {
+                        let base = best.1;
+                        for d in DIRS {
+                            let p = [base[0] + s * h * d[0], base[1] + s * h * d[1]];
+                            if let Some(slot) = self.nodes.get_mut(n as usize) {
+                                *slot = p;
+                            }
+                            let (c, candidate_failing) = self.cost_and_failing(n);
+                            if (!fine || candidate_failing <= failing) && (c.0 < best.0.0 || (c.0 == best.0.0 && c.1 > best.0.1)) {
+                                best = (c, p);
+                            }
+                        }
+                        if let Some(slot) = self.nodes.get_mut(n as usize) {
+                            *slot = best.1;
+                        }
                     }
                 }
                 if best.0 != start {

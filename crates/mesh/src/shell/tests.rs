@@ -1333,3 +1333,60 @@ fn a_slit_narrower_than_the_equivalence_is_closed() {
     assert!(closed.merged >= 4, "{}", closed.merged);
     assert_eq!(closed.nodes.len() + closed.merged, open.nodes.len());
 }
+
+mod pattern_search_precision {
+    use crate::quality::QualityProfile;
+    use crate::shell::mesher::PlateGate;
+    use crate::shell::optimize::{Gate, OptimizeOptions, PlaneMesh, Verdict, optimize};
+
+    fn star(offset: f64) -> PlaneMesh {
+        // Independently constructed symmetric four-quad star. At its centre all four
+        // Jacobians are just over 0.7; its acceptable basin is narrower than 0.015 h.
+        let a = 0.766;
+        PlaneMesh {
+            nodes: vec![[1.0, 0.0], [a, a], [0.0, 1.0], [-a, a], [-1.0, 0.0], [-a, -a], [0.0, -1.0], [a, -a], [offset, 0.0]],
+            quads: vec![[8, 0, 1, 2], [8, 2, 3, 4], [8, 4, 5, 6], [8, 6, 7, 0]],
+            tris: Vec::new(),
+            fixed: 8,
+        }
+    }
+
+    fn options() -> OptimizeOptions {
+        OptimizeOptions { smoothing_sweeps: 0, search_passes: 40, resplit_rounds: 0, max_triangles: 0 }
+    }
+
+    #[test]
+    fn a_fine_search_resolves_a_narrow_hm_gate_basin() {
+        let mut mesh = star(0.0015);
+        let boundary = mesh.nodes[..mesh.fixed].to_vec();
+        let r = optimize(&mut mesh, &PlateGate::Hm(QualityProfile::hm_4_9()), &|p| [p[0], p[1], 0.0], &options()).unwrap();
+        assert_eq!(r.failing_before, 2);
+        assert_eq!(r.failing_after, 0, "{r:?}");
+        assert_eq!(&mesh.nodes[..mesh.fixed], boundary.as_slice());
+        assert_eq!(mesh.quads.len(), 4);
+        assert!(mesh.tris.is_empty());
+    }
+
+    struct SumTradeoff;
+    impl Gate for SumTradeoff {
+        fn quad(&self, p: &[[f64; 3]; 4]) -> Verdict {
+            // The coarse stencil misses this small, continuous depression in summed
+            // violation. Entering it would reduce that sum but turn one failure into two.
+            let bump = (1.0 - ((p[0][0] - 0.005) / 0.005).abs()).max(0.0) * (1.0 - p[0][1].abs() / 0.005).max(0.0);
+            let v = if p[1][0] > 0.5 { 0.01 - 0.006 * bump } else if p[1][1] > 0.5 { 0.001 * bump } else { 0.0 };
+            Verdict { violation: v, margin: -v }
+        }
+        fn tri(&self, _: &[[f64; 3]; 3]) -> Verdict {
+            Verdict { violation: f64::INFINITY, margin: f64::NEG_INFINITY }
+        }
+    }
+
+    #[test]
+    fn a_fine_search_does_not_trade_one_failure_for_two() {
+        let mut mesh = star(0.0);
+        let before = mesh.clone();
+        let r = optimize(&mut mesh, &SumTradeoff, &|p| [p[0], p[1], 0.0], &options()).unwrap();
+        assert_eq!((r.failing_before, r.failing_after), (1, 1));
+        assert_eq!(mesh, before);
+    }
+}
