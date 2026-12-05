@@ -14,13 +14,13 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
-fn signed(w: &Work<'_>, elements: &[usize]) -> Option<Vec<f64>> {
+fn signed(w: &Work<'_>, elements: &[usize], active: &[u32]) -> Option<Vec<f64>> {
     let mut out = Vec::new();
     for &i in elements {
         let e = w.elements.get(i)?;
         let values = match e {
-            Element::Quad(q) => w.gate.quad_constraints(&q.map(|n| (w.lift)(w.position(n))))?,
-            Element::Tri(t) => w.gate.tri_constraints(&t.map(|n| (w.lift)(w.position(n))))?,
+            Element::Quad(q) => w.gate.quad_active_constraints(&q.map(|n| (w.lift)(w.position(n))), &q.map(|n| active.contains(&n)))?,
+            Element::Tri(t) => w.gate.tri_active_constraints(&t.map(|n| (w.lift)(w.position(n))), &t.map(|n| active.contains(&n)))?,
         };
         if values.is_empty() {
             return None;
@@ -106,17 +106,17 @@ impl Patch {
             if failures(w, &self.elements)? == 0 {
                 break;
             }
-            let values = signed(w, &self.elements)?;
+            let values = signed(w, &self.elements, &self.nodes)?;
             let worst = values.iter().copied().fold(f64::INFINITY, f64::min);
             let mut jacobian = vec![vec![0.0; dims]; values.len()];
             for j in 0..dims {
                 let mut sample = x.clone();
                 sample[j] += DIFFERENCE;
                 self.place(w, &sample);
-                let plus = signed(w, &self.elements)?;
+                let plus = signed(w, &self.elements, &self.nodes)?;
                 sample[j] -= 2.0 * DIFFERENCE;
                 self.place(w, &sample);
-                let minus = signed(w, &self.elements)?;
+                let minus = signed(w, &self.elements, &self.nodes)?;
                 if plus.len() != values.len() || minus.len() != values.len() {
                     return None;
                 }
@@ -131,7 +131,7 @@ impl Patch {
                 let alpha = 2f64.powi(-k);
                 let trial: Vec<f64> = x.iter().zip(&step).map(|(x, d)| (x + alpha * d).clamp(-BOUND, BOUND)).collect();
                 self.place(w, &trial);
-                if let Some(next) = signed(w, &self.elements)
+                if let Some(next) = signed(w, &self.elements, &self.nodes)
                     && next.len() == values.len()
                     && next.iter().copied().fold(f64::INFINITY, f64::min) > worst + 1e-9
                     && failures(w, &self.elements).is_some()

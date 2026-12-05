@@ -229,6 +229,14 @@ pub(super) fn improve(data: &mut PlateData, plate: &super::Plate, gate: &PlateGa
     let r = optimize(&mut pm, gate as &dyn Gate, &lift, &improvement.options)?;
     data.failing_before = r.failing_before;
     data.failing_after = r.failing_after;
+    if let PlateGate::Hm(profile) = gate {
+        use fieldcraft_model::units::{Quantity, Typed, geometry_amount};
+        // Profiles store metres; plate coordinates use the documented geometry frame.
+        let bounds = [profile.length_min, profile.length_max].map(|v| geometry_amount(Quantity::Length, Typed::new(v, "m")));
+        let lengths = super::optimize::optimize_lengths(&mut pm, gate, &lift, bounds, improvement.options.search_passes)?;
+        // Length counts remain separate: never add them to the existing shape report.
+        data.failing_after = lengths.shape_failing_after;
+    }
     data.triangles = r.triangles;
     data.nodes = pm.nodes;
     data.elements = pm.quads.iter().map(|q| q.to_vec()).chain(pm.tris.iter().map(|t| t.to_vec())).collect();
