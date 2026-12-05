@@ -15,7 +15,17 @@ pub struct LengthReport {
 }
 
 fn distance(a: P, b: P) -> f64 {
-    a.iter().zip(b).map(|(a, b)| (a - b).powi(2)).sum::<f64>().sqrt()
+    a.iter().zip(b).fold(0., |d, (a, b)| libm::hypot(d, a - b))
+}
+
+fn finite_polygon<const N: usize>(p: &[P; N]) -> bool {
+    p.iter().flatten().all(|v| v.is_finite()) && (0..N).all(|i| distance(p[i], p[(i + 1) % N]).is_finite())
+}
+
+fn finite_mesh(mesh: &PlaneMesh, lift: &dyn Fn([f64; 2]) -> P) -> bool {
+    mesh.nodes.iter().all(|p| p.iter().all(|v| v.is_finite()) && lift(*p).iter().all(|v| v.is_finite()))
+        && mesh.quads.iter().all(|q| finite_polygon(&q.map(|n| lift(mesh.nodes[n as usize]))))
+        && mesh.tris.iter().all(|q| finite_polygon(&q.map(|n| lift(mesh.nodes[n as usize]))))
 }
 
 struct Objective<'a> {
@@ -28,6 +38,9 @@ impl Objective<'_> {
         [length / self.bounds[0] - 1., 1. - length / self.bounds[1]]
     }
     fn verdict<const N: usize>(&self, mut shape: Verdict, p: &[P; N]) -> Verdict {
+        if !finite_polygon(p) {
+            return Verdict { violation: f64::INFINITY, margin: f64::NEG_INFINITY };
+        }
         let edges = (0..N).map(|i| distance(p[i], p[(i + 1) % N]));
         let low = edges.clone().fold(f64::INFINITY, f64::min);
         let high = edges.fold(0.0, f64::max);
@@ -41,8 +54,15 @@ impl Objective<'_> {
         // Only the PATCH's actual movable corners decide activity, never a
         // coordinate match or the plate-wide free set. Immutable violations stay
         // in the full verdict and actual counts, not the linear search objective.
+        let finite = finite_polygon(p);
         for i in 0..N {
-            values.extend(if active[i] || active[(i + 1) % N] { self.edge(p[i], p[(i + 1) % N]) } else { [1.0; 2] });
+            values.extend(if !finite {
+                [f64::NEG_INFINITY; 2]
+            } else if active[i] || active[(i + 1) % N] {
+                self.edge(p[i], p[(i + 1) % N])
+            } else {
+                [1.0; 2]
+            });
         }
         values
     }
@@ -109,6 +129,9 @@ pub fn optimize_lengths(
     // Use optimize's input validation before indexing caller-provided connectivity.
     let none = OptimizeOptions { smoothing_sweeps: 0, search_passes: 0, resplit_rounds: 0, max_triangles: 0 };
     optimize(mesh, shape, lift, &none)?;
+    if !finite_mesh(mesh, lift) {
+        return Err(Error::Invalid("nonfinite lifted plate geometry or edge length".into()));
+    }
     let before = length_failures(mesh, lift, bounds);
     let original = mesh.clone();
     let protected = verdicts(mesh, shape, lift);
@@ -134,7 +157,8 @@ pub fn optimize_lengths(
     };
     let after = length_failures(mesh, lift, bounds);
     let shapes = verdicts(mesh, shape, lift);
-    let accepted = after < before
+    let accepted = finite_mesh(mesh, lift)
+        && after < before
         && original.quads == mesh.quads
         && original.tris == mesh.tris
         && original.nodes[..original.fixed] == mesh.nodes[..mesh.fixed]
@@ -217,6 +241,42 @@ mod tests {
         assert!(objective.quad(&p).violation > 0., "search masking cannot exempt actual length failures");
     }
     #[test]
+    fn nonfinite_lift_cannot_hide_behind_a_passing_shape_gate() {
+        struct Pass;
+        impl Gate for Pass {
+            fn quad(&self, _: &[P; 4]) -> Verdict {
+                Verdict { violation: 0., margin: 1. }
+            }
+            fn tri(&self, _: &[P; 3]) -> Verdict {
+                Verdict { violation: 0., margin: 1. }
+            }
+            fn quad_constraints(&self, _: &[P; 4]) -> Option<Vec<f64>> {
+                Some(vec![1.])
+            }
+        }
+        let objective = Objective { shape: &Pass, bounds: [7.5, 20.] };
+        for invalid in [f64::NAN, f64::INFINITY] {
+            let mut p = [[0., 0., 0.], [10., 0., 0.], [10., 10., 0.], [0., 10., 0.]];
+            p[2][2] = invalid;
+            assert_eq!(objective.quad(&p).violation, f64::INFINITY);
+            assert!(objective.quad_active_constraints(&p, &[false; 4]).unwrap().iter().any(|v| !v.is_finite()));
+            let mut m = star();
+            let old = m.clone();
+            // Every trial displacement of the interior node leaves the finite
+            // lift domain. The supplied shape gate deliberately ignores this.
+            let lift = |p: [f64; 2]| [p[0], p[1], if p[0] > 0. && p[0] < 20. && p[1] > 0. && p[1] < 20. && p != [7., 10.] { invalid } else { 0. }];
+            let r = optimize_lengths(&mut m, &Pass, &lift, [7.5, 20.], 40).unwrap();
+            assert!(!r.accepted);
+            assert_eq!(m, old);
+            let mut bad = old;
+            bad.nodes[8] = [8., 10.];
+            assert!(!finite_mesh(&bad, &lift), "final candidate check must reject nonfinite lifted coordinates");
+        }
+        assert!(distance([0.; 3], [1e200, 0., 0.]).is_finite());
+        assert!(!finite_polygon(&[[f64::MAX, 0., 0.], [-f64::MAX, 0., 0.], [0., 1., 0.]]));
+    }
+
+    #[test]
     fn immutable_short_edges_are_reported_not_exempted() {
         let mut m = star();
         m.fixed = m.nodes.len();
@@ -225,6 +285,7 @@ mod tests {
         let r = optimize_lengths(&mut m, &QualityProfile::hm_4_9(), &lift, [7.5, 20.], 40).unwrap();
         assert_eq!((r.failing_before, r.failing_after), (2, 2));
         assert!(!r.accepted);
+        assert!(!r.stopped_early, "disabled stages and an immovable mesh do not exhaust a search budget");
         assert_eq!(m.nodes, old.nodes);
         for b in [[0., 20.], [f64::NAN, 20.], [8., 7.]] {
             assert!(optimize_lengths(&mut m, &QualityProfile::hm_4_9(), &lift, b, 40).is_err());

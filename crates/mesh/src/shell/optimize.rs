@@ -595,14 +595,14 @@ pub fn optimize(mesh: &mut PlaneMesh, gate: &dyn Gate, lift: &dyn Fn(Q) -> P, op
     }
     let mut report = OptimizeReport { failing_before: w.failing(), ..OptimizeReport::default() };
     if report.failing_before > 0 {
-        let mut early = w.smooth(opts.smoothing_sweeps);
+        let mut early = opts.smoothing_sweeps > 0 && w.smooth(opts.smoothing_sweeps);
         let mut stalled = !w.search(opts.search_passes);
         early |= !stalled;
-        let (resplits, more) = w.resplit(opts.resplit_rounds);
+        let (resplits, more) = if opts.resplit_rounds > 0 { w.resplit(opts.resplit_rounds) } else { (0, false) };
         report.resplits = resplits;
         early |= more;
         if resplits > 0 {
-            early |= w.smooth(opts.smoothing_sweeps);
+            early |= opts.smoothing_sweeps > 0 && w.smooth(opts.smoothing_sweeps);
             stalled = !w.search(opts.search_passes);
             early |= !stalled;
         }
