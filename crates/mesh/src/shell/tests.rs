@@ -27,6 +27,7 @@ fn dimension_repair_uses_geometry_lengths_without_changing_shape_counts() {
         layout: "whole",
         failing_before: 0,
         failing_after: 0,
+        length_failing: 0,
         triangles: 0,
         point_nodes: vec![],
     };
