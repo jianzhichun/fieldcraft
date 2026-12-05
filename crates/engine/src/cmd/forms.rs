@@ -458,6 +458,17 @@ pub const MASS_PROPERTIES: &[Field] = &[];
 pub const RESULTANT: &[Field] = &[
     reference("step", "Step", C::Step).help("A static step; the only one when empty.").hint("the static step"),
     xyz("about", "About", D::Length).help("The point the moment is taken about.").hint("the origin"),
+    group(
+        "split",
+        "Bands",
+        &[
+            choice("axis", "Axis", &[("x", "X"), ("y", "Y"), ("z", "Z")]).help("The coordinate the bands run along.").def("\"z\""),
+            num("origin", "Origin", D::Length).help("The first band's lower edge.").def("0"),
+            num("size", "Size", D::Length).help("The width of each band.").def("100"),
+        ],
+    )
+    .help("Divide each load's forces into coordinate bands."),
+    num("below", "Near feet", D::Length).help("A Z plane: the part of each load below it is reported as near the feet."),
 ];
 
 pub const PRESSURE_FIELD: &[Field] = &[
