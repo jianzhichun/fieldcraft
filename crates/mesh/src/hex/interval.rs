@@ -21,10 +21,15 @@
 //! increase costs least in squared relative error `((x − g)/g)²`, preferring, for parity, variables that
 //! no equality couples to other faces (until a loop keeps coming back: free curves shared only by
 //! loops round a point cannot fix their parity together). Increments only make the counts never coarser than asked
-//! and make termination provable for feasible systems up to the step cap; an infeasible system
+//! and make termination provable for feasible systems up to the step cap. Before repairing loops
+//! incrementally, a bounded simultaneous GF(2) solve (with a binary lift for modulo four) tries
+//! their uncoupled curves together, avoiding remainder cycles that only inflate counts. Every
+//! candidate retains all original constraints and exact seeds; an infeasible system
 //! (one that only grows) hits the cap and is reported, never looped on.
 
 use crate::{Error, Result};
+
+mod parity;
 
 /// The smallest division goal the error divides by.
 const MIN_GOAL: f64 = 1e-3; // unit-factors: a count of divisions
@@ -158,6 +163,9 @@ impl Intervals {
         };
         // How often each parity constraint has been repaired.
         let mut repaired = vec![0usize; self.multiple.len()];
+        // The optional binary system may be inconsistent until coupled curves move.
+        // Do not retry that dense solve after every single incremental fallback step.
+        let mut joint_parity_tried = false;
         let total: usize = x.iter().sum();
         let constraints = self.equal.len() + self.multiple.len() + self.at_least.len() + self.exceed.len();
         let max_steps = total.saturating_mul(8).saturating_add(64 * (n + constraints)).saturating_add(1000);
@@ -221,6 +229,15 @@ impl Intervals {
                 }
             }
             if raise.is_none() {
+                // A parity remainder can circulate round many shared loops under single
+                // increments. Repair all uncoupled counts together; the candidate must
+                // satisfy every original constraint before it replaces this solution.
+                if !joint_parity_tried && self.multiple.iter().any(|(l, m)| !sum(l, &x).is_multiple_of(*m)) {
+                    joint_parity_tried = true;
+                    if let Some(counts) = parity::repair(self, &x, &coupled) {
+                        return Ok(counts);
+                    }
+                }
                 for (k, (l, m)) in self.multiple.iter().enumerate() {
                     if !sum(l, &x).is_multiple_of(*m) {
                         // Only a variable listed a number of times that is not a multiple of the
@@ -275,6 +292,68 @@ impl Intervals {
 mod tests {
     use super::*;
     use crate::hex::tie::nudge;
+
+    #[test]
+    fn parity_cycles_do_not_refine_shared_curves_to_pay_for_an_odd_loop() {
+        // Three free faces round a point: each owns one short exterior curve.
+        // Their odd remainders cannot all be fixed by the shared curves alone.
+        // Greedy single increments circulate round the cycle, refining the long
+        // shared curves until another increment costs more than an exterior one.
+        let mut p = Intervals::default();
+        for g in [10., 10., 10., 1., 1., 1.] {
+            p.var(g, 1);
+        }
+        for v in [vec![0, 1, 3], vec![1, 2, 4], vec![2, 0, 5]] {
+            p.multiple.push((v, 2));
+        }
+        let x = p.solve().unwrap();
+        assert!(x[..3].iter().all(|&n| n <= 11), "{x:?}");
+        assert!(x[3..].iter().all(|&n| n <= 2), "{x:?}");
+        assert!(x.iter().sum::<usize>() <= 36, "{x:?}");
+        for (v, m) in &p.multiple {
+            assert_eq!(v.iter().map(|&i| x[i]).sum::<usize>() % m, 0);
+        }
+    }
+
+    #[test]
+    fn joint_parity_lifts_fourfold_loops_without_changing_exact_counts() {
+        let mut p = Intervals::default();
+        for g in [3., 3., 3., 3.] {
+            p.var(g, 1);
+        }
+        p.fixed = vec![Some("exact three".into())];
+        p.multiple = vec![(vec![0, 1], 2), (vec![1, 2], 4), (vec![3, 3], 4)];
+        let before = vec![3; 4];
+        let x = parity::repair(&p, &before, &[false; 4]).unwrap();
+        assert_eq!(before, vec![3; 4]);
+        assert_eq!(x[0], 3);
+        assert!(x.iter().zip(&before).all(|(&a, &b)| a >= b && a <= b + 3));
+        for (v, m) in &p.multiple {
+            assert_eq!(v.iter().map(|&i| x[i]).sum::<usize>() % m, 0);
+        }
+        // A parity repair must not silently violate a satisfied dominance constraint.
+        p.exceed.push((vec![0], vec![3], 0));
+        assert!(parity::repair(&p, &before, &[false; 4]).is_none());
+        assert_eq!(before, vec![3; 4]);
+        // Coupled and fixed variables are never moved to force a binary solution.
+        assert!(parity::repair(&p, &before, &[true; 4]).is_none());
+    }
+
+    #[test]
+    fn incompatible_uncoupled_parity_falls_back_without_refining_free_loops() {
+        let mut p = Intervals::default();
+        let free: Vec<usize> = (0..4096).map(|_| p.var(1., 1)).collect();
+        p.multiple.push((free.clone(), 2));
+        for _ in 0..1023 {
+            let a = p.var(1., 1);
+            let b = p.var(1., 1);
+            p.equal.push((vec![a], vec![b]));
+            p.multiple.push((vec![a], 2));
+        }
+        let x = p.solve().unwrap();
+        assert!(free.iter().all(|&i| x[i] == 1));
+        assert!(x[4096..].iter().all(|&v| v == 2));
+    }
 
     #[test]
     fn rounds_goals_without_constraints() {

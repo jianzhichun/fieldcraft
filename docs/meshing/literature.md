@@ -1087,8 +1087,15 @@ record or the publisher; the others are cited by venue only.
   even (or multiple-of-four) loop sums, minimum loop sums, and dominance (`Σ_A ≥ Σ_B + d`: a side of a
   triangle primitive shorter than the other two together). `hex::interval` uses incremental repair from the
   rounded goals with increments only, chosen by squared relative error; it is bounded and reports an
-  infeasible system instead of looping. Mitchell's integer-linear-algebra solver (Hermite normal form plus
-  nullspace improvement) is the upgrade if the increment-only scheme proves too coarse. A curve's goal is
+  infeasible system instead of looping. A bounded optional parity repair solves the uncoupled loop
+  congruences together by Gaussian elimination over GF(2), lifting modulo-four loops through low/high
+  bits (ordinary linear algebra over a field: D. S. Dummit, R. M. Foote, *Abstract Algebra*, 3rd ed.,
+  Wiley, 2004). It tries once per assignment, never decreases counts, preserves exact seeds and all
+  original constraints, and falls back unchanged if the lift or a constraint fails; the cheapest-column
+  basis is not claimed to be a minimum-weight binary solution. This prevents odd remainders circulating
+  through shared loops from causing needless refinement. Mitchell's integer-linear-algebra solver
+  (Hermite normal form plus nullspace improvement) remains the upgrade for coupled equalities if the
+  increment-only scheme proves too coarse. A curve's goal is
   its length in units of the size field, raised to a floor from the curve's chordal deviation: the
   geometric size map of a curve (P. J. Frey, P.-L. George, *Mesh Generation: Application to Finite
   Elements*, 2nd ed., Wiley–ISTE, 2008), where a piece of radius `ρ` whose chord stays within the
