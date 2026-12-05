@@ -308,6 +308,13 @@ pub(super) fn count_failing(data: &mut PlateData, plate: &super::Plate, gate: &P
     data.failing_after = failing;
 }
 
+/// Whether a free remesh is strictly better than the structured mesh: shape failures first
+/// (never spent for lengths), then length failures, then element count. Used only where a
+/// restored plate's layout is compared, but the ordering itself is general and pinned by test.
+pub(super) fn prefer_free(structured: &PlateData, free: &PlateData) -> bool {
+    (free.failing_after, free.length_failing, free.elements.len()) < (structured.failing_after, structured.length_failing, structured.elements.len())
+}
+
 /// Mesh every plate of `complex` with elements of `opts.kind` sized by `field`, conforming on the
 /// curves the plates share.
 pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOptions) -> Result<ShellMesh> {
@@ -550,7 +557,7 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
                         && !matches!(schemes[p], Scheme::Free)
                         && let Ok(mut free) = whole_plate(plate, &Scheme::Free, &chains, &chain_points, field, &opts.quad, quads, opts.decompose)
                         && improve(&mut free, plate, g, opts).is_ok()
-                        && (free.failing_after, free.length_failing, free.elements.len()) < (d.failing_after, d.length_failing, d.elements.len())
+                        && prefer_free(&d, &free)
                     {
                         d = free;
                     }
