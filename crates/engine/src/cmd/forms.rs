@@ -1723,6 +1723,11 @@ pub const CONTACT_FIND: &[Field] = &[
 
 const BODY: Field =
     reference("body", "Body", C::Body).help("The body to mesh; every body of the design when empty.").hint("every body of the design");
+const MESH_BODIES: Field =
+    references("bodies", "Bodies", C::Body).help("Only these bodies; every body of the design when empty.").hint("every body of the design");
+const MESH_EXCLUDE: Field = references("exclude", "Exclude bodies", C::Body)
+    .help("Every body of the design except these: for parts represented by lumped masses rather than meshed.")
+    .hint("none");
 const SURFACE: Field =
     int("surface", "Imported surface", 0, 1_000_000).help("An imported surface mesh to mesh instead of a design body.").hint("instead of a body");
 const TOLERANCE: Field = positive("tolerance", "Chordal tolerance", D::Length)
@@ -1740,6 +1745,8 @@ const FEATURE_ANGLE: Field = range("feature_angle", "Feature angle", D::Degree, 
 
 pub const TET: &[Field] = &[
     BODY,
+    MESH_BODIES,
+    MESH_EXCLUDE,
     positive("size", "Element size", D::Length)
         .help("Target element edge length. Several elements through the thinnest wall are needed for accurate stresses.")
         .hint("1/20 of the diagonal"),
@@ -1768,6 +1775,8 @@ const HEX_ORDER: Field =
 
 pub const HEX_GENERATE: &[Field] = &[
     BODY,
+    MESH_BODIES,
+    MESH_EXCLUDE,
     HEX_SIZE,
     HEX_ORDER,
     choice(
@@ -1799,6 +1808,8 @@ const HEX_METHOD_NOTES: &[(&str, &str)] = &[
 
 pub const HEX_SWEEP: &[Field] = &[
     BODY,
+    MESH_BODIES,
+    MESH_EXCLUDE,
     HEX_SIZE,
     HEX_ORDER,
     choice("method", "Method", &[("swept", "Any sweep"), ("extrude", "Extrude"), ("sweep", "Sweep"), ("revolve", "Revolve")])
@@ -1811,7 +1822,7 @@ pub const HEX_SWEEP: &[Field] = &[
     FEATURE_ANGLE,
 ];
 
-pub const HEX_MAPPED: &[Field] = &[BODY, HEX_SIZE, HEX_ORDER, TOLERANCE, WELD, WELD_DISTANCE, FEATURE_ANGLE];
+pub const HEX_MAPPED: &[Field] = &[BODY, MESH_BODIES, MESH_EXCLUDE, HEX_SIZE, HEX_ORDER, TOLERANCE, WELD, WELD_DISTANCE, FEATURE_ANGLE];
 
 pub const HEX_BLOCKS: &[Field] = &[
     references("bodies", "Cells", C::Body)
@@ -2054,6 +2065,8 @@ pub const SYMMETRY: &[Field] = &[
 
 pub const HEX_OCTREE: &[Field] = &[
     BODY,
+    MESH_BODIES,
+    MESH_EXCLUDE,
     HEX_SIZE,
     TOLERANCE,
     int("max_depth", "Refinement levels", 0, 5)

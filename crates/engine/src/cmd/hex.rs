@@ -15,7 +15,7 @@ use crate::{CommandKind, CommandSpec, EngineError, Result, Session};
 pub const HEX_GENERATE: CommandSpec = CommandSpec {
     id: "mesh.hex.generate",
     label: "Hex Mesh",
-    params: r#"{"body": "Body1" (default: every body of the open design; an imported surface, named as a body or by its index as "surface", is refused: triangles without a B-rep are never volume-meshed), "size": 2.0 (element size, a length; default 1/25 of the bounding-box diagonal), "order": 1 (hex8) or 2 (hex20, mid-edge nodes on the geometry), "method": "auto" (default) | "swept" (any sweep) | "extrude" | "sweep" | "revolve" | "mapped", "tolerance": 0.05 (chordal tolerance of the tessellation, a length; default 1e-3 of the diagonal)} — replaces the meshes of the bodies it meshes (as mesh.tet.generate; other bodies keep theirs) with structured hexahedra: multi-level sweeps along a direction or around an axis (their cross-section cut into mappable blocks automatically: O-grids round holes, triangle primitives, four-sided blocks; nothing is added to the model), one-to-one sweeps through linking faces, or mapped blocks. Boundary element faces are tagged with their B-rep faces (named as in geometry.bodies; by index when a face has no name; `weld`, `weld_distance` and `feature_angle` as in mesh.tet.generate), so sets by geometry resolve. Edge seeds (mesh.seed.edge) set the counts and spacing of their edges: exact seeds are held, and seeds that cannot all hold (opposite sides of a mapped face, the layers between two levels) are an error naming them. Size controls (mesh.size.set) set the division counts and spacing of the other edges through the graded size field (a structured mesh carries a count across its block, so a control refines the whole layer or row it lies in). Reports per body the method, counts and quality; a body no structured method fits is an error that says why"#,
+    params: r#"{"body": "Body1" | "bodies": ["A", "B"] | "exclude": ["C"] (one body, only these bodies, or every body except these — the three are exclusive; default every body of the open design; an imported surface, named as a body or by its index as "surface", is refused: triangles without a B-rep are never volume-meshed), "size": 2.0 (element size, a length; default 1/25 of the bounding-box diagonal), "order": 1 (hex8) or 2 (hex20, mid-edge nodes on the geometry), "method": "auto" (default) | "swept" (any sweep) | "extrude" | "sweep" | "revolve" | "mapped", "tolerance": 0.05 (chordal tolerance of the tessellation, a length; default 1e-3 of the diagonal)} — replaces the meshes of the bodies it meshes (as mesh.tet.generate; other bodies keep theirs) with structured hexahedra: multi-level sweeps along a direction or around an axis (their cross-section cut into mappable blocks automatically: O-grids round holes, triangle primitives, four-sided blocks; nothing is added to the model), one-to-one sweeps through linking faces, or mapped blocks. Boundary element faces are tagged with their B-rep faces (named as in geometry.bodies; by index when a face has no name; `weld`, `weld_distance` and `feature_angle` as in mesh.tet.generate), so sets by geometry resolve. Edge seeds (mesh.seed.edge) set the counts and spacing of their edges: exact seeds are held, and seeds that cannot all hold (opposite sides of a mapped face, the layers between two levels) are an error naming them. Size controls (mesh.size.set) set the division counts and spacing of the other edges through the graded size field (a structured mesh carries a count across its block, so a control refines the whole layer or row it lies in). Reports per body the method, counts and quality; a body no structured method fits is an error that says why"#,
     form: Some(super::forms::HEX_GENERATE),
     kind: CommandKind::Model,
     requires: &[Requirement::Design],
@@ -129,19 +129,69 @@ pub(super) fn inputs(s: &Session, p: &Value) -> Result<Vec<Input>> {
         return Err(refuse_surface(s, p));
     }
     let tolerance = number(p, "tolerance")?;
+    let names = |key: &str| -> Result<Option<Vec<String>>> {
+        match p.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => {
+                let list = v.as_array().ok_or_else(|| EngineError::param(key, ProblemKind::NotNames))?;
+                list.iter()
+                    .map(|x| x.as_str().map(str::to_string).ok_or_else(|| EngineError::param(key, ProblemKind::NotNames)))
+                    .collect::<Result<Vec<_>>>()
+                    .map(Some)
+            }
+        }
+    };
+    let only = names("bodies")?;
+    let exclude = names("exclude")?;
+    if only.is_some() && exclude.is_some() {
+        return Err(EngineError::Params("give `bodies` or `exclude`, not both".into()));
+    }
     match p.get("body") {
         Some(b) => {
+            if only.is_some() || exclude.is_some() {
+                return Err(EngineError::Params("give `body` alone, or `bodies`/`exclude`".into()));
+            }
             let name = b.as_str().ok_or_else(|| EngineError::param("body", ProblemKind::NotAName))?;
             let shape = s.design.as_deref().and_then(|d| d.body(name)).ok_or_else(|| no_body(s, name))?;
-            Ok(vec![Input { seeds: super::seeds::edge_seeds(s)?, ..shape_input(shape, tolerance)? }])
+            let named = |e: EngineError| EngineError::Context { context: format!("body `{name}`"), source: Box::new(e) };
+            Ok(vec![Input { seeds: super::seeds::edge_seeds(s)?, ..shape_input(shape, tolerance).map_err(named)? }])
         }
         None => {
             let design = s.design.as_deref().ok_or_else(|| EngineError::Params("open a design first".into()))?;
-            if design.bodies.is_empty() || design.bodies.len() > MAX_BODIES {
-                return Err(EngineError::Params(format!("the design has {} bodies; meshing takes 1 to {MAX_BODIES}", design.bodies.len())));
+            let picked: Vec<&fieldcraft_geometry::Shape> = match (&only, &exclude) {
+                (Some(list), _) => {
+                    for name in list {
+                        if !design.bodies.iter().any(|b| &b.name == name) {
+                            return Err(no_body(s, name));
+                        }
+                    }
+                    design.bodies.iter().filter(|b| list.contains(&b.name)).collect()
+                }
+                (None, Some(list)) => {
+                    for name in list {
+                        if !design.bodies.iter().any(|b| &b.name == name) {
+                            return Err(no_body(s, name));
+                        }
+                    }
+                    design.bodies.iter().filter(|b| !list.contains(&b.name)).collect()
+                }
+                (None, None) => design.bodies.iter().collect(),
+            };
+            if picked.is_empty() || picked.len() > MAX_BODIES {
+                return Err(EngineError::Params(format!(
+                    "{} bodies picked; meshing takes 1 to {MAX_BODIES} (of the design's {})",
+                    picked.len(),
+                    design.bodies.len()
+                )));
             }
             let seeds = super::seeds::edge_seeds(s)?;
-            design.bodies.iter().map(|b| Ok(Input { seeds: seeds.clone(), ..shape_input(b, tolerance)? })).collect()
+            picked
+                .into_iter()
+                .map(|b| {
+                    let named = |e: EngineError| EngineError::Context { context: format!("body `{}`", b.name), source: Box::new(e) };
+                    Ok(Input { seeds: seeds.clone(), ..shape_input(b, tolerance).map_err(named)? })
+                })
+                .collect()
         }
     }
 }

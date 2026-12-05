@@ -228,19 +228,29 @@ fn bodies(s: &mut Session, p: &Value) -> Result<Value> {
     let mut out = Vec::with_capacity(if body.is_some() { 1 } else { design.bodies.len() });
     for b in design.bodies.iter().filter(|b| body.is_none_or(|name| b.name == name)) {
         let named = |e: fieldcraft_geometry::Error| EngineError::Context { context: format!("body `{}`", b.name), source: Box::new(e.into()) };
-        let m = b.measure().map_err(named)?;
-        let edges: Vec<Value> = b.edges().map_err(named)?.iter().map(|e| json!({"name": e.name, "length": e.length()})).collect();
-        let vertices: Vec<Value> = b.vertices().map_err(named)?.iter().map(|v| json!({"name": v.name, "point": v.point})).collect();
-        out.push(json!({
-            "name": b.name,
-            "volume": m.volume,
-            "area": m.area,
-            "centroid": m.centroid,
-            "bbox": [m.bbox_min, m.bbox_max],
-            "faces": b.faces().iter().map(|f| json!({"name": f.name, "exact": f.exact})).collect::<Vec<_>>(),
-            "edges": edges,
-            "vertices": vertices,
-        }));
+        // One body that cannot be measured (a face the kernel cannot tessellate or classify) does
+        // not hide the others: the reply keeps a failed entry and names its body; asking for that
+        // one body alone still fails with the body's own error.
+        let one = (|| -> Result<Value> {
+            let m = b.measure().map_err(named)?;
+            let edges: Vec<Value> = b.edges().map_err(named)?.iter().map(|e| json!({"name": e.name, "length": e.length()})).collect();
+            let vertices: Vec<Value> = b.vertices().map_err(named)?.iter().map(|v| json!({"name": v.name, "point": v.point})).collect();
+            Ok(json!({
+                "name": b.name,
+                "volume": m.volume,
+                "area": m.area,
+                "centroid": m.centroid,
+                "bbox": [m.bbox_min, m.bbox_max],
+                "faces": b.faces().iter().map(|f| json!({"name": f.name, "exact": f.exact})).collect::<Vec<_>>(),
+                "edges": edges,
+                "vertices": vertices,
+            }))
+        })();
+        match one {
+            Ok(v) => out.push(v),
+            Err(e) if body.is_none() => out.push(json!({"name": b.name, "failed": e.to_string()})),
+            Err(e) => return Err(e),
+        }
     }
     Ok(Value::Array(out))
 }

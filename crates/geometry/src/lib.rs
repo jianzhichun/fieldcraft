@@ -353,7 +353,10 @@ impl Shape {
         let record = self.body.record();
         let spec = solidcore_tess::MeshSpec { chord: tolerance, size: None, min_angle: TESS_MIN_ANGLE };
         let size = self.body.size();
-        let (plan, stats) = guard("tessellate", || solidcore_tess::mesh(record, &spec, size, None).map_err(KernelError::from))?;
+        // The kernel's refusal names the face by its index inside the body; the body's name goes on
+        // the error so a multi-body design says which part, not only a face number.
+        let (plan, stats) = guard("tessellate", || solidcore_tess::mesh(record, &spec, size, None).map_err(KernelError::from))
+            .map_err(|e| Error::Failed(format!("body `{}`: {e}", self.name)))?;
         let name = |face: usize| {
             let v = if self.face_map.is_empty() { Some(face) } else { self.face_map.get(face).map(|&v| v as usize) };
             v.and_then(|v| self.faces.get(v)).map_or_else(|| format!("#{face}"), |f| format!("`{}`", f.name))
