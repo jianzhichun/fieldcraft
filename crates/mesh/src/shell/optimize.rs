@@ -77,7 +77,7 @@ pub trait Gate {
         self.tri_constraints(p)
     }
     /// Optional edge-length bounds: a gate on dimensions asks for the harmonic interior
-    /// relayout and the bounded joint length relaxation; a pure shape gate asks for neither.
+    /// relayout; a pure shape gate does not.
     fn edge_bounds(&self) -> Option<(f64, f64)> {
         None
     }
@@ -668,9 +668,6 @@ pub fn optimize(mesh: &mut PlaneMesh, gate: &dyn Gate, lift: &dyn Fn(Q) -> P, op
             w.relax_harmonic(40);
             if w.elements.iter().any(|e| !w.valid(e)) || w.failing() >= before {
                 w.nodes = save;
-            }
-            if std::env::var_os("FIELDZ_HARMONIC_DEBUG").is_some() {
-                eprintln!("HARM before={before} after={}", w.failing());
             }
         }
         report.stopped_early = early;
