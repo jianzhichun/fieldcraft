@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::curves::TemperatureDependent;
 use crate::pvt::Pvt;
-use crate::{Error, Model, Result, context, finite, insert_new, nonnegative, not_in_use, positive, remove_existing, replace_existing};
+use crate::{Error, MAX_NAME_LEN, Model, Result, context, finite, insert_new, nonnegative, not_in_use, positive, remove_existing, replace_existing};
 
 /// Names of the engineering constants' shear moduli, in order.
 pub(crate) const SHEAR_MODULI: [&str; 3] = ["G12", "G13", "G23"];
@@ -632,6 +632,10 @@ impl Electromagnetic {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Material {
+    /// A free-text display name (any script, up to 64 characters); the model's own name stays
+    /// ASCII so every deck format can carry it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elastic: Option<Elastic>,
     /// Relative permittivity and permeability, for electromagnetic steps.
@@ -672,6 +676,16 @@ pub struct Material {
 
 impl Material {
     pub fn validate(&self) -> Result<()> {
+        if let Some(label) = &self.label {
+            let mut chars = label.chars();
+            let ok = !label.is_empty() && label.chars().count() <= MAX_NAME_LEN && !label.chars().any(char::is_control);
+            if !ok {
+                return Err(Error::Invalid(format!(
+                    "material label `{}` must be 1 to {MAX_NAME_LEN} characters without control characters",
+                    label.chars().take(MAX_NAME_LEN).collect::<String>()
+                )));
+            }
+        }
         if self.elastic.is_none()
             && self.density.is_none()
             && self.fluid.is_none()

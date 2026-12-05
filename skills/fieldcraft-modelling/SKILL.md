@@ -78,6 +78,23 @@ between nonmatching surfaces; it cannot open or slip. Use supported nonlinear/ex
 direction and contact status. A mechanical tie/contact is not a measured thermal contact
 resistance. Fluid conducting-solid interfaces have their own thermal definitions.
 
+### Jointed assemblies: furniture and frames
+
+- Idealise before meshing. Work on a copy of the design (`file.save_as`) with non-structural
+  detail suppressed — carved tenon shoulders, pin holes, trim. Never edit the delivered model.
+- Slender rails and legs: beams/shells where the idealisation fits, or swept hex; a solid
+  model needs quadratic tets with at least three elements through any panel's thickness. Linear
+  tets are over-stiff in bending and under-predict the deflection such a structure lives by.
+- Glued joints are permanent bonds: ties or bonded contact. Read the tie warnings — how many
+  secondary nodes stayed free, and whether a tie matched nothing — and record the joint count.
+  A frame bonded rigidly at every joint behaves as one rigid body: its stresses fall several
+  times below a hand check, and joint compliance (shoulder crushing, pin bearing) disappears.
+- Dry or moving joints are contact, not tie. Strength at a joint usually needs a local model
+  with contact; a global stiffness model may bond the same joint.
+- Before trusting contours, check the primary members by hand (a seat rail as a simply
+  supported beam, a panel as a plate) and run one coarser and one finer mesh: the deflection
+  should move toward the hand value, not away from it.
+
 ## Choose the step, then check its activity
 
 Read `model.activity` and resolve named sets after remeshing. A defined load or boundary

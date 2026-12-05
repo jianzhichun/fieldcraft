@@ -1565,7 +1565,11 @@ impl Model {
             }
         };
         if !wanted(&step.procedure) {
-            return Err(Error::Invalid(format!("step `{}` is a {} step, not a {what} one", step.name, step.procedure.name())));
+            let mut message = format!("step `{}` is a {} step, not a {what} one", step.name, step.procedure.name());
+            if what == "nonlinear static" {
+                message.push_str(": edit its procedure to nonlinear_static (model.step.edit), or solve it with the linear static solver");
+            }
+            return Err(Error::Invalid(message));
         }
         Ok(step)
     }

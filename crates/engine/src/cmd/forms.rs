@@ -280,6 +280,7 @@ const PHASE_CHANGE: Field = group(
 
 pub const MATERIAL: &[Field] = &[
     NAME,
+    text("label", "Display name").help("Free text in any script, shown beside the material; the name itself stays ASCII for the deck formats."),
     ELASTIC,
     positive("density", "Density", D::Density)
         .help("Mass per volume; needed for dynamics, frequencies and gravity (0: massless). Steel ≈ 7850 kg/m³, aluminium ≈ 2700 kg/m³."),

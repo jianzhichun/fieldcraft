@@ -508,8 +508,16 @@ fn surface_face(mesh: &Mesh, owner: &str, element: u32, labels: Vec<u32>, surfac
     };
     if !taken {
         let what = if edge { "edges" } else { "faces" };
+        // A tie that meets quadratic elements needs the faces this path refuses; name the ways
+        // that bond them instead of letting the caller fall back to linear tets, which bend too
+        // stiffly (see mesh.tet.generate's order).
+        let alternative = if !edge && owner.starts_with("tie ") && labels.len() > 4 {
+            ". To bond quadratic faces: make the mesh share nodes across the joint (partition at it and mesh the cells together), use wedge6 or hex8 elements under this tie, or use a contact pair, which takes quadratic faces; re-meshing with linear tets works but they are over-stiff in bending"
+        } else {
+            ""
+        };
         return Err(Error::NotSupported(format!(
-            "{owner} on the {what} of {} elements (element {element}) in implicit analyses; it takes {takes}",
+            "{owner} on the {what} of {} elements (element {element}) in implicit analyses; it takes {takes}{alternative}",
             el.kind.name()
         )));
     }

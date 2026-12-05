@@ -340,6 +340,22 @@ fn run_static(s: &mut Session, p: &Value) -> Result<Value> {
     let mut r = with_threads(threads(s, p)?, || solve_static(model, step.as_deref(), &limits))?;
     // Reported now, not stored: a reopened result is the stored one.
     let energy = r.energy.take();
+    let mut warnings = warnings_with(&r.warnings, &r.table_ranges, s.units(), "the step's heat conduction: ");
+    // A part that moves the most while carrying almost no stress is held by too few ties or not
+    // connected at all: the result is then a load path through a floppy piece, not the model.
+    let max_stress = r.von_mises.iter().copied().fold(0.0f64, f64::max);
+    if let Some((k, u)) = r.displacement.iter().enumerate().max_by(|a, b| crate::results::magnitude(*a.1).total_cmp(&crate::results::magnitude(*b.1)))
+        && max_stress > 0.0
+        && r.von_mises.get(k).copied().unwrap_or(0.0) < 0.01 * max_stress
+    {
+        warnings.push(format!(
+            "node {} moves the most ({:.6}) but its von Mises is {:.6} against the largest {:.6}: it may be a part held by too few ties or not connected — check the ties and contacts around it",
+            r.nodes.get(k).copied().unwrap_or(0),
+            crate::results::magnitude(*u),
+            r.von_mises.get(k).copied().unwrap_or(0.0),
+            max_stress
+        ));
+    }
 
     let summary = json!({
         "step": r.step,
@@ -358,7 +374,7 @@ fn run_static(s: &mut Session, p: &Value) -> Result<Value> {
         })).collect::<Vec<_>>(),
         "max_temperature": r.temperature.as_ref().map(|t| largest(r.nodes.iter().copied().zip(t.iter().copied()))),
         "energy": energy,
-        "warnings": warnings_with(&r.warnings, &r.table_ranges, s.units(), "the step's heat conduction: "),
+        "warnings": warnings,
     });
     s.store_result(StepResult::Implicit(ImplicitResult::Static(r)));
     Ok(summary)

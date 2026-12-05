@@ -59,11 +59,24 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// What to try when the kernel refuses to tessellate a face: the sweep's rational B-spline
+/// surface may be the obstacle, and a STEP export or an analysis copy without that feature is
+/// the way round it.
+fn failed_hint(message: String) -> String {
+    if message.contains("triangulation does not follow the boundary") || message.contains("tessellation") {
+        format!(
+            "{message} — export the design to STEP (file.export {{format: \"step\"}}) and open the STEP instead, or suppress the swept/spline feature in an analysis copy and mesh that"
+        )
+    } else {
+        message
+    }
+}
+
 impl From<KernelError> for Error {
     fn from(e: KernelError) -> Self {
         match e {
             KernelError::Invalid(m) => Error::Invalid(m),
-            other => Error::Failed(other.to_string()),
+            other => Error::Failed(failed_hint(other.to_string())),
         }
     }
 }

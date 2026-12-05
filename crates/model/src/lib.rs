@@ -421,9 +421,15 @@ pub fn check_name(what: &str, name: &str) -> Result<()> {
     } else {
         let shown: String = name.chars().take(MAX_NAME_LEN).collect();
         let rule = format!("{what} name `{shown}` must be 1 to {MAX_NAME_LEN} characters: a letter, then letters, digits, `_` or `-`");
-        Err(Error::Invalid(match suggest_name(name) {
-            Some(fixed) => format!("{rule} (try `{fixed}`)"),
-            None => rule,
+        Err(Error::Invalid(if name.chars().any(|c| !c.is_ascii()) {
+            format!(
+                "{rule} (names are ASCII for every deck format: use a Latin or pinyin name such as `JiaozhiHongtan`; a material's `label` holds the Chinese display name)"
+            )
+        } else {
+            match suggest_name(name) {
+                Some(fixed) => format!("{rule} (try `{fixed}`)"),
+                None => rule,
+            }
         }))
     }
 }

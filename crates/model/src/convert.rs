@@ -23,6 +23,7 @@ impl Quantities for Material {
     fn quantities(&mut self, f: &mut dyn FnMut(Q, &mut f64)) {
         // Relative permittivity and permeability are dimensionless.
         let Material {
+            label: _,
             elastic,
             hyperelastic,
             electromagnetic: _,

@@ -45,7 +45,7 @@
 //! **Scope.** Linear solid faces (tri3, quad4) in 3D models; explicit dynamics refuses ties by
 //! name.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use fieldcraft_fem::DofKind;
 use fieldcraft_fem::contact::{Aabb, Grid, bounds};
@@ -267,6 +267,27 @@ where
             list.len(),
             list.first().copied().unwrap_or(0)
         ));
+    }
+    if !model.ties().is_empty() {
+        let free_total: usize = free.values().map(Vec::len).sum();
+        let mut matched: BTreeSet<&str> = BTreeSet::new();
+        for ties in held.values().map(|(ties, _)| ties) {
+            for name in ties {
+                matched.insert(name);
+            }
+        }
+        let never: Vec<String> = model.ties().keys().filter(|n| !matched.contains(n.as_str())).map(|n| format!("`{n}`")).collect();
+        let mut line = format!(
+            "ties: {} tie(s), {} secondary node(s) tied, {} left free over {} tie(s)",
+            model.ties().len(),
+            follows.len(),
+            free_total,
+            free.len()
+        );
+        if !never.is_empty() {
+            line.push_str(&format!("; no secondary node matched in {}", never.join(", ")));
+        }
+        warnings.push(line);
     }
     Ok(out)
 }
