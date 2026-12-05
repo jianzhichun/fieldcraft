@@ -199,6 +199,40 @@ pub(crate) fn constrain(ia: &mut Intervals, loops: &[Vec<usize>], scheme: Scheme
     }
 }
 
+/// Whether `counts` satisfy the constraints `scheme` puts on a region's loops (the same set
+/// [`constrain`] adds, evaluated on assigned integer counts). A structured scheme may be
+/// released to free to escape contradictory counts; when the final counts satisfy it anyway,
+/// releasing it changed nothing the solver needed and would only replace its layout.
+pub(crate) fn holds(scheme: Scheme, loops: &[Vec<usize>], counts: &[usize]) -> bool {
+    let sum = |v: &[usize]| -> Option<usize> { v.iter().try_fold(0usize, |s, &c| s.checked_add(*counts.get(c)?)) };
+    let equal = |a: &[usize], b: &[usize]| matches!((sum(a), sum(b)), (Some(a), Some(b)) if a == b);
+    let multiple = |v: &[usize], m: usize| sum(v).is_some_and(|s| s.is_multiple_of(m));
+    let at_least = |v: &[usize], n: usize| sum(v).is_some_and(|s| s >= n);
+    let exceed = |a: &[usize], b: &[usize], d: usize| matches!((sum(a), sum(b)), (Some(a), Some(b)) if a >= b + d);
+    match scheme {
+        Scheme::Mapped(c) => {
+            let Some(lp) = loops.first() else { return false };
+            let [s0, s1, s2, s3] = loop_sides(lp, c);
+            equal(&s0, &s2) && equal(&s1, &s3)
+        }
+        Scheme::Triangle(c) => {
+            let Some(lp) = loops.first() else { return false };
+            let sides = loop_sides(lp, c);
+            let other = |k: usize| -> Vec<usize> { sides[(k + 1) % 3].iter().chain(&sides[(k + 2) % 3]).copied().collect() };
+            (0..3).all(|k| exceed(&other(k), &sides[k], 2)) && multiple(lp, 2)
+        }
+        Scheme::Annulus => match (loops.first(), loops.get(1)) {
+            (Some(o), Some(i)) => equal(o, i) && multiple(o, 2) && at_least(o, 6),
+            _ => false,
+        },
+        Scheme::Disk => loops.first().is_some_and(|lp| multiple(lp, 4) && at_least(lp, 8)),
+        Scheme::Free => {
+            let min = if loops.len() > 1 { 6 } else { 4 };
+            loops.iter().all(|lp| multiple(lp, 2) && at_least(lp, min))
+        }
+    }
+}
+
 /// Mesh a region on its boundary nodes: `loops[k]` are loop `k`'s nodes in order, `starts[k]` the
 /// positions where its curve uses start. Returns the mesh (boundary nodes first, in the order of
 /// the loops) and the scheme used.
@@ -655,6 +689,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `holds` must accept exactly the counts `constrain` makes the solver satisfy: one
+    /// structured scheme per test, counts that meet it, and one count moved off it.
+    #[test]
+    fn holds_matches_the_constraints_constrain_adds() {
+        let mapped = Scheme::Mapped([0, 1, 2, 3]);
+        let loops = vec![vec![0, 1, 2, 3]];
+        let mut ia = Intervals::default();
+        for _ in 0..4 {
+            ia.var(4.0, 1);
+        }
+        constrain(&mut ia, &loops, mapped);
+        assert!(holds(mapped, &loops, &[3, 4, 3, 4]));
+        assert!(!holds(mapped, &loops, &[3, 5, 3, 4]));
+        // The solver's own answer satisfies holds.
+        let counts = ia.solve().unwrap();
+        assert!(holds(mapped, &loops, &counts), "{counts:?}");
+        for s in [Scheme::Triangle([0, 1, 2]), Scheme::Disk, Scheme::Free] {
+            let (loops, ok, bad): (Vec<Vec<usize>>, Vec<usize>, Vec<usize>) = match s {
+                Scheme::Triangle(_) => (vec![vec![0, 1, 2]], vec![5, 5, 4], vec![5, 5, 5]),
+                Scheme::Disk => (vec![vec![0, 1, 2, 3]], vec![3; 4], vec![2, 3, 3, 2]),
+                _ => (vec![vec![0, 1, 2, 3]], vec![2, 2, 2, 2], vec![2, 2, 2, 1]),
+            };
+            let mut ia = Intervals::default();
+            for _ in 0..4 {
+                ia.var(3.0, 1);
+            }
+            constrain(&mut ia, &loops, s);
+            assert!(holds(s, &loops, &ok), "{s:?} {ok:?}");
+            assert!(!holds(s, &loops, &bad), "{s:?} {bad:?}");
+        }
+        assert!(!holds(Scheme::Mapped([0, 1, 2, 3]), &[], &[]), "a missing loop cannot satisfy a scheme");
     }
 
     fn circle(r: f64, n: usize, ccw: bool) -> Vec<Q> {

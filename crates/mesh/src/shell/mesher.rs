@@ -359,6 +359,7 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
         .zip(&standalone)
         .map(|(plate, &alone)| if quads && !alone { region::classify(&plane_loops(complex, plate)) } else { Scheme::Free })
         .collect();
+    let classified = schemes.clone();
     let mut retried = false;
     let mut blowups = 0usize;
     let (counts, carried) = loop {
@@ -443,6 +444,19 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
             }
         }
     };
+
+    // Releasing a structured plate to free escapes count contradictions; it does not ban the
+    // scheme. When the final counts satisfy the classified scheme after all, restore it: the
+    // release did nothing the counts still need, and leaving it free would silently replace a
+    // strip's mapped layout with the free mesher's (worse on straight narrow strips).
+    for ((plate, scheme), &original) in complex.plates.iter().zip(schemes.iter_mut()).zip(&classified) {
+        if *scheme == Scheme::Free && original != Scheme::Free {
+            let vars: Vec<Vec<usize>> = plate.loops.iter().map(|l| l.iter().map(|u| u.0).collect()).collect();
+            if region::holds(original, &vars, &counts) {
+                *scheme = original;
+            }
+        }
+    }
 
     // 2. Curves divided once: a node per vertex, then each curve's interior nodes (a standalone
     // plate's curves are divided again in its own layout; their nodes here go unused).
