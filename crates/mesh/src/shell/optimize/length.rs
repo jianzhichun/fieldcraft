@@ -86,6 +86,9 @@ impl Gate for Objective<'_> {
     fn tri_active_constraints(&self, p: &[P; 3], active: &[bool; 3]) -> Option<Vec<f64>> {
         Some(self.constraints(self.shape.tri_active_constraints(p, active)?, p, active))
     }
+    fn edge_bounds(&self) -> Option<(f64, f64)> {
+        Some((self.bounds[0], self.bounds[1]))
+    }
 }
 fn verdicts(mesh: &PlaneMesh, shape: &dyn Gate, lift: &dyn Fn([f64; 2]) -> P) -> Vec<Verdict> {
     mesh.quads

@@ -76,6 +76,11 @@ pub trait Gate {
     fn tri_active_constraints(&self, p: &[P; 3], _active: &[bool; 3]) -> Option<Vec<f64>> {
         self.tri_constraints(p)
     }
+    /// Optional edge-length bounds: a gate on dimensions asks for the harmonic interior
+    /// relayout and the bounded joint length relaxation; a pure shape gate asks for neither.
+    fn edge_bounds(&self) -> Option<(f64, f64)> {
+        None
+    }
 }
 
 impl Gate for crate::quality::QualityProfile {
@@ -392,6 +397,46 @@ impl Work<'_> {
         nb.iter().map(|&m| libm::hypot(self.position(m)[0] - p[0], self.position(m)[1] - p[1])).sum::<f64>() / nb.len() as f64
     }
 
+    /// Harmonic interior relayout: movable nodes take the mean of their graph neighbours
+    /// (Gauss-Seidel, damped), redistributing spacing without consulting the gate. The
+    /// caller's acceptance still decides whether the plate keeps the result.
+    fn relax_harmonic(&mut self, sweeps: usize) -> bool {
+        let movable: Vec<u32> = (0..self.nodes.len() as u32).filter(|&n| self.movable(n)).collect();
+        if movable.is_empty() {
+            return false;
+        }
+        let mut moved_any = false;
+        for _ in 0..sweeps {
+            let mut moved = 0usize;
+            let mut shift = 0.0;
+            for &n in &movable {
+                let nb = self.neighbours.get(n as usize).cloned().unwrap_or_default();
+                if nb.is_empty() {
+                    continue;
+                }
+                let c = nb.iter().fold([0.0; 2], |s, &m| {
+                    let p = self.position(m);
+                    [s[0] + p[0], s[1] + p[1]]
+                });
+                let target = [c[0] / nb.len() as f64, c[1] / nb.len() as f64];
+                let old = self.position(n);
+                let p = [old[0] + 0.5 * (target[0] - old[0]), old[1] + 0.5 * (target[1] - old[1])];
+                if p != old {
+                    if let Some(slot) = self.nodes.get_mut(n as usize) {
+                        *slot = p;
+                    }
+                    moved += 1;
+                    shift += (p[0] - old[0]).abs() + (p[1] - old[1]).abs();
+                }
+            }
+            if moved == 0 || shift < 1e-9 * moved as f64 {
+                return moved_any;
+            }
+            moved_any = true;
+        }
+        moved_any
+    }
+
     /// Step 2. Returns whether it stopped at its pass bound still improving.
     fn search(&mut self, passes: usize) -> bool {
         const DIRS: [Q; 8] = [
@@ -594,6 +639,7 @@ pub fn optimize(mesh: &mut PlaneMesh, gate: &dyn Gate, lift: &dyn Fn(Q) -> P, op
         return Err(Error::Failed("the plate mesh has an invalid element before improvement".into()));
     }
     let mut report = OptimizeReport { failing_before: w.failing(), ..OptimizeReport::default() };
+
     if report.failing_before > 0 {
         let mut early = opts.smoothing_sweeps > 0 && w.smooth(opts.smoothing_sweeps);
         let mut stalled = !w.search(opts.search_passes);
@@ -611,6 +657,21 @@ pub fn optimize(mesh: &mut PlaneMesh, gate: &dyn Gate, lift: &dyn Fn(Q) -> P, op
         }
         if opts.max_triangles > 0 {
             report.triangles = 2 * w.split(opts.max_triangles);
+        }
+        // The harmonic relayout runs last: it redistributes interior spacing without
+        // consulting the gate. On an unstructured graph it can fold elements or lose
+        // failures, so the whole plate is restored unless every element stays valid and
+        // the failing count strictly drops.
+        if gate.edge_bounds().is_some() && w.failing() > 0 {
+            let save = w.nodes.clone();
+            let before = w.failing();
+            w.relax_harmonic(40);
+            if w.elements.iter().any(|e| !w.valid(e)) || w.failing() >= before {
+                w.nodes = save;
+            }
+            if std::env::var_os("FIELDZ_HARMONIC_DEBUG").is_some() {
+                eprintln!("HARM before={before} after={}", w.failing());
+            }
         }
         report.stopped_early = early;
     }
