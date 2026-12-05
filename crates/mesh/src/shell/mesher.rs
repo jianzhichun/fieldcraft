@@ -211,6 +211,8 @@ pub(super) struct PlateData {
     pub layout: &'static str,
     pub failing_before: usize,
     pub failing_after: usize,
+    /// Elements with an out-of-range edge after the Hm length repair; kept apart from shape.
+    pub length_failing: usize,
     pub triangles: usize,
     /// The local node at each hard point: (node, point index).
     pub point_nodes: Vec<(u32, usize)>,
@@ -236,6 +238,7 @@ pub(super) fn improve(data: &mut PlateData, plate: &super::Plate, gate: &PlateGa
         let lengths = super::optimize::optimize_lengths(&mut pm, gate, &lift, bounds, improvement.options.search_passes)?;
         // Length counts remain separate: never add them to the existing shape report.
         data.failing_after = lengths.shape_failing_after;
+        data.length_failing = lengths.failing_after;
     }
     data.triangles = r.triangles;
     data.nodes = pm.nodes;
@@ -449,11 +452,15 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
     // scheme. When the final counts satisfy the classified scheme after all, restore it: the
     // release did nothing the counts still need, and leaving it free would silently replace a
     // strip's mapped layout with the free mesher's (worse on straight narrow strips).
-    for ((plate, scheme), &original) in complex.plates.iter().zip(schemes.iter_mut()).zip(&classified) {
+    let mut restored = vec![false; complex.plates.len()];
+    for (p, ((plate, scheme), &original)) in complex.plates.iter().zip(schemes.iter_mut()).zip(&classified).enumerate() {
         if *scheme == Scheme::Free && original != Scheme::Free {
             let vars: Vec<Vec<usize>> = plate.loops.iter().map(|l| l.iter().map(|u| u.0).collect()).collect();
             if region::holds(original, &vars, &counts) {
                 *scheme = original;
+                if let Some(slot) = restored.get_mut(p) {
+                    *slot = true;
+                }
             }
         }
     }
@@ -539,11 +546,11 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
                     // A structured plate is also meshed free on the same boundary nodes (its
                     // constraints keep every loop even), improved, and kept when it fails less.
                     if quads
-                        && d.failing_after > 0
+                        && (d.failing_after > 0 || (restored.get(p).copied().unwrap_or(false) && d.length_failing > 0))
                         && !matches!(schemes[p], Scheme::Free)
                         && let Ok(mut free) = whole_plate(plate, &Scheme::Free, &chains, &chain_points, field, &opts.quad, quads, opts.decompose)
                         && improve(&mut free, plate, g, opts).is_ok()
-                        && (free.failing_after, free.elements.len()) < (d.failing_after, d.elements.len())
+                        && (free.failing_after, free.length_failing, free.elements.len()) < (d.failing_after, d.length_failing, d.elements.len())
                     {
                         d = free;
                     }
@@ -720,6 +727,7 @@ fn whole_plate(
         layout: "whole",
         failing_before: 0,
         failing_after: 0,
+        length_failing: 0,
         triangles: 0,
         point_nodes: Vec::new(),
     })
@@ -829,6 +837,7 @@ fn ringed_plate(
         layout: "rings",
         failing_before: 0,
         failing_after: 0,
+        length_failing: 0,
         triangles: 0,
         point_nodes: Vec::new(),
     }))
@@ -921,6 +930,7 @@ fn patched_plate(
         layout: "points",
         failing_before: 0,
         failing_after: 0,
+        length_failing: 0,
         triangles: 0,
         point_nodes,
     })
