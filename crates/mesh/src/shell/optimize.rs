@@ -36,6 +36,8 @@ use crate::predicates::{Point2, Sign, orient2d};
 use crate::{Error, Result};
 
 mod joint;
+mod length;
+pub use length::{LengthReport, optimize_lengths};
 
 type Q = [f64; 2];
 type P = [f64; 3];
@@ -64,6 +66,15 @@ pub trait Gate {
     }
     fn tri_constraints(&self, _p: &[P; 3]) -> Option<Vec<f64>> {
         None
+    }
+    /// Search-only constraints for a joint patch. `active` identifies corners the
+    /// patch can move. A gate may omit immutable violation terms here, but the
+    /// original verdict still decides acceptance and counts EVERY violation.
+    fn quad_active_constraints(&self, p: &[P; 4], _active: &[bool; 4]) -> Option<Vec<f64>> {
+        self.quad_constraints(p)
+    }
+    fn tri_active_constraints(&self, p: &[P; 3], _active: &[bool; 3]) -> Option<Vec<f64>> {
+        self.tri_constraints(p)
     }
 }
 

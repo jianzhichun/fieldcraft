@@ -12,6 +12,39 @@ fn outline(name: &str, loops: Vec<Vec<[f64; 3]>>) -> Outline {
     Outline { name: name.into(), loops, points: Vec::new(), cylinder: None }
 }
 
+#[test]
+fn dimension_repair_uses_geometry_lengths_without_changing_shape_counts() {
+    let c = complex(&[outline("Panel", vec![vec![[0., 0., 0.], [20., 0., 0.], [20., 20., 0.], [0., 20., 0.]]])]);
+    let mut data = super::mesher::PlateData {
+        nodes: vec![[0., 0.], [10., 0.], [20., 0.], [20., 10.], [20., 20.], [10., 20.], [0., 20.], [0., 10.], [7., 10.]],
+        owner: vec![u32::MAX; 9],
+        fixed: 8,
+        elements: vec![vec![0, 1, 8, 7], vec![1, 2, 3, 8], vec![8, 3, 4, 5], vec![7, 8, 5, 6]],
+        schemes: vec![],
+        min_scaled_jacobian: 0.,
+        curve_edges: vec![],
+        divisions: vec![],
+        layout: "whole",
+        failing_before: 0,
+        failing_after: 0,
+        triangles: 0,
+        point_nodes: vec![],
+    };
+    let old = data.nodes.clone();
+    let profile = crate::quality::QualityProfile::hm_4_9();
+    let gate = super::mesher::PlateGate::Hm(profile);
+    let opts = ShellOptions { improve: Some(Improvement { criteria: Criteria::Hm49, options: OptimizeOptions::default() }), ..Default::default() };
+    super::mesher::improve(&mut data, &c.plates[0], &gate, &opts).unwrap();
+    assert_eq!((data.failing_before, data.failing_after), (0, 0));
+    assert_eq!(data.nodes[..8], old[..8]);
+    assert_ne!(data.nodes[8], old[8]);
+    for e in &data.elements {
+        let q = std::array::from_fn(|i| c.plates[0].point_at(data.nodes[e[i] as usize]));
+        let m = crate::quality::hm_quad(&q);
+        assert!(m.edge_min >= 7.5 && m.edge_max <= 20., "{m:?}");
+    }
+}
+
 /// An open-top box `[0, a] × [0, b] × [0, c]`: the floor and four walls, normals outwards.
 fn open_box(a: f64, b: f64, c: f64) -> Vec<Outline> {
     vec![
@@ -1373,7 +1406,13 @@ mod pattern_search_precision {
             // The coarse stencil misses this small, continuous depression in summed
             // violation. Entering it would reduce that sum but turn one failure into two.
             let bump = (1.0 - ((p[0][0] - 0.005) / 0.005).abs()).max(0.0) * (1.0 - p[0][1].abs() / 0.005).max(0.0);
-            let v = if p[1][0] > 0.5 { 0.01 - 0.006 * bump } else if p[1][1] > 0.5 { 0.001 * bump } else { 0.0 };
+            let v = if p[1][0] > 0.5 {
+                0.01 - 0.006 * bump
+            } else if p[1][1] > 0.5 {
+                0.001 * bump
+            } else {
+                0.0
+            };
             Verdict { violation: v, margin: -v }
         }
         fn tri(&self, _: &[[f64; 3]; 3]) -> Verdict {
@@ -1394,7 +1433,13 @@ mod pattern_search_precision {
     impl Gate for CountTradeoff {
         fn quad(&self, p: &[[f64; 3]; 4]) -> Verdict {
             let x = p[0][0];
-            let v = if p[1][0] > 0.5 { 0.001 + 0.1 * x.max(0.0) } else if p[1][1] > 0.5 { (0.001 - 0.04 * x).max(0.0) } else { 0.0 };
+            let v = if p[1][0] > 0.5 {
+                0.001 + 0.1 * x.max(0.0)
+            } else if p[1][1] > 0.5 {
+                (0.001 - 0.04 * x).max(0.0)
+            } else {
+                0.0
+            };
             Verdict { violation: v, margin: -v }
         }
         fn tri(&self, _: &[[f64; 3]; 3]) -> Verdict {
@@ -1408,7 +1453,8 @@ mod pattern_search_precision {
         let boundary = mesh.nodes[..mesh.fixed].to_vec();
         let r = optimize(&mut mesh, &CountTradeoff, &|p| [p[0], p[1], 0.0], &options()).unwrap();
         assert_eq!((r.failing_before, r.failing_after), (2, 1));
-        let sum: f64 = mesh.quads.iter().map(|q| CountTradeoff.quad(&q.map(|n| [mesh.nodes[n as usize][0], mesh.nodes[n as usize][1], 0.0])).violation).sum();
+        let sum: f64 =
+            mesh.quads.iter().map(|q| CountTradeoff.quad(&q.map(|n| [mesh.nodes[n as usize][0], mesh.nodes[n as usize][1], 0.0])).violation).sum();
         assert!(sum > 0.002, "the passing candidate deliberately has a larger sum");
         assert_eq!(&mesh.nodes[..mesh.fixed], boundary.as_slice());
     }
