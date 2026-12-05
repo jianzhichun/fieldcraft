@@ -71,6 +71,99 @@ pub const REACTIONS: CommandSpec = CommandSpec {
     run: reactions,
 };
 
+pub const BANDS: CommandSpec = CommandSpec {
+    id: "results.bands",
+    label: "Result Bands",
+    params: r#"{"step": "Load", "axis"?: "x|y|z" (default "z"), "origin"?: 0, "size"?: 100, "field"?: "displacement" (magnitude) | "displacement_x" | "displacement_y" | "displacement_z", "set"?} — a solved static step's nodal displacement summarised by coordinate bands of `size` from `origin`: each band's node count, mean and largest value (a component's by magnitude, reported signed), and the node at the largest with its position; the largest over all bands is repeated as `max`. It lets one run's displacement by height be compared with another solver's, as model.step.resultant's bands do for loads. Nonlinear static steps summarise their final state; frequency, buckling, explicit, fluid and heat results are refused"#,
+    form: Some(super::forms::BANDS),
+    kind: CommandKind::Session,
+    requires: &[Requirement::Result, Requirement::DisplacementResult],
+    run: bands,
+};
+
+fn bands(s: &mut Session, p: &Value) -> Result<Value> {
+    let step = step_for(s, p, Want::Any)?;
+    let axis = match p.get("axis").and_then(Value::as_str) {
+        None => 2usize,
+        Some("x") => 0,
+        Some("y") => 1,
+        Some("z") => 2,
+        Some(other) => return Err(EngineError::Params(format!("axis must be \"x\", \"y\" or \"z\", not `{other}`"))),
+    };
+    let origin = p.get("origin").and_then(Value::as_f64).unwrap_or(0.0);
+    let size = p.get("size").and_then(Value::as_f64).unwrap_or(100.0);
+    if !(size.is_finite() && size > 0.0) {
+        return Err(EngineError::Params("size must be positive".into()));
+    }
+    let field = p.get("field").and_then(Value::as_str).unwrap_or("displacement");
+    let component = match field {
+        "displacement" => None,
+        "displacement_x" => Some(0usize),
+        "displacement_y" => Some(1),
+        "displacement_z" => Some(2),
+        other => return Err(EngineError::Params(format!("field must be displacement, displacement_x, displacement_y or displacement_z, not `{other}`"))),
+    };
+    let wanted: Option<std::collections::BTreeSet<u32>> = match opt::<String>(p, "set")? {
+        Some(name) => Some(s.model.resolve_set(&name)?.nodes.iter().copied().collect()),
+        None => None,
+    };
+    let Some((result, current)) = s.latest_result(&step) else { return Err(EngineError::Params(solved_list(s))) };
+    let Kind::Static(r) = result.kind() else {
+        return Err(EngineError::Params(format!("step `{step}` is not a static step: results.bands summarises a static step's displacement")));
+    };
+    struct Acc {
+        count: usize,
+        sum: f64,
+        max: Option<(u32, f64, [f64; 3])>,
+    }
+    let mut bands: std::collections::BTreeMap<i64, Acc> = std::collections::BTreeMap::new();
+    for (label, u) in r.nodes.iter().zip(&r.displacement) {
+        if wanted.as_ref().is_some_and(|w| !w.contains(label)) {
+            continue;
+        }
+        let Some(node) = s.model.node(*label) else { continue };
+        let x = node.xyz;
+        let k = ((x[axis] - origin) / size).floor();
+        if !k.is_finite() {
+            continue;
+        }
+        let v = match component {
+            Some(c) => u[c],
+            None => (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt(),
+        };
+        let acc = bands.entry(k as i64).or_insert(Acc { count: 0, sum: 0.0, max: None });
+        acc.count += 1;
+        acc.sum += v;
+        if acc.max.is_none_or(|(_, m, _)| v.abs() > m.abs()) {
+            acc.max = Some((*label, v, x));
+        }
+    }
+    let mut peak: Option<(u32, f64, [f64; 3])> = None;
+    let listed: Vec<Value> = bands
+        .into_iter()
+        .map(|(k, acc)| {
+            let (below, above) = (origin + k as f64 * size, origin + (k as f64 + 1.0) * size);
+            let max = acc.max;
+            if let Some((_, v, _)) = max
+                && peak.is_none_or(|(_, m, _)| v.abs() > m.abs())
+            {
+                peak = max;
+            }
+            let mut band = json!({"below": below, "above": above, "nodes": acc.count, "mean": acc.sum / acc.count as f64});
+            if let Some((node, value, xyz)) = max {
+                band["max"] = json!({"node": node, "value": value, "xyz": xyz});
+            }
+            band
+        })
+        .collect();
+    let axis_name = ["x", "y", "z"][axis];
+    let mut out = json!({"step": step, "stale": !current, "axis": axis_name, "origin": origin, "size": size, "field": field, "bands": listed});
+    if let Some((node, value, xyz)) = peak {
+        out["max"] = json!({"node": node, "value": value, "xyz": xyz});
+    }
+    Ok(out)
+}
+
 pub const EXPORT_VTU: CommandSpec = CommandSpec {
     id: "results.export.vtu",
     label: "Export VTU",
@@ -1897,5 +1990,43 @@ mod tests {
             let e = empty.execute(id, &json!({"field": "displacement"})).unwrap_err().to_string();
             assert!(e.contains("solve"), "{id}: {e}");
         }
+    }
+
+    #[test]
+    fn bands_summarise_a_solved_step_by_height() {
+        let mut s = Session::default();
+        s.execute("file.sample", &json!({"name": "cantilever"})).unwrap();
+        s.execute("solve.static", &json!({"step": "Load"})).unwrap();
+        // One 10 m band holds every node (the cantilever is a metre or so across the display's mm).
+        let r = s.execute("results.bands", &json!({"step": "Load", "axis": "z", "origin": 0, "size": 10000})).unwrap();
+        let st = s.result("Load").unwrap().clone();
+        let nodes = st.nodes().len();
+        assert_eq!(r["bands"].as_array().unwrap().len(), 1);
+        assert_eq!(r["bands"][0]["nodes"].as_u64().unwrap() as usize, nodes);
+        // The peak is the exported displacement's peak, in the display's length.
+        let Kind::Static(st) = st.kind() else { panic!() };
+        let (k, u) = st
+            .displacement
+            .iter()
+            .enumerate()
+            .max_by(|a, b| {
+                let n = |v: &[f64; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                n(a.1).total_cmp(&n(b.1))
+            })
+            .map(|(k, u)| (k, *u))
+            .unwrap();
+        let peak_mm = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt() * 1000.0;
+        let node = st.nodes[k];
+        assert_eq!(r["max"]["node"].as_u64().unwrap(), u64::from(node));
+        let said = r["max"]["value"].as_f64().unwrap();
+        assert!((said - peak_mm).abs() <= 1e-6 * peak_mm.max(1.0), "max {said} against {peak_mm}");
+        // A component field peaks at the same node with that component's size.
+        let c = s.execute("results.bands", &json!({"step": "Load", "field": "displacement_z", "size": 10000})).unwrap();
+        assert_eq!(c["max"]["node"], r["max"]["node"], "a cantilever bends along z");
+        let cz = st.displacement[k][2].abs() * 1000.0;
+        let said = c["max"]["value"].as_f64().unwrap().abs();
+        assert!((said - cz).abs() <= 1e-6 * cz.max(1.0), "component max {said} against {cz}");
+        assert!(s.execute("results.bands", &json!({"step": "Load", "axis": "w"})).is_err());
+        assert!(s.execute("results.bands", &json!({"step": "Load", "size": 0})).is_err());
     }
 }

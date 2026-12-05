@@ -517,6 +517,20 @@ pub const REPLIES: &[(&str, &[(&str, Dim)])] = &[
         ],
     ),
     (
+        "results.bands",
+        &[
+            ("/origin", Dim::Length),
+            ("/size", Dim::Length),
+            ("/bands/*/below", Dim::Length),
+            ("/bands/*/above", Dim::Length),
+            ("/bands/*/mean", Dim::Length),
+            ("/bands/*/max/value", Dim::Length),
+            ("/bands/*/max/xyz", Dim::Length),
+            ("/max/value", Dim::Length),
+            ("/max/xyz", Dim::Length),
+        ],
+    ),
+    (
         "model.mass_properties",
         &[
             ("/mass", Dim::Mass),

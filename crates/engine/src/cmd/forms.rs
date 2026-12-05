@@ -3528,6 +3528,17 @@ pub const REACTIONS: &[Field] = &[
         .help("Nonlinear static steps: the frame (converged increment) whose reactions to sum; the final state when empty."),
 ];
 
+pub const BANDS: &[Field] = &[
+    SOLVED,
+    choice("axis", "Axis", &[("x", "X"), ("y", "Y"), ("z", "Z")]).help("The coordinate the bands run along.").def("\"z\""),
+    num("origin", "Origin", D::Length).help("The first band's lower edge.").def("0"),
+    num("size", "Size", D::Length).help("The width of each band.").def("100"),
+    choice("field", "Field", &[("displacement", "Magnitude"), ("displacement_x", "X"), ("displacement_y", "Y"), ("displacement_z", "Z")])
+        .help("The displacement quantity summarised.")
+        .def("\"displacement\""),
+    reference("set", "Set", C::Set).help("The nodes to summarise; every node with a result when empty."),
+];
+
 #[cfg(test)]
 mod tests {
     use fieldcraft_model::DisplaySystem;
