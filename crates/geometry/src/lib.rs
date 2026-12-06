@@ -212,6 +212,17 @@ impl Shape {
 
     /// The index of the face with this persistent name: the [`SurfaceMesh::tri_face`] tag its
     /// triangles carry.
+    /// The face whose exact B-rep surface is nearest `point` within `tolerance` (no
+    /// tessellation: it works on a body whose faces cannot be triangulated), as this shape names
+    /// it — its merged or split view — with the point's exact distance.
+    pub fn face_nearest(&self, point: [f64; 3], tolerance: f64) -> Option<(String, f64)> {
+        let p = solidcore_record::Vec3 { x: point[0], y: point[1], z: point[2] };
+        let (d, f) = self.body.face_and_dist_at(p, tolerance)?;
+        let idx = if self.face_map.is_empty() { f } else { *self.face_map.get(f)? as usize };
+        let name = self.faces.get(idx)?.name.clone();
+        Some((name, d))
+    }
+
     pub fn face_index(&self, name: &str) -> Option<u32> {
         self.faces.iter().position(|f| f.name == name).and_then(|i| u32::try_from(i).ok())
     }
