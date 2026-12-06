@@ -399,13 +399,24 @@ impl Shape {
         }
         let (m, refused) = guard("tessellate", || plan.welded().map_err(KernelError::from))?;
         if let Some(f) = refused.first() {
+            // The kernel names a point on the face (one of its boundary vertices in the record's
+            // millimetres) when it had one; a design with thousands of faces needs it to locate
+            // the face in CAD.
+            let at = f.at.map(|p| format!(", at [{:.4}, {:.4}, {:.4}]", p.x, p.y, p.z)).unwrap_or_default();
             return Err(Error::Failed(format!(
-                "SolidCraft could not triangulate {} of the faces of body `{}` (face {} first: {})",
+                "SolidCraft could not triangulate {} of the faces of body `{}` (face {} first: {}{at})",
                 refused.len(),
                 self.name,
                 name(f.face),
                 f.reason
             )));
+        }
+        for f in &stats.lenient {
+            let at = match f.at {
+                Some(p) => format!(" at [{:.4}, {:.4}, {:.4}]", p.x, p.y, p.z),
+                None => String::new(),
+            };
+            log::warn!("body `{}`: face {} filled leniently ({}): its boundary does not follow its edges{at}", self.name, name(f.face), f.reason);
         }
         let positions: Vec<[f64; 3]> = m.positions.into_iter().map(xyz).collect();
         // A closed edge (its start vertex its end) repeats its first point at the end, as the

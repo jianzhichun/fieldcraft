@@ -2627,8 +2627,11 @@ impl ModelApp {
         let had_refused = self.refused.is_some();
         appbar::app_bar(self, ui);
         status_bar::show(self, ui);
-        // The start page takes the workspace's place while it is up.
-        if !start::page(self, ui) {
+        // The start page takes the workspace's place while it is up. Embedded in the product's
+        // page it is not shown at all: the host opens the session's own model and the page shows
+        // the upstream loading state until then, never a "start a new model" landing.
+        let showing_start = !self.embedded && start::page(self, ui);
+        if !showing_start {
             self.shell(ui);
         }
         palette::popup(self, ui.ctx());
