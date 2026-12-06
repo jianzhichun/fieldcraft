@@ -208,6 +208,7 @@ impl Design {
             opened: std::sync::Arc::clone(&self.source),
             history: self.history.clone(),
             defeat: self.defeat.clone(),
+            heal: self.heal.clone(),
         })
     }
 }
@@ -591,6 +592,7 @@ mod tests {
             cuts: Vec::new(),
             history: None,
             defeat: None,
+            heal: None,
         }
     }
 

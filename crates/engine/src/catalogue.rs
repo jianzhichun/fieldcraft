@@ -372,6 +372,14 @@ pub static CATALOGUE: &[Capability] = &[
         "Close an imported surface's gaps under a tolerance: open points welded, T-junctions split",
         &["geometry.stitch.delete"],
     ),
+    covering(
+        "geometry.heal",
+        "Heal Geometry",
+        Geometry,
+        "Prepare",
+        "Sew gaps, collapse short edges and slivers, and merge faces of an imported body (the B-rep is cleaned, not only meshed)",
+        &["geometry.heal.delete"],
+    ),
     soon("geometry.midsurface", "Midsurface", Geometry, "Prepare", "M8", "Extract midsurfaces of thin parts for shell meshes"),
     // ---- Mesh ----
     soon("mesh.size.global", "Global Size", Mesh, "Size", "M2", "One element size for the whole part"),

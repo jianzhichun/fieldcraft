@@ -110,7 +110,7 @@ pub use steps::{
 };
 pub use tie::Tie;
 pub use units::DisplaySystem;
-pub use virtual_faces::{Defeature, FaceMerge, FaceSplit, Stitch};
+pub use virtual_faces::{Defeature, FaceMerge, FaceSplit, Heal, HealKeep, Stitch};
 
 /// The largest node or element label. Nastran's GRID and element ids stop at 99 999 999 (eight
 /// digits in a small field), the tightest of the three formats.
@@ -230,6 +230,9 @@ pub struct Model {
     /// Features of the design taken out for meshing, in the order they were made.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     defeatures: Vec<Defeature>,
+    /// Body healing recipes (`geometry.heal`), in the order they apply.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    heals: Vec<Heal>,
 }
 
 /// A [`Model`] as stored, before it is checked.
@@ -298,6 +301,8 @@ struct ModelData {
     face_splits: Vec<FaceSplit>,
     #[serde(default)]
     defeatures: Vec<Defeature>,
+    #[serde(default)]
+    heals: Vec<Heal>,
 }
 
 impl TryFrom<ModelData> for Model {
@@ -408,6 +413,9 @@ impl TryFrom<ModelData> for Model {
         }
         for v in d.defeatures {
             m.set_defeature(v)?;
+        }
+        for v in d.heals {
+            m.set_heal(v)?;
         }
         Ok(m)
     }
@@ -592,6 +600,7 @@ impl Model {
             stitches: self.stitches.clone(),
             face_splits: self.face_splits.clone(),
             defeatures: self.defeatures.clone(),
+            heals: self.heals.clone(),
         }
     }
 
@@ -642,7 +651,7 @@ impl Model {
     }
 
     /// Counts of each kind of definition, for summaries.
-    pub fn definition_counts(&self) -> [(&'static str, usize); 23] {
+    pub fn definition_counts(&self) -> [(&'static str, usize); 24] {
         [
             ("sets", self.sets.len()),
             ("materials", self.materials.len()),
@@ -667,6 +676,7 @@ impl Model {
             ("stitches", self.stitches.len()),
             ("face_splits", self.face_splits.len()),
             ("defeatures", self.defeatures.len()),
+            ("heals", self.heals.len()),
         ]
     }
 }

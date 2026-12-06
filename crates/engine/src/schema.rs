@@ -272,6 +272,8 @@ pub enum Collection {
     FaceMerge,
     /// A stitch (`geometry.stitch`).
     Stitch,
+    /// A body healing (`geometry.heal`).
+    Heal,
     /// A face split (`geometry.face.split`).
     FaceSplit,
     /// A size control (`mesh.size.set`).
@@ -316,6 +318,7 @@ impl Collection {
             Collection::Partition => "partition",
             Collection::FaceMerge => "face merge",
             Collection::Stitch => "stitch",
+            Collection::Heal => "heal",
             Collection::FaceSplit => "face split",
             Collection::SizeControl => "size control",
             Collection::Defeature => "defeature",
@@ -356,6 +359,7 @@ impl Session {
             Collection::Partition => Box::new(m.partitions().iter().map(|p| p.name.as_str())),
             Collection::FaceMerge => Box::new(m.face_merges().iter().map(|f| f.name.as_str())),
             Collection::Stitch => Box::new(m.stitches().iter().map(|f| f.name.as_str())),
+            Collection::Heal => Box::new(m.heals().iter().map(|h| h.name.as_str())),
             Collection::FaceSplit => Box::new(m.face_splits().iter().map(|f| f.name.as_str())),
             Collection::SizeControl => Box::new(m.size_controls().keys().map(String::as_str)),
             Collection::Defeature => Box::new(m.defeatures().iter().map(|f| f.name.as_str())),

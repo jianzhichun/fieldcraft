@@ -653,6 +653,9 @@ impl Model {
             stitches,
             face_splits: _,
             defeatures: _,
+            // Heal lengths are millimetres by the geometry contracts they feed; they are not
+            // stored SI like the model's own dimensions.
+            heals: _,
         } = self;
         for n in nodes.values_mut() {
             each(&mut n.xyz, Q::Length, f);

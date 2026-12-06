@@ -36,6 +36,8 @@ pub enum Requirement {
     FaceMerge,
     /// A stitch.
     Stitch,
+    /// A body healing.
+    Heal,
     /// A face split.
     FaceSplit,
     /// A defeature.
@@ -123,6 +125,7 @@ impl Requirement {
             Requirement::Partition => !m.partitions().is_empty(),
             Requirement::FaceMerge => !m.face_merges().is_empty(),
             Requirement::Stitch => !m.stitches().is_empty(),
+            Requirement::Heal => !m.heals().is_empty(),
             Requirement::FaceSplit => !m.face_splits().is_empty(),
             Requirement::Defeature => !m.defeatures().is_empty(),
             Requirement::Seed => !m.seeds().is_empty(),
@@ -179,6 +182,7 @@ impl Requirement {
             Requirement::Partition => "a partition",
             Requirement::FaceMerge => "a face merge",
             Requirement::Stitch => "a stitch",
+            Requirement::Heal => "a heal",
             Requirement::FaceSplit => "a face split",
             Requirement::Defeature => "a defeature",
             Requirement::Seed => "a seed",
@@ -225,6 +229,7 @@ impl Requirement {
             Requirement::Partition => "geometry.partition",
             Requirement::FaceMerge => "geometry.faces.merge",
             Requirement::Stitch => "geometry.stitch",
+            Requirement::Heal => "geometry.heal",
             Requirement::FaceSplit => "geometry.face.split",
             Requirement::Defeature => "geometry.defeature",
             Requirement::Seed => "mesh.seed.edge",
@@ -296,6 +301,7 @@ impl crate::schema::Collection {
             C::Partition => Requirement::Partition,
             C::FaceMerge => Requirement::FaceMerge,
             C::Stitch => Requirement::Stitch,
+            C::Heal => Requirement::Heal,
             C::FaceSplit => Requirement::FaceSplit,
             C::SizeControl => Requirement::SizeControl,
             C::Defeature => Requirement::Defeature,
@@ -465,6 +471,7 @@ mod tests {
             C::Partition,
             C::FaceMerge,
             C::Stitch,
+            C::Heal,
             C::FaceSplit,
             C::Defeature,
         ];

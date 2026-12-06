@@ -2877,6 +2877,35 @@ pub const STITCH: &[Field] = &[
         .req(),
 ];
 pub const STITCH_DELETE: &[Field] = existing!("Stitch", C::Stitch);
+pub const HEAL: &[Field] = &[
+    NAME,
+    references("bodies", "Bodies", C::Body).help("The bodies to clean; every body of the open design when empty.").hint("every body"),
+    positive("sew", "Sew tolerance", D::Length)
+        .help("Close gaps between the body's own faces narrower than this; empty: no sewing. At most 1 mm: a wider gap is a modelling change, not a cleanup.")
+        .hint("off"),
+    flag("tolerance_defects", "Collapse short edges and slivers")
+        .help("Squeeze edges shorter than their own tolerance into a vertex and remove the sliver faces between coincident edges; no tolerance grows, and ordinary small features are left alone.")
+        .def("true"),
+    flag("merge", "Merge faces")
+        .help("Merge faces on one surface across the edges between them, in the B-rep itself (virtual topology is geometry.faces.merge).")
+        .def("true"),
+    rows_up_to(
+        "keep",
+        "Keep edges",
+        &[
+            reference("body", "Body", C::Body).help("The body the edge belongs to.").req(),
+            xyz("at", "Point on the edge", D::Length).help("A point on or near the edge; the edge nearest it is kept apart.").req(),
+            positive("tolerance", "Pick tolerance", D::Length)
+                .help("How near the point must be to its edge; default a thousandth of the body's diagonal."),
+        ],
+        4096,
+    )
+    .help("Edges not to merge across: the faces either side stay apart. Each point names the edge nearest it."),
+    positive("size", "Element size", D::Length)
+        .help("The size the before and after defect counts are against; default a twentieth of the smallest body's diagonal.")
+        .hint("1/20 of the diagonal"),
+];
+pub const HEAL_DELETE: &[Field] = existing!("Heal", C::Heal);
 pub const FACE_SPLIT: &[Field] = &[
     NAME,
     group("face", "Face", FACE_ROW).help("The face to split.").req(),

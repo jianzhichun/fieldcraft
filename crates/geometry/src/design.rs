@@ -37,6 +37,8 @@ pub struct Design {
     pub(crate) history: Option<std::sync::Arc<crate::features::History>>,
     /// The defeatures applied ([`Design::defeatured`]) and the design as opened before them.
     pub(crate) defeat: Option<std::sync::Arc<crate::defeature::Applied>>,
+    /// The heals applied ([`Design::healed`]) and the design as opened before them.
+    pub(crate) heal: Option<std::sync::Arc<crate::heal::Applied>>,
 }
 
 /// A feature of the design that failed to rebuild.
@@ -269,6 +271,7 @@ fn rebuild_with_body_names(doc: &Document, naming: BodyNames) -> Result<Design> 
         cuts: Vec::new(),
         history: Some(std::sync::Arc::new(history)),
         defeat: None,
+        heal: None,
     })
 }
 

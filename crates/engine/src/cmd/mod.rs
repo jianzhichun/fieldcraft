@@ -14,6 +14,7 @@ mod extrude;
 pub(crate) mod file;
 pub(crate) mod forms;
 mod geometry;
+mod heal;
 mod hex;
 mod image;
 mod initial;
@@ -122,6 +123,8 @@ pub static ALL: &[CommandSpec] = &[
     defeature::DEFEATURE_PROPOSE,
     stitch::STITCH,
     stitch::STITCH_DELETE,
+    heal::HEAL,
+    heal::HEAL_DELETE,
     mesh::NODE_ADD,
     mesh::IMPORT_ORPHAN,
     mesh::NODE_REMOVE,

@@ -3,7 +3,7 @@
 //! A `.fieldcraft` file ([`write`], [`read`]; docs/formats/fieldcraft.md) is a ZIP package of four
 //! parts and the optional ones, stored uncompressed so each can be read with any unzip tool:
 //!
-//! - `fieldcraft.json`: the manifest. The format tag (`fieldcraft/4`), the program that wrote
+//! - `fieldcraft.json`: the manifest. The format tag (`fieldcraft/5`), the program that wrote
 //!   it, the geometry the model is built on (the SolidCraft design and the imported meshes,
 //!   each a path, the SHA-256 of its content and, for a mesh read in a unit of its own, that
 //!   unit; opened again when the model is), the view state
@@ -57,10 +57,10 @@ use sha2::{Digest, Sha256};
 
 /// The format version of the files this version writes, and the latest it reads (it reads every
 /// earlier one through [`migrate`]).
-pub const FORMAT_VERSION: u32 = 4;
+pub const FORMAT_VERSION: u32 = 5;
 
 /// The format tag of the files this version writes: `fieldcraft/<FORMAT_VERSION>`.
-pub const FORMAT: &str = "fieldcraft/4";
+pub const FORMAT: &str = "fieldcraft/5";
 
 /// The file name extension.
 pub const EXTENSION: &str = "fieldcraft";

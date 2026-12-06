@@ -262,7 +262,11 @@ fn bodies(s: &mut Session, p: &Value) -> Result<Value> {
                 "area": m.area,
                 "centroid": m.centroid,
                 "bbox": [m.bbox_min, m.bbox_max],
-                "faces": b.faces().iter().map(|f| json!({"name": f.name, "exact": f.exact})).collect::<Vec<_>>(),
+                "faces": b
+                    .faces()
+                    .iter()
+                    .map(|f| if f.members.is_empty() { json!({"name": f.name, "exact": f.exact}) } else { json!({"name": f.name, "exact": f.exact, "members": f.members}) })
+                    .collect::<Vec<_>>(),
                 "edges": edges,
                 "vertices": vertices,
             }))
