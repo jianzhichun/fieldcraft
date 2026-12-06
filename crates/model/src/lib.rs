@@ -182,6 +182,10 @@ pub struct Model {
     masses: BTreeMap<String, PointMass>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     springs: BTreeMap<String, Spring>,
+    /// Bodies left out of meshing by default (an analysis treats them as lumped masses): the
+    /// meshers skip them unless they are asked for by name.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    suppressed_bodies: BTreeSet<String>,
     boundary_conditions: BTreeMap<String, BoundaryCondition>,
     loads: BTreeMap<String, Load>,
     /// Initial temperature and stress fields, by name.
@@ -409,6 +413,36 @@ impl TryFrom<ModelData> for Model {
     }
 }
 
+impl Model {
+    /// The bodies meshing skips unless they are asked for by name (an analysis that treats them
+    /// as lumped masses).
+    pub fn suppressed_bodies(&self) -> impl Iterator<Item = &str> {
+        self.suppressed_bodies.iter().map(String::as_str)
+    }
+
+    pub fn is_body_suppressed(&self, name: &str) -> bool {
+        self.suppressed_bodies.contains(name)
+    }
+
+    /// Suppress `names` (idempotent); more than ten thousand bodies of one design is a limit.
+    pub fn suppress_bodies(&mut self, names: impl IntoIterator<Item = String>) -> Result<()> {
+        for n in names {
+            if self.suppressed_bodies.len() >= 100_000 && !self.suppressed_bodies.contains(&n) {
+                return Err(Error::Limit("a model suppresses at most 100000 bodies".into()));
+            }
+            self.suppressed_bodies.insert(n);
+        }
+        Ok(())
+    }
+
+    /// Let `names` be meshed again (names the model does not suppress are ignored).
+    pub fn include_bodies(&mut self, names: &[String]) {
+        for n in names {
+            self.suppressed_bodies.remove(n);
+        }
+    }
+}
+
 /// Check a definition's name: 1..=[`MAX_NAME_LEN`] ASCII characters, a letter first, then
 /// letters, digits, `_` or `-`.
 pub fn check_name(what: &str, name: &str) -> Result<()> {
@@ -530,6 +564,7 @@ impl Model {
             elements: BTreeMap::new(),
             classification: Classification::default(),
             display_units: self.display_units.clone(),
+            suppressed_bodies: self.suppressed_bodies.clone(),
             sets: self.sets.clone(),
             materials: self.materials.clone(),
             sections: self.sections.clone(),

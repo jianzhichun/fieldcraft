@@ -321,6 +321,14 @@ pub static CATALOGUE: &[Capability] = &[
         "Cut bodies into cells by a datum plane; the two faces of each cut are paired by name",
         &["geometry.partition.delete", "geometry.partition.suppress"],
     ),
+    ready(
+        "geometry.bodies.suppress",
+        "Suppress Bodies",
+        Geometry,
+        "Prepare",
+        "Leave bodies out of meshing by default (lumped-mass equipment); geometry queries still see them",
+    ),
+    ready("geometry.bodies.include", "Include Bodies", Geometry, "Prepare", "Mesh suppressed bodies by default again"),
     covering(
         "geometry.faces.merge",
         "Merge Faces",

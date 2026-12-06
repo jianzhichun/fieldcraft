@@ -622,6 +622,7 @@ impl Model {
         // Destructured so that a new collection does not compile until it is listed here.
         let Model {
             nodes,
+            suppressed_bodies: _,
             elements: _,
             classification: _,
             display_units: _,

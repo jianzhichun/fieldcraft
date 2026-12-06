@@ -83,6 +83,8 @@ pub static ALL: &[CommandSpec] = &[
     library::ADD,
     geometry::OPEN,
     geometry::BODIES,
+    geometry::SUPPRESS,
+    geometry::INCLUDE,
     geometry::FEATURES,
     geometry::CENTRE,
     geometry::CHECK,

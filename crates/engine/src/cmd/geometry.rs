@@ -42,6 +42,26 @@ pub const BODIES: CommandSpec = CommandSpec {
     run: bodies,
 };
 
+pub const SUPPRESS: CommandSpec = CommandSpec {
+    id: "geometry.bodies.suppress",
+    label: "Suppress Bodies",
+    params: r#"{"bodies": ["Equip1", "Equip2"]} — leaves these bodies out of every mesh the meshers build by default (an analysis that treats them as lumped masses): `body` or `bodies` naming them still meshes them, and geometry queries still see them. The suppression is kept with the model and replays on open; a name the design no longer has is listed in the reply. Replies `added` and `suppressed` (every suppressed body)"#,
+    form: Some(super::forms::BODIES_SUPPRESS),
+    kind: CommandKind::Model,
+    requires: &[Requirement::Design],
+    run: suppress,
+};
+
+pub const INCLUDE: CommandSpec = CommandSpec {
+    id: "geometry.bodies.include",
+    label: "Include Bodies",
+    params: r#"{"bodies": ["Equip1"]} — lets suppressed bodies be meshed by default again (names the model does not suppress are reported in `missing`). Replies `removed` and `suppressed`"#,
+    form: Some(super::forms::BODIES_SUPPRESS),
+    kind: CommandKind::Model,
+    requires: &[],
+    run: include,
+};
+
 pub const FEATURES: CommandSpec = CommandSpec {
     id: "geometry.features",
     label: "Feature Graph",
@@ -237,6 +257,7 @@ fn bodies(s: &mut Session, p: &Value) -> Result<Value> {
             let vertices: Vec<Value> = b.vertices().map_err(named)?.iter().map(|v| json!({"name": v.name, "point": v.point})).collect();
             Ok(json!({
                 "name": b.name,
+                "suppressed": s.model.is_body_suppressed(&b.name),
                 "volume": m.volume,
                 "area": m.area,
                 "centroid": m.centroid,
@@ -253,6 +274,41 @@ fn bodies(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     Ok(Value::Array(out))
+}
+
+/// The `bodies` list of suppress/include.
+fn body_names(p: &Value) -> Result<Vec<String>> {
+    let list: Vec<String> = super::opt(p, "bodies")?.ok_or_else(|| EngineError::param("bodies", ProblemKind::Required))?;
+    if list.is_empty() {
+        return Err(EngineError::invalid("bodies", "name at least one body"));
+    }
+    Ok(list)
+}
+
+fn suppress(s: &mut Session, p: &Value) -> Result<Value> {
+    let names = body_names(p)?;
+    let design = s.design.as_deref().ok_or_else(|| EngineError::Params("open a design first".into()))?;
+    let mut added = Vec::new();
+    let mut missing = Vec::new();
+    for n in &names {
+        if design.bodies.iter().any(|b| &b.name == n) {
+            added.push(n.clone());
+        } else {
+            missing.push(n.clone());
+        }
+    }
+    s.model.suppress_bodies(added.clone())?;
+    let suppressed: Vec<String> = s.model.suppressed_bodies().map(str::to_string).collect();
+    Ok(json!({"added": added, "missing": missing, "suppressed": suppressed}))
+}
+
+fn include(s: &mut Session, p: &Value) -> Result<Value> {
+    let names = body_names(p)?;
+    let suppressed_before: Vec<String> = s.model.suppressed_bodies().map(str::to_string).collect();
+    let (removed, missing): (Vec<String>, Vec<String>) = names.iter().cloned().partition(|n| suppressed_before.contains(n));
+    s.model.include_bodies(&removed);
+    let suppressed: Vec<String> = s.model.suppressed_bodies().map(str::to_string).collect();
+    Ok(json!({"removed": removed, "missing": missing, "suppressed": suppressed}))
 }
 
 fn features(s: &mut Session, p: &Value) -> Result<Value> {
@@ -680,6 +736,28 @@ pub(crate) mod tests {
         assert!(error.contains("Missing"), "{error}");
         assert!(s.execute("geometry.bodies", &json!({"body": 42})).is_err());
         assert_eq!(s.journal.len(), journal, "queries must not change the model");
+    }
+
+    /// A suppressed body leaves every default mesh, can still be meshed by name, and returns.
+    #[test]
+    fn a_suppressed_body_is_left_out_of_default_meshing_and_can_be_included_again() {
+        let (_dir, mut s) = design(json!([
+            {"command": "solid.box", "params": {"length": 40, "width": 20, "height": 10, "body_name": "Base"}},
+            {"command": "solid.box", "params": {"length": 10, "width": 10, "height": 5, "body_name": "Other"}},
+        ]));
+        let r = s.execute("geometry.bodies.suppress", &json!({"bodies": ["Other"]})).unwrap();
+        assert_eq!((r["added"].clone(), r["suppressed"].clone()), (json!(["Other"]), json!(["Other"])), "{r}");
+        let all = s.execute("geometry.bodies", &json!({})).unwrap();
+        let other = all.as_array().unwrap().iter().find(|b| b["name"] == "Other").unwrap();
+        assert_eq!(other["suppressed"], json!(true), "{all}");
+        let m = s.execute("mesh.tet.generate", &json!({"size": 8.0, "tolerance": 0.2})).unwrap();
+        let meshed: Vec<&str> = m["bodies"].as_array().unwrap().iter().map(|b| b["body"].as_str().unwrap()).collect();
+        assert_eq!(meshed, ["Base"], "{m}");
+        let m = s.execute("mesh.tet.generate", &json!({"body": "Other", "size": 4.0, "tolerance": 0.1})).unwrap();
+        assert_eq!(m["bodies"][0]["body"], "Other");
+        let r = s.execute("geometry.bodies.include", &json!({"bodies": ["Other"]})).unwrap();
+        assert_eq!((r["removed"].clone(), r["suppressed"].clone()), (json!(["Other"]), json!([])), "{r}");
+        assert_eq!(s.execute("geometry.bodies", &json!({"body": "Other"})).unwrap()[0]["suppressed"], json!(false));
     }
 
     /// A design opened as a new model over a sample is untitled, not the sample; undo brings the

@@ -2927,6 +2927,11 @@ pub const MESH_PLAN_APPLY: &[Field] = &[
 pub const MESH_PLAN_DELETE: &[Field] = existing!("Mesh plan", C::MeshPlan);
 pub const BODIES: &[Field] =
     &[reference("body", "Body", C::Body).help("Query only this body, without measuring the other bodies.").hint("every body")];
+pub const BODIES_SUPPRESS: &[Field] = &[references("bodies", "Bodies", C::Body)
+    .help("The bodies to suppress (left out of meshing by default) or to include again.")
+    .req()
+    .hint("name at least one body")];
+
 pub const FEATURES: &[Field] = &[reference("body", "Body", C::Body).help("Only this body's features.").hint("every body")];
 pub const GEOMETRY_CHECK: &[Field] = &[
     reference("body", "Body", C::Body).help("The body to check; every body when empty.").hint("every body"),
