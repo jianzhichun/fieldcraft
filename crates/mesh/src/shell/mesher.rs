@@ -385,7 +385,7 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
     let mut carried = base.carried;
     let mut schemes = base.schemes;
     let mut restored = base.restored;
-    if std::env::var_os("FIELDZ_PHASE2").is_some()
+    let gate_outcome = if std::env::var_os("FIELDZ_PHASE2").is_some()
         && let Some(ia) = &base.ia
     {
         phase2_gate(
@@ -404,8 +404,10 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
             &mut carried,
             &mut schemes,
             &mut restored,
-        );
-    }
+        )
+    } else {
+        None
+    };
     // 2. Curves divided once (see [`build_chains`]); the phase-2 gate may replace the counts
     // with a candidate that is better under the set-total standard before this build.
     let built = build_chains(complex, field, opts, &counts, &own, &carried)?;
@@ -561,6 +563,11 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
     compact(&mut mesh);
     if mesh.elements.iter().flatten().any(|&n| n as usize >= mesh.nodes.len()) {
         return Err(Error::Failed("a node index is out of range after compaction".into()));
+    }
+    // Fail-closed delivery gate: the accepted counts must still meet the set-total standard
+    // on the exported mesh (after node merging and renumbering), counted the way the deck is.
+    if let Some(outcome) = &gate_outcome {
+        post_delivery_guard(&mesh, outcome, gate.as_ref())?;
     }
     Ok(mesh)
 }
@@ -740,6 +747,13 @@ fn mesh_plate(
     Ok(d)
 }
 
+/// What the phase-2 gate decided, for the post-assembly delivery check.
+struct GateOutcome {
+    union: Vec<usize>,
+    before: (usize, usize),
+    after: (usize, usize),
+}
+
 /// Phase-2 candidate gate (experimental, FIELDZ_PHASE2): for every equality component that
 /// holds an over-divided curve, choose the counts again with the whole component capped at
 /// floor(length/min edge), dry-run mesh every plate sharing any changed curve with the current
@@ -762,11 +776,11 @@ fn phase2_gate(
     carried: &mut Vec<Option<(usize, bool)>>,
     schemes: &mut Vec<Scheme>,
     restored: &mut Vec<bool>,
-) {
+) -> Option<GateOutcome> {
     use std::time::Instant;
-    let Some(min_edge) = min_edge else { return };
+    let Some(min_edge) = min_edge else { return None };
     if !(min_edge > 0.0) {
-        return;
+        return None;
     }
     let n = complex.curves.len();
     let cap_of = |c: usize| -> usize {
@@ -776,7 +790,7 @@ fn phase2_gate(
     let over: Vec<bool> = (0..n).map(|c| counts.get(c).copied().unwrap_or(0) > cap_of(c)).collect();
     if !over.iter().any(|&o| o) {
         eprintln!("PHASE2 no over-divided curves");
-        return;
+        return None;
     }
     // Components of the equality graph. A cap that breaks a parity loop's parity is released
     // by the solver; the component then settles at the current counts and shows no bind.
@@ -821,6 +835,7 @@ fn phase2_gate(
     let mut adopted: Vec<(usize, usize)> = Vec::new();
     let mut accepted_changed: Vec<usize> = Vec::new();
     let mut accepted_records: Vec<(usize, (usize, usize), (usize, usize), Vec<usize>)> = Vec::new();
+    let mut accepted_plates: Vec<(usize, ((usize, usize), (usize, usize)))> = Vec::new();
     let mut accepted = 0usize;
     let mut examined = 0usize;
     let mut skipped = 0usize;
@@ -871,6 +886,7 @@ fn phase2_gate(
         let Ok(base_chains) = build_chains(complex, field, opts, counts, own, carried) else { continue };
         let Ok(cand_chains) = build_chains(complex, field, opts, &cand.counts, own, &cand.carried) else { continue };
         let mut sums = [(0usize, 0usize); 2];
+        let mut plate_sums: BTreeMap<usize, ((usize, usize), (usize, usize))> = BTreeMap::new();
         let mut ok = true;
         for &p in &affected {
             let Some(plate) = complex.plates.get(p) else {
@@ -906,6 +922,7 @@ fn phase2_gate(
                 ok = false;
                 break;
             };
+            plate_sums.insert(p, (b, c));
             sums[0].0 += b.0;
             sums[0].1 += b.1;
             sums[1].0 += c.0;
@@ -926,6 +943,11 @@ fn phase2_gate(
             *restored = cand.restored;
             accepted_changed.extend(changed.iter().copied());
             accepted_records.push((root, sums[0], sums[1], affected.clone()));
+            for &p in &affected {
+                if let Some(&bc) = plate_sums.get(&p) {
+                    accepted_plates.push((p, bc));
+                }
+            }
             accepted += 1;
             eprintln!(
                 "PHASE2 group {root} members {} changed {} affected {:?} shape {}->{} length {}->{} accept ({} ms)",
@@ -952,83 +974,42 @@ fn phase2_gate(
             );
         }
     }
-    // Final guard: plates on unchanged curves keep their counts and therefore their meshes,
-    // so the global standard reduces exactly to the union of the accepted closures. Recompute
-    // that union with the baseline and the final counts through the same plate path; revert
-    // every accepted change when the standard does not hold. The per-plate results also give
-    // each accepted component's final-grid closure sums next to its dry-run sums.
+    // Transactional decision guard on the pre-merge dry-run values recorded at acceptance
+    // (nothing is meshed twice). The delivery-caliber check runs after assembly on the
+    // exported elements and refuses the mesh there; see post_delivery_guard.
     if accepted > 0 {
-        let mut union: Vec<usize> = accepted_records.iter().flat_map(|r| r.3.iter().copied()).collect();
-        union.sort_unstable();
-        union.dedup();
-        if let Ok(base) = solve_counts(complex, opts, goals, classified, standalone, own, quads, &[])
-            && let (Ok(base_chains), Ok(final_chains)) =
-                (build_chains(complex, field, opts, &base.counts, own, &base.carried), build_chains(complex, field, opts, counts, own, carried))
-        {
-            let mut per_plate: BTreeMap<usize, ((usize, usize), (usize, usize))> = BTreeMap::new();
-            let mut ok = true;
-            for &p in &union {
-                let Some(plate) = complex.plates.get(p) else {
-                    ok = false;
-                    break;
-                };
-                let measure = |chains: &Chains, scheme: Scheme, rst: bool| -> Option<(usize, usize)> {
-                    let d =
-                        mesh_plate(plate, scheme, &chains.chains, &chains.points, field, &opts.quad, quads, opts.decompose, gate.as_ref(), opts, rst)
-                            .ok()?;
-                    Some((d.failing_after, d.length_failing))
-                };
-                let (Some(&bs), Some(&cs)) = (base.schemes.get(p), schemes.get(p)) else {
-                    ok = false;
-                    break;
-                };
-                let (Some(b), Some(c)) = (
-                    measure(&base_chains, bs, base.restored.get(p).copied().unwrap_or(false)),
-                    measure(&final_chains, cs, restored.get(p).copied().unwrap_or(false)),
-                ) else {
-                    ok = false;
-                    break;
-                };
-                per_plate.insert(p, (b, c));
-            }
-            let mut guard = [(0usize, 0usize); 2];
-            for (b, c) in per_plate.values() {
-                guard[0].0 += b.0;
-                guard[0].1 += b.1;
-                guard[1].0 += c.0;
-                guard[1].1 += c.1;
-            }
-            let pass = ok && guard[1].0 <= guard[0].0 && guard[1].1 < guard[0].1;
-            for (root, before, after, affected) in &accepted_records {
-                let mut b = (0usize, 0usize);
-                let mut c = (0usize, 0usize);
-                for p in affected {
-                    if let Some((pb, pc)) = per_plate.get(p) {
-                        b.0 += pb.0;
-                        b.1 += pb.1;
-                        c.0 += pc.0;
-                        c.1 += pc.1;
-                    }
-                }
-                eprintln!("PHASE2 final group {root} dry-run {before:?}->{after:?} final-closure {{shape {b:?}->{c:?}}}");
-            }
-            if pass {
-                eprintln!("PHASE2 final guard pass: union closure {:?}->{:?}", guard[0], guard[1]);
-            } else {
-                *counts = base.counts;
-                *schemes = base.schemes;
-                *carried = base.carried;
-                *restored = base.restored;
-                eprintln!(
-                    "PHASE2 final guard REVERT: union closure {:?}->{:?} fails the global standard; gating disabled for this mesh",
-                    guard[0], guard[1]
-                );
-            }
-        } else {
-            eprintln!("PHASE2 final guard: baseline recomputation failed; gating result kept (should not happen)");
+        let mut per_plate: BTreeMap<usize, ((usize, usize), (usize, usize))> = BTreeMap::new();
+        for &(p, bc) in &accepted_plates {
+            per_plate.insert(p, bc);
         }
+        let mut before = (0usize, 0usize);
+        let mut after = (0usize, 0usize);
+        for (b, c) in per_plate.values() {
+            before.0 += b.0;
+            before.1 += b.1;
+            after.0 += c.0;
+            after.1 += c.1;
+        }
+        for (root, b, c, _) in &accepted_records {
+            eprintln!("PHASE2 final group {root} dry-run {b:?}->{c:?} (pre-merge)");
+        }
+        if after.0 <= before.0 && after.1 < before.1 {
+            eprintln!("PHASE2 final guard pass (pre-merge): union {:?}->{:?}", before, after);
+            eprintln!("PHASE2 done: examined {examined}, accepted {accepted}, skipped {skipped}, total {} ms", started.elapsed().as_millis());
+            let mut union: Vec<usize> = per_plate.keys().copied().collect();
+            union.sort_unstable();
+            return Some(GateOutcome { union, before, after });
+        }
+        if let Ok(base) = solve_counts(complex, opts, goals, classified, standalone, own, quads, &[]) {
+            *counts = base.counts;
+            *schemes = base.schemes;
+            *carried = base.carried;
+            *restored = base.restored;
+        }
+        eprintln!("PHASE2 final guard REVERT (pre-merge): union {:?}->{:?} fails the standard", before, after);
     }
     eprintln!("PHASE2 done: examined {examined}, accepted {accepted}, skipped {skipped}, total {} ms", started.elapsed().as_millis());
+    None
 }
 
 /// Divide every curve once at the assigned counts: a node per vertex, then each curve's
@@ -1370,6 +1351,44 @@ fn segment_distance(p: Q, a: Q, b: Q) -> f64 {
 /// boundary (a slit of one plate narrower than `tol`); never when the move is more than a quarter
 /// of the shortest element edge at either node. With a `gate`, each plate's `failing_after` is
 /// counted again over the elements that moved. Returns the merges made.
+/// Delivery-caliber check for the phase-2 gate: count the accepted union on the exported
+/// mesh (after merging and renumbering) with the same gate the deck is read back with, and
+/// refuse the mesh when the set-total standard no longer holds against the pre-merge
+/// baseline recorded at acceptance.
+fn post_delivery_guard(mesh: &ShellMesh, outcome: &GateOutcome, gate: Option<&PlateGate>) -> Result<()> {
+    let Some(PlateGate::Hm(profile)) = gate else { return Ok(()) };
+    use fieldcraft_model::units::{Quantity, Typed, geometry_amount};
+    let lo = geometry_amount(Quantity::Length, Typed::new(profile.length_min, "m"));
+    let hi = geometry_amount(Quantity::Length, Typed::new(profile.length_max, "m"));
+    let profile_gate = PlateGate::Hm(*profile);
+    let in_union: std::collections::BTreeSet<usize> = outcome.union.iter().copied().collect();
+    let (mut shape, mut length) = (0usize, 0usize);
+    for (list, &p) in mesh.elements.iter().zip(&mesh.plate_of) {
+        if !in_union.contains(&p) {
+            continue;
+        }
+        let pts: Vec<P> = list.iter().map(|&n| mesh.nodes.get(n as usize).copied().unwrap_or_default()).collect();
+        let fails = match pts.as_slice() {
+            [a, b, c, d] => profile_gate.quad(&[*a, *b, *c, *d]).violation > 0.,
+            [a, b, c] => profile_gate.tri(&[*a, *b, *c]).violation > 0.,
+            _ => false,
+        };
+        shape += usize::from(fails);
+        length += usize::from((0..pts.len()).any(|k| {
+            let d = crate::vec3::dist(pts[k], pts[(k + 1) % pts.len()]);
+            !(d >= lo && d <= hi)
+        }));
+    }
+    eprintln!(
+        "PHASE2 delivery guard (post-merge, exported caliber): union shape {:?}->{shape} length {:?}->{length}",
+        outcome.before, outcome.before
+    );
+    if shape > outcome.before.0 || length >= outcome.before.1 {
+        return Err(Error::Failed("phase-2 gate: the delivered mesh fails the set-total standard after node merging".into()));
+    }
+    Ok(())
+}
+
 fn equivalence(m: &mut ShellMesh, tol: f64, gate: Option<&PlateGate>) -> usize {
     let n = m.nodes.len();
     let at = |nodes: &[P], k: u32| nodes.get(k as usize).copied().unwrap_or_default();
