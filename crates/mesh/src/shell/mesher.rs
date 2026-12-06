@@ -777,8 +777,14 @@ fn phase2_gate(
             groups.entry(r).or_default().push(c);
         }
     }
+    // Try the components with the largest excess over their caps first: the likely wins come
+    // early, and accepted components then block their own inverse variants below.
+    let mut groups: Vec<(usize, Vec<usize>)> = groups.into_iter().collect();
+    groups.sort_by_key(|(_, members)| std::cmp::Reverse(members.iter().map(|&c| counts[c].saturating_sub(cap_of(c))).sum::<usize>()));
+
     let gate = opts.improve.map(|i| PlateGate::of(i.criteria));
     let mut adopted: Vec<(usize, usize)> = Vec::new();
+    let mut accepted_changed: Vec<usize> = Vec::new();
     let mut accepted = 0usize;
     let mut examined = 0usize;
     let mut skipped = 0usize;
@@ -797,13 +803,24 @@ fn phase2_gate(
         let cand = match solve_counts(complex, opts, goals, classified, standalone, own, quads, &trial_caps) {
             Ok(c) => c,
             Err(_) => {
-                eprintln!("PHASE2 group {root} members {} rejected: solve failed", members.len());
+                eprintln!("PHASE2 group {root} members {} rejected: solve failed ({} ms)", members.len(), at.elapsed().as_millis());
                 continue;
             }
         };
         let changed: Vec<usize> = (0..n).filter(|&c| cand.counts.get(c) != counts.get(c)).collect();
         if changed.is_empty() {
-            eprintln!("PHASE2 group {root} members {} over {} rejected: no bind", members.len(), members.len());
+            eprintln!("PHASE2 group {root} members {} over {} rejected: no bind ({} ms)", members.len(), members.len(), at.elapsed().as_millis());
+            continue;
+        }
+        // A candidate that moves a curve an accepted component settled would undo that
+        // component (the solver has no reason to revisit it); skip it as already decided.
+        if changed.iter().any(|c| accepted_changed.contains(c)) {
+            eprintln!(
+                "PHASE2 group {root} members {} changed {} affected_skipped skipped: component accepted ({} ms)",
+                members.len(),
+                changed.len(),
+                at.elapsed().as_millis()
+            );
             continue;
         }
         let mut affected: Vec<usize> =
@@ -811,7 +828,7 @@ fn phase2_gate(
         affected.sort_unstable();
         affected.dedup();
         if affected.iter().any(|&p| standalone.get(p).copied().unwrap_or(false)) {
-            eprintln!("PHASE2 group {root} rejected: standalone plate in the affected set");
+            eprintln!("PHASE2 group {root} rejected: standalone plate in the affected set ({} ms)", at.elapsed().as_millis());
             continue;
         }
         let Ok(base_chains) = build_chains(complex, field, opts, counts, own, carried) else { continue };
@@ -848,10 +865,10 @@ fn phase2_gate(
             sums[1].1 += c.1;
         }
         if !ok {
-            eprintln!("PHASE2 group {root} rejected: dry-run failed");
+            eprintln!("PHASE2 group {root} rejected: dry-run failed ({} ms)", at.elapsed().as_millis());
             continue;
         }
-        let names: Vec<&str> = affected.iter().take(4).filter_map(|&p| complex.plates.get(p)).map(|p| p.name.as_str()).collect();
+        let names: Vec<&str> = affected.iter().filter_map(|&p| complex.plates.get(p)).map(|p| p.name.as_str()).collect();
         if sums[1].0 <= sums[0].0 && sums[1].1 < sums[0].1 {
             for &c in &members {
                 adopted.push((c, cap_of(c)));
@@ -859,6 +876,7 @@ fn phase2_gate(
             *counts = cand.counts;
             *schemes = cand.schemes;
             *carried = cand.carried;
+            accepted_changed.extend(changed.iter().copied());
             accepted += 1;
             eprintln!(
                 "PHASE2 group {root} members {} changed {} affected {:?} shape {}->{} length {}->{} accept ({} ms)",
