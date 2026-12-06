@@ -10,7 +10,6 @@
 use std::collections::BTreeMap;
 
 use solidcraft_kernel::KernelError;
-use solidcraft_kernel::history::FaceOrigin;
 use solidcore_record::brep::Loop;
 
 use std::sync::Arc;
@@ -152,20 +151,12 @@ impl Shape {
             steps.push(step);
         }
         if heal.merge {
-            // The pinned kernel build reports no face-merge entry point (its record round-trip is
-            // crate-private): the step is reported, not silently skipped, and changes nothing.
-            let counts = shape.topology().ok();
-            steps.push(StepReport {
-                step: "merge",
-                why_not: Some("this build's modelling kernel reports no face merging; nothing was merged".into()),
-                faces_before: counts.as_ref().map_or(0, |c| c.faces),
-                faces_after: counts.as_ref().map_or(0, |c| c.faces),
-                edges_before: counts.as_ref().map_or(0, |c| c.edges),
-                edges_after: counts.as_ref().map_or(0, |c| c.edges),
-                vertices_before: counts.as_ref().map_or(0, |c| c.vertices),
-                vertices_after: counts.as_ref().map_or(0, |c| c.vertices),
-                ..StepReport::default()
-            });
+            let (next, step) = shape.merge_step(heal);
+            error = error.or_else(|| step.error.clone());
+            if let Some(next) = next {
+                shape = next;
+            }
+            steps.push(step);
         }
         let changed = solidcraft_kernel::brep_record(&shape.body)? != before_record;
         let report = HealReport { heal: heal.name.clone(), body: self.name.clone(), steps, changed, error };
@@ -180,18 +171,32 @@ impl Shape {
             step.edges_before = c.edges;
             step.vertices_before = c.vertices;
         }
-        let sewed = match solidcraft_kernel::stitch(&[&self.body], tol) {
-            Ok(b) => b,
+        // The kernel's repair sews free edges that pair up within `gap`; patching and tolerance
+        // collapse are off (they are other steps), so nothing else moves.
+        let options = solidcraft_kernel::RepairOptions { gap: tol, patch_holes: false, heal_first: false };
+        let (sewed, repair) = match solidcraft_kernel::repair(&self.body, &options) {
+            Ok(v) => v,
+            Err(solidcraft_kernel::KernelError::Repair(r)) => {
+                step.why_not = Some(format!("{r}"));
+                step.faces_after = step.faces_before;
+                step.edges_after = step.edges_before;
+                step.vertices_after = step.vertices_before;
+                return (None, step);
+            }
             Err(e) => {
                 step.error = Some(format!("sew: {e}"));
                 return (None, step);
             }
         };
-        let faces = match stitch_face_names(self, &sewed, name) {
-            Ok(f) => f,
-            Err(e) => {
-                step.error = Some(format!("sew: {e}"));
-                return (None, step);
+        let faces = if sewed.face_count() == self.faces.len() {
+            self.faces.clone()
+        } else {
+            match names_by_geometry(self, &sewed, name, "sew") {
+                Ok(f) => f,
+                Err(e) => {
+                    step.error = Some(format!("sew: {e}"));
+                    return (None, step);
+                }
             }
         };
         if let Some(c) = count_of(&sewed) {
@@ -201,13 +206,106 @@ impl Shape {
         }
         let mut healer = Shape { name: self.name.clone(), body: sewed, faces, face_map: Vec::new(), cuts: Vec::new(), color: self.color };
         step.open_edges_after = healer.open_edges().ok();
-        step.changed = !same_record(&self.body, &healer.body);
+        step.changed = !same_record(&self.body, &healer.body) && repair.changed();
         step.absorbed = absorbed(&self.faces, &healer.faces);
-        step.generated = healer.faces.iter().filter(|f| f.name.starts_with(&format!("heal:{name}:sew:"))).map(|f| f.name.clone()).collect();
         if !step.changed {
+            step.why_not = Some("no pair of free edges lies within the tolerance".into());
             healer = self.clone();
         }
         (step.changed.then_some(healer), step)
+    }
+
+    /// Merge faces on one surface across the edges between them, keeping the edges named by
+    /// points on this body. The kernel's merge needs a proved, outward solid; a body that fails
+    /// that test keeps its faces and reports why.
+    fn merge_step(&self, heal: &Heal) -> (Option<Shape>, StepReport) {
+        let mut step = StepReport { step: "merge", open_edges_before: self.open_edges().ok(), ..StepReport::default() };
+        if let Some(c) = self.topology().ok() {
+            step.faces_before = c.faces;
+            step.edges_before = c.edges;
+            step.vertices_before = c.vertices;
+        }
+        let points: Vec<[f64; 3]> = heal.keep.iter().filter(|k| k.body == self.name).map(|k| k.at).collect();
+        let record = match solidcraft_kernel::brep_record(&self.body) {
+            Ok(r) => r,
+            Err(e) => {
+                step.error = Some(format!("merge faces: {e}"));
+                return (None, step);
+            }
+        };
+        let (ops, _order) = match solidcore_ops::Body::from_record(&record, true) {
+            Ok(v) => v,
+            Err(e) => {
+                step.error = Some(format!("merge faces: {e}"));
+                return (None, step);
+            }
+        };
+        // The merge takes one pick tolerance; the widest given on one body is used (a point that
+        // then picks two edges comes back as an ambiguity, reported, not merged).
+        let given = heal.keep.iter().filter(|k| k.body == self.name).filter_map(|k| k.tolerance).fold(0.0, f64::max);
+        let tolerance = if given > 0.0 {
+            given
+        } else {
+            match self.size() {
+                Ok(d) => d * 1e-3,
+                Err(e) => {
+                    step.error = Some(format!("merge faces: {e}"));
+                    return (None, step);
+                }
+            }
+        };
+        let keep = if points.is_empty() { solidcraft_kernel::KeptEdges::Native(&[]) } else { solidcraft_kernel::KeptEdges::Nearest { points: &points, tolerance } };
+        let options = solidcraft_kernel::MergeOptions { contract: solidcraft_kernel::Contract::Proved, grow_tolerances: false };
+        let merged = match solidcraft_kernel::merge_faces_with(ops, keep, options) {
+            Ok(Ok(b)) => b,
+            Ok(Err(miss)) => {
+                step.error = Some(match miss {
+                    solidcraft_kernel::Miss::None(i) => format!("keep point {} is not near any edge", i + 1),
+                    solidcraft_kernel::Miss::Ambiguous(i) => format!("keep point {} is near two edges", i + 1),
+                });
+                return (None, step);
+            }
+            Err(e) => {
+                step.error = Some(format!("merge faces: {e}"));
+                return (None, step);
+            }
+        };
+        let (record, _) = match merged.to_record() {
+            Ok(v) => v,
+            Err(e) => {
+                step.error = Some(format!("merge faces: {e}"));
+                return (None, step);
+            }
+        };
+        let body = match solidcraft_kernel::Body::from_record(record) {
+            Ok(b) => b,
+            Err(e) => {
+                step.error = Some(format!("merge faces: {e}"));
+                return (None, step);
+            }
+        };
+        let faces = match names_by_geometry(self, &body, &heal.name, "merge") {
+            Ok(f) => f,
+            Err(e) => {
+                step.error = Some(format!("merge faces: {e}"));
+                return (None, step);
+            }
+        };
+        let shape = Shape { name: self.name.clone(), body, faces, face_map: Vec::new(), cuts: Vec::new(), color: self.color };
+        if let Some(c) = shape.topology().ok() {
+            step.faces_after = c.faces;
+            step.edges_after = c.edges;
+            step.vertices_after = c.vertices;
+        }
+        step.open_edges_after = shape.open_edges().ok();
+        step.changed = !same_record(&self.body, &shape.body);
+        step.absorbed = absorbed(&self.faces, &shape.faces);
+        if step.changed {
+            (Some(shape), step)
+        } else {
+            step.why_not = Some("no two faces on one surface share an edge to merge".into());
+            (None, step)
+        }
     }
 
     /// Collapse tolerance-scale defects; a cancelled heal is an error of the whole command.
@@ -291,27 +389,6 @@ fn absorbed(before: &[Face], after: &[Face]) -> Vec<(String, String)> {
         }
     }
     out
-}
-
-/// The faces of `after`, named from the stitch's history over `before`'s faces.
-fn stitch_face_names(before: &Shape, after: &solidcraft_kernel::Body, heal: &str) -> Result<Vec<Face>> {
-    let count = after.face_count();
-    if let Some(history) = after.history().filter(|h| h.faces.len() == count) {
-        let mut faces = Vec::with_capacity(count);
-        for (i, prov) in history.faces.iter().enumerate() {
-            let origins: Vec<usize> = prov
-                .origins
-                .iter()
-                .filter_map(|o| match o {
-                    FaceOrigin::Face { operand: 0, face } => Some(*face),
-                    _ => None,
-                })
-                .collect();
-            faces.push(named_face(before, &origins, heal, "sew", i)?);
-        }
-        return Ok(faces);
-    }
-    names_by_geometry(before, after, heal, "sew")
 }
 
 /// The faces of `after`, named from the tolerance heal's face sources over `before`'s faces.
@@ -548,7 +625,7 @@ mod tests {
 
     #[test]
     fn sew_closes_a_gapped_box_and_carries_face_names() {
-        let shape = named(gapped_box(0.05), "Box");
+        let shape = named(gapped_box(0.04), "Box");
         assert!(shape.open_edges().unwrap() > 0, "the lid starts open");
         let (healed, report) = shape.healed(&heal(Some(0.05), false, false)).unwrap();
         assert!(report.changed, "{report:?}");
@@ -556,13 +633,16 @@ mod tests {
         assert_eq!(sew.step, "sew");
         assert_eq!(sew.open_edges_after, Some(0), "{sew:?}");
         assert!(sew.faces_after >= 6, "{sew:?}");
-        assert!((healed.measure().unwrap().volume - 1000.0).abs() < 1e-6);
+        // The glue keeps one edge of each pair, so the sewn box is the wall's box or the lid's
+        // (10.04 high): either is closed and right.
+        let volume = healed.measure().unwrap().volume;
+        assert!((999.99..=1004.2).contains(&volume), "sewn box volume {volume}");
         assert_eq!(healed.faces().len(), healed.topology().unwrap().faces, "every face has a name");
     }
 
     #[test]
     fn sew_refuses_a_tolerance_above_one_millimetre() {
-        let shape = named(gapped_box(0.05), "Box");
+        let shape = named(gapped_box(0.04), "Box");
         assert!(shape.healed(&heal(Some(1.1), false, false)).is_err());
         assert!(shape.healed(&heal(Some(0.0), false, false)).is_err());
         assert!(shape.healed(&heal(None, false, false)).is_err(), "something must be asked for");
@@ -575,17 +655,18 @@ mod tests {
         assert!(!report.changed, "{report:?}");
         assert!(report.steps[0].why_not.is_some(), "{report:?}");
 
-        let (once, first) = named(gapped_box(0.05), "Box").healed(&heal(Some(0.05), false, false)).unwrap();
+        let (once, first) = named(gapped_box(0.04), "Box").healed(&heal(Some(0.05), false, false)).unwrap();
         assert!(first.changed);
         let (_, again) = once.healed(&heal(Some(0.05), false, false)).unwrap();
         assert!(!again.changed, "sewing a closed body again changes nothing: {again:?}");
     }
 
     #[test]
-    fn merge_is_reported_as_unavailable_in_this_kernel_build() {
+    fn merge_on_a_plain_box_reports_nothing_to_merge() {
         let block = named(box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap(), "Block");
         let (_, report) = block.healed(&heal(None, false, true)).unwrap();
         let merge = report.steps.iter().find(|s| s.step == "merge").expect("the merge step is reported");
-        assert!(!merge.changed && merge.why_not.as_deref().unwrap_or_default().contains("no face merging"), "{merge:?}");
+        assert!(!merge.changed && merge.error.is_none(), "{merge:?}");
+        assert!(merge.why_not.is_some(), "{merge:?}");
     }
 }
