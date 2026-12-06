@@ -384,7 +384,7 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
     let mut counts = base.counts;
     let mut carried = base.carried;
     let mut schemes = base.schemes;
-    let restored = base.restored;
+    let mut restored = base.restored;
     if std::env::var_os("FIELDZ_PHASE2").is_some()
         && let Some(ia) = &base.ia
     {
@@ -403,6 +403,7 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
             &mut counts,
             &mut carried,
             &mut schemes,
+            &mut restored,
         );
     }
     // 2. Curves divided once (see [`build_chains`]); the phase-2 gate may replace the counts
@@ -451,22 +452,20 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
                 }
                 d
             } else {
-                let mut d = whole_plate(plate, &schemes[p], &chains, &chain_points, field, &opts.quad, quads, opts.decompose).map_err(fail)?;
-                if let Some(g) = &gate {
-                    improve(&mut d, plate, g, opts).map_err(fail)?;
-                    // A structured plate is also meshed free on the same boundary nodes (its
-                    // constraints keep every loop even), improved, and kept when it fails less.
-                    if quads
-                        && (d.failing_after > 0 || (restored.get(p).copied().unwrap_or(false) && d.length_failing > 0))
-                        && !matches!(schemes[p], Scheme::Free)
-                        && let Ok(mut free) = whole_plate(plate, &Scheme::Free, &chains, &chain_points, field, &opts.quad, quads, opts.decompose)
-                        && improve(&mut free, plate, g, opts).is_ok()
-                        && prefer_free(&d, &free)
-                    {
-                        d = free;
-                    }
-                }
-                d
+                mesh_plate(
+                    plate,
+                    schemes[p],
+                    &chains,
+                    &chain_points,
+                    field,
+                    &opts.quad,
+                    quads,
+                    opts.decompose,
+                    gate.as_ref(),
+                    opts,
+                    restored.get(p).copied().unwrap_or(false),
+                )
+                .map_err(fail)?
             })
         })();
         let data = match made {
@@ -706,6 +705,41 @@ fn solve_counts(
     Ok(Counts { counts, carried, schemes, restored, ia: Some(ia) })
 }
 
+/// One non-standalone plate: its structured mesh, the Hm improvement, and the free retry on
+/// the same boundary nodes. Shared by the main plate loop and the phase-2 dry-run so both
+/// compare exactly the final plate path.
+#[allow(clippy::too_many_arguments)]
+fn mesh_plate(
+    plate: &super::Plate,
+    scheme: Scheme,
+    chains: &[Vec<u32>],
+    chain_points: &[Vec<P>],
+    field: &dyn SizeField,
+    quad: &QuadOptions,
+    quads: bool,
+    decompose: bool,
+    gate: Option<&PlateGate>,
+    opts: &ShellOptions,
+    restored: bool,
+) -> Result<PlateData> {
+    let mut d = whole_plate(plate, &scheme, chains, chain_points, field, quad, quads, decompose)?;
+    if let Some(g) = gate {
+        improve(&mut d, plate, g, opts)?;
+        // A structured plate is also meshed free on the same boundary nodes (its constraints
+        // keep every loop even), improved, and kept when it fails less.
+        if quads
+            && (d.failing_after > 0 || (restored && d.length_failing > 0))
+            && !matches!(scheme, Scheme::Free)
+            && let Ok(mut free) = whole_plate(plate, &Scheme::Free, chains, chain_points, field, quad, quads, decompose)
+            && improve(&mut free, plate, g, opts).is_ok()
+            && prefer_free(&d, &free)
+        {
+            d = free;
+        }
+    }
+    Ok(d)
+}
+
 /// Phase-2 candidate gate (experimental, FIELDZ_PHASE2): for every equality component that
 /// holds an over-divided curve, choose the counts again with the whole component capped at
 /// floor(length/min edge), dry-run mesh every plate sharing any changed curve with the current
@@ -727,6 +761,7 @@ fn phase2_gate(
     counts: &mut Vec<usize>,
     carried: &mut Vec<Option<(usize, bool)>>,
     schemes: &mut Vec<Scheme>,
+    restored: &mut Vec<bool>,
 ) {
     use std::time::Instant;
     let Some(min_edge) = min_edge else { return };
@@ -785,6 +820,7 @@ fn phase2_gate(
     let gate = opts.improve.map(|i| PlateGate::of(i.criteria));
     let mut adopted: Vec<(usize, usize)> = Vec::new();
     let mut accepted_changed: Vec<usize> = Vec::new();
+    let mut accepted_records: Vec<(usize, (usize, usize), (usize, usize), Vec<usize>)> = Vec::new();
     let mut accepted = 0usize;
     let mut examined = 0usize;
     let mut skipped = 0usize;
@@ -815,6 +851,7 @@ fn phase2_gate(
         // A candidate that moves a curve an accepted component settled would undo that
         // component (the solver has no reason to revisit it); skip it as already decided.
         if changed.iter().any(|c| accepted_changed.contains(c)) {
+            skipped += 1;
             eprintln!(
                 "PHASE2 group {root} members {} changed {} affected_skipped skipped: component accepted ({} ms)",
                 members.len(),
@@ -840,22 +877,32 @@ fn phase2_gate(
                 ok = false;
                 break;
             };
-            let measure = |chains: &Chains, scheme: Scheme| -> Option<(usize, usize)> {
-                let mut d = whole_plate(plate, &scheme, &chains.chains, &chains.points, field, &opts.quad, quads, opts.decompose).ok()?;
-                if let Some(g) = &gate {
-                    improve(&mut d, plate, g, opts).ok()?;
-                }
+            let measure = |chains: &Chains, scheme: Scheme, restored_here: bool| -> Option<(usize, usize)> {
+                let d = mesh_plate(
+                    plate,
+                    scheme,
+                    &chains.chains,
+                    &chains.points,
+                    field,
+                    &opts.quad,
+                    quads,
+                    opts.decompose,
+                    gate.as_ref(),
+                    opts,
+                    restored_here,
+                )
+                .ok()?;
                 Some((d.failing_after, d.length_failing))
             };
             let (Some(&bs), Some(&cs)) = (schemes.get(p), cand.schemes.get(p)) else {
                 ok = false;
                 break;
             };
-            let Some(b) = measure(&base_chains, bs) else {
+            let Some(b) = measure(&base_chains, bs, restored.get(p).copied().unwrap_or(false)) else {
                 ok = false;
                 break;
             };
-            let Some(c) = measure(&cand_chains, cs) else {
+            let Some(c) = measure(&cand_chains, cs, cand.restored.get(p).copied().unwrap_or(false)) else {
                 ok = false;
                 break;
             };
@@ -876,7 +923,9 @@ fn phase2_gate(
             *counts = cand.counts;
             *schemes = cand.schemes;
             *carried = cand.carried;
+            *restored = cand.restored;
             accepted_changed.extend(changed.iter().copied());
+            accepted_records.push((root, sums[0], sums[1], affected.clone()));
             accepted += 1;
             eprintln!(
                 "PHASE2 group {root} members {} changed {} affected {:?} shape {}->{} length {}->{} accept ({} ms)",
@@ -901,6 +950,82 @@ fn phase2_gate(
                 sums[1].1,
                 at.elapsed().as_millis()
             );
+        }
+    }
+    // Final guard: plates on unchanged curves keep their counts and therefore their meshes,
+    // so the global standard reduces exactly to the union of the accepted closures. Recompute
+    // that union with the baseline and the final counts through the same plate path; revert
+    // every accepted change when the standard does not hold. The per-plate results also give
+    // each accepted component's final-grid closure sums next to its dry-run sums.
+    if accepted > 0 {
+        let mut union: Vec<usize> = accepted_records.iter().flat_map(|r| r.3.iter().copied()).collect();
+        union.sort_unstable();
+        union.dedup();
+        if let Ok(base) = solve_counts(complex, opts, goals, classified, standalone, own, quads, &[])
+            && let (Ok(base_chains), Ok(final_chains)) =
+                (build_chains(complex, field, opts, &base.counts, own, &base.carried), build_chains(complex, field, opts, counts, own, carried))
+        {
+            let mut per_plate: BTreeMap<usize, ((usize, usize), (usize, usize))> = BTreeMap::new();
+            let mut ok = true;
+            for &p in &union {
+                let Some(plate) = complex.plates.get(p) else {
+                    ok = false;
+                    break;
+                };
+                let measure = |chains: &Chains, scheme: Scheme, rst: bool| -> Option<(usize, usize)> {
+                    let d =
+                        mesh_plate(plate, scheme, &chains.chains, &chains.points, field, &opts.quad, quads, opts.decompose, gate.as_ref(), opts, rst)
+                            .ok()?;
+                    Some((d.failing_after, d.length_failing))
+                };
+                let (Some(&bs), Some(&cs)) = (base.schemes.get(p), schemes.get(p)) else {
+                    ok = false;
+                    break;
+                };
+                let (Some(b), Some(c)) = (
+                    measure(&base_chains, bs, base.restored.get(p).copied().unwrap_or(false)),
+                    measure(&final_chains, cs, restored.get(p).copied().unwrap_or(false)),
+                ) else {
+                    ok = false;
+                    break;
+                };
+                per_plate.insert(p, (b, c));
+            }
+            let mut guard = [(0usize, 0usize); 2];
+            for (b, c) in per_plate.values() {
+                guard[0].0 += b.0;
+                guard[0].1 += b.1;
+                guard[1].0 += c.0;
+                guard[1].1 += c.1;
+            }
+            let pass = ok && guard[1].0 <= guard[0].0 && guard[1].1 < guard[0].1;
+            for (root, before, after, affected) in &accepted_records {
+                let mut b = (0usize, 0usize);
+                let mut c = (0usize, 0usize);
+                for p in affected {
+                    if let Some((pb, pc)) = per_plate.get(p) {
+                        b.0 += pb.0;
+                        b.1 += pb.1;
+                        c.0 += pc.0;
+                        c.1 += pc.1;
+                    }
+                }
+                eprintln!("PHASE2 final group {root} dry-run {before:?}->{after:?} final-closure {{shape {b:?}->{c:?}}}");
+            }
+            if pass {
+                eprintln!("PHASE2 final guard pass: union closure {:?}->{:?}", guard[0], guard[1]);
+            } else {
+                *counts = base.counts;
+                *schemes = base.schemes;
+                *carried = base.carried;
+                *restored = base.restored;
+                eprintln!(
+                    "PHASE2 final guard REVERT: union closure {:?}->{:?} fails the global standard; gating disabled for this mesh",
+                    guard[0], guard[1]
+                );
+            }
+        } else {
+            eprintln!("PHASE2 final guard: baseline recomputation failed; gating result kept (should not happen)");
         }
     }
     eprintln!("PHASE2 done: examined {examined}, accepted {accepted}, skipped {skipped}, total {} ms", started.elapsed().as_millis());
