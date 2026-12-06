@@ -80,6 +80,7 @@ $ coupling lid: RBE2 8
 RBE2           899999999  123456      85      86      87      88      93
               94      95      96
 $ boundary conditions
+$HMNAME SPC                    1"SPC_ALL"
 $ step Modes: SPC 1
 SPC1           1  123456      89      90      91      92      97      98
               99     100

@@ -102,6 +102,14 @@ struct HyperMesh {
     sets: BTreeMap<u32, (String, Option<u32>)>,
     /// Subcase titles (`$HMNAME LOADSTEP`), by subcase id.
     loadsteps: BTreeMap<u32, String>,
+    /// Load collector names (`$HMNAME LOADCOL`), by load set id.
+    loadcols: BTreeMap<u32, String>,
+}
+
+/// A load collector's name from the deck (`$HMNAME LOADCOL`), as a model name (ASCII, unique by
+/// the caller's `name`), else `fallback`.
+fn collector_name(loadcols: &BTreeMap<u32, String>, sid: u32, fallback: &str) -> String {
+    loadcols.get(&sid).and_then(|n| fieldcraft_model::suggest_name(n)).unwrap_or_else(|| fallback.to_string())
 }
 
 /// A HyperMesh name comment's id and quoted name (`      12"name" …`, after its keyword), and
@@ -271,6 +279,9 @@ fn lex(text: &str) -> Result<Lexed> {
                             }
                             "MAT" => {
                                 hm.materials.insert(id, name);
+                            }
+                            "LOADCOL" => {
+                                hm.loadcols.insert(id, name);
                             }
                             _ => {}
                         }
@@ -1519,7 +1530,7 @@ pub fn read_limited(text: &str, preset: Preset, limits: Limits) -> Result<Read> 
             }
             let acceleration =
                 [out.si(Quantity::Acceleration, g[0], at)?, out.si(Quantity::Acceleration, g[1], at)?, out.si(Quantity::Acceleration, g[2], at)?];
-            let name = out.name(format!("GRAV {sid}{suffix}"));
+            let name = out.name(collector_name(&lexed.hypermesh.loadcols, sid, &format!("GRAV {sid}{suffix}")));
             out.model.add_load(&name, Load::Gravity { acceleration, set: None }).map_err(|e| error(at, e.to_string()))?;
             names.push(name);
         }
@@ -1540,7 +1551,7 @@ pub fn read_limited(text: &str, preset: Preset, limits: Limits) -> Result<Read> 
             if faces.is_empty() {
                 return Err(error(at, format!("load set {sid}: its pressures name no element of the model")));
             }
-            let name = out.name(format!("PLOAD4 {sid}{suffix}"));
+            let name = out.name(collector_name(&lexed.hypermesh.loadcols, sid, &format!("PLOAD4 {sid}{suffix}")));
             out.model.add_load(&name, Load::PressureField { faces }).map_err(|e| error(at, e.to_string()))?;
             names.push(name);
         }
@@ -1555,7 +1566,7 @@ pub fn read_limited(text: &str, preset: Preset, limits: Limits) -> Result<Read> 
                 let v = bits.map(f64::from_bits);
                 let q = if kind == "FORCE" { Quantity::Force } else { Quantity::Moment };
                 let vector = [out.si(q, v[0], at)?, out.si(q, v[1], at)?, out.si(q, v[2], at)?];
-                let set = out.add_set(format!("{kind} {sid}{suffix}"), Set { nodes, ..Set::default() }, at)?;
+                let set = out.add_set(collector_name(&lexed.hypermesh.loadcols, sid, &format!("{kind} {sid}{suffix}")), Set { nodes, ..Set::default() }, at)?;
                 let target = Target::Set(set.clone());
                 let load = if kind == "FORCE" {
                     Load::Force { target, vector, distribution: Distribution::PerNode }

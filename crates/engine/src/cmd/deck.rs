@@ -98,7 +98,12 @@ fn write(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let deck = format.write_steps(&s.model, steps.as_deref(), units)?;
     fieldcraft_io::fs::write_output(Path::new(&path), deck.text.as_bytes())?;
-    Ok(json!({"format": format.name, "path": path, "bytes": deck.text.len(), "units": units.label(), "warnings": deck.warnings}))
+    let mut reply = json!({"format": format.name, "path": path, "bytes": deck.text.len(), "units": units.label(), "warnings": deck.warnings});
+    // Geometry body → the ASCII component name for the engineer's name mapping (N5).
+    if !deck.components.is_empty() {
+        reply["components"] = json!(deck.components.iter().map(|(body, name)| json!({"body": body, "component": name})).collect::<Vec<_>>());
+    }
+    Ok(reply)
 }
 
 #[cfg(test)]

@@ -54,9 +54,11 @@ CQUAD4         2       1       2       3       6       5
 CQUAD4         3       1       4       5       8       7
 CQUAD4         4       1       5       6       9       8
 $ boundary conditions
+$HMNAME SPC                    1"SPC_ALL"
 $ step Sag: SPC 1
 SPC1           1  123456       1       4       7
 $ loads
+$HMNAME LOADCOL                2"press"
 $ load press: PLOAD4 2
 PLOAD4*                2               1           -0.01
 *
@@ -66,6 +68,7 @@ PLOAD4*                2               3           -0.01
 *
 PLOAD4*                2               4           -0.01
 *
+$HMNAME LOADCOL                3"weight"
 $ load weight: GRAV 3
 GRAV*                  3                              1.              0.
 *                     0.          -9810.

@@ -54,6 +54,9 @@ pub struct Format {
     /// The usual file extension, without the dot.
     pub extension: &'static str,
     writer: fn(&Model, &Resolved, Preset) -> Result<String>,
+    /// The geometry bodies a writer names components for: body → generated ASCII component
+    /// name. `None` for formats that do not group by geometry (their reply has none).
+    components: Option<fn(&Model, &Resolved) -> Vec<(String, String)>>,
 }
 
 /// A written deck: its text and the model check's warnings.
@@ -61,6 +64,9 @@ pub struct Format {
 pub struct Deck {
     pub text: String,
     pub warnings: Vec<Diagnostic>,
+    /// Geometry body → the component name the writer generated for it (Nastran's `COMP`
+    /// groups), for the engineer to map working names onto. Empty when there is nothing to map.
+    pub components: Vec<(String, String)>,
 }
 
 impl Format {
@@ -72,7 +78,8 @@ impl Format {
         let expressed = express(model, units)?;
         let resolved = expressed.resolve()?;
         let text = (self.writer)(&expressed, &resolved, units)?;
-        Ok(Deck { text, warnings })
+        let components = self.components.map(|f| f(&expressed, &resolved)).unwrap_or_default();
+        Ok(Deck { text, warnings, components })
     }
 
     /// Write only the named steps (in the model's order), or every step when `steps` is `None`;
@@ -141,9 +148,9 @@ pub(crate) fn refuse_fluid(format: &'static str, model: &Model) -> Result<()> {
 
 /// Every deck format, one row per writer.
 pub const FORMATS: &[Format] = &[
-    Format { name: "abaqus", extension: "inp", writer: abaqus::write_resolved },
-    Format { name: "nastran", extension: "bdf", writer: nastran::write_resolved },
-    Format { name: "lsdyna", extension: "k", writer: lsdyna::write_resolved },
+    Format { name: "abaqus", extension: "inp", writer: abaqus::write_resolved, components: None },
+    Format { name: "nastran", extension: "bdf", writer: nastran::write_resolved, components: Some(nastran::component_map) },
+    Format { name: "lsdyna", extension: "k", writer: lsdyna::write_resolved, components: None },
 ];
 
 /// The format called `name`.

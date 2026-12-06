@@ -156,7 +156,9 @@ MPC*                   2               4               3              1.
 MPCADD,4,2
 SPC1,1,123,6,THRU,7
 SPC,1,6,456,0.
+$HMNAME LOADCOL              30"GRAV_X"
 GRAV,30,,9800.,0.,0.,-1.
+$HMNAME LOADCOL              31"LC1_FWD_9g_FRONT"
 PLOAD4,31,1,.01,,,,THRU,2
 LOAD,10,1.,1.,30,2.,31
 LOAD,20,1.,3.,30
@@ -233,11 +235,11 @@ fn a_run_reads_with_its_subcases() {
         m.boundary_conditions()["SPC_1_grid_6_456"],
         BoundaryCondition::Displacement { values: [None, None, None, Some(_), Some(_), Some(_)], .. }
     ));
-    assert_eq!(steps[0].loads.iter().cloned().collect::<Vec<_>>(), vec!["GRAV_30".to_string(), "PLOAD4_31_x2".to_string()]);
-    assert_eq!(steps[1].loads.iter().cloned().collect::<Vec<_>>(), vec!["GRAV_30_x3".to_string()]);
-    let Load::Gravity { acceleration, set: None } = m.loads()["GRAV_30_x3"] else { panic!() };
+    assert_eq!(steps[0].loads.iter().cloned().collect::<Vec<_>>(), vec!["GRAV_X".to_string(), "LC1_FWD_9g_FRONT".to_string()]);
+    assert_eq!(steps[1].loads.iter().cloned().collect::<Vec<_>>(), vec!["GRAV_X_2".to_string()]);
+    let Load::Gravity { acceleration, set: None } = m.loads()["GRAV_X_2"] else { panic!() };
     assert!((acceleration[2] + 3.0 * 9.8).abs() < 1e-12, "{acceleration:?}");
-    let Load::PressureField { faces } = &m.loads()["PLOAD4_31_x2"] else { panic!() };
+    let Load::PressureField { faces } = &m.loads()["LC1_FWD_9g_FRONT"] else { panic!() };
     // both shells (THRU), on the negative side pushing in: along the normal, 0.02 MPa
     assert_eq!(faces.iter().map(|f| (f.face.element, f.face.face)).collect::<Vec<_>>(), vec![(1, 2), (2, 2)]);
     assert!(faces.iter().all(|f| (f.magnitude - 2e4).abs() < 1e-9));
@@ -378,6 +380,11 @@ fn written_and_read_back_alike() {
         deck.contains("$HMNAME LOADSTEP               7\"UP 3.7g\"") && deck.contains("SUBCASE 7\n") && deck.contains("  LABEL = UP 3.7g"),
         "{deck}"
     );
+    // load collectors and the boundary-condition collector keep their HyperMesh names
+    for name in ["GRAV_X", "LC1_FWD_9g_FRONT"] {
+        assert!(deck.lines().any(|l| l.starts_with("$HMNAME LOADCOL") && l.contains(&format!("\"{name}\""))), "{name}: {deck}");
+    }
+    assert!(deck.lines().any(|l| l.starts_with("$HMNAME SPC") && l.contains("\"SPC_ALL\"")), "{deck}");
     // the subcases keep their numbers
     assert_eq!(second.steps().iter().map(|s| s.number).collect::<Vec<_>>(), vec![Some(1), Some(7)]);
     assert_eq!(second.steps()[1].label.as_deref(), Some("UP 3.7g"));

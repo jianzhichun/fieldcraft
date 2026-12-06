@@ -12,7 +12,7 @@ use common::nastran;
 use fieldcraft_decks::{Error, with_steps};
 use fieldcraft_model::{
     BeamProfile, BeamTheory, BoundaryCondition, Coupling, CouplingKind, Distribution, Dofs, Elastic, ElementFace, ElementKind, Formulation,
-    Integration, Load, Material, Model, Procedure, ReferencePoint, Section, SectionKind, Set, Step, Target,
+    GeometryRef, Integration, Load, Material, Model, Procedure, ReferencePoint, Section, SectionKind, Set, Step, Target,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -200,6 +200,29 @@ fn plate() -> Model {
     m.add_load("weight", Load::Gravity { acceleration: [0.0, 0.0, -9810.0], set: None }).unwrap();
     m.add_step(static_step("Sag", &["clamp"], &["press", "weight"]), None).unwrap();
     m
+}
+
+/// Geometry bodies name their components (N5): an ASCII body by its name, a body with no ASCII
+/// name as `BODY_<n>`, and the deck reports the body → component map.
+#[test]
+fn geometry_bodies_become_components_with_a_name_map() {
+    let mut m = plate();
+    let tag = m.geometry_tag(&GeometryRef::face("TOP", "f1").unwrap()).unwrap();
+    for e in 1..=4 {
+        m.tag_element(e, tag).unwrap();
+    }
+    let written = fieldcraft_decks::format("nastran").unwrap().write(&m, fieldcraft_model::units::Preset::MmTonneS).unwrap();
+    assert!(written.text.lines().any(|l| l.starts_with("$HMNAME COMP") && l.contains("\"TOP\"")), "{}", written.text);
+    assert_eq!(written.components, vec![("TOP".into(), "TOP".into())]);
+
+    let mut m = plate();
+    let tag = m.geometry_tag(&GeometryRef::face("机身", "f1").unwrap()).unwrap();
+    for e in 1..=4 {
+        m.tag_element(e, tag).unwrap();
+    }
+    let written = fieldcraft_decks::format("nastran").unwrap().write(&m, fieldcraft_model::units::Preset::MmTonneS).unwrap();
+    assert_eq!(written.components, vec![("机身".into(), "BODY_1".into())]);
+    assert!(written.text.contains("\"BODY_1\""), "{}", written.text);
 }
 
 /// Reference corners of each solid kind, slightly distorted, with straight edges (mid-side nodes
@@ -651,6 +674,7 @@ fn beams_rods_orthotropy_couplings_and_prescribed_motion() {
     let tri = r.cards("CTRIA3").next().unwrap();
     assert_eq!((int(&tri[5]), real(&tri[6])), (1, -0.5));
     assert!(r.cards("CORD2R").next().is_some());
+    assert!(deck.lines().any(|l| l.starts_with("$HMNAME SYSTCOL") && l.contains("\"MAT_AXIS\"")), "the material axis system is named: {deck}");
 
     // The beam: its I section's flanges lie along the orientation (Nastran's element z axis).
     let pbeaml = r.cards("PBEAML").next().unwrap();

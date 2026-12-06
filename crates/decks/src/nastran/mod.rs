@@ -60,12 +60,13 @@
 mod card;
 pub mod read;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use fieldcraft_model::{
     BeamProfile, BeamProperties, BeamTheory, Coupling, CouplingKind, Dofs, Elastic, ElementKind, Formulation, Hardening, Integration, Load,
-    MAX_LABEL, MaterialAxis, Model, OrientationRule, OutputVariable, Plastic, Procedure, Resolved, SectionKind, Step,
+    MAX_LABEL, MAX_NAME_LEN, MaterialAxis, Model, OrientationRule, OutputVariable, Plastic, Procedure, Resolved, SectionKind, Step, suggest_name,
 };
 
 use fieldcraft_model::units::Preset;
@@ -95,6 +96,94 @@ pub fn write_resolved(model: &Model, r: &Resolved, units: Preset) -> Result<Stri
     let mut deck = Deck::new(model, r, model.steps().iter().collect());
     deck.plan()?;
     deck.emit(units)
+}
+
+/// The body → component name map the deck reports.
+pub fn component_map(model: &Model, r: &Resolved) -> Vec<(String, String)> {
+    components(model, r).map
+}
+
+/// The components a deck writes: its component sets first, then the elements they leave grouped
+/// by the geometry body they fill, in first-element order.
+pub(crate) struct Components<'m> {
+    /// (id, name, elements), in write order.
+    pub groups: Vec<(u32, Cow<'m, str>, Vec<u32>)>,
+    /// Elements no component heads (an imported mesh carrying no geometry tags).
+    pub rest: Vec<u32>,
+    /// Geometry body → the ASCII name generated for its component.
+    pub map: Vec<(String, String)>,
+}
+
+/// The components of `model`; see [`Components`]. A body's name becomes an ASCII-safe component
+/// name (N5: uppercase, letters/digits/underscores; a body with no ASCII of its own gets
+/// `BODY_<n>`), and a body of line elements alone gets `_BEAM`. Names stay unique across the
+/// deck's components.
+pub(crate) fn components<'m>(model: &'m Model, r: &Resolved) -> Components<'m> {
+    let mut groups: Vec<(u32, Cow<'m, str>, Vec<u32>)> = Vec::new();
+    let mut placed: BTreeSet<u32> = BTreeSet::new();
+    let mut sets: Vec<(&'m str, &[u32])> = model
+        .sets()
+        .iter()
+        .filter(|(_, s)| s.component)
+        .map(|(n, _)| (n.as_str(), r.sets.get(n).map(|s| s.elements.as_slice()).unwrap_or_default()))
+        .collect();
+    sets.sort_by_key(|(_, e)| e.first().copied());
+    let mut taken: BTreeSet<String> = sets.iter().map(|(n, _)| (*n).to_string()).collect();
+    for (name, elements) in sets {
+        let own: Vec<u32> = elements.iter().copied().filter(|e| placed.insert(*e)).collect();
+        if !own.is_empty() {
+            groups.push((next_component_id(groups.len()), Cow::Borrowed(name), own));
+        }
+    }
+    // The elements the sets leave, by the body they fill: (body, line) → elements.
+    let mut by_body: BTreeMap<(&'m str, bool), (u32, Vec<u32>)> = BTreeMap::new();
+    for (&label, tags) in model.classification().elements() {
+        if placed.contains(&label) || model.element(label).is_none() {
+            continue;
+        }
+        let Some(body) = tags.region.and_then(|t| model.classification().entity(t)).map(|g| g.body.as_str()) else { continue };
+        let line = model.element(label).is_some_and(|e| e.kind.dimension() == 1);
+        let entry = by_body.entry((body, line)).or_insert((label, Vec::new()));
+        entry.0 = entry.0.min(label);
+        entry.1.push(label);
+    }
+    let mut bodies: Vec<((&str, bool), (u32, Vec<u32>))> = by_body.into_iter().collect();
+    bodies.sort_by_key(|(_, (first, _))| *first);
+    let mut map = Vec::new();
+    let mut ordinal = 0usize;
+    for ((body, line), (_, mut elements)) in bodies {
+        elements.sort_unstable();
+        if elements.is_empty() {
+            continue;
+        }
+        let base = if body.chars().any(|c| c.is_ascii_alphanumeric()) { suggest_name(body) } else { None };
+        let base = base.map(|n| n.to_ascii_uppercase());
+        ordinal += 1;
+        let mut name = base.unwrap_or_else(|| format!("BODY_{ordinal}"));
+        if line && !name.ends_with("_BEAM") {
+            name.truncate(MAX_NAME_LEN.saturating_sub("_BEAM".len()));
+            name.push_str("_BEAM");
+        }
+        let unique = unique_name(name, &taken);
+        taken.insert(unique.clone());
+        map.push((body.to_string(), unique.clone()));
+        groups.push((next_component_id(groups.len()), Cow::Owned(unique), elements));
+    }
+    let grouped: BTreeSet<u32> = groups.iter().flat_map(|(_, _, els)| els.iter().copied()).collect();
+    let rest = model.elements().keys().copied().filter(|e| !placed.contains(e) && !grouped.contains(e)).collect();
+    Components { groups, rest, map }
+}
+
+fn next_component_id(index: usize) -> u32 {
+    u32::try_from(index + 1).unwrap_or(u32::MAX)
+}
+
+/// `name`, or `name_2`, `name_3`, … until it is not in `taken`.
+fn unique_name(name: String, taken: &BTreeSet<String>) -> String {
+    if !taken.contains(&name) {
+        return name;
+    }
+    (2..).map(|k| format!("{name}_{k}")).find(|n| !taken.contains(n)).unwrap_or(name)
 }
 
 /// The Nastran grid order of an element's nodes (model order in, Nastran order out).
@@ -1010,6 +1099,7 @@ impl<'m> Deck<'m> {
         }
         if let Some(cid) = self.material_csys {
             comment(out, "material axes of orthotropic shells: the basic axes");
+            hm_name(out, "SYSTCOL", cid, "MAT_AXIS", "");
             Card::new("CORD2R").int(cid).blank().reals([0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0]).write(out)?;
         }
 
@@ -1073,26 +1163,10 @@ impl<'m> Deck<'m> {
 
         comment(out, "elements");
         // Component sets (HyperMesh components) head their elements, in the order of their
-        // first element; elements of no component follow.
-        let mut groups: Vec<(u32, &str, Vec<u32>)> = Vec::new();
-        let mut placed: BTreeSet<u32> = BTreeSet::new();
-        let mut components: Vec<(&str, &[u32])> = self
-            .model
-            .sets()
-            .iter()
-            .filter(|(_, s)| s.component)
-            .map(|(n, _)| (n.as_str(), self.r.sets.get(n).map(|s| s.elements.as_slice()).unwrap_or_default()))
-            .collect();
-        components.sort_by_key(|(_, e)| e.first().copied());
-        for (name, elements) in components {
-            let own: Vec<u32> = elements.iter().copied().filter(|e| placed.insert(*e)).collect();
-            if !own.is_empty() {
-                groups.push((u32::try_from(groups.len() + 1).unwrap_or(u32::MAX), name, own));
-            }
-        }
-        let rest: Vec<u32> = self.model.elements().keys().copied().filter(|e| !placed.contains(e)).collect();
+        // first element; then one component per geometry body; elements of neither follow.
+        let Components { groups, rest, .. } = components(self.model, self.r);
         let mut order: Vec<(Option<(u32, &str)>, u32)> =
-            groups.iter().flat_map(|(id, name, els)| els.iter().map(move |e| (Some((*id, *name)), *e))).collect();
+            groups.iter().flat_map(|(id, name, els)| els.iter().map(move |e| (Some((*id, name.as_ref())), *e))).collect();
         order.extend(rest.into_iter().map(|e| (None, e)));
         let mut heading = None;
         for (group, label) in &order {
@@ -1144,7 +1218,7 @@ impl<'m> Deck<'m> {
         }
         // Rigid elements of a component together under it (an element component's id when the
         // names agree), then the rest.
-        let mut component_ids: BTreeMap<&str, u32> = groups.iter().map(|(id, name, _)| (*name, *id)).collect();
+        let mut component_ids: BTreeMap<&str, u32> = groups.iter().map(|(id, name, _)| (name.as_ref(), *id)).collect();
         let mut next_component = u32::try_from(groups.len()).unwrap_or(u32::MAX - 1) + 1;
         let mut rigid: Vec<&(u32, &str, &Coupling)> = self.rigid.iter().collect();
         rigid.sort_by_key(|(eid, _, c)| (c.component.is_none(), c.component.clone(), *eid));
@@ -1199,6 +1273,10 @@ impl<'m> Deck<'m> {
             comment(out, "boundary conditions");
         }
         for (sid, set) in &self.spc_sets {
+            // The boundary conditions are one collector (SPC_ALL in the engineer decks) unless a
+            // model keeps several.
+            let spc = if self.spc_sets.len() == 1 { "SPC_ALL".to_string() } else { format!("SPC_{sid}") };
+            hm_name(out, "SPC", *sid, &spc, "");
             for sub in self.subcases.iter().filter(|s| s.spc == Some(*sid)) {
                 comment(out, &format!("step {}: SPC {sid}", sub.step.name));
             }
@@ -1281,6 +1359,10 @@ impl<'m> Deck<'m> {
         }
         for (name, sid) in &self.load_sids {
             let Some(load) = self.model.load(name) else { continue };
+            // A load collector's name as HyperMesh shows it (the engineer decks name each set:
+            // GRAV_X/Y/Z, LC1_FWD_9g_...); the model's own load name is that name when the deck
+            // it came from had one.
+            hm_name(out, "LOADCOL", *sid, name, "");
             let entry = |card: Card, out: &mut String, first: &mut bool| -> Result<()> {
                 if std::mem::take(first) {
                     comment(out, &format!("load {name}: {} {sid}", card.name()));

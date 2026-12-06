@@ -54,9 +54,11 @@ CBEAM*                 1               1               1               2
 CBEAM*                 2               2               2               3
 *                     0.              0.           1000.
 $ boundary conditions
+$HMNAME SPC                    1"SPC_ALL"
 $ step Load: SPC 1
 SPC1           1  123456       1
 $ loads
+$HMNAME LOADCOL                2"push"
 $ load push: FORCE 2
 FORCE*                 2               3                              1.
 *                     0.            500.          -1000.
