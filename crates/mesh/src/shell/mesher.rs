@@ -352,6 +352,16 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
             }
         }
     }
+    // Minimum edge length of the acceptance criteria, in the geometry frame; a curve's
+    // divisions are capped so its spacing cannot fall below it (unless a mapped/tied
+    // constraint needs more, in which case the cap is released per curve by the solver).
+    let min_edge = opts.improve.map(|i| i.criteria).and_then(|criteria| match criteria {
+        Criteria::Hm49 => {
+            use fieldcraft_model::units::{Quantity, Typed, geometry_amount};
+            Some(geometry_amount(Quantity::Length, Typed::new(crate::quality::QualityProfile::hm_4_9().length_min, "m")))
+        }
+        Criteria::Shape(_) => None,
+    });
     let mut goals = Vec::with_capacity(polylines.len());
     for (c, poly) in polylines.iter().enumerate() {
         let (goal, min) = crate::hex::curve_goal(field, poly, opts.chordal_tolerance)?;
@@ -383,11 +393,33 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
             .collect();
         let carried = crate::seeds::carry(&own, |_| true, &ties);
         let seed_of = |c: usize| own.get(c).copied().flatten().or(carried.get(c).copied().flatten());
+        let cap_list: Option<Vec<usize>> =
+            std::env::var("FIELDZ_CAP_CURVES").ok().map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect());
+        let cap_fix: Vec<(usize, usize)> = std::env::var("FIELDZ_CAP_FIX")
+            .ok()
+            .map(|s| {
+                s.split(',')
+                    .filter_map(|x| {
+                        let (a, b) = x.trim().split_once(':')?;
+                        Some((a.parse().ok()?, b.parse().ok()?))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut cap_plan: Vec<(usize, usize)> = Vec::new();
         let mut ia = Intervals::default();
         for (c, &(goal, min)) in goals.iter().enumerate() {
             let v = ia.var(goal, min);
             if let Some(seed) = seed_of(c).and_then(|(s, _)| opts.seeds.get(s)) {
                 ia.seed(v, seed);
+            }
+            let allowed = cap_list.as_ref().is_none_or(|l| l.contains(&c));
+            if allowed && let Some(min_edge) = min_edge {
+                let len: f64 = polylines.get(c).map(|p| p.windows(2).map(|w| crate::vec3::dist(w[0], w[1])).sum()).unwrap_or(0.0);
+                if min_edge > 0.0 && len.is_finite() {
+                    let cap = cap_fix.iter().find(|&&(k, _)| k == c).map(|&(_, v)| v).unwrap_or((len / min_edge).floor() as usize);
+                    cap_plan.push((v, cap));
+                }
             }
         }
         for (p, ((plate, &scheme), &alone)) in complex.plates.iter().zip(&schemes).zip(&standalone).enumerate() {
@@ -412,6 +444,9 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
                     ia.at_least.push((l, 3));
                 }
             }
+        }
+        for &(v, max) in &cap_plan {
+            ia.cap(v, max);
         }
         match ia.solve() {
             Ok(counts) => {

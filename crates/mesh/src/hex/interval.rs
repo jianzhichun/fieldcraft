@@ -63,6 +63,9 @@ pub(crate) struct Intervals {
     pub at_least: Vec<(Vec<usize>, usize)>,
     /// `Σ lhs ≥ Σ rhs + d`.
     pub exceed: Vec<(Vec<usize>, Vec<usize>, usize)>,
+    /// Per-variable upper bounds (a curve's divisions may not exceed this unless a
+    /// hard constraint needs it; a conflicting bound is released, not the constraint).
+    pub caps: Vec<Option<usize>>,
     /// Variables held at their goal (an exact edge seed), with the seed in words; empty or
     /// `None`: free.
     pub fixed: Vec<Option<String>>,
@@ -81,6 +84,18 @@ impl Intervals {
         self.goals.push(goal);
         self.mins.push(min.max(1));
         self.goals.len() - 1
+    }
+
+    /// Cap variable `v` at `max` divisions: the initial count and later increments stay at
+    /// or below it, unless a hard constraint can only be met by passing it; that bound is
+    /// then released for this variable rather than failing the assignment.
+    pub(crate) fn cap(&mut self, v: usize, max: usize) {
+        if self.caps.len() <= v {
+            self.caps.resize(v + 1, None);
+        }
+        if let Some(slot) = self.caps.get_mut(v) {
+            *slot = Some(max.max(1));
+        }
     }
 
     /// Apply an edge seed to variable `v`: an exact seed holds it at the seeded count, a minimum
@@ -121,7 +136,27 @@ impl Intervals {
     }
 
     pub(crate) fn solve(&self) -> Result<Vec<usize>> {
+        // Caps are a best-effort coarsening: some tied/parity systems only settle without
+        // them, so a failed capped attempt falls back to the unconstrained assignment.
+        match self.solve_with(&self.caps) {
+            Ok(x) => Ok(x),
+            Err(first) if self.caps.iter().any(Option::is_some) => {
+                if std::env::var_os("FIELDZ_INTERVAL_DEBUG").is_some() {
+                    eprintln!("CAPS-FALLBACK first={first:?}");
+                }
+                let second = self.solve_with(&[]);
+                if std::env::var_os("FIELDZ_INTERVAL_DEBUG").is_some() {
+                    eprintln!("CAPS-FALLBACK second={:?}", second.as_ref().map(|x| x.iter().sum::<usize>()));
+                }
+                second
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn solve_with(&self, declared: &[Option<usize>]) -> Result<Vec<usize>> {
         let n = self.goals.len();
+        let mut caps = declared.to_vec();
         if self.mins.len() != n {
             return Err(Error::Failed("interval assignment: goals and minimums differ in length".into()));
         }
@@ -133,7 +168,14 @@ impl Intervals {
             if g > MAX_COUNT as f64 {
                 return Err(Error::Limit(format!("a curve would get {g:.0} divisions; the limit is {MAX_COUNT}")));
             }
-            x.push((round_goal(g) as usize).max(self.mins.get(i).copied().unwrap_or(1)));
+            let lo = self.mins.get(i).copied().unwrap_or(1);
+            let mut count = (round_goal(g) as usize).max(lo);
+            if !self.is_fixed(i)
+                && let Some(cap) = caps.get(i).copied().flatten()
+            {
+                count = count.min(cap).max(lo);
+            }
+            x.push(count);
         }
         let check = |v: &[usize]| v.iter().all(|&i| i < n);
         if !self.equal.iter().all(|(a, b)| check(a) && check(b))
@@ -173,6 +215,7 @@ impl Intervals {
             let sum = |v: &[usize], x: &[usize]| v.iter().map(|&i| x.get(i).copied().unwrap_or(0)).sum::<usize>();
             // The candidates to raise and whether raising them is what the constraint needs.
             let mut raise: Option<Vec<usize>> = None;
+            let mut lower: Option<Vec<usize>> = None;
             let mut parity = false;
             for (a, b) in &self.equal {
                 let (sa, sb) = (sum(a, &x), sum(b, &x));
@@ -190,6 +233,21 @@ impl Intervals {
                 if cands.is_empty() {
                     let all: Vec<usize> = a.iter().chain(b).copied().collect();
                     return Err(self.conflict(&all, &format!("opposite sides of a mapped or swept face need equal counts ({sa} against {sb})")));
+                }
+                // A capped smaller side cannot be raised: lower the larger side instead,
+                // which is the only other way to satisfy the equality.
+                let raisable: Vec<usize> = cands.iter().copied().filter(|&i| x[i] < caps.get(i).copied().flatten().unwrap_or(usize::MAX)).collect();
+                if raisable.is_empty() {
+                    let net_large = |i: usize| large.iter().filter(|&&k| k == i).count() as i64 - small.iter().filter(|&&k| k == i).count() as i64;
+                    let mutable: Vec<usize> = large
+                        .iter()
+                        .copied()
+                        .filter(|&i| !self.is_fixed(i) && net_large(i) > 0 && x[i] > self.mins.get(i).copied().unwrap_or(1))
+                        .collect();
+                    if !mutable.is_empty() {
+                        lower = Some(mutable);
+                        break;
+                    }
                 }
                 raise = Some(cands);
                 break;
@@ -261,6 +319,27 @@ impl Intervals {
                     }
                 }
             }
+            if raise.is_none()
+                && let Some(cands) = lower
+            {
+                let mut pool = cands;
+                pool.sort_unstable();
+                pool.dedup();
+                let costs: Vec<f64> = pool
+                    .iter()
+                    .map(|&i| {
+                        let c = x.get(i).copied().unwrap_or(1);
+                        error(i, c.saturating_sub(1)) - error(i, c)
+                    })
+                    .collect();
+                let scale = costs.iter().fold(0.0_f64, |m, c| m.max(c.abs()));
+                let pick = super::tie::min(&costs, GOAL_TIE * scale)
+                    .and_then(|k| pool.get(k).copied())
+                    .ok_or_else(|| Error::Failed("interval assignment: empty constraint".into()))?;
+                let v = x.get_mut(pick).ok_or_else(|| Error::Failed("interval index".into()))?;
+                *v = v.saturating_sub(1).max(self.mins.get(pick).copied().unwrap_or(1));
+                continue;
+            }
             let Some(cands) = raise else { return Ok(x) };
             // The cheapest step, among the uncoupled curves first while a parity loop is being
             // repaired. Costs equal but for the last bits of their goals (mirror curves) are
@@ -271,6 +350,19 @@ impl Intervals {
             if parity && pool.iter().any(|&i| !coupled.get(i).copied().unwrap_or(false)) {
                 pool.retain(|&i| !coupled.get(i).copied().unwrap_or(false));
             }
+            // Prefer a candidate that stays inside its cap; if every candidate would pass
+            // its cap, release those bounds (the hard constraint needs the increment).
+            let fitting: Vec<usize> = pool.iter().copied().filter(|&i| x[i] < caps.get(i).copied().flatten().unwrap_or(usize::MAX)).collect();
+            let pool = if fitting.is_empty() {
+                for &i in &pool {
+                    if let Some(slot) = caps.get_mut(i) {
+                        *slot = None;
+                    }
+                }
+                pool
+            } else {
+                fitting
+            };
             let costs: Vec<f64> = pool.iter().map(|&i| step_cost(&x, i)).collect();
             let scale = costs.iter().fold(0.0_f64, |m, c| m.max(c.abs()));
             let pick = super::tie::min(&costs, GOAL_TIE * scale)
@@ -514,5 +606,51 @@ mod tests {
             };
             assert_eq!(ia.solve().unwrap(), vec![5, 4, 9], "{da} {db}");
         }
+    }
+
+    /// A cap lowers a goal's count when no hard constraint needs the divisions.
+    #[test]
+    fn a_cap_coarsens_an_unconstrained_curve() {
+        let mut ia = Intervals::default();
+        let v = ia.var(20.0, 1);
+        ia.cap(v, 8);
+        assert_eq!(ia.solve().unwrap(), vec![8]);
+        // A curve shorter than the minimum edge keeps one division, not zero.
+        let mut short = Intervals::default();
+        let v = short.var(1.0, 1);
+        short.cap(v, 0);
+        assert_eq!(short.solve().unwrap(), vec![1]);
+    }
+
+    /// A tie whose smaller side is capped lowers the larger side instead of releasing the
+    /// cap (the equality is the hard constraint; the cap is kept where both sides allow it).
+    #[test]
+    fn a_tied_side_lowers_the_other_side_when_its_cap_blocks_the_raise() {
+        let mut ia = Intervals::default();
+        let a = ia.var(3.0, 1);
+        let b = ia.var(10.0, 1);
+        ia.equal.push((vec![a], vec![b]));
+        ia.cap(a, 3);
+        assert_eq!(ia.solve().unwrap(), vec![3, 3]);
+        // Without a cap the smaller side is raised, as before.
+        let mut plain = Intervals::default();
+        let a = plain.var(3.0, 1);
+        let b = plain.var(10.0, 1);
+        plain.equal.push((vec![a], vec![b]));
+        assert_eq!(plain.solve().unwrap(), vec![10, 10]);
+    }
+
+    /// A parity loop whose only free increment would pass a cap releases the cap and still
+    /// settles on an even sum.
+    #[test]
+    fn a_parity_repair_releases_a_cap_it_must_exceed() {
+        let mut ia = Intervals::default();
+        let a = ia.var(3.0, 1);
+        let b = ia.var(4.0, 1);
+        ia.multiple.push((vec![a, b], 2));
+        ia.cap(a, 3);
+        ia.cap(b, 4);
+        let x = ia.solve().unwrap();
+        assert_eq!(x.iter().sum::<usize>() % 2, 0, "{x:?}");
     }
 }
