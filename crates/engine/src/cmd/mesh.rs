@@ -1048,6 +1048,33 @@ fn reversed_facet_report(shape: &fieldcraft_geometry::Shape, mesh: &SurfaceMesh,
     (report, warnings)
 }
 
+/// The welded surface's undirected edges used by more than two triangles (P0-7): a face the
+/// B-rep lists twice, or coincident boundaries; each with its faces (named when the shape has
+/// them) and a warning naming the body, the count and the faces.
+fn non_manifold_report(shape: Option<&fieldcraft_geometry::Shape>, mesh: &SurfaceMesh) -> (Vec<Value>, Vec<String>) {
+    let faces = shape.map(|s| s.faces());
+    let mut report = Vec::new();
+    let mut warnings = Vec::new();
+    for e in &mesh.non_manifold_edges {
+        let name = |f: u32| faces.and_then(|fs| fs.get(f as usize)).map_or_else(|| format!("#{f}"), |x| x.name.clone());
+        report.push(json!({
+            "at": e.at,
+            "uses": e.uses,
+            "net": e.net,
+            "triangles": e.triangles,
+            "faces": e.faces.iter().map(|&f| name(f)).collect::<Vec<_>>(),
+            "faces_total": e.faces_total,
+        }));
+        let listed: Vec<String> = e.faces.iter().map(|&f| format!("`{}`", name(f))).collect();
+        let body = shape.map(|s| format!(" of body `{}`", s.name)).unwrap_or_default();
+        warnings.push(format!(
+            "an edge{body} at [{:.4}, {:.4}, {:.4}] is used by {} triangles over {} face(s) ({}): a face the design lists twice, or two coincident boundaries; the volume meshers refuse the surface",
+            e.at[0][0], e.at[0][1], e.at[0][2], e.uses, e.faces_total, listed.join(", ")
+        ));
+    }
+    (report, warnings)
+}
+
 fn surface_check(s: &mut Session, p: &Value) -> Result<Value> {
     let (mesh, shape) = surface_input(s, p)?;
     let options = surface_options(p, &mesh)?;
@@ -1057,9 +1084,14 @@ fn surface_check(s: &mut Session, p: &Value) -> Result<Value> {
     let surface = match BoundarySurface::new(&mesh.positions, &mesh.triangles, &mesh.tri_face, &options) {
         Ok(surface) => surface.smooth_inside(&smooth_faces(&analytic)),
         Err(fieldcraft_mesh::Error::Surface(d)) => {
-            return Ok(
-                json!({"valid": false, "defects": {"count": d.total, "listed": d.listed.iter().map(|x| defect_json(x, s.units())).collect::<Vec<_>>()}}),
-            );
+            let (non_manifold, warnings) = non_manifold_report(shape, &mesh);
+            return Ok(json!({
+                "valid": false,
+                "defects": {"count": d.total, "listed": d.listed.iter().map(|x| defect_json(x, s.units())).collect::<Vec<_>>()},
+                "non_manifold_edges": non_manifold,
+                "non_manifold_total": mesh.non_manifold_total,
+                "warnings": warnings,
+            }));
         }
         Err(e) => return Err(e.into()),
     };
@@ -1067,7 +1099,10 @@ fn surface_check(s: &mut Session, p: &Value) -> Result<Value> {
     faces.sort_unstable();
     faces.dedup();
     let count = |k: FeatureKind| surface.feature_edges().iter().filter(|e| e.kind == k).count();
-    let (reversed, warnings) = shape.map(|shape| reversed_facet_report(shape, &mesh, &analytic)).unwrap_or_default();
+    let (reversed, reversed_warnings) = shape.map(|shape| reversed_facet_report(shape, &mesh, &analytic)).unwrap_or_default();
+    let (non_manifold, non_manifold_warnings) = non_manifold_report(shape, &mesh);
+    let mut warnings = reversed_warnings;
+    warnings.extend(non_manifold_warnings);
     let shells: Vec<Value> = surface
         .shells()
         .iter()
@@ -1079,6 +1114,8 @@ fn surface_check(s: &mut Session, p: &Value) -> Result<Value> {
         "triangles": surface.triangles().len(),
         "input": {"vertices": mesh.positions.len(), "triangles": mesh.triangles.len()},
         "faces": faces.len(),
+        "non_manifold_edges": non_manifold,
+        "non_manifold_total": mesh.non_manifold_total,
         "volume": surface.volume(),
         "shells": shells,
         "feature_edges": {"face_boundary": count(FeatureKind::FaceBoundary), "sharp": count(FeatureKind::Sharp)},
@@ -1449,6 +1486,27 @@ mod tests {
         assert!((length - 4.0 * (2.0 + 3.0 + 4.0)).abs() < 1e-9, "the twelve edges: {length}");
     }
 
+    /// A shared four-triangle edge is reported with its faces and a warning a model can act on.
+    #[test]
+    fn a_four_triangle_edge_is_named_with_its_faces() {
+        let mesh = fieldcraft_geometry::SurfaceMesh {
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+            non_manifold_edges: vec![fieldcraft_geometry::SharedEdge {
+                at: [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+                uses: 4,
+                net: 0,
+                triangles: vec![0, 1, 2, 3],
+                faces: vec![0, 1],
+                faces_total: 2,
+            }],
+            ..fieldcraft_geometry::SurfaceMesh::default()
+        };
+        let (report, warnings) = super::non_manifold_report(None, &mesh);
+        assert_eq!((report[0]["uses"].clone(), report[0]["faces"].clone()), (json!(4), json!(["#0", "#1"])), "{report:?}");
+        assert_eq!(report[0]["at"], json!([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]));
+        assert!(warnings[0].contains("used by 4"), "{warnings:?}");
+    }
+
     #[test]
     fn surface_check_on_an_open_design_and_on_imported_surfaces() {
         use std::sync::Arc;
@@ -1473,6 +1531,7 @@ mod tests {
         // other way.
         assert_eq!(r["feature_edges"]["sharp"], 0, "{r}");
         assert_eq!((&r["reversed_facets"], &r["warnings"]), (&json!([]), &json!([])), "{r}");
+        assert_eq!((r["non_manifold_edges"].clone(), r["non_manifold_total"].clone()), (json!([]), json!(0)), "{r}");
         assert!(s.journal.is_empty(), "a check changes nothing");
 
         // A tagged tetrahedron, and the same with a face missing.
@@ -1488,6 +1547,7 @@ mod tests {
         assert_eq!((r["valid"].clone(), r["feature_edges"].clone()), (json!(true), json!({"face_boundary": 3, "sharp": 0})));
         let r = s.execute("mesh.surface.check", &json!({"surface": 1})).unwrap();
         assert_eq!(r["valid"], false);
+        assert_eq!((r["non_manifold_edges"].clone(), r["non_manifold_total"].clone()), (json!([]), json!(0)), "{r}");
         assert_eq!(r["defects"]["count"], 3);
         assert_eq!(r["defects"]["listed"][0]["kind"], "open_edge");
         assert!(r["defects"]["listed"][0]["at"].is_array());

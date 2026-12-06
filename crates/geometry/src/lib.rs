@@ -191,6 +191,29 @@ pub struct SurfaceMesh {
     pub edges: Vec<Vec<[f64; 3]>>,
     /// Per edge: the B-rep faces it bounds (one or two), by face index.
     pub edge_faces: Vec<Vec<u32>>,
+    /// Undirected edges the analysis tessellation found used by more than two triangles (a face
+    /// the B-rep lists twice, coincident boundaries): named with their faces so a caller can say
+    /// where a surface is not edge-manifold. Empty for a manifold surface.
+    pub non_manifold_edges: Vec<SharedEdge>,
+    /// How many non-manifold edges there are (the list stops at the kernel's report limit).
+    pub non_manifold_total: usize,
+}
+
+/// One undirected edge of a welded surface used by more than two triangles (see
+/// [`SurfaceMesh::non_manifold_edges`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SharedEdge {
+    /// Its two endpoints.
+    pub at: [[f64; 3]; 2],
+    pub uses: u32,
+    /// Uses one way less the other: 0 for oppositely run copies.
+    pub net: i32,
+    /// The triangles using it, ascending (at most eight).
+    pub triangles: Vec<u32>,
+    /// Distinct B-rep faces of those triangles, ascending (at most eight); `faces_total` counts
+    /// all of them.
+    pub faces: Vec<u32>,
+    pub faces_total: u32,
 }
 
 fn xyz(v: solidcore_record::Vec3) -> [f64; 3] {
@@ -435,7 +458,28 @@ impl Shape {
         }
         // The faces each edge separates, once each, in the order of the edge's uses.
         let edge_faces = plan.edge_faces.clone();
-        Ok(SurfaceMesh { positions, triangles: m.triangles, tri_face: m.tri_face, weld_distance: 2.0 * LINEAR_TOLERANCE, edges, edge_faces })
+        let non_manifold_edges = m
+            .non_manifold_edges
+            .iter()
+            .map(|e| SharedEdge {
+                at: e.at.map(xyz),
+                uses: e.uses,
+                net: e.net,
+                triangles: e.triangles.clone(),
+                faces: e.faces.clone(),
+                faces_total: e.faces_total,
+            })
+            .collect();
+        Ok(SurfaceMesh {
+            positions,
+            triangles: m.triangles,
+            tri_face: m.tri_face,
+            weld_distance: 2.0 * LINEAR_TOLERANCE,
+            edges,
+            edge_faces,
+            non_manifold_edges,
+            non_manifold_total: m.non_manifold_total,
+        })
     }
 
     /// The body as SolidCraft draws it: each face triangulated in its own (u, v) at the display
@@ -467,6 +511,8 @@ impl Shape {
             weld_distance: 2.0 * LINEAR_TOLERANCE,
             edges,
             edge_faces: m.edge_faces,
+            non_manifold_edges: Vec::new(),
+            non_manifold_total: 0,
         };
         let normals = if normals.len() == mesh.positions.len() { normals } else { Vec::new() };
         Ok((self.virtual_mesh(mesh), normals))
@@ -482,6 +528,8 @@ impl Shape {
             weld_distance: 2.0 * LINEAR_TOLERANCE,
             edges: m.edges.into_iter().map(|e| e.into_iter().map(xyz).collect()).collect(),
             edge_faces: m.edge_faces,
+            non_manifold_edges: Vec::new(),
+            non_manifold_total: 0,
         })
     }
 
