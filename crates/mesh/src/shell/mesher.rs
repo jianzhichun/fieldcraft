@@ -308,6 +308,13 @@ pub(super) fn count_failing(data: &mut PlateData, plate: &super::Plate, gate: &P
     data.failing_after = failing;
 }
 
+/// Whether a free remesh is strictly better than the structured mesh: shape failures first
+/// (never spent for lengths), then length failures, then element count. Used only where a
+/// restored plate's layout is compared, but the ordering itself is general and pinned by test.
+pub(super) fn prefer_free(structured: &PlateData, free: &PlateData) -> bool {
+    (free.failing_after, free.length_failing, free.elements.len()) < (structured.failing_after, structured.length_failing, structured.elements.len())
+}
+
 /// Mesh every plate of `complex` with elements of `opts.kind` sized by `field`, conforming on the
 /// curves the plates share.
 pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOptions) -> Result<ShellMesh> {
@@ -345,6 +352,16 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
             }
         }
     }
+    // Minimum edge length of the acceptance criteria, in the geometry frame; a curve's
+    // divisions are capped so its spacing cannot fall below it (unless a mapped/tied
+    // constraint needs more, in which case the cap is released per curve by the solver).
+    let min_edge = opts.improve.map(|i| i.criteria).and_then(|criteria| match criteria {
+        Criteria::Hm49 => {
+            use fieldcraft_model::units::{Quantity, Typed, geometry_amount};
+            Some(geometry_amount(Quantity::Length, Typed::new(crate::quality::QualityProfile::hm_4_9().length_min, "m")))
+        }
+        Criteria::Shape(_) => None,
+    });
     let mut goals = Vec::with_capacity(polylines.len());
     for (c, poly) in polylines.iter().enumerate() {
         let (goal, min) = crate::hex::curve_goal(field, poly, opts.chordal_tolerance)?;
@@ -356,25 +373,263 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
     // the opposite sides of mapped plates to unseeded curves ([`crate::seeds::carry`]); when the
     // seeds still conflict with a plate's structured scheme, the plates on seeded curves are meshed
     // free instead, once.
-    let mut schemes: Vec<Scheme> = complex
+    let schemes: Vec<Scheme> = complex
         .plates
         .iter()
         .zip(&standalone)
         .map(|(plate, &alone)| if quads && !alone { region::classify(&plane_loops(complex, plate)) } else { Scheme::Free })
         .collect();
     let classified = schemes.clone();
+    let base = solve_counts(complex, opts, &goals, &classified, &standalone, &own, quads, &[])?;
+    let mut counts = base.counts;
+    let mut carried = base.carried;
+    let mut schemes = base.schemes;
+    let mut restored = base.restored;
+    let mut gate_outcome = if phase2_enabled()
+        && let Some(ia) = &base.ia
+    {
+        phase2_gate(
+            complex,
+            field,
+            opts,
+            &goals,
+            min_edge,
+            &polylines,
+            &classified,
+            &standalone,
+            &own,
+            quads,
+            ia,
+            &mut counts,
+            &mut carried,
+            &mut schemes,
+            &mut restored,
+        )
+    } else {
+        None
+    };
+    // 2. Curves divided once (see [`build_chains`]); the phase-2 gate may replace the counts
+    // with a candidate that is better under the set-total standard before this build.
+    loop {
+        let built = build_chains(complex, field, opts, &counts, &own, &carried)?;
+        let mut nodes: Vec<P> = built.nodes;
+        let chains: Vec<Vec<u32>> = built.chains;
+        let chain_points: Vec<Vec<P>> = built.points;
+        let vertex_node = built.vertices;
+        let mut on_curve: BTreeMap<(u32, u32), usize> = BTreeMap::new();
+        for (c, chain) in chains.iter().enumerate() {
+            if complex.curves.get(c).is_some_and(|x| x.plates.iter().any(|&p| standalone.get(p).copied().unwrap_or(false))) {
+                continue;
+            }
+            for w in chain.windows(2) {
+                on_curve.insert((w[0].min(w[1]), w[0].max(w[1])), c);
+            }
+        }
+        let mut divisions: Vec<usize> = counts.iter().take(complex.curves.len()).copied().collect();
+
+        // 3. Each plate in its plane.
+        let gate = opts.improve.map(|i| PlateGate::of(i.criteria));
+        let mut elements: Vec<Vec<u32>> = Vec::new();
+        let mut plate_of = Vec::new();
+        let mut reports = Vec::with_capacity(complex.plates.len());
+        let mut point_nodes: Vec<(u32, usize)> = Vec::new();
+        let mut failed: Vec<(usize, Error)> = Vec::new();
+        for (p, plate) in complex.plates.iter().enumerate() {
+            let fail = |e: Error| if e.is_limit() { e } else { Error::failed(crate::message![format!("plate `{}`: ", plate.name)].then(e.detail())) };
+            let made: Result<PlateData> = (|| -> Result<PlateData> {
+                Ok(if standalone.get(p).copied().unwrap_or(false) {
+                    let mut vertices: Vec<(Q, u32)> = Vec::new();
+                    for &(c, _) in plate.loops.iter().flatten() {
+                        let (Some(chain), Some(pts)) = (chains.get(c), chain_points.get(c)) else { continue };
+                        for (node, pt) in [(chain.first(), pts.first()), (chain.last(), pts.last())] {
+                            if let (Some(&n), Some(&p3)) = (node, pt) {
+                                vertices.push((plate.coords(p3), n));
+                            }
+                        }
+                    }
+                    let d = super::standalone::mesh_standalone(complex, p, field, opts, &own, &vertices, gate.as_ref()).map_err(fail)?;
+                    for &(c, n) in &d.divisions {
+                        if let Some(slot) = divisions.get_mut(c) {
+                            *slot = n;
+                        }
+                    }
+                    d
+                } else {
+                    mesh_plate(
+                        plate,
+                        schemes[p],
+                        &chains,
+                        &chain_points,
+                        field,
+                        &opts.quad,
+                        quads,
+                        opts.decompose,
+                        gate.as_ref(),
+                        opts,
+                        restored.get(p).copied().unwrap_or(false),
+                    )
+                    .map_err(fail)?
+                })
+            })();
+            let data = match made {
+                Ok(d) => d,
+                Err(e) if opts.skip_failed && !e.is_limit() => {
+                    failed.push((p, e));
+                    reports.push(PlateReport {
+                        layout: "failed",
+                        schemes: Vec::new(),
+                        elements: 0,
+                        min_scaled_jacobian: 0.0,
+                        failing_before: 0,
+                        failing_after: 0,
+                        triangles: 0,
+                    });
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            // Nodes: the complex's ones it took, then the new ones on the plane.
+            let mut referenced = vec![false; data.nodes.len()];
+            for &k in data.elements.iter().flatten() {
+                if let Some(u) = referenced.get_mut(k as usize) {
+                    *u = true;
+                }
+            }
+            let mut global: Vec<u32> = Vec::with_capacity(data.nodes.len());
+            for (k, (&q, &owner)) in data.nodes.iter().zip(&data.owner).enumerate() {
+                if owner != u32::MAX {
+                    global.push(owner);
+                } else if referenced.get(k).copied().unwrap_or(false) {
+                    global.push(u32::try_from(nodes.len()).map_err(|_| Error::Limit("too many nodes".into()))?);
+                    nodes.push(plate.point_at(q));
+                } else {
+                    global.push(u32::MAX);
+                }
+            }
+            if elements.len() + data.elements.len() > opts.max_elements {
+                return Err(Error::Limit(format!("the shell mesh would have more than {} elements", opts.max_elements)));
+            }
+            for &(k, index) in &data.point_nodes {
+                if let Some(&g) = global.get(k as usize)
+                    && g != u32::MAX
+                {
+                    point_nodes.push((g, index));
+                }
+            }
+            for &(a, b, c) in &data.curve_edges {
+                if let (Some(&ga), Some(&gb)) = (global.get(a as usize), global.get(b as usize))
+                    && ga != u32::MAX
+                    && gb != u32::MAX
+                {
+                    on_curve.insert((ga.min(gb), ga.max(gb)), c);
+                }
+            }
+            for e in &data.elements {
+                let list: Vec<u32> =
+                    e.iter().map(|&k| global.get(k as usize).copied().ok_or_else(|| Error::Failed("node index".into()))).collect::<Result<_>>()?;
+                if list.contains(&u32::MAX) {
+                    return Err(fail(Error::Failed("an element refers to a node that was not made".into())));
+                }
+                elements.push(list);
+                plate_of.push(p);
+            }
+            reports.push(PlateReport {
+                layout: data.layout,
+                schemes: data.schemes,
+                elements: data.elements.len(),
+                min_scaled_jacobian: data.min_scaled_jacobian,
+                failing_before: data.failing_before,
+                failing_after: data.failing_after,
+                triangles: data.triangles,
+            });
+        }
+
+        // Element edges on curves.
+        let mut edges = Vec::new();
+        for (e, list) in elements.iter().enumerate() {
+            let kind = if list.len() == 3 { ElementKind::Tri3 } else { opts.kind };
+            for (i, local) in kind.edges().iter().enumerate() {
+                let (Some(&a), Some(&b)) = (local.first().and_then(|&x| list.get(x)), local.get(1).and_then(|&x| list.get(x))) else { continue };
+                if let Some(&c) = on_curve.get(&(a.min(b), a.max(b))) {
+                    edges.push((e, i as u8 + 1, c));
+                }
+            }
+        }
+        let vertex_nodes = vertex_node.iter().map(|(&v, &n)| (n, v)).collect();
+        let mut mesh =
+            ShellMesh { kind: opts.kind, nodes, elements, plate_of, edges, vertex_nodes, point_nodes, divisions, plates: reports, failed, merged: 0 };
+        if opts.equivalence > 0.0 {
+            mesh.merged = equivalence(&mut mesh, opts.equivalence, gate.as_ref());
+        }
+        compact(&mut mesh);
+        if mesh.elements.iter().flatten().any(|&n| n as usize >= mesh.nodes.len()) {
+            return Err(Error::Failed("a node index is out of range after compaction".into()));
+        }
+    // Delivery gate: the accepted counts must still meet the set-total standard on the
+    // exported mesh (after node merging and renumbering), counted the way the deck is. When
+    // they do not, deliver the ungated baseline mesh instead of refusing to deliver.
+    let rejected = match &gate_outcome {
+        Some(outcome) => !post_delivery_guard(&mesh, outcome, gate.as_ref())?,
+        None => false,
+    };
+    if rejected {
+        eprintln!("PHASE2 delivery guard REVERT: the gated mesh fails the set-total standard after node merging; rebuilding from the ungated baseline counts");
+        let again = solve_counts(complex, opts, &goals, &classified, &standalone, &own, quads, &[])?;
+        counts = again.counts;
+        carried = again.carried;
+        schemes = again.schemes;
+        restored = again.restored;
+        gate_outcome = None;
+        continue;
+    }
+    return Ok(mesh);
+    }
+}
+
+/// A whole plate meshed with its scheme (quadrilaterals) or Delaunay triangles on the complex's
+/// divided curves; with `rings`, its round free holes ringed first ([`ringed_plate`]).
+#[allow(clippy::too_many_arguments)]
+struct Chains {
+    nodes: Vec<P>,
+    chains: Vec<Vec<u32>>,
+    points: Vec<Vec<P>>,
+    vertices: BTreeMap<u32, u32>,
+}
+
+struct Counts {
+    counts: Vec<usize>,
+    carried: Vec<Option<(usize, bool)>>,
+    schemes: Vec<Scheme>,
+    restored: Vec<bool>,
+    ia: Option<Intervals>,
+}
+
+/// Choose the division counts of the joined plates' curves (see the comments inside); `caps`
+/// holds (curve, maximum) pairs an experimental phase-2 candidate asks for.
+#[allow(clippy::too_many_arguments)]
+fn solve_counts(
+    complex: &PlateComplex,
+    opts: &ShellOptions,
+    goals: &[(f64, usize)],
+    initial_schemes: &[Scheme],
+    standalone: &[bool],
+    own: &[Option<(usize, bool)>],
+    quads: bool,
+    caps: &[(usize, usize)],
+) -> Result<Counts> {
+    let mut schemes = initial_schemes.to_vec();
     let mut retried = false;
     let mut blowups = 0usize;
-    let (counts, carried) = loop {
+    let (counts, carried, ia) = loop {
         let ties: Vec<[crate::seeds::Use; 2]> = complex
             .plates
             .iter()
             .zip(&schemes)
-            .zip(&standalone)
+            .zip(standalone)
             .filter(|(_, alone)| !**alone)
             .flat_map(|((plate, &scheme), _)| plate.loops.first().map(|lp| region::opposite_ties(lp, scheme)).unwrap_or_default())
             .collect();
-        let carried = crate::seeds::carry(&own, |_| true, &ties);
+        let carried = crate::seeds::carry(own, |_| true, &ties);
         let seed_of = |c: usize| own.get(c).copied().flatten().or(carried.get(c).copied().flatten());
         let mut ia = Intervals::default();
         for (c, &(goal, min)) in goals.iter().enumerate() {
@@ -382,8 +637,11 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
             if let Some(seed) = seed_of(c).and_then(|(s, _)| opts.seeds.get(s)) {
                 ia.seed(v, seed);
             }
+            if let Some(&(_, max)) = caps.iter().find(|&&(k, _)| k == c) {
+                ia.cap(v, max);
+            }
         }
-        for (p, ((plate, &scheme), &alone)) in complex.plates.iter().zip(&schemes).zip(&standalone).enumerate() {
+        for (p, ((plate, &scheme), &alone)) in complex.plates.iter().zip(&schemes).zip(standalone).enumerate() {
             if alone {
                 continue;
             }
@@ -420,7 +678,7 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
                     .collect();
                 let mut demoted = false;
                 if !blown.is_empty() && blowups < MAX_BLOWUP_ROUNDS {
-                    for ((plate, scheme), &alone) in complex.plates.iter().zip(schemes.iter_mut()).zip(&standalone) {
+                    for ((plate, scheme), &alone) in complex.plates.iter().zip(schemes.iter_mut()).zip(standalone) {
                         if !alone && *scheme != Scheme::Free && plate.loops.iter().flatten().any(|&(c, _)| blown.contains(&c)) {
                             *scheme = Scheme::Free;
                             demoted = true;
@@ -428,13 +686,13 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
                     }
                 }
                 if !demoted {
-                    break (counts, carried);
+                    break (counts, carried, ia);
                 }
                 blowups += 1;
             }
             Err(e) => {
                 let mut demoted = false;
-                for ((plate, scheme), &alone) in complex.plates.iter().zip(schemes.iter_mut()).zip(&standalone) {
+                for ((plate, scheme), &alone) in complex.plates.iter().zip(schemes.iter_mut()).zip(standalone) {
                     if !alone && *scheme != Scheme::Free && plate.loops.iter().flatten().any(|&(c, _)| seed_of(c).is_some()) {
                         *scheme = Scheme::Free;
                         demoted = true;
@@ -449,11 +707,11 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
     };
 
     // Releasing a structured plate to free escapes count contradictions; it does not ban the
-    // scheme. When the final counts satisfy the classified scheme after all, restore it: the
+    // scheme. When the final counts satisfy the initial_schemes scheme after all, restore it: the
     // release did nothing the counts still need, and leaving it free would silently replace a
     // strip's mapped layout with the free mesher's (worse on straight narrow strips).
     let mut restored = vec![false; complex.plates.len()];
-    for (p, ((plate, scheme), &original)) in complex.plates.iter().zip(schemes.iter_mut()).zip(&classified).enumerate() {
+    for (p, ((plate, scheme), &original)) in complex.plates.iter().zip(schemes.iter_mut()).zip(initial_schemes).enumerate() {
         if *scheme == Scheme::Free && original != Scheme::Free {
             let vars: Vec<Vec<usize>> = plate.loops.iter().map(|l| l.iter().map(|u| u.0).collect()).collect();
             if region::holds(original, &vars, &counts) {
@@ -465,8 +723,327 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
         }
     }
 
-    // 2. Curves divided once: a node per vertex, then each curve's interior nodes (a standalone
-    // plate's curves are divided again in its own layout; their nodes here go unused).
+    Ok(Counts { counts, carried, schemes, restored, ia: Some(ia) })
+}
+
+/// One non-standalone plate: its structured mesh, the Hm improvement, and the free retry on
+/// the same boundary nodes. Shared by the main plate loop and the phase-2 dry-run so both
+/// compare exactly the final plate path.
+#[allow(clippy::too_many_arguments)]
+fn mesh_plate(
+    plate: &super::Plate,
+    scheme: Scheme,
+    chains: &[Vec<u32>],
+    chain_points: &[Vec<P>],
+    field: &dyn SizeField,
+    quad: &QuadOptions,
+    quads: bool,
+    decompose: bool,
+    gate: Option<&PlateGate>,
+    opts: &ShellOptions,
+    restored: bool,
+) -> Result<PlateData> {
+    let mut d = whole_plate(plate, &scheme, chains, chain_points, field, quad, quads, decompose)?;
+    if let Some(g) = gate {
+        improve(&mut d, plate, g, opts)?;
+        // A structured plate is also meshed free on the same boundary nodes (its constraints
+        // keep every loop even), improved, and kept when it fails less.
+        if quads
+            && (d.failing_after > 0 || (restored && d.length_failing > 0))
+            && !matches!(scheme, Scheme::Free)
+            && let Ok(mut free) = whole_plate(plate, &Scheme::Free, chains, chain_points, field, quad, quads, decompose)
+            && improve(&mut free, plate, g, opts).is_ok()
+            && prefer_free(&d, &free)
+        {
+            d = free;
+        }
+    }
+    Ok(d)
+}
+
+/// What the phase-2 gate decided, for the post-assembly delivery check.
+struct GateOutcome {
+    union: Vec<usize>,
+    before: (usize, usize),
+    after: (usize, usize),
+}
+
+/// Phase-2 gating is on by default; `FIELDZ_PHASE2=0` (or `off`/`false`/`no`) disables it.
+fn phase2_enabled() -> bool {
+    match std::env::var("FIELDZ_PHASE2") {
+        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"),
+        Err(_) => true,
+    }
+}
+
+/// Phase-2 candidate gate (on by default, `FIELDZ_PHASE2=0` disables): for every equality component that
+/// holds an over-divided curve, choose the counts again with the whole component capped at
+/// floor(length/min edge), dry-run mesh every plate sharing any changed curve with the current
+/// and the candidate counts, and keep the candidate only when the set-total standard holds:
+/// shape failures not up, length failures strictly down. One line per component goes to stderr.
+#[allow(clippy::too_many_arguments)]
+fn phase2_gate(
+    complex: &PlateComplex,
+    field: &dyn SizeField,
+    opts: &ShellOptions,
+    goals: &[(f64, usize)],
+    min_edge: Option<f64>,
+    polylines: &[Vec<P>],
+    classified: &[Scheme],
+    standalone: &[bool],
+    own: &[Option<(usize, bool)>],
+    quads: bool,
+    ia: &Intervals,
+    counts: &mut Vec<usize>,
+    carried: &mut Vec<Option<(usize, bool)>>,
+    schemes: &mut Vec<Scheme>,
+    restored: &mut Vec<bool>,
+) -> Option<GateOutcome> {
+    use std::time::Instant;
+    let min_edge = min_edge?;
+    if !(min_edge > 0.0) {
+        return None;
+    }
+    let n = complex.curves.len();
+    let cap_of = |c: usize| -> usize {
+        let len: f64 = polylines.get(c).map(|p| p.windows(2).map(|w| crate::vec3::dist(w[0], w[1])).sum()).unwrap_or(0.0);
+        ((len / min_edge).floor() as usize).max(1)
+    };
+    let over: Vec<bool> = (0..n).map(|c| counts.get(c).copied().unwrap_or(0) > cap_of(c)).collect();
+    if !over.iter().any(|&o| o) {
+        eprintln!("PHASE2 no over-divided curves");
+        return None;
+    }
+    // Components of the equality graph. A cap that breaks a parity loop's parity is released
+    // by the solver; the component then settles at the current counts and shows no bind.
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(p: &mut [usize], x: usize) -> usize {
+        let mut r = x;
+        while p[r] != r {
+            r = p[r];
+        }
+        let mut c = x;
+        while p[c] != c {
+            let next = p[c];
+            p[c] = r;
+            c = next;
+        }
+        r
+    }
+    for (a, b) in &ia.equal {
+        let all: Vec<usize> = a.iter().chain(b).copied().filter(|&x| x < n).collect();
+        for &x in &all {
+            for &y in &all {
+                let (ra, rb) = (find(&mut parent, x), find(&mut parent, y));
+                if ra != rb {
+                    parent[ra] = rb;
+                }
+            }
+        }
+    }
+    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (c, &o) in over.iter().enumerate() {
+        if o {
+            let r = find(&mut parent, c);
+            groups.entry(r).or_default().push(c);
+        }
+    }
+    // Try the components with the largest excess over their caps first: the likely wins come
+    // early, and accepted components then block their own inverse variants below.
+    let mut groups: Vec<(usize, Vec<usize>)> = groups.into_iter().collect();
+    groups.sort_by_key(|(_, members)| std::cmp::Reverse(members.iter().map(|&c| counts[c].saturating_sub(cap_of(c))).sum::<usize>()));
+
+    let gate = opts.improve.map(|i| PlateGate::of(i.criteria));
+    let mut adopted: Vec<(usize, usize)> = Vec::new();
+    let mut accepted_changed: Vec<usize> = Vec::new();
+    let mut accepted_records: Vec<(usize, (usize, usize), (usize, usize), Vec<usize>)> = Vec::new();
+    let mut accepted_plates: Vec<(usize, ((usize, usize), (usize, usize)))> = Vec::new();
+    let mut accepted = 0usize;
+    let mut examined = 0usize;
+    let mut skipped = 0usize;
+    let started = Instant::now();
+    for (root, members) in groups {
+        if examined >= 64 {
+            skipped += 1;
+            continue;
+        }
+        examined += 1;
+        let at = Instant::now();
+        let mut trial_caps = adopted.clone();
+        for &c in &members {
+            trial_caps.push((c, cap_of(c)));
+        }
+        let cand = match solve_counts(complex, opts, goals, classified, standalone, own, quads, &trial_caps) {
+            Ok(c) => c,
+            Err(_) => {
+                eprintln!("PHASE2 group {root} members {} rejected: solve failed ({} ms)", members.len(), at.elapsed().as_millis());
+                continue;
+            }
+        };
+        let changed: Vec<usize> = (0..n).filter(|&c| cand.counts.get(c) != counts.get(c)).collect();
+        if changed.is_empty() {
+            eprintln!("PHASE2 group {root} members {} over {} rejected: no bind ({} ms)", members.len(), members.len(), at.elapsed().as_millis());
+            continue;
+        }
+        // A candidate that moves a curve an accepted component settled would undo that
+        // component (the solver has no reason to revisit it); skip it as already decided.
+        if changed.iter().any(|c| accepted_changed.contains(c)) {
+            skipped += 1;
+            eprintln!(
+                "PHASE2 group {root} members {} changed {} affected_skipped skipped: component accepted ({} ms)",
+                members.len(),
+                changed.len(),
+                at.elapsed().as_millis()
+            );
+            continue;
+        }
+        let mut affected: Vec<usize> =
+            changed.iter().flat_map(|&c| complex.curves.get(c).into_iter().flat_map(|x| x.plates.iter().copied())).collect();
+        affected.sort_unstable();
+        affected.dedup();
+        if affected.iter().any(|&p| standalone.get(p).copied().unwrap_or(false)) {
+            eprintln!("PHASE2 group {root} rejected: standalone plate in the affected set ({} ms)", at.elapsed().as_millis());
+            continue;
+        }
+        let Ok(base_chains) = build_chains(complex, field, opts, counts, own, carried) else { continue };
+        let Ok(cand_chains) = build_chains(complex, field, opts, &cand.counts, own, &cand.carried) else { continue };
+        let mut sums = [(0usize, 0usize); 2];
+        let mut plate_sums: BTreeMap<usize, ((usize, usize), (usize, usize))> = BTreeMap::new();
+        let mut ok = true;
+        for &p in &affected {
+            let Some(plate) = complex.plates.get(p) else {
+                ok = false;
+                break;
+            };
+            let measure = |chains: &Chains, scheme: Scheme, restored_here: bool| -> Option<(usize, usize)> {
+                let d = mesh_plate(
+                    plate,
+                    scheme,
+                    &chains.chains,
+                    &chains.points,
+                    field,
+                    &opts.quad,
+                    quads,
+                    opts.decompose,
+                    gate.as_ref(),
+                    opts,
+                    restored_here,
+                )
+                .ok()?;
+                Some((d.failing_after, d.length_failing))
+            };
+            let (Some(&bs), Some(&cs)) = (schemes.get(p), cand.schemes.get(p)) else {
+                ok = false;
+                break;
+            };
+            let Some(b) = measure(&base_chains, bs, restored.get(p).copied().unwrap_or(false)) else {
+                ok = false;
+                break;
+            };
+            let Some(c) = measure(&cand_chains, cs, cand.restored.get(p).copied().unwrap_or(false)) else {
+                ok = false;
+                break;
+            };
+            plate_sums.insert(p, (b, c));
+            sums[0].0 += b.0;
+            sums[0].1 += b.1;
+            sums[1].0 += c.0;
+            sums[1].1 += c.1;
+        }
+        if !ok {
+            eprintln!("PHASE2 group {root} rejected: dry-run failed ({} ms)", at.elapsed().as_millis());
+            continue;
+        }
+        let names: Vec<&str> = affected.iter().filter_map(|&p| complex.plates.get(p)).map(|p| p.name.as_str()).collect();
+        if sums[1].0 <= sums[0].0 && sums[1].1 < sums[0].1 {
+            for &c in &members {
+                adopted.push((c, cap_of(c)));
+            }
+            *counts = cand.counts;
+            *schemes = cand.schemes;
+            *carried = cand.carried;
+            *restored = cand.restored;
+            accepted_changed.extend(changed.iter().copied());
+            accepted_records.push((root, sums[0], sums[1], affected.clone()));
+            for &p in &affected {
+                if let Some(&bc) = plate_sums.get(&p) {
+                    accepted_plates.push((p, bc));
+                }
+            }
+            accepted += 1;
+            eprintln!(
+                "PHASE2 group {root} members {} changed {} affected {:?} shape {}->{} length {}->{} accept ({} ms)",
+                members.len(),
+                changed.len(),
+                names,
+                sums[0].0,
+                sums[1].0,
+                sums[0].1,
+                sums[1].1,
+                at.elapsed().as_millis()
+            );
+        } else {
+            eprintln!(
+                "PHASE2 group {root} members {} changed {} affected {:?} shape {}->{} length {}->{} reject: set-total ({} ms)",
+                members.len(),
+                changed.len(),
+                names,
+                sums[0].0,
+                sums[1].0,
+                sums[0].1,
+                sums[1].1,
+                at.elapsed().as_millis()
+            );
+        }
+    }
+    // Transactional decision guard on the pre-merge dry-run values recorded at acceptance
+    // (nothing is meshed twice). The delivery-caliber check runs after assembly on the
+    // exported elements and refuses the mesh there; see post_delivery_guard.
+    if accepted > 0 {
+        let mut per_plate: BTreeMap<usize, ((usize, usize), (usize, usize))> = BTreeMap::new();
+        for &(p, bc) in &accepted_plates {
+            per_plate.insert(p, bc);
+        }
+        let mut before = (0usize, 0usize);
+        let mut after = (0usize, 0usize);
+        for (b, c) in per_plate.values() {
+            before.0 += b.0;
+            before.1 += b.1;
+            after.0 += c.0;
+            after.1 += c.1;
+        }
+        for (root, b, c, _) in &accepted_records {
+            eprintln!("PHASE2 final group {root} dry-run {b:?}->{c:?} (pre-merge)");
+        }
+        if after.0 <= before.0 && after.1 < before.1 {
+            eprintln!("PHASE2 final guard pass (pre-merge): union {:?}->{:?}", before, after);
+            eprintln!("PHASE2 done: examined {examined}, accepted {accepted}, skipped {skipped}, total {} ms", started.elapsed().as_millis());
+            let mut union: Vec<usize> = per_plate.keys().copied().collect();
+            union.sort_unstable();
+            return Some(GateOutcome { union, before, after });
+        }
+        if let Ok(base) = solve_counts(complex, opts, goals, classified, standalone, own, quads, &[]) {
+            *counts = base.counts;
+            *schemes = base.schemes;
+            *carried = base.carried;
+            *restored = base.restored;
+        }
+        eprintln!("PHASE2 final guard REVERT (pre-merge): union {:?}->{:?} fails the standard", before, after);
+    }
+    eprintln!("PHASE2 done: examined {examined}, accepted {accepted}, skipped {skipped}, total {} ms", started.elapsed().as_millis());
+    None
+}
+
+/// Divide every curve once at the assigned counts: a node per vertex, then each curve's
+/// interior nodes. Shared by the main meshing pass and the phase-2 dry-run comparison.
+fn build_chains(
+    complex: &PlateComplex,
+    field: &dyn SizeField,
+    opts: &ShellOptions,
+    counts: &[usize],
+    own: &[Option<(usize, bool)>],
+    carried: &[Option<(usize, bool)>],
+) -> Result<Chains> {
     let mut nodes: Vec<P> = Vec::new();
     let mut vertex_node: BTreeMap<u32, u32> = BTreeMap::new();
     let mut node_of = |nodes: &mut Vec<P>, v: u32, p: P| -> Result<u32> {
@@ -501,163 +1078,9 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
         chains.push(chain);
         chain_points.push(pts);
     }
-    let mut on_curve: BTreeMap<(u32, u32), usize> = BTreeMap::new();
-    for (c, chain) in chains.iter().enumerate() {
-        if complex.curves.get(c).is_some_and(|x| x.plates.iter().any(|&p| standalone.get(p).copied().unwrap_or(false))) {
-            continue;
-        }
-        for w in chain.windows(2) {
-            on_curve.insert((w[0].min(w[1]), w[0].max(w[1])), c);
-        }
-    }
-    let mut divisions: Vec<usize> = counts.iter().take(complex.curves.len()).copied().collect();
-
-    // 3. Each plate in its plane.
-    let gate = opts.improve.map(|i| PlateGate::of(i.criteria));
-    let mut elements: Vec<Vec<u32>> = Vec::new();
-    let mut plate_of = Vec::new();
-    let mut reports = Vec::with_capacity(complex.plates.len());
-    let mut point_nodes: Vec<(u32, usize)> = Vec::new();
-    let mut failed: Vec<(usize, Error)> = Vec::new();
-    for (p, plate) in complex.plates.iter().enumerate() {
-        let fail = |e: Error| if e.is_limit() { e } else { Error::failed(crate::message![format!("plate `{}`: ", plate.name)].then(e.detail())) };
-        let made: Result<PlateData> = (|| -> Result<PlateData> {
-            Ok(if standalone.get(p).copied().unwrap_or(false) {
-                let mut vertices: Vec<(Q, u32)> = Vec::new();
-                for &(c, _) in plate.loops.iter().flatten() {
-                    let (Some(chain), Some(pts)) = (chains.get(c), chain_points.get(c)) else { continue };
-                    for (node, pt) in [(chain.first(), pts.first()), (chain.last(), pts.last())] {
-                        if let (Some(&n), Some(&p3)) = (node, pt) {
-                            vertices.push((plate.coords(p3), n));
-                        }
-                    }
-                }
-                let d = super::standalone::mesh_standalone(complex, p, field, opts, &own, &vertices, gate.as_ref()).map_err(fail)?;
-                for &(c, n) in &d.divisions {
-                    if let Some(slot) = divisions.get_mut(c) {
-                        *slot = n;
-                    }
-                }
-                d
-            } else {
-                let mut d = whole_plate(plate, &schemes[p], &chains, &chain_points, field, &opts.quad, quads, opts.decompose).map_err(fail)?;
-                if let Some(g) = &gate {
-                    improve(&mut d, plate, g, opts).map_err(fail)?;
-                    // A structured plate is also meshed free on the same boundary nodes (its
-                    // constraints keep every loop even), improved, and kept when it fails less.
-                    if quads
-                        && (d.failing_after > 0 || (restored.get(p).copied().unwrap_or(false) && d.length_failing > 0))
-                        && !matches!(schemes[p], Scheme::Free)
-                        && let Ok(mut free) = whole_plate(plate, &Scheme::Free, &chains, &chain_points, field, &opts.quad, quads, opts.decompose)
-                        && improve(&mut free, plate, g, opts).is_ok()
-                        && (free.failing_after, free.length_failing, free.elements.len()) < (d.failing_after, d.length_failing, d.elements.len())
-                    {
-                        d = free;
-                    }
-                }
-                d
-            })
-        })();
-        let data = match made {
-            Ok(d) => d,
-            Err(e) if opts.skip_failed && !e.is_limit() => {
-                failed.push((p, e));
-                reports.push(PlateReport {
-                    layout: "failed",
-                    schemes: Vec::new(),
-                    elements: 0,
-                    min_scaled_jacobian: 0.0,
-                    failing_before: 0,
-                    failing_after: 0,
-                    triangles: 0,
-                });
-                continue;
-            }
-            Err(e) => return Err(e),
-        };
-        // Nodes: the complex's ones it took, then the new ones on the plane.
-        let mut referenced = vec![false; data.nodes.len()];
-        for &k in data.elements.iter().flatten() {
-            if let Some(u) = referenced.get_mut(k as usize) {
-                *u = true;
-            }
-        }
-        let mut global: Vec<u32> = Vec::with_capacity(data.nodes.len());
-        for (k, (&q, &owner)) in data.nodes.iter().zip(&data.owner).enumerate() {
-            if owner != u32::MAX {
-                global.push(owner);
-            } else if referenced.get(k).copied().unwrap_or(false) {
-                global.push(u32::try_from(nodes.len()).map_err(|_| Error::Limit("too many nodes".into()))?);
-                nodes.push(plate.point_at(q));
-            } else {
-                global.push(u32::MAX);
-            }
-        }
-        if elements.len() + data.elements.len() > opts.max_elements {
-            return Err(Error::Limit(format!("the shell mesh would have more than {} elements", opts.max_elements)));
-        }
-        for &(k, index) in &data.point_nodes {
-            if let Some(&g) = global.get(k as usize)
-                && g != u32::MAX
-            {
-                point_nodes.push((g, index));
-            }
-        }
-        for &(a, b, c) in &data.curve_edges {
-            if let (Some(&ga), Some(&gb)) = (global.get(a as usize), global.get(b as usize))
-                && ga != u32::MAX
-                && gb != u32::MAX
-            {
-                on_curve.insert((ga.min(gb), ga.max(gb)), c);
-            }
-        }
-        for e in &data.elements {
-            let list: Vec<u32> =
-                e.iter().map(|&k| global.get(k as usize).copied().ok_or_else(|| Error::Failed("node index".into()))).collect::<Result<_>>()?;
-            if list.contains(&u32::MAX) {
-                return Err(fail(Error::Failed("an element refers to a node that was not made".into())));
-            }
-            elements.push(list);
-            plate_of.push(p);
-        }
-        reports.push(PlateReport {
-            layout: data.layout,
-            schemes: data.schemes,
-            elements: data.elements.len(),
-            min_scaled_jacobian: data.min_scaled_jacobian,
-            failing_before: data.failing_before,
-            failing_after: data.failing_after,
-            triangles: data.triangles,
-        });
-    }
-
-    // Element edges on curves.
-    let mut edges = Vec::new();
-    for (e, list) in elements.iter().enumerate() {
-        let kind = if list.len() == 3 { ElementKind::Tri3 } else { opts.kind };
-        for (i, local) in kind.edges().iter().enumerate() {
-            let (Some(&a), Some(&b)) = (local.first().and_then(|&x| list.get(x)), local.get(1).and_then(|&x| list.get(x))) else { continue };
-            if let Some(&c) = on_curve.get(&(a.min(b), a.max(b))) {
-                edges.push((e, i as u8 + 1, c));
-            }
-        }
-    }
-    let vertex_nodes = vertex_node.iter().map(|(&v, &n)| (n, v)).collect();
-    let mut mesh =
-        ShellMesh { kind: opts.kind, nodes, elements, plate_of, edges, vertex_nodes, point_nodes, divisions, plates: reports, failed, merged: 0 };
-    if opts.equivalence > 0.0 {
-        mesh.merged = equivalence(&mut mesh, opts.equivalence, gate.as_ref());
-    }
-    compact(&mut mesh);
-    if mesh.elements.iter().flatten().any(|&n| n as usize >= mesh.nodes.len()) {
-        return Err(Error::Failed("a node index is out of range after compaction".into()));
-    }
-    Ok(mesh)
+    Ok(Chains { nodes, chains, points: chain_points, vertices: vertex_node })
 }
 
-/// A whole plate meshed with its scheme (quadrilaterals) or Delaunay triangles on the complex's
-/// divided curves; with `rings`, its round free holes ringed first ([`ringed_plate`]).
-#[allow(clippy::too_many_arguments)]
 fn whole_plate(
     plate: &super::Plate,
     scheme: &Scheme,
@@ -950,6 +1373,53 @@ fn segment_distance(p: Q, a: Q, b: Q) -> f64 {
 /// boundary (a slit of one plate narrower than `tol`); never when the move is more than a quarter
 /// of the shortest element edge at either node. With a `gate`, each plate's `failing_after` is
 /// counted again over the elements that moved. Returns the merges made.
+/// Delivery-caliber check for the phase-2 gate: count the accepted union on the exported
+/// mesh (after merging and renumbering) with the same gate the deck is read back with, and
+/// report whether the set-total standard still holds against the pre-merge baseline recorded
+/// at acceptance; the caller falls back to the ungated baseline mesh when it does not.
+/// `FIELDZ_GATE_FORCE_REJECT` rejects unconditionally (failure-path test hook).
+fn post_delivery_guard(mesh: &ShellMesh, outcome: &GateOutcome, gate: Option<&PlateGate>) -> Result<bool> {
+    if std::env::var_os("FIELDZ_GATE_FORCE_REJECT").is_some() {
+        eprintln!("PHASE2 delivery guard FORCED REJECT (FIELDZ_GATE_FORCE_REJECT test hook)");
+        return Ok(false);
+    }
+    let Some(PlateGate::Hm(profile)) = gate else { return Ok(true) };
+    use fieldcraft_model::units::{Quantity, Typed, geometry_amount};
+    let lo = geometry_amount(Quantity::Length, Typed::new(profile.length_min, "m"));
+    let hi = geometry_amount(Quantity::Length, Typed::new(profile.length_max, "m"));
+    let profile_gate = PlateGate::Hm(*profile);
+    let in_union: std::collections::BTreeSet<usize> = outcome.union.iter().copied().collect();
+    let (mut shape, mut length) = (0usize, 0usize);
+    for (list, &p) in mesh.elements.iter().zip(&mesh.plate_of) {
+        if !in_union.contains(&p) {
+            continue;
+        }
+        let pts: Vec<P> = list.iter().map(|&n| mesh.nodes.get(n as usize).copied().unwrap_or_default()).collect();
+        let fails = match pts.as_slice() {
+            [a, b, c, d] => profile_gate.quad(&[*a, *b, *c, *d]).violation > 0.,
+            [a, b, c] => profile_gate.tri(&[*a, *b, *c]).violation > 0.,
+            _ => false,
+        };
+        shape += usize::from(fails);
+        length += usize::from((0..pts.len()).any(|k| {
+            let d = crate::vec3::dist(pts[k], pts[(k + 1) % pts.len()]);
+            !(d >= lo && d <= hi)
+        }));
+    }
+    eprintln!(
+        "PHASE2 delivery guard (post-merge, exported caliber): union {:?} pre-merge-after {:?} post-merge shape {shape} length {length}",
+        outcome.before, outcome.after
+    );
+    if shape > outcome.before.0 || length >= outcome.before.1 {
+        eprintln!(
+            "PHASE2 delivery guard FAIL: post-merge shape {shape} (baseline {}) length {length} (baseline {})",
+            outcome.before.0, outcome.before.1
+        );
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 fn equivalence(m: &mut ShellMesh, tol: f64, gate: Option<&PlateGate>) -> usize {
     let n = m.nodes.len();
     let at = |nodes: &[P], k: u32| nodes.get(k as usize).copied().unwrap_or_default();
