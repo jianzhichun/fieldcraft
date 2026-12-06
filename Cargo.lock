@@ -1239,7 +1239,7 @@ dependencies = [
 [[package]]
 name = "craft-plugin"
 version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-2#d12b81ce22e4ac2914b8a8bbbc57def4dd47ac78"
+source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-3#0fa3c581efbdcf95afefe4fadc98745da0b27e9b"
 dependencies = [
  "image",
  "naga",
@@ -1661,7 +1661,7 @@ dependencies = [
 [[package]]
 name = "ecolor"
 version = "0.37.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-2#d12b81ce22e4ac2914b8a8bbbc57def4dd47ac78"
+source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-3#0fa3c581efbdcf95afefe4fadc98745da0b27e9b"
 dependencies = [
  "bytemuck",
  "emath",
@@ -1696,7 +1696,7 @@ dependencies = [
 [[package]]
 name = "eframe"
 version = "0.37.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-2#d12b81ce22e4ac2914b8a8bbbc57def4dd47ac78"
+source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-3#0fa3c581efbdcf95afefe4fadc98745da0b27e9b"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -1731,7 +1731,7 @@ dependencies = [
 [[package]]
 name = "egui"
 version = "0.37.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-2#d12b81ce22e4ac2914b8a8bbbc57def4dd47ac78"
+source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-3#0fa3c581efbdcf95afefe4fadc98745da0b27e9b"
 dependencies = [
  "accesskit",
  "ahash",
@@ -1751,7 +1751,7 @@ dependencies = [
 [[package]]
 name = "egui-wgpu"
 version = "0.37.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-2#d12b81ce22e4ac2914b8a8bbbc57def4dd47ac78"
+source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-3#0fa3c581efbdcf95afefe4fadc98745da0b27e9b"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -1770,7 +1770,7 @@ dependencies = [
 [[package]]
 name = "egui-winit"
 version = "0.37.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-2#d12b81ce22e4ac2914b8a8bbbc57def4dd47ac78"
+source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-3#0fa3c581efbdcf95afefe4fadc98745da0b27e9b"
 dependencies = [
  "accesskit_winit",
  "arboard",
@@ -1795,7 +1795,7 @@ dependencies = [
 [[package]]
 name = "egui_glow"
 version = "0.37.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-2#d12b81ce22e4ac2914b8a8bbbc57def4dd47ac78"
+source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-3#0fa3c581efbdcf95afefe4fadc98745da0b27e9b"
 dependencies = [
  "bytemuck",
  "egui",
@@ -1839,7 +1839,7 @@ dependencies = [
 [[package]]
 name = "emath"
 version = "0.37.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-2#d12b81ce22e4ac2914b8a8bbbc57def4dd47ac78"
+source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-3#0fa3c581efbdcf95afefe4fadc98745da0b27e9b"
 dependencies = [
  "bytemuck",
  "serde",
@@ -1914,7 +1914,7 @@ dependencies = [
 [[package]]
 name = "epaint"
 version = "0.37.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-2#d12b81ce22e4ac2914b8a8bbbc57def4dd47ac78"
+source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-3#0fa3c581efbdcf95afefe4fadc98745da0b27e9b"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -1940,7 +1940,7 @@ dependencies = [
 [[package]]
 name = "epaint_default_fonts"
 version = "0.37.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-2#d12b81ce22e4ac2914b8a8bbbc57def4dd47ac78"
+source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-3#0fa3c581efbdcf95afefe4fadc98745da0b27e9b"
 
 [[package]]
 name = "equivalent"
@@ -2157,6 +2157,7 @@ dependencies = [
  "quick-xml 0.42.0",
  "serde",
  "serde_json",
+ "solidcore-ops",
  "solidcore-record",
  "solidcore-tess",
  "solidcraft-doc",
@@ -5680,7 +5681,7 @@ dependencies = [
 [[package]]
 name = "solidcore"
 version = "1.0.1"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-2#d12b81ce22e4ac2914b8a8bbbc57def4dd47ac78"
+source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-3#0fa3c581efbdcf95afefe4fadc98745da0b27e9b"
 dependencies = [
  "serde",
  "spade",
@@ -5690,7 +5691,7 @@ dependencies = [
 [[package]]
 name = "solidcore-cadir"
 version = "0.1.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-2#d12b81ce22e4ac2914b8a8bbbc57def4dd47ac78"
+source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-3#0fa3c581efbdcf95afefe4fadc98745da0b27e9b"
 dependencies = [
  "cadmpeg-ir",
  "solidcore",
@@ -5702,7 +5703,7 @@ dependencies = [
 [[package]]
 name = "solidcore-convert"
 version = "0.1.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-2#d12b81ce22e4ac2914b8a8bbbc57def4dd47ac78"
+source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-3#0fa3c581efbdcf95afefe4fadc98745da0b27e9b"
 dependencies = [
  "solidcore",
  "solidcore-record",
@@ -5711,7 +5712,7 @@ dependencies = [
 [[package]]
 name = "solidcore-ops"
 version = "0.1.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-2#d12b81ce22e4ac2914b8a8bbbc57def4dd47ac78"
+source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-3#0fa3c581efbdcf95afefe4fadc98745da0b27e9b"
 dependencies = [
  "serde",
  "solidcore",
@@ -5722,7 +5723,7 @@ dependencies = [
 [[package]]
 name = "solidcore-record"
 version = "0.1.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-2#d12b81ce22e4ac2914b8a8bbbc57def4dd47ac78"
+source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-3#0fa3c581efbdcf95afefe4fadc98745da0b27e9b"
 dependencies = [
  "serde",
  "serde_json",
@@ -5732,7 +5733,7 @@ dependencies = [
 [[package]]
 name = "solidcore-step"
 version = "0.1.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-2#d12b81ce22e4ac2914b8a8bbbc57def4dd47ac78"
+source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-3#0fa3c581efbdcf95afefe4fadc98745da0b27e9b"
 dependencies = [
  "solidcore",
  "solidcore-convert",
@@ -5743,7 +5744,7 @@ dependencies = [
 [[package]]
 name = "solidcore-tess"
 version = "0.1.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-2#d12b81ce22e4ac2914b8a8bbbc57def4dd47ac78"
+source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-3#0fa3c581efbdcf95afefe4fadc98745da0b27e9b"
 dependencies = [
  "rayon",
  "serde",
@@ -5757,12 +5758,12 @@ dependencies = [
 [[package]]
 name = "solidcraft-color"
 version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-2#d12b81ce22e4ac2914b8a8bbbc57def4dd47ac78"
+source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-3#0fa3c581efbdcf95afefe4fadc98745da0b27e9b"
 
 [[package]]
 name = "solidcraft-control"
 version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-2#d12b81ce22e4ac2914b8a8bbbc57def4dd47ac78"
+source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-3#0fa3c581efbdcf95afefe4fadc98745da0b27e9b"
 dependencies = [
  "getrandom 0.3.4",
  "serde",
@@ -5772,7 +5773,7 @@ dependencies = [
 [[package]]
 name = "solidcraft-derive"
 version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-2#d12b81ce22e4ac2914b8a8bbbc57def4dd47ac78"
+source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-3#0fa3c581efbdcf95afefe4fadc98745da0b27e9b"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5782,7 +5783,7 @@ dependencies = [
 [[package]]
 name = "solidcraft-develop"
 version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-2#d12b81ce22e4ac2914b8a8bbbc57def4dd47ac78"
+source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-3#0fa3c581efbdcf95afefe4fadc98745da0b27e9b"
 dependencies = [
  "solidcore-record",
  "solidcraft-kernel",
@@ -5792,7 +5793,7 @@ dependencies = [
 [[package]]
 name = "solidcraft-doc"
 version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-2#d12b81ce22e4ac2914b8a8bbbc57def4dd47ac78"
+source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-3#0fa3c581efbdcf95afefe4fadc98745da0b27e9b"
 dependencies = [
  "log",
  "serde",
@@ -5816,7 +5817,7 @@ dependencies = [
 [[package]]
 name = "solidcraft-dynamics"
 version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-2#d12b81ce22e4ac2914b8a8bbbc57def4dd47ac78"
+source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-3#0fa3c581efbdcf95afefe4fadc98745da0b27e9b"
 dependencies = [
  "serde",
  "solidcore-record",
@@ -5827,7 +5828,7 @@ dependencies = [
 [[package]]
 name = "solidcraft-engine"
 version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-2#d12b81ce22e4ac2914b8a8bbbc57def4dd47ac78"
+source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-3#0fa3c581efbdcf95afefe4fadc98745da0b27e9b"
 dependencies = [
  "backtrace",
  "craft-plugin",
@@ -5871,7 +5872,7 @@ dependencies = [
 [[package]]
 name = "solidcraft-format"
 version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-2#d12b81ce22e4ac2914b8a8bbbc57def4dd47ac78"
+source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-3#0fa3c581efbdcf95afefe4fadc98745da0b27e9b"
 dependencies = [
  "crc32fast",
  "serde_json",
@@ -5882,7 +5883,7 @@ dependencies = [
 [[package]]
 name = "solidcraft-geom"
 version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-2#d12b81ce22e4ac2914b8a8bbbc57def4dd47ac78"
+source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-3#0fa3c581efbdcf95afefe4fadc98745da0b27e9b"
 dependencies = [
  "serde",
  "solidcore-record",
@@ -5895,7 +5896,7 @@ dependencies = [
 [[package]]
 name = "solidcraft-icon-svg"
 version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-2#d12b81ce22e4ac2914b8a8bbbc57def4dd47ac78"
+source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-3#0fa3c581efbdcf95afefe4fadc98745da0b27e9b"
 dependencies = [
  "tiny-skia",
 ]
@@ -5903,7 +5904,7 @@ dependencies = [
 [[package]]
 name = "solidcraft-io"
 version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-2#d12b81ce22e4ac2914b8a8bbbc57def4dd47ac78"
+source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-3#0fa3c581efbdcf95afefe4fadc98745da0b27e9b"
 dependencies = [
  "cadmpeg-core",
  "cadmpeg-ir",
@@ -5950,7 +5951,7 @@ dependencies = [
 [[package]]
 name = "solidcraft-kernel"
 version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-2#d12b81ce22e4ac2914b8a8bbbc57def4dd47ac78"
+source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-3#0fa3c581efbdcf95afefe4fadc98745da0b27e9b"
 dependencies = [
  "cadmpeg-ir",
  "log",
@@ -5977,7 +5978,7 @@ dependencies = [
 [[package]]
 name = "solidcraft-kernel-api"
 version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-2#d12b81ce22e4ac2914b8a8bbbc57def4dd47ac78"
+source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-3#0fa3c581efbdcf95afefe4fadc98745da0b27e9b"
 dependencies = [
  "cadmpeg-ir",
  "serde",
@@ -5988,7 +5989,7 @@ dependencies = [
 [[package]]
 name = "solidcraft-kernel-services"
 version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-2#d12b81ce22e4ac2914b8a8bbbc57def4dd47ac78"
+source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-3#0fa3c581efbdcf95afefe4fadc98745da0b27e9b"
 dependencies = [
  "solidcore-ops",
 ]
@@ -5996,7 +5997,7 @@ dependencies = [
 [[package]]
 name = "solidcraft-look"
 version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-2#d12b81ce22e4ac2914b8a8bbbc57def4dd47ac78"
+source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-3#0fa3c581efbdcf95afefe4fadc98745da0b27e9b"
 dependencies = [
  "egui",
  "log",
@@ -6009,7 +6010,7 @@ dependencies = [
 [[package]]
 name = "solidcraft-panel-layout"
 version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-2#d12b81ce22e4ac2914b8a8bbbc57def4dd47ac78"
+source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-3#0fa3c581efbdcf95afefe4fadc98745da0b27e9b"
 dependencies = [
  "schemars",
  "serde",
@@ -6020,7 +6021,7 @@ dependencies = [
 [[package]]
 name = "solidcraft-profile"
 version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-2#d12b81ce22e4ac2914b8a8bbbc57def4dd47ac78"
+source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-3#0fa3c581efbdcf95afefe4fadc98745da0b27e9b"
 dependencies = [
  "serde_json",
  "web-time",
@@ -6029,7 +6030,7 @@ dependencies = [
 [[package]]
 name = "solidcraft-render"
 version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-2#d12b81ce22e4ac2914b8a8bbbc57def4dd47ac78"
+source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-3#0fa3c581efbdcf95afefe4fadc98745da0b27e9b"
 dependencies = [
  "image",
  "moxcms",
@@ -6050,7 +6051,7 @@ dependencies = [
 [[package]]
 name = "solidcraft-sketch"
 version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-2#d12b81ce22e4ac2914b8a8bbbc57def4dd47ac78"
+source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-3#0fa3c581efbdcf95afefe4fadc98745da0b27e9b"
 dependencies = [
  "harfrust",
  "serde",
@@ -6067,7 +6068,7 @@ dependencies = [
 [[package]]
 name = "solidcraft-smlib"
 version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-2#d12b81ce22e4ac2914b8a8bbbc57def4dd47ac78"
+source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-3#0fa3c581efbdcf95afefe4fadc98745da0b27e9b"
 dependencies = [
  "log",
  "serde_json",
@@ -6081,7 +6082,7 @@ dependencies = [
 [[package]]
 name = "solidcraft-space-mouse"
 version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-2#d12b81ce22e4ac2914b8a8bbbc57def4dd47ac78"
+source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-3#0fa3c581efbdcf95afefe4fadc98745da0b27e9b"
 dependencies = [
  "serde",
 ]
@@ -6089,7 +6090,7 @@ dependencies = [
 [[package]]
 name = "solidcraft-theme"
 version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-2#d12b81ce22e4ac2914b8a8bbbc57def4dd47ac78"
+source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-3#0fa3c581efbdcf95afefe4fadc98745da0b27e9b"
 dependencies = [
  "egui",
  "serde",
@@ -6100,7 +6101,7 @@ dependencies = [
 [[package]]
 name = "solidcraft-ui-kit"
 version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-2#d12b81ce22e4ac2914b8a8bbbc57def4dd47ac78"
+source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-3#0fa3c581efbdcf95afefe4fadc98745da0b27e9b"
 dependencies = [
  "arboard",
  "egui",
@@ -6126,7 +6127,7 @@ dependencies = [
 [[package]]
 name = "solidcraft-ui-registry"
 version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-2#d12b81ce22e4ac2914b8a8bbbc57def4dd47ac78"
+source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-3#0fa3c581efbdcf95afefe4fadc98745da0b27e9b"
 dependencies = [
  "egui",
 ]
@@ -6134,7 +6135,7 @@ dependencies = [
 [[package]]
 name = "solidcraft-ui-text"
 version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-2#d12b81ce22e4ac2914b8a8bbbc57def4dd47ac78"
+source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-3#0fa3c581efbdcf95afefe4fadc98745da0b27e9b"
 dependencies = [
  "flate2",
  "log",
@@ -6146,7 +6147,7 @@ dependencies = [
 [[package]]
 name = "solidcraft-viewport"
 version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-2#d12b81ce22e4ac2914b8a8bbbc57def4dd47ac78"
+source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-3#0fa3c581efbdcf95afefe4fadc98745da0b27e9b"
 dependencies = [
  "image",
  "serde",
@@ -6159,7 +6160,7 @@ dependencies = [
 [[package]]
 name = "solidcraft-viewport-egui"
 version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-2#d12b81ce22e4ac2914b8a8bbbc57def4dd47ac78"
+source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-3#0fa3c581efbdcf95afefe4fadc98745da0b27e9b"
 dependencies = [
  "egui",
  "egui-wgpu",
@@ -6171,7 +6172,7 @@ dependencies = [
 [[package]]
 name = "solidcraft-viewport-gpu"
 version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-2#d12b81ce22e4ac2914b8a8bbbc57def4dd47ac78"
+source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-3#0fa3c581efbdcf95afefe4fadc98745da0b27e9b"
 dependencies = [
  "log",
  "pollster 0.4.0",
@@ -6187,7 +6188,7 @@ dependencies = [
 [[package]]
 name = "solidcraft-views"
 version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-2#d12b81ce22e4ac2914b8a8bbbc57def4dd47ac78"
+source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-3#0fa3c581efbdcf95afefe4fadc98745da0b27e9b"
 dependencies = [
  "schemars",
  "serde",
@@ -6198,7 +6199,7 @@ dependencies = [
 [[package]]
 name = "solidcraft-window-gpu"
 version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-2#d12b81ce22e4ac2914b8a8bbbc57def4dd47ac78"
+source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-3#0fa3c581efbdcf95afefe4fadc98745da0b27e9b"
 dependencies = [
  "egui",
  "egui-wgpu",
@@ -7588,7 +7589,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 [[package]]
 name = "winit"
 version = "0.30.13"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-2#d12b81ce22e4ac2914b8a8bbbc57def4dd47ac78"
+source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-3#0fa3c581efbdcf95afefe4fadc98745da0b27e9b"
 dependencies = [
  "ahash",
  "android-activity",

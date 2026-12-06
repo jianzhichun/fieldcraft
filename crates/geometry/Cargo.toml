@@ -16,6 +16,7 @@ solidcraft-doc = { workspace = true }
 solidcraft-io = { workspace = true }
 solidcore-record = { workspace = true }
 solidcore-tess = { workspace = true }
+solidcore-ops = { workspace = true }
 thiserror = { workspace = true }
 log = { workspace = true }
 zip = { workspace = true }
