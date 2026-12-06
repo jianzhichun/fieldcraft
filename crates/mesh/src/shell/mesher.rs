@@ -778,7 +778,7 @@ fn phase2_gate(
     restored: &mut Vec<bool>,
 ) -> Option<GateOutcome> {
     use std::time::Instant;
-    let Some(min_edge) = min_edge else { return None };
+    let min_edge = min_edge?;
     if !(min_edge > 0.0) {
         return None;
     }
@@ -1380,8 +1380,8 @@ fn post_delivery_guard(mesh: &ShellMesh, outcome: &GateOutcome, gate: Option<&Pl
         }));
     }
     eprintln!(
-        "PHASE2 delivery guard (post-merge, exported caliber): union shape {:?}->{shape} length {:?}->{length}",
-        outcome.before, outcome.before
+        "PHASE2 delivery guard (post-merge, exported caliber): union {:?} pre-merge-after {:?} post-merge shape {shape} length {length}",
+        outcome.before, outcome.after
     );
     if shape > outcome.before.0 || length >= outcome.before.1 {
         return Err(Error::Failed("phase-2 gate: the delivered mesh fails the set-total standard after node merging".into()));
