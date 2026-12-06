@@ -75,7 +75,9 @@ const MAX_FACES: usize = fieldcraft_model::virtual_faces::MAX_FACE_MERGE_FACES;
 /// in the display units; the tolerance defaults to a thousandth of the body's diagonal.
 fn face_pick(s: &Session, v: &Value) -> Result<Value> {
     let Some(o) = v.as_object() else { return Ok(v.clone()) };
-    let Some(at) = o.get("at") else { return Ok(v.clone()) };
+    if !o.contains_key("at") {
+        return Ok(v.clone());
+    }
     let body = o.get("body").and_then(Value::as_str).ok_or_else(|| EngineError::invalid("face", "`at` needs the `body` it is on"))?;
     let point = super::xyz(v, "at")?;
     let shape = s
