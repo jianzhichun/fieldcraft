@@ -373,176 +373,45 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
     // the opposite sides of mapped plates to unseeded curves ([`crate::seeds::carry`]); when the
     // seeds still conflict with a plate's structured scheme, the plates on seeded curves are meshed
     // free instead, once.
-    let mut schemes: Vec<Scheme> = complex
+    let schemes: Vec<Scheme> = complex
         .plates
         .iter()
         .zip(&standalone)
         .map(|(plate, &alone)| if quads && !alone { region::classify(&plane_loops(complex, plate)) } else { Scheme::Free })
         .collect();
     let classified = schemes.clone();
-    let mut retried = false;
-    let mut blowups = 0usize;
-    let (counts, carried) = loop {
-        let ties: Vec<[crate::seeds::Use; 2]> = complex
-            .plates
-            .iter()
-            .zip(&schemes)
-            .zip(&standalone)
-            .filter(|(_, alone)| !**alone)
-            .flat_map(|((plate, &scheme), _)| plate.loops.first().map(|lp| region::opposite_ties(lp, scheme)).unwrap_or_default())
-            .collect();
-        let carried = crate::seeds::carry(&own, |_| true, &ties);
-        let seed_of = |c: usize| own.get(c).copied().flatten().or(carried.get(c).copied().flatten());
-        let cap_list: Option<Vec<usize>> =
-            std::env::var("FIELDZ_CAP_CURVES").ok().map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect());
-        let cap_fix: Vec<(usize, usize)> = std::env::var("FIELDZ_CAP_FIX")
-            .ok()
-            .map(|s| {
-                s.split(',')
-                    .filter_map(|x| {
-                        let (a, b) = x.trim().split_once(':')?;
-                        Some((a.parse().ok()?, b.parse().ok()?))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut cap_plan: Vec<(usize, usize)> = Vec::new();
-        let mut ia = Intervals::default();
-        for (c, &(goal, min)) in goals.iter().enumerate() {
-            let v = ia.var(goal, min);
-            if let Some(seed) = seed_of(c).and_then(|(s, _)| opts.seeds.get(s)) {
-                ia.seed(v, seed);
-            }
-            let allowed = cap_list.as_ref().is_none_or(|l| l.contains(&c));
-            if allowed && let Some(min_edge) = min_edge {
-                let len: f64 = polylines.get(c).map(|p| p.windows(2).map(|w| crate::vec3::dist(w[0], w[1])).sum()).unwrap_or(0.0);
-                if min_edge > 0.0 && len.is_finite() {
-                    let cap = cap_fix.iter().find(|&&(k, _)| k == c).map(|&(_, v)| v).unwrap_or((len / min_edge).floor() as usize);
-                    cap_plan.push((v, cap));
-                }
-            }
-        }
-        for (p, ((plate, &scheme), &alone)) in complex.plates.iter().zip(&schemes).zip(&standalone).enumerate() {
-            if alone {
-                continue;
-            }
-            let vars: Vec<Vec<usize>> = plate.loops.iter().map(|l| l.iter().map(|u| u.0).collect()).collect();
-            if quads {
-                region::constrain(&mut ia, &vars, scheme);
-                // A free round hole of its own gets a multiple of four nodes (its ring's O-grid).
-                if opts.decompose && matches!(scheme, Scheme::Free | Scheme::Annulus) {
-                    for lp in plate.loops.iter().skip(1) {
-                        if let [(c, _)] = lp.as_slice()
-                            && complex.curves.get(*c).is_some_and(|x| x.closed() && x.plates == [p])
-                        {
-                            ia.multiple.push((vec![*c], 4));
-                        }
-                    }
-                }
-            } else {
-                for l in vars {
-                    ia.at_least.push((l, 3));
-                }
-            }
-        }
-        for &(v, max) in &cap_plan {
-            ia.cap(v, max);
-        }
-        match ia.solve() {
-            Ok(counts) => {
-                // Structured plates whose sides are tied in a loop of near-contradictory equalities
-                // (strips whose opposite sides are split at different points) can only be met with
-                // counts far above their goals: those plates are meshed free instead, and the counts
-                // are chosen again.
-                let blown: Vec<usize> = (0..complex.curves.len())
-                    .filter(|&c| {
-                        let (Some(&n), Some(&(goal, _))) = (counts.get(c), goals.get(c)) else { return false };
-                        seed_of(c).is_none() && n >= BLOWUP_MIN && n as f64 > BLOWUP * goal.max(1.0)
-                    })
-                    .collect();
-                let mut demoted = false;
-                if !blown.is_empty() && blowups < MAX_BLOWUP_ROUNDS {
-                    for ((plate, scheme), &alone) in complex.plates.iter().zip(schemes.iter_mut()).zip(&standalone) {
-                        if !alone && *scheme != Scheme::Free && plate.loops.iter().flatten().any(|&(c, _)| blown.contains(&c)) {
-                            *scheme = Scheme::Free;
-                            demoted = true;
-                        }
-                    }
-                }
-                if !demoted {
-                    break (counts, carried);
-                }
-                blowups += 1;
-            }
-            Err(e) => {
-                let mut demoted = false;
-                for ((plate, scheme), &alone) in complex.plates.iter().zip(schemes.iter_mut()).zip(&standalone) {
-                    if !alone && *scheme != Scheme::Free && plate.loops.iter().flatten().any(|&(c, _)| seed_of(c).is_some()) {
-                        *scheme = Scheme::Free;
-                        demoted = true;
-                    }
-                }
-                if retried || !demoted {
-                    return Err(Error::Invalid(format!("the plates' edge divisions: {}", e.detail())));
-                }
-                retried = true;
-            }
-        }
-    };
-
-    // Releasing a structured plate to free escapes count contradictions; it does not ban the
-    // scheme. When the final counts satisfy the classified scheme after all, restore it: the
-    // release did nothing the counts still need, and leaving it free would silently replace a
-    // strip's mapped layout with the free mesher's (worse on straight narrow strips).
-    let mut restored = vec![false; complex.plates.len()];
-    for (p, ((plate, scheme), &original)) in complex.plates.iter().zip(schemes.iter_mut()).zip(&classified).enumerate() {
-        if *scheme == Scheme::Free && original != Scheme::Free {
-            let vars: Vec<Vec<usize>> = plate.loops.iter().map(|l| l.iter().map(|u| u.0).collect()).collect();
-            if region::holds(original, &vars, &counts) {
-                *scheme = original;
-                if let Some(slot) = restored.get_mut(p) {
-                    *slot = true;
-                }
-            }
-        }
+    let base = solve_counts(complex, opts, &goals, &classified, &standalone, &own, quads, &[])?;
+    let mut counts = base.counts;
+    let mut carried = base.carried;
+    let mut schemes = base.schemes;
+    let restored = base.restored;
+    if std::env::var_os("FIELDZ_PHASE2").is_some()
+        && let Some(ia) = &base.ia
+    {
+        phase2_gate(
+            complex,
+            field,
+            opts,
+            &goals,
+            min_edge,
+            &polylines,
+            &classified,
+            &standalone,
+            &own,
+            quads,
+            ia,
+            &mut counts,
+            &mut carried,
+            &mut schemes,
+        );
     }
-
-    // 2. Curves divided once: a node per vertex, then each curve's interior nodes (a standalone
-    // plate's curves are divided again in its own layout; their nodes here go unused).
-    let mut nodes: Vec<P> = Vec::new();
-    let mut vertex_node: BTreeMap<u32, u32> = BTreeMap::new();
-    let mut node_of = |nodes: &mut Vec<P>, v: u32, p: P| -> Result<u32> {
-        if let Some(&n) = vertex_node.get(&v) {
-            return Ok(n);
-        }
-        let n = u32::try_from(nodes.len()).map_err(|_| Error::Limit("too many nodes".into()))?;
-        nodes.push(p);
-        vertex_node.insert(v, n);
-        Ok(n)
-    };
-    let mut chains: Vec<Vec<u32>> = Vec::with_capacity(complex.curves.len());
-    let mut chain_points: Vec<Vec<P>> = Vec::with_capacity(complex.curves.len());
-    for (c, curve) in complex.curves.iter().enumerate() {
-        let n = counts.get(c).copied().ok_or_else(|| Error::Failed("a curve has no division count".into()))?;
-        let seed = own.get(c).copied().flatten().or(carried.get(c).copied().flatten()).and_then(|(s, rev)| Some((opts.seeds.get(s)?, rev)));
-        let mut pts = match seed {
-            Some((s, rev)) => crate::seeds::place(&curve.points, &s.fractions(n, rev))?,
-            None => divide_polyline(field, &curve.points, n)?,
-        };
-        snap_onto_cylinders(complex, curve, &mut pts);
-        let (Some(&first), Some(&last)) = (pts.first(), pts.last()) else {
-            return Err(Error::Failed("an empty curve division".into()));
-        };
-        let mut chain = Vec::with_capacity(n + 1);
-        chain.push(node_of(&mut nodes, curve.ends[0], first)?);
-        for &p in pts.iter().take(n).skip(1) {
-            chain.push(u32::try_from(nodes.len()).map_err(|_| Error::Limit("too many nodes".into()))?);
-            nodes.push(p);
-        }
-        chain.push(node_of(&mut nodes, curve.ends[1], last)?);
-        chains.push(chain);
-        chain_points.push(pts);
-    }
+    // 2. Curves divided once (see [`build_chains`]); the phase-2 gate may replace the counts
+    // with a candidate that is better under the set-total standard before this build.
+    let built = build_chains(complex, field, opts, &counts, &own, &carried)?;
+    let mut nodes: Vec<P> = built.nodes;
+    let chains: Vec<Vec<u32>> = built.chains;
+    let chain_points: Vec<Vec<P>> = built.points;
+    let vertex_node = built.vertices;
     let mut on_curve: BTreeMap<(u32, u32), usize> = BTreeMap::new();
     for (c, chain) in chains.iter().enumerate() {
         if complex.curves.get(c).is_some_and(|x| x.plates.iter().any(|&p| standalone.get(p).copied().unwrap_or(false))) {
@@ -700,6 +569,372 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
 /// A whole plate meshed with its scheme (quadrilaterals) or Delaunay triangles on the complex's
 /// divided curves; with `rings`, its round free holes ringed first ([`ringed_plate`]).
 #[allow(clippy::too_many_arguments)]
+struct Chains {
+    nodes: Vec<P>,
+    chains: Vec<Vec<u32>>,
+    points: Vec<Vec<P>>,
+    vertices: BTreeMap<u32, u32>,
+}
+
+struct Counts {
+    counts: Vec<usize>,
+    carried: Vec<Option<(usize, bool)>>,
+    schemes: Vec<Scheme>,
+    restored: Vec<bool>,
+    ia: Option<Intervals>,
+}
+
+/// Choose the division counts of the joined plates' curves (see the comments inside); `caps`
+/// holds (curve, maximum) pairs an experimental phase-2 candidate asks for.
+#[allow(clippy::too_many_arguments)]
+fn solve_counts(
+    complex: &PlateComplex,
+    opts: &ShellOptions,
+    goals: &[(f64, usize)],
+    initial_schemes: &[Scheme],
+    standalone: &[bool],
+    own: &[Option<(usize, bool)>],
+    quads: bool,
+    caps: &[(usize, usize)],
+) -> Result<Counts> {
+    let mut schemes = initial_schemes.to_vec();
+    let mut retried = false;
+    let mut blowups = 0usize;
+    let (counts, carried, ia) = loop {
+        let ties: Vec<[crate::seeds::Use; 2]> = complex
+            .plates
+            .iter()
+            .zip(&schemes)
+            .zip(standalone)
+            .filter(|(_, alone)| !**alone)
+            .flat_map(|((plate, &scheme), _)| plate.loops.first().map(|lp| region::opposite_ties(lp, scheme)).unwrap_or_default())
+            .collect();
+        let carried = crate::seeds::carry(own, |_| true, &ties);
+        let seed_of = |c: usize| own.get(c).copied().flatten().or(carried.get(c).copied().flatten());
+        let mut ia = Intervals::default();
+        for (c, &(goal, min)) in goals.iter().enumerate() {
+            let v = ia.var(goal, min);
+            if let Some(seed) = seed_of(c).and_then(|(s, _)| opts.seeds.get(s)) {
+                ia.seed(v, seed);
+            }
+            if let Some(&(_, max)) = caps.iter().find(|&&(k, _)| k == c) {
+                ia.cap(v, max);
+            }
+        }
+        for (p, ((plate, &scheme), &alone)) in complex.plates.iter().zip(&schemes).zip(standalone).enumerate() {
+            if alone {
+                continue;
+            }
+            let vars: Vec<Vec<usize>> = plate.loops.iter().map(|l| l.iter().map(|u| u.0).collect()).collect();
+            if quads {
+                region::constrain(&mut ia, &vars, scheme);
+                // A free round hole of its own gets a multiple of four nodes (its ring's O-grid).
+                if opts.decompose && matches!(scheme, Scheme::Free | Scheme::Annulus) {
+                    for lp in plate.loops.iter().skip(1) {
+                        if let [(c, _)] = lp.as_slice()
+                            && complex.curves.get(*c).is_some_and(|x| x.closed() && x.plates == [p])
+                        {
+                            ia.multiple.push((vec![*c], 4));
+                        }
+                    }
+                }
+            } else {
+                for l in vars {
+                    ia.at_least.push((l, 3));
+                }
+            }
+        }
+        match ia.solve() {
+            Ok(counts) => {
+                // Structured plates whose sides are tied in a loop of near-contradictory equalities
+                // (strips whose opposite sides are split at different points) can only be met with
+                // counts far above their goals: those plates are meshed free instead, and the counts
+                // are chosen again.
+                let blown: Vec<usize> = (0..complex.curves.len())
+                    .filter(|&c| {
+                        let (Some(&n), Some(&(goal, _))) = (counts.get(c), goals.get(c)) else { return false };
+                        seed_of(c).is_none() && n >= BLOWUP_MIN && n as f64 > BLOWUP * goal.max(1.0)
+                    })
+                    .collect();
+                let mut demoted = false;
+                if !blown.is_empty() && blowups < MAX_BLOWUP_ROUNDS {
+                    for ((plate, scheme), &alone) in complex.plates.iter().zip(schemes.iter_mut()).zip(standalone) {
+                        if !alone && *scheme != Scheme::Free && plate.loops.iter().flatten().any(|&(c, _)| blown.contains(&c)) {
+                            *scheme = Scheme::Free;
+                            demoted = true;
+                        }
+                    }
+                }
+                if !demoted {
+                    break (counts, carried, ia);
+                }
+                blowups += 1;
+            }
+            Err(e) => {
+                let mut demoted = false;
+                for ((plate, scheme), &alone) in complex.plates.iter().zip(schemes.iter_mut()).zip(standalone) {
+                    if !alone && *scheme != Scheme::Free && plate.loops.iter().flatten().any(|&(c, _)| seed_of(c).is_some()) {
+                        *scheme = Scheme::Free;
+                        demoted = true;
+                    }
+                }
+                if retried || !demoted {
+                    return Err(Error::Invalid(format!("the plates' edge divisions: {}", e.detail())));
+                }
+                retried = true;
+            }
+        }
+    };
+
+    // Releasing a structured plate to free escapes count contradictions; it does not ban the
+    // scheme. When the final counts satisfy the initial_schemes scheme after all, restore it: the
+    // release did nothing the counts still need, and leaving it free would silently replace a
+    // strip's mapped layout with the free mesher's (worse on straight narrow strips).
+    let mut restored = vec![false; complex.plates.len()];
+    for (p, ((plate, scheme), &original)) in complex.plates.iter().zip(schemes.iter_mut()).zip(initial_schemes).enumerate() {
+        if *scheme == Scheme::Free && original != Scheme::Free {
+            let vars: Vec<Vec<usize>> = plate.loops.iter().map(|l| l.iter().map(|u| u.0).collect()).collect();
+            if region::holds(original, &vars, &counts) {
+                *scheme = original;
+                if let Some(slot) = restored.get_mut(p) {
+                    *slot = true;
+                }
+            }
+        }
+    }
+
+    Ok(Counts { counts, carried, schemes, restored, ia: Some(ia) })
+}
+
+/// Phase-2 candidate gate (experimental, FIELDZ_PHASE2): for every equality component that
+/// holds an over-divided curve, choose the counts again with the whole component capped at
+/// floor(length/min edge), dry-run mesh every plate sharing any changed curve with the current
+/// and the candidate counts, and keep the candidate only when the set-total standard holds:
+/// shape failures not up, length failures strictly down. One line per component goes to stderr.
+#[allow(clippy::too_many_arguments)]
+fn phase2_gate(
+    complex: &PlateComplex,
+    field: &dyn SizeField,
+    opts: &ShellOptions,
+    goals: &[(f64, usize)],
+    min_edge: Option<f64>,
+    polylines: &[Vec<P>],
+    classified: &[Scheme],
+    standalone: &[bool],
+    own: &[Option<(usize, bool)>],
+    quads: bool,
+    ia: &Intervals,
+    counts: &mut Vec<usize>,
+    carried: &mut Vec<Option<(usize, bool)>>,
+    schemes: &mut Vec<Scheme>,
+) {
+    use std::time::Instant;
+    let Some(min_edge) = min_edge else { return };
+    if !(min_edge > 0.0) {
+        return;
+    }
+    let n = complex.curves.len();
+    let cap_of = |c: usize| -> usize {
+        let len: f64 = polylines.get(c).map(|p| p.windows(2).map(|w| crate::vec3::dist(w[0], w[1])).sum()).unwrap_or(0.0);
+        ((len / min_edge).floor() as usize).max(1)
+    };
+    let over: Vec<bool> = (0..n).map(|c| counts.get(c).copied().unwrap_or(0) > cap_of(c)).collect();
+    if !over.iter().any(|&o| o) {
+        eprintln!("PHASE2 no over-divided curves");
+        return;
+    }
+    // Components of the equality graph. A cap that breaks a parity loop's parity is released
+    // by the solver; the component then settles at the current counts and shows no bind.
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(p: &mut [usize], x: usize) -> usize {
+        let mut r = x;
+        while p[r] != r {
+            r = p[r];
+        }
+        let mut c = x;
+        while p[c] != c {
+            let next = p[c];
+            p[c] = r;
+            c = next;
+        }
+        r
+    }
+    for (a, b) in &ia.equal {
+        let all: Vec<usize> = a.iter().chain(b).copied().filter(|&x| x < n).collect();
+        for &x in &all {
+            for &y in &all {
+                let (ra, rb) = (find(&mut parent, x), find(&mut parent, y));
+                if ra != rb {
+                    parent[ra] = rb;
+                }
+            }
+        }
+    }
+    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (c, &o) in over.iter().enumerate() {
+        if o {
+            let r = find(&mut parent, c);
+            groups.entry(r).or_default().push(c);
+        }
+    }
+    let gate = opts.improve.map(|i| PlateGate::of(i.criteria));
+    let mut adopted: Vec<(usize, usize)> = Vec::new();
+    let mut accepted = 0usize;
+    let mut examined = 0usize;
+    let mut skipped = 0usize;
+    let started = Instant::now();
+    for (root, members) in groups {
+        if examined >= 64 {
+            skipped += 1;
+            continue;
+        }
+        examined += 1;
+        let at = Instant::now();
+        let mut trial_caps = adopted.clone();
+        for &c in &members {
+            trial_caps.push((c, cap_of(c)));
+        }
+        let cand = match solve_counts(complex, opts, goals, classified, standalone, own, quads, &trial_caps) {
+            Ok(c) => c,
+            Err(_) => {
+                eprintln!("PHASE2 group {root} members {} rejected: solve failed", members.len());
+                continue;
+            }
+        };
+        let changed: Vec<usize> = (0..n).filter(|&c| cand.counts.get(c) != counts.get(c)).collect();
+        if changed.is_empty() {
+            eprintln!("PHASE2 group {root} members {} over {} rejected: no bind", members.len(), members.len());
+            continue;
+        }
+        let mut affected: Vec<usize> =
+            changed.iter().flat_map(|&c| complex.curves.get(c).into_iter().flat_map(|x| x.plates.iter().copied())).collect();
+        affected.sort_unstable();
+        affected.dedup();
+        if affected.iter().any(|&p| standalone.get(p).copied().unwrap_or(false)) {
+            eprintln!("PHASE2 group {root} rejected: standalone plate in the affected set");
+            continue;
+        }
+        let Ok(base_chains) = build_chains(complex, field, opts, counts, own, carried) else { continue };
+        let Ok(cand_chains) = build_chains(complex, field, opts, &cand.counts, own, &cand.carried) else { continue };
+        let mut sums = [(0usize, 0usize); 2];
+        let mut ok = true;
+        for &p in &affected {
+            let Some(plate) = complex.plates.get(p) else {
+                ok = false;
+                break;
+            };
+            let measure = |chains: &Chains, scheme: Scheme| -> Option<(usize, usize)> {
+                let mut d = whole_plate(plate, &scheme, &chains.chains, &chains.points, field, &opts.quad, quads, opts.decompose).ok()?;
+                if let Some(g) = &gate {
+                    improve(&mut d, plate, g, opts).ok()?;
+                }
+                Some((d.failing_after, d.length_failing))
+            };
+            let (Some(&bs), Some(&cs)) = (schemes.get(p), cand.schemes.get(p)) else {
+                ok = false;
+                break;
+            };
+            let Some(b) = measure(&base_chains, bs) else {
+                ok = false;
+                break;
+            };
+            let Some(c) = measure(&cand_chains, cs) else {
+                ok = false;
+                break;
+            };
+            sums[0].0 += b.0;
+            sums[0].1 += b.1;
+            sums[1].0 += c.0;
+            sums[1].1 += c.1;
+        }
+        if !ok {
+            eprintln!("PHASE2 group {root} rejected: dry-run failed");
+            continue;
+        }
+        let names: Vec<&str> = affected.iter().take(4).filter_map(|&p| complex.plates.get(p)).map(|p| p.name.as_str()).collect();
+        if sums[1].0 <= sums[0].0 && sums[1].1 < sums[0].1 {
+            for &c in &members {
+                adopted.push((c, cap_of(c)));
+            }
+            *counts = cand.counts;
+            *schemes = cand.schemes;
+            *carried = cand.carried;
+            accepted += 1;
+            eprintln!(
+                "PHASE2 group {root} members {} changed {} affected {:?} shape {}->{} length {}->{} accept ({} ms)",
+                members.len(),
+                changed.len(),
+                names,
+                sums[0].0,
+                sums[1].0,
+                sums[0].1,
+                sums[1].1,
+                at.elapsed().as_millis()
+            );
+        } else {
+            eprintln!(
+                "PHASE2 group {root} members {} changed {} affected {:?} shape {}->{} length {}->{} reject: set-total ({} ms)",
+                members.len(),
+                changed.len(),
+                names,
+                sums[0].0,
+                sums[1].0,
+                sums[0].1,
+                sums[1].1,
+                at.elapsed().as_millis()
+            );
+        }
+    }
+    eprintln!("PHASE2 done: examined {examined}, accepted {accepted}, skipped {skipped}, total {} ms", started.elapsed().as_millis());
+}
+
+/// Divide every curve once at the assigned counts: a node per vertex, then each curve's
+/// interior nodes. Shared by the main meshing pass and the phase-2 dry-run comparison.
+fn build_chains(
+    complex: &PlateComplex,
+    field: &dyn SizeField,
+    opts: &ShellOptions,
+    counts: &[usize],
+    own: &[Option<(usize, bool)>],
+    carried: &[Option<(usize, bool)>],
+) -> Result<Chains> {
+    let mut nodes: Vec<P> = Vec::new();
+    let mut vertex_node: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut node_of = |nodes: &mut Vec<P>, v: u32, p: P| -> Result<u32> {
+        if let Some(&n) = vertex_node.get(&v) {
+            return Ok(n);
+        }
+        let n = u32::try_from(nodes.len()).map_err(|_| Error::Limit("too many nodes".into()))?;
+        nodes.push(p);
+        vertex_node.insert(v, n);
+        Ok(n)
+    };
+    let mut chains: Vec<Vec<u32>> = Vec::with_capacity(complex.curves.len());
+    let mut chain_points: Vec<Vec<P>> = Vec::with_capacity(complex.curves.len());
+    for (c, curve) in complex.curves.iter().enumerate() {
+        let n = counts.get(c).copied().ok_or_else(|| Error::Failed("a curve has no division count".into()))?;
+        let seed = own.get(c).copied().flatten().or(carried.get(c).copied().flatten()).and_then(|(s, rev)| Some((opts.seeds.get(s)?, rev)));
+        let mut pts = match seed {
+            Some((s, rev)) => crate::seeds::place(&curve.points, &s.fractions(n, rev))?,
+            None => divide_polyline(field, &curve.points, n)?,
+        };
+        snap_onto_cylinders(complex, curve, &mut pts);
+        let (Some(&first), Some(&last)) = (pts.first(), pts.last()) else {
+            return Err(Error::Failed("an empty curve division".into()));
+        };
+        let mut chain = Vec::with_capacity(n + 1);
+        chain.push(node_of(&mut nodes, curve.ends[0], first)?);
+        for &p in pts.iter().take(n).skip(1) {
+            chain.push(u32::try_from(nodes.len()).map_err(|_| Error::Limit("too many nodes".into()))?);
+            nodes.push(p);
+        }
+        chain.push(node_of(&mut nodes, curve.ends[1], last)?);
+        chains.push(chain);
+        chain_points.push(pts);
+    }
+    Ok(Chains { nodes, chains, points: chain_points, vertices: vertex_node })
+}
+
 fn whole_plate(
     plate: &super::Plate,
     scheme: &Scheme,
