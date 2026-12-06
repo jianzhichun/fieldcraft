@@ -385,7 +385,7 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
     let mut carried = base.carried;
     let mut schemes = base.schemes;
     let mut restored = base.restored;
-    let gate_outcome = if std::env::var_os("FIELDZ_PHASE2").is_some()
+    let mut gate_outcome = if phase2_enabled()
         && let Some(ia) = &base.ia
     {
         phase2_gate(
@@ -410,166 +410,180 @@ pub fn mesh_plates(complex: &PlateComplex, field: &dyn SizeField, opts: &ShellOp
     };
     // 2. Curves divided once (see [`build_chains`]); the phase-2 gate may replace the counts
     // with a candidate that is better under the set-total standard before this build.
-    let built = build_chains(complex, field, opts, &counts, &own, &carried)?;
-    let mut nodes: Vec<P> = built.nodes;
-    let chains: Vec<Vec<u32>> = built.chains;
-    let chain_points: Vec<Vec<P>> = built.points;
-    let vertex_node = built.vertices;
-    let mut on_curve: BTreeMap<(u32, u32), usize> = BTreeMap::new();
-    for (c, chain) in chains.iter().enumerate() {
-        if complex.curves.get(c).is_some_and(|x| x.plates.iter().any(|&p| standalone.get(p).copied().unwrap_or(false))) {
-            continue;
-        }
-        for w in chain.windows(2) {
-            on_curve.insert((w[0].min(w[1]), w[0].max(w[1])), c);
-        }
-    }
-    let mut divisions: Vec<usize> = counts.iter().take(complex.curves.len()).copied().collect();
-
-    // 3. Each plate in its plane.
-    let gate = opts.improve.map(|i| PlateGate::of(i.criteria));
-    let mut elements: Vec<Vec<u32>> = Vec::new();
-    let mut plate_of = Vec::new();
-    let mut reports = Vec::with_capacity(complex.plates.len());
-    let mut point_nodes: Vec<(u32, usize)> = Vec::new();
-    let mut failed: Vec<(usize, Error)> = Vec::new();
-    for (p, plate) in complex.plates.iter().enumerate() {
-        let fail = |e: Error| if e.is_limit() { e } else { Error::failed(crate::message![format!("plate `{}`: ", plate.name)].then(e.detail())) };
-        let made: Result<PlateData> = (|| -> Result<PlateData> {
-            Ok(if standalone.get(p).copied().unwrap_or(false) {
-                let mut vertices: Vec<(Q, u32)> = Vec::new();
-                for &(c, _) in plate.loops.iter().flatten() {
-                    let (Some(chain), Some(pts)) = (chains.get(c), chain_points.get(c)) else { continue };
-                    for (node, pt) in [(chain.first(), pts.first()), (chain.last(), pts.last())] {
-                        if let (Some(&n), Some(&p3)) = (node, pt) {
-                            vertices.push((plate.coords(p3), n));
-                        }
-                    }
-                }
-                let d = super::standalone::mesh_standalone(complex, p, field, opts, &own, &vertices, gate.as_ref()).map_err(fail)?;
-                for &(c, n) in &d.divisions {
-                    if let Some(slot) = divisions.get_mut(c) {
-                        *slot = n;
-                    }
-                }
-                d
-            } else {
-                mesh_plate(
-                    plate,
-                    schemes[p],
-                    &chains,
-                    &chain_points,
-                    field,
-                    &opts.quad,
-                    quads,
-                    opts.decompose,
-                    gate.as_ref(),
-                    opts,
-                    restored.get(p).copied().unwrap_or(false),
-                )
-                .map_err(fail)?
-            })
-        })();
-        let data = match made {
-            Ok(d) => d,
-            Err(e) if opts.skip_failed && !e.is_limit() => {
-                failed.push((p, e));
-                reports.push(PlateReport {
-                    layout: "failed",
-                    schemes: Vec::new(),
-                    elements: 0,
-                    min_scaled_jacobian: 0.0,
-                    failing_before: 0,
-                    failing_after: 0,
-                    triangles: 0,
-                });
+    loop {
+        let built = build_chains(complex, field, opts, &counts, &own, &carried)?;
+        let mut nodes: Vec<P> = built.nodes;
+        let chains: Vec<Vec<u32>> = built.chains;
+        let chain_points: Vec<Vec<P>> = built.points;
+        let vertex_node = built.vertices;
+        let mut on_curve: BTreeMap<(u32, u32), usize> = BTreeMap::new();
+        for (c, chain) in chains.iter().enumerate() {
+            if complex.curves.get(c).is_some_and(|x| x.plates.iter().any(|&p| standalone.get(p).copied().unwrap_or(false))) {
                 continue;
             }
-            Err(e) => return Err(e),
-        };
-        // Nodes: the complex's ones it took, then the new ones on the plane.
-        let mut referenced = vec![false; data.nodes.len()];
-        for &k in data.elements.iter().flatten() {
-            if let Some(u) = referenced.get_mut(k as usize) {
-                *u = true;
+            for w in chain.windows(2) {
+                on_curve.insert((w[0].min(w[1]), w[0].max(w[1])), c);
             }
         }
-        let mut global: Vec<u32> = Vec::with_capacity(data.nodes.len());
-        for (k, (&q, &owner)) in data.nodes.iter().zip(&data.owner).enumerate() {
-            if owner != u32::MAX {
-                global.push(owner);
-            } else if referenced.get(k).copied().unwrap_or(false) {
-                global.push(u32::try_from(nodes.len()).map_err(|_| Error::Limit("too many nodes".into()))?);
-                nodes.push(plate.point_at(q));
-            } else {
-                global.push(u32::MAX);
-            }
-        }
-        if elements.len() + data.elements.len() > opts.max_elements {
-            return Err(Error::Limit(format!("the shell mesh would have more than {} elements", opts.max_elements)));
-        }
-        for &(k, index) in &data.point_nodes {
-            if let Some(&g) = global.get(k as usize)
-                && g != u32::MAX
-            {
-                point_nodes.push((g, index));
-            }
-        }
-        for &(a, b, c) in &data.curve_edges {
-            if let (Some(&ga), Some(&gb)) = (global.get(a as usize), global.get(b as usize))
-                && ga != u32::MAX
-                && gb != u32::MAX
-            {
-                on_curve.insert((ga.min(gb), ga.max(gb)), c);
-            }
-        }
-        for e in &data.elements {
-            let list: Vec<u32> =
-                e.iter().map(|&k| global.get(k as usize).copied().ok_or_else(|| Error::Failed("node index".into()))).collect::<Result<_>>()?;
-            if list.contains(&u32::MAX) {
-                return Err(fail(Error::Failed("an element refers to a node that was not made".into())));
-            }
-            elements.push(list);
-            plate_of.push(p);
-        }
-        reports.push(PlateReport {
-            layout: data.layout,
-            schemes: data.schemes,
-            elements: data.elements.len(),
-            min_scaled_jacobian: data.min_scaled_jacobian,
-            failing_before: data.failing_before,
-            failing_after: data.failing_after,
-            triangles: data.triangles,
-        });
-    }
+        let mut divisions: Vec<usize> = counts.iter().take(complex.curves.len()).copied().collect();
 
-    // Element edges on curves.
-    let mut edges = Vec::new();
-    for (e, list) in elements.iter().enumerate() {
-        let kind = if list.len() == 3 { ElementKind::Tri3 } else { opts.kind };
-        for (i, local) in kind.edges().iter().enumerate() {
-            let (Some(&a), Some(&b)) = (local.first().and_then(|&x| list.get(x)), local.get(1).and_then(|&x| list.get(x))) else { continue };
-            if let Some(&c) = on_curve.get(&(a.min(b), a.max(b))) {
-                edges.push((e, i as u8 + 1, c));
+        // 3. Each plate in its plane.
+        let gate = opts.improve.map(|i| PlateGate::of(i.criteria));
+        let mut elements: Vec<Vec<u32>> = Vec::new();
+        let mut plate_of = Vec::new();
+        let mut reports = Vec::with_capacity(complex.plates.len());
+        let mut point_nodes: Vec<(u32, usize)> = Vec::new();
+        let mut failed: Vec<(usize, Error)> = Vec::new();
+        for (p, plate) in complex.plates.iter().enumerate() {
+            let fail = |e: Error| if e.is_limit() { e } else { Error::failed(crate::message![format!("plate `{}`: ", plate.name)].then(e.detail())) };
+            let made: Result<PlateData> = (|| -> Result<PlateData> {
+                Ok(if standalone.get(p).copied().unwrap_or(false) {
+                    let mut vertices: Vec<(Q, u32)> = Vec::new();
+                    for &(c, _) in plate.loops.iter().flatten() {
+                        let (Some(chain), Some(pts)) = (chains.get(c), chain_points.get(c)) else { continue };
+                        for (node, pt) in [(chain.first(), pts.first()), (chain.last(), pts.last())] {
+                            if let (Some(&n), Some(&p3)) = (node, pt) {
+                                vertices.push((plate.coords(p3), n));
+                            }
+                        }
+                    }
+                    let d = super::standalone::mesh_standalone(complex, p, field, opts, &own, &vertices, gate.as_ref()).map_err(fail)?;
+                    for &(c, n) in &d.divisions {
+                        if let Some(slot) = divisions.get_mut(c) {
+                            *slot = n;
+                        }
+                    }
+                    d
+                } else {
+                    mesh_plate(
+                        plate,
+                        schemes[p],
+                        &chains,
+                        &chain_points,
+                        field,
+                        &opts.quad,
+                        quads,
+                        opts.decompose,
+                        gate.as_ref(),
+                        opts,
+                        restored.get(p).copied().unwrap_or(false),
+                    )
+                    .map_err(fail)?
+                })
+            })();
+            let data = match made {
+                Ok(d) => d,
+                Err(e) if opts.skip_failed && !e.is_limit() => {
+                    failed.push((p, e));
+                    reports.push(PlateReport {
+                        layout: "failed",
+                        schemes: Vec::new(),
+                        elements: 0,
+                        min_scaled_jacobian: 0.0,
+                        failing_before: 0,
+                        failing_after: 0,
+                        triangles: 0,
+                    });
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            // Nodes: the complex's ones it took, then the new ones on the plane.
+            let mut referenced = vec![false; data.nodes.len()];
+            for &k in data.elements.iter().flatten() {
+                if let Some(u) = referenced.get_mut(k as usize) {
+                    *u = true;
+                }
+            }
+            let mut global: Vec<u32> = Vec::with_capacity(data.nodes.len());
+            for (k, (&q, &owner)) in data.nodes.iter().zip(&data.owner).enumerate() {
+                if owner != u32::MAX {
+                    global.push(owner);
+                } else if referenced.get(k).copied().unwrap_or(false) {
+                    global.push(u32::try_from(nodes.len()).map_err(|_| Error::Limit("too many nodes".into()))?);
+                    nodes.push(plate.point_at(q));
+                } else {
+                    global.push(u32::MAX);
+                }
+            }
+            if elements.len() + data.elements.len() > opts.max_elements {
+                return Err(Error::Limit(format!("the shell mesh would have more than {} elements", opts.max_elements)));
+            }
+            for &(k, index) in &data.point_nodes {
+                if let Some(&g) = global.get(k as usize)
+                    && g != u32::MAX
+                {
+                    point_nodes.push((g, index));
+                }
+            }
+            for &(a, b, c) in &data.curve_edges {
+                if let (Some(&ga), Some(&gb)) = (global.get(a as usize), global.get(b as usize))
+                    && ga != u32::MAX
+                    && gb != u32::MAX
+                {
+                    on_curve.insert((ga.min(gb), ga.max(gb)), c);
+                }
+            }
+            for e in &data.elements {
+                let list: Vec<u32> =
+                    e.iter().map(|&k| global.get(k as usize).copied().ok_or_else(|| Error::Failed("node index".into()))).collect::<Result<_>>()?;
+                if list.contains(&u32::MAX) {
+                    return Err(fail(Error::Failed("an element refers to a node that was not made".into())));
+                }
+                elements.push(list);
+                plate_of.push(p);
+            }
+            reports.push(PlateReport {
+                layout: data.layout,
+                schemes: data.schemes,
+                elements: data.elements.len(),
+                min_scaled_jacobian: data.min_scaled_jacobian,
+                failing_before: data.failing_before,
+                failing_after: data.failing_after,
+                triangles: data.triangles,
+            });
+        }
+
+        // Element edges on curves.
+        let mut edges = Vec::new();
+        for (e, list) in elements.iter().enumerate() {
+            let kind = if list.len() == 3 { ElementKind::Tri3 } else { opts.kind };
+            for (i, local) in kind.edges().iter().enumerate() {
+                let (Some(&a), Some(&b)) = (local.first().and_then(|&x| list.get(x)), local.get(1).and_then(|&x| list.get(x))) else { continue };
+                if let Some(&c) = on_curve.get(&(a.min(b), a.max(b))) {
+                    edges.push((e, i as u8 + 1, c));
+                }
             }
         }
+        let vertex_nodes = vertex_node.iter().map(|(&v, &n)| (n, v)).collect();
+        let mut mesh =
+            ShellMesh { kind: opts.kind, nodes, elements, plate_of, edges, vertex_nodes, point_nodes, divisions, plates: reports, failed, merged: 0 };
+        if opts.equivalence > 0.0 {
+            mesh.merged = equivalence(&mut mesh, opts.equivalence, gate.as_ref());
+        }
+        compact(&mut mesh);
+        if mesh.elements.iter().flatten().any(|&n| n as usize >= mesh.nodes.len()) {
+            return Err(Error::Failed("a node index is out of range after compaction".into()));
+        }
+    // Delivery gate: the accepted counts must still meet the set-total standard on the
+    // exported mesh (after node merging and renumbering), counted the way the deck is. When
+    // they do not, deliver the ungated baseline mesh instead of refusing to deliver.
+    let rejected = match &gate_outcome {
+        Some(outcome) => !post_delivery_guard(&mesh, outcome, gate.as_ref())?,
+        None => false,
+    };
+    if rejected {
+        eprintln!("PHASE2 delivery guard REVERT: the gated mesh fails the set-total standard after node merging; rebuilding from the ungated baseline counts");
+        let again = solve_counts(complex, opts, &goals, &classified, &standalone, &own, quads, &[])?;
+        counts = again.counts;
+        carried = again.carried;
+        schemes = again.schemes;
+        restored = again.restored;
+        gate_outcome = None;
+        continue;
     }
-    let vertex_nodes = vertex_node.iter().map(|(&v, &n)| (n, v)).collect();
-    let mut mesh =
-        ShellMesh { kind: opts.kind, nodes, elements, plate_of, edges, vertex_nodes, point_nodes, divisions, plates: reports, failed, merged: 0 };
-    if opts.equivalence > 0.0 {
-        mesh.merged = equivalence(&mut mesh, opts.equivalence, gate.as_ref());
+    return Ok(mesh);
     }
-    compact(&mut mesh);
-    if mesh.elements.iter().flatten().any(|&n| n as usize >= mesh.nodes.len()) {
-        return Err(Error::Failed("a node index is out of range after compaction".into()));
-    }
-    // Fail-closed delivery gate: the accepted counts must still meet the set-total standard
-    // on the exported mesh (after node merging and renumbering), counted the way the deck is.
-    if let Some(outcome) = &gate_outcome {
-        post_delivery_guard(&mesh, outcome, gate.as_ref())?;
-    }
-    Ok(mesh)
 }
 
 /// A whole plate meshed with its scheme (quadrilaterals) or Delaunay triangles on the complex's
@@ -754,7 +768,15 @@ struct GateOutcome {
     after: (usize, usize),
 }
 
-/// Phase-2 candidate gate (experimental, FIELDZ_PHASE2): for every equality component that
+/// Phase-2 gating is on by default; `FIELDZ_PHASE2=0` (or `off`/`false`/`no`) disables it.
+fn phase2_enabled() -> bool {
+    match std::env::var("FIELDZ_PHASE2") {
+        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"),
+        Err(_) => true,
+    }
+}
+
+/// Phase-2 candidate gate (on by default, `FIELDZ_PHASE2=0` disables): for every equality component that
 /// holds an over-divided curve, choose the counts again with the whole component capped at
 /// floor(length/min edge), dry-run mesh every plate sharing any changed curve with the current
 /// and the candidate counts, and keep the candidate only when the set-total standard holds:
@@ -1353,10 +1375,15 @@ fn segment_distance(p: Q, a: Q, b: Q) -> f64 {
 /// counted again over the elements that moved. Returns the merges made.
 /// Delivery-caliber check for the phase-2 gate: count the accepted union on the exported
 /// mesh (after merging and renumbering) with the same gate the deck is read back with, and
-/// refuse the mesh when the set-total standard no longer holds against the pre-merge
-/// baseline recorded at acceptance.
-fn post_delivery_guard(mesh: &ShellMesh, outcome: &GateOutcome, gate: Option<&PlateGate>) -> Result<()> {
-    let Some(PlateGate::Hm(profile)) = gate else { return Ok(()) };
+/// report whether the set-total standard still holds against the pre-merge baseline recorded
+/// at acceptance; the caller falls back to the ungated baseline mesh when it does not.
+/// `FIELDZ_GATE_FORCE_REJECT` rejects unconditionally (failure-path test hook).
+fn post_delivery_guard(mesh: &ShellMesh, outcome: &GateOutcome, gate: Option<&PlateGate>) -> Result<bool> {
+    if std::env::var_os("FIELDZ_GATE_FORCE_REJECT").is_some() {
+        eprintln!("PHASE2 delivery guard FORCED REJECT (FIELDZ_GATE_FORCE_REJECT test hook)");
+        return Ok(false);
+    }
+    let Some(PlateGate::Hm(profile)) = gate else { return Ok(true) };
     use fieldcraft_model::units::{Quantity, Typed, geometry_amount};
     let lo = geometry_amount(Quantity::Length, Typed::new(profile.length_min, "m"));
     let hi = geometry_amount(Quantity::Length, Typed::new(profile.length_max, "m"));
@@ -1384,9 +1411,13 @@ fn post_delivery_guard(mesh: &ShellMesh, outcome: &GateOutcome, gate: Option<&Pl
         outcome.before, outcome.after
     );
     if shape > outcome.before.0 || length >= outcome.before.1 {
-        return Err(Error::Failed("phase-2 gate: the delivered mesh fails the set-total standard after node merging".into()));
+        eprintln!(
+            "PHASE2 delivery guard FAIL: post-merge shape {shape} (baseline {}) length {length} (baseline {})",
+            outcome.before.0, outcome.before.1
+        );
+        return Ok(false);
     }
-    Ok(())
+    Ok(true)
 }
 
 fn equivalence(m: &mut ShellMesh, tol: f64, gate: Option<&PlateGate>) -> usize {
