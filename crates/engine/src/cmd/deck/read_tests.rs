@@ -596,3 +596,67 @@ fn an_rbe3_reference_off_the_mesh_takes_a_moment_and_a_point_mass() {
         assert!(v.abs() > 0.0 && v.is_finite(), "{step}: {p}");
     }
 }
+
+/// Several static steps solved as one series (solve.static `steps`, and solve.run for
+/// consecutive static steps) give each step the result it has alone: three load cases on one
+/// support share a factorization, a fourth on another support factors its own.
+#[test]
+fn a_series_of_static_steps_solves_each_as_alone() {
+    let mut d = String::from("SOL 101\nCEND\n");
+    for (sid, load, spc) in [(1, 41, 1), (2, 42, 1), (3, 43, 1), (4, 41, 2)] {
+        d.push_str(&format!("SUBCASE {sid}\n  LABEL = C{sid}\n  SPC = {spc}\n  LOAD = {load}\n"));
+    }
+    d.push_str("BEGIN BULK\n");
+    for j in 0..3 {
+        for i in 0..5 {
+            d.push_str(&format!("GRID,{},,{}.,{}.,0.\n", 5 * j + i + 1, 10 * i, 10 * j));
+        }
+    }
+    let mut e = 1;
+    for j in 0..2 {
+        for i in 0..4 {
+            let a = 5 * j + i + 1;
+            d.push_str(&format!("CQUAD4,{e},1,{a},{},{},{}\n", a + 1, a + 6, a + 5));
+            e += 1;
+        }
+    }
+    d.push_str("PSHELL,1,1,2.,1,,1\nMAT1,1,210000.,,.3,7.85-9\nSPC1,1,123456,1,6,11\nSPC1,2,123456,1,6,11,2,7,12\n");
+    d.push_str("FORCE,41,15,,10.,0.,0.,1.\nFORCE,42,5,,10.,0.,1.,0.\nMOMENT,43,10,,100.,1.,0.,0.\nENDDATA\n");
+    let dir = folder();
+    let path = dir.join("series.bdf");
+    std::fs::write(&path, d).unwrap();
+    let read = |s: &mut Session| {
+        s.execute("deck.read", &json!({"format": "nastran", "path": path, "units": "mm-t-s-N-MPa"})).unwrap();
+    };
+    let probe = |s: &mut Session, step: &str| -> Vec<f64> {
+        let p = s.execute("solve.probe", &json!({"step": step, "nodes": [5, 10, 15]})).unwrap();
+        p["nodes"].as_array().unwrap().iter().flat_map(|n| (0..3).map(move |k| n["displacement"][k].as_f64().unwrap())).collect()
+    };
+    let steps = ["C1", "C2", "C3", "C4"];
+    let mut alone = Session::default();
+    read(&mut alone);
+    let mut want = Vec::new();
+    for st in steps {
+        alone.execute("solve.static", &json!({"step": st})).unwrap();
+        want.push(probe(&mut alone, st));
+    }
+    let mut series = Session::default();
+    read(&mut series);
+    let r = series.execute("solve.static", &json!({"steps": steps})).unwrap();
+    assert_eq!(r["steps"].as_array().unwrap().len(), 4, "{r}");
+    let mut all = Session::default();
+    read(&mut all);
+    all.execute("solve.run", &json!({})).unwrap();
+    for (k, st) in steps.iter().enumerate() {
+        for s in [&mut series, &mut all] {
+            let got = probe(s, st);
+            let scale = want[k].iter().fold(0.0f64, |m, x| m.max(x.abs()));
+            assert!(scale > 0.0);
+            for (g, w) in got.iter().zip(&want[k]) {
+                assert!((g - w).abs() <= 1e-9 * scale, "{st}: {got:?} against {:?}", want[k]);
+            }
+        }
+    }
+    assert!(series.execute("solve.static", &json!({"steps": steps, "step": "C1"})).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}

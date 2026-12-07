@@ -484,8 +484,45 @@ pub fn solve_static(model: &Model, step: Option<&str>, limits: &Limits) -> Resul
     static_on(&Setup { model, resolved: &resolved, mesh: &mesh, step }, limits)
 }
 
+/// Solve several linear static steps in turn, each as [`solve_static`] does and to the same
+/// result, sharing what does not change between them: the model's resolution, the mesh, the
+/// stiffness matrix, and the factorization of the reduced stiffness while consecutive steps hold
+/// the same constraints (load cases on one support, as a deck's subcases often are), so each
+/// further step costs a right-hand side, a back substitution and its stresses. `each` is called
+/// with every result as it is ready (in order); an error stops the series at its step.
+pub fn solve_statics(model: &Model, steps: &[&str], limits: &Limits, mut each: impl FnMut(StaticResult) -> Result<()>) -> Result<()> {
+    fieldcraft_model::progress::check()?;
+    let resolved = model.resolve()?;
+    crate::system::refuse_contact(model, "linear static")?;
+    let mesh = Mesh::new(model, &resolved, limits.max_dofs)?;
+    let mut shared = Shared::default();
+    for name in steps {
+        fieldcraft_model::progress::check()?;
+        let step = model.select_step(
+            Some(name),
+            |p| matches!(p, Procedure::Static {} | Procedure::CoupledTemperatureDisplacement {}),
+            "static or coupled temperature–displacement",
+        )?;
+        each(static_with(&Setup { model, resolved: &resolved, mesh: &mesh, step }, limits, &mut shared)?)?;
+    }
+    Ok(())
+}
+
+/// What consecutive static steps on one mesh share ([`solve_statics`]).
+#[derive(Default)]
+pub(crate) struct Shared {
+    pattern: Option<(NodeGraph, Vec<usize>)>,
+    k: Option<Csr>,
+    /// The reduced stiffness and its factorization, with the key of the reduction they are of.
+    factored: Option<(crate::constraints::MatrixKey, Csr, Factor)>,
+}
+
 /// Static equilibrium on an already validated step and mesh, also used for a buckling preload.
 pub(crate) fn static_on(setup: &Setup<'_>, limits: &Limits) -> Result<StaticResult> {
+    static_with(setup, limits, &mut Shared::default())
+}
+
+fn static_with(setup: &Setup<'_>, limits: &Limits, shared: &mut Shared) -> Result<StaticResult> {
     fieldcraft_model::progress::check()?;
     let (model, resolved, mesh, step) = (setup.model, setup.resolved, setup.mesh, setup.step);
     let mut warnings: Vec<String> = resolved.warnings.iter().map(ToString::to_string).chain(mesh.warnings.iter().cloned()).collect();
@@ -505,25 +542,38 @@ pub(crate) fn static_on(setup: &Setup<'_>, limits: &Limits) -> Result<StaticResu
     if field.is_some() && !mesh.structural.is_empty() {
         warnings.push("shells and beams take no thermal strain yet; the temperatures strain the solid, 2D and truss elements only".into());
     }
-    let (graph, order) = pattern(mesh);
+    if shared.pattern.is_none() {
+        shared.pattern = Some(pattern(mesh));
+    }
+    let Some((graph, order)) = shared.pattern.as_ref() else { return Err(Error::Internal("pattern".into())) };
     ignored_dashpots(mesh, &mut warnings);
-    let red = reduction(setup, true, &order, budget(limits, mesh, &graph, 1), &mut warnings)?;
+    let red = reduction(setup, true, order, budget(limits, mesh, graph, 1), &mut warnings)?;
     let mut f = loads(model, resolved, mesh, step, &red.active)?;
     if let Some(field) = &field {
         add_thermal_loads(&mut f, mesh, field, &initial.temperature)?;
     }
     initial.add_stress_loads(&mut f, mesh)?;
-    let k = assemble(mesh, &graph, None)?.k;
+    if shared.k.is_none() {
+        shared.k = Some(assemble(mesh, graph, None)?.k);
+    }
+    let Some(k) = shared.k.as_ref() else { return Err(Error::Internal("stiffness".into())) };
     if red.neq() == 0 {
         return Err(Error::Invalid("every degree of freedom is prescribed; there is nothing to solve".into()));
     }
-    let [kff] = red.reduce([&k])?;
-    let chol = factor_raw(&kff, limits).map_err(|e| factor_error(e, mesh, &red))?;
-    let mut q = red.rhs(&f, &k);
+    // The reduced stiffness and its factorization: the previous step's when its constraints
+    // reduce K the same way.
+    let key = red.matrix_key();
+    if !shared.factored.as_ref().is_some_and(|(k0, _, _)| *k0 == key) {
+        shared.factored = None;
+        let [kff] = red.reduce([k])?;
+        let chol = factor_raw(&kff, limits).map_err(|e| factor_error(e, mesh, &red))?;
+        shared.factored = Some((key, kff, chol));
+    }
+    let Some((_, kff, chol)) = shared.factored.as_ref() else { return Err(Error::Internal("factor".into())) };
+    let mut q = red.rhs(&f, k);
     let b = q.clone();
     chol.solve(&mut q)?;
-    let (residual, first_correction, error_estimate, refinement_steps) = refine(&kff, &chol, &b, &mut q)?;
-    drop(kff);
+    let (residual, first_correction, error_estimate, refinement_steps) = refine(kff, chol, &b, &mut q)?;
     let u = red.expand(&q, true);
     if u.iter().any(|x| !x.is_finite()) {
         return Err(Error::Singular("the solution is not finite; the model is ill-conditioned".into()));

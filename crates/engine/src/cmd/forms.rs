@@ -3202,7 +3202,13 @@ const MAX_FACTOR: Field = int("max_factor_entries", "Max factor entries", 1, sup
     .hint("400000000");
 const THREADS: Field = int("threads", "Threads", 1, 256).help("Threads to use; the session's setting when empty.").hint("the session's");
 
-pub const SOLVE_STATIC: &[Field] = &[STEP, MAX_DOFS, MAX_FACTOR, THREADS];
+pub const SOLVE_STATIC: &[Field] = &[
+    STEP,
+    references("steps", "Steps", C::Step).help("Several linear static steps solved as one series, sharing the factorization while their constraints are the same (instead of Step)."),
+    MAX_DOFS,
+    MAX_FACTOR,
+    THREADS,
+];
 pub const SOLVE_NONLINEAR: &[Field] = &[
     STEP,
     MAX_DOFS,

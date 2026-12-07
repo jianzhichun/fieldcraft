@@ -505,7 +505,7 @@ fn active_dofs(layout: &DofLayout, extra: impl Iterator<Item = usize>, optional:
 }
 
 /// A sparse list of (index, coefficient) per row.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 struct Terms {
     ptr: Vec<usize>,
     idx: Vec<usize>,
@@ -588,6 +588,16 @@ fn combine(mut terms: Vec<(usize, f64)>) -> Vec<(usize, f64)> {
 
 /// The map from the free equations and prescribed values to every degree of freedom.
 #[derive(Debug, Clone)]
+/// What the reduced matrix T_fᵀ K T_f depends on: the free equations and their terms. Two
+/// reductions with the same key reduce one K to the same matrix, so its factorization serves both
+/// (the prescribed values change only the right-hand side).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct MatrixKey {
+    eq_dof: Vec<usize>,
+    free: Terms,
+    has_dependents: bool,
+}
+
 pub struct Reduction {
     /// The degree of freedom of each free equation.
     pub eq_dof: Vec<usize>,
@@ -645,6 +655,11 @@ fn gigabytes(bytes: usize) -> String {
 }
 
 impl Reduction {
+    /// The key of the reduced matrix ([`MatrixKey`]).
+    pub(crate) fn matrix_key(&self) -> MatrixKey {
+        MatrixKey { eq_dof: self.eq_dof.clone(), free: self.free.clone(), has_dependents: self.has_dependents }
+    }
+
     /// Eliminate the prescribed values (`prescribed(active)` gives them) and the constraint rows.
     /// `order` is the mesh nodes' order for numbering the free equations; reference point
     /// equations follow them. `layout` numbers the degrees of freedom (mesh nodes, then reference

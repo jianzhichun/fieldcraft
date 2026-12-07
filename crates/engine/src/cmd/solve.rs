@@ -12,7 +12,7 @@ use fieldcraft_model::{BoxFace, DisplaySystem};
 use fieldcraft_parallel as parallel;
 use fieldcraft_solver::{
     FrequencyOptions, Limits, Location, MassKind, StaticResult, StepResult as ImplicitResult, solve_buckle, solve_cavity, solve_frequency,
-    solve_heat, solve_nonlinear, solve_static,
+    solve_heat, solve_nonlinear, solve_static, solve_statics,
 };
 use serde_json::{Value, json};
 
@@ -33,7 +33,7 @@ pub const RUN: CommandSpec = CommandSpec {
 pub const STATIC: CommandSpec = CommandSpec {
     id: "solve.static",
     label: "Solve Static Step",
-    params: r#"{"step": "Load", "max_dofs": 6000000, "max_factor_entries": 400000000, "threads": 8} — solves a linear static or coupled temperature–displacement step (the only one when `step` is left out) and keeps the result in the session; `max_dofs` may only be lowered; `max_factor_entries` defaults to 400000000 and may be deliberately raised up to 2000000000 (8 bytes per factor value; indices and workspace are additional); `threads` (1 to 256, by default the session's: `FIELDCRAFT_THREADS` or the cores) changes only the time, never the result"#,
+    params: r#"{"step": "Load" | "steps": ["LC1", "LC2", …], "max_dofs": 6000000, "max_factor_entries": 400000000, "threads": 8} — solves a linear static or coupled temperature–displacement step (the only one when `step` is left out) and keeps the result in the session; `max_dofs` may only be lowered; `max_factor_entries` defaults to 400000000 and may be deliberately raised up to 2000000000 (8 bytes per factor value; indices and workspace are additional); `threads` (1 to 256, by default the session's: `FIELDCRAFT_THREADS` or the cores) changes only the time, never the result. `steps` solves several linear static steps as one series, each to the same result as alone: they share the mesh and stiffness, and the factorization while their constraints are the same (load cases on one support), so each further step costs a back substitution; replies `steps`, the summaries in order (solve.run does this for consecutive static steps)"#,
     form: Some(super::forms::SOLVE_STATIC),
     kind: CommandKind::Model,
     requires: &[Requirement::Analysable, Requirement::ElementMaterial, Requirement::ElementSection, Requirement::Step],
@@ -287,7 +287,44 @@ fn run_all(s: &mut Session, _: &Value) -> Result<Value> {
     }
     let mut done = Vec::new();
     let count = steps.len();
-    for (index, (name, procedure, solve, id)) in steps.into_iter().enumerate() {
+    // Consecutive linear static steps go as one series (solve.static `steps`): their load cases
+    // share the mesh, the stiffness and its factorization while their constraints are the same.
+    let statics: Vec<bool> = s.model.steps().iter().map(|st| matches!(st.procedure, Procedure::Static {})).collect();
+    let is_static = |k: usize| statics.get(k).copied().unwrap_or(false);
+    let mut series_end = 0usize;
+    let mut series: Vec<Value> = Vec::new();
+    for index in 0..count {
+        if index >= series_end && is_static(index) && is_static(index + 1) {
+            let mut end = index;
+            while is_static(end) {
+                end += 1;
+            }
+            let names: Vec<&String> = steps[index..end].iter().map(|x| &x.0).collect();
+            fieldcraft_model::progress::step(&steps[index].0, index + 1, count);
+            fieldcraft_model::progress::check()?;
+            let params = json!({"steps": names});
+            let display = s.units().clone();
+            let outcome = run_static(s, &params).and_then(|mut v| {
+                if let Some(list) = v.get_mut("steps").and_then(Value::as_array_mut) {
+                    for summary in list.iter_mut() {
+                        crate::units::convert_reply("solve.static", summary, crate::units::si(), &display)?;
+                    }
+                }
+                Ok(v)
+            });
+            let v = outcome.map_err(|e| if e.is_cancelled() { e } else { EngineError::Params(format!("steps from `{}`: {e}", steps[index].0)) })?;
+            series = v.get("steps").and_then(Value::as_array).cloned().unwrap_or_default();
+            series.reverse();
+            series_end = end;
+        }
+        if index < series_end {
+            let (name, procedure, _, _) = &steps[index];
+            fieldcraft_model::progress::step(name, index + 1, count);
+            let summary = series.pop().unwrap_or(Value::Null);
+            done.push(json!({"step": name, "procedure": procedure, "summary": summary}));
+            continue;
+        }
+        let (name, procedure, solve, id) = steps[index].clone();
         fieldcraft_model::progress::step(&name, index + 1, count);
         fieldcraft_model::progress::check()?;
         let params = json!({"step": name});
@@ -336,8 +373,34 @@ fn smallest(values: impl Iterator<Item = (u32, f64)>) -> Value {
 fn run_static(s: &mut Session, p: &Value) -> Result<Value> {
     let limits = limits(p)?;
     let step = opt::<String>(p, "step")?;
+    if let Some(names) = opt::<Vec<String>>(p, "steps")? {
+        if step.is_some() {
+            return Err(EngineError::invalid("steps", "give `step` or `steps`, not both".to_string()));
+        }
+        if names.is_empty() {
+            return Err(EngineError::invalid("steps", "name at least one step".to_string()));
+        }
+        // One series: the mesh, stiffness and (while the constraints stay the same) the
+        // factorization are shared by the steps.
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let model = &s.model;
+        let mut results = Vec::with_capacity(refs.len());
+        with_threads(threads(s, p)?, || {
+            solve_statics(model, &refs, &limits, |r| {
+                results.push(r);
+                Ok(())
+            })
+        })?;
+        let summaries: Vec<Value> = results.into_iter().map(|r| static_summary(s, r)).collect();
+        return Ok(json!({"steps": summaries}));
+    }
     let model = &s.model;
-    let mut r = with_threads(threads(s, p)?, || solve_static(model, step.as_deref(), &limits))?;
+    let r = with_threads(threads(s, p)?, || solve_static(model, step.as_deref(), &limits))?;
+    Ok(static_summary(s, r))
+}
+
+/// A static step's summary, its result kept in the session.
+fn static_summary(s: &mut Session, mut r: StaticResult) -> Value {
     // Reported now, not stored: a reopened result is the stored one.
     let energy = r.energy.take();
     let mut warnings = warnings_with(&r.warnings, &r.table_ranges, s.units(), "the step's heat conduction: ");
@@ -377,7 +440,7 @@ fn run_static(s: &mut Session, p: &Value) -> Result<Value> {
         "warnings": warnings,
     });
     s.store_result(StepResult::Implicit(ImplicitResult::Static(r)));
-    Ok(summary)
+    summary
 }
 
 fn run_nonlinear(s: &mut Session, p: &Value) -> Result<Value> {
