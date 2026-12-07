@@ -932,6 +932,16 @@ fn bulk(entries: &[Entry], limits: Limits) -> Result<Bulk> {
                 } else {
                     j
                 };
+                // I1 + I2 at least A²/2π (a disc's): printed areas and inertias rounded to a few digits
+                // can miss it by a little; read as given, said once (the model allows the rounding)
+                let disc = a * a / (2.0 * std::f64::consts::PI);
+                if polar < disc * (1.0 - 1e-12) {
+                    b.warnings.push(format!(
+                        "PBEAM {pid} (line {}): I1 + I2 = {polar} is {:.2} ppm below A²/2π = {disc}, a disc's (the print's rounding); read as given",
+                        e.line,
+                        (disc - polar) / disc * 1e6
+                    ));
+                }
                 let profile = BeamProfile::General { area: a, iy: i1, iz: i2, torsion: j, shear_y: k.1 * a, shear_z: k.0 * a };
                 insert_once(&mut b.properties, pid, Property::Beam { mid, profile, theory, line: e.line }, e, "property")?;
             }

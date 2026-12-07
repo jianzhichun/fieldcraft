@@ -195,10 +195,19 @@ const BOUND_ROUNDINGS: f64 = 3.0;
 const GENERAL_BOUND_SLACK: f64 = BOUND_ROUNDINGS * f64::EPSILON;
 
 /// Decimal-quantized area and bending inertias may put a circular section just below its
-/// geometric lower bound. Allow a sub-ppm deficit there only, without changing any stored
-/// property; e.g. A=3.141593 and Iy=Iz=0.7853982 are a disc rounded to seven significant digits.
-/// The shear-area and torsion upper bounds still use arithmetic roundoff alone.
-const GENERAL_POLAR_INPUT_SLACK: f64 = 5e-7; // unit-factors: relative, dimensionless input rounding
+/// geometric lower bound, by more than one printed digit when A, I_y and I_z are each rounded
+/// (A² doubles A's rounding): seven-digit prints were seen 0.55 ppm below A²/2π. Allow
+/// 0.1 % there, without changing any stored property -- the bound catches units mistakes, which are
+/// orders of magnitude -- and let a reader say so (the Nastran reader warns). The shear-area and
+/// torsion upper bounds still use arithmetic roundoff alone.
+const GENERAL_POLAR_INPUT_SLACK: f64 = 1e-3; // unit-factors: relative, dimensionless input rounding
+
+/// The largest shell offset, in thicknesses, from the nodes to the mid-surface. Nastran's ZOFFS
+/// has no limit, and HyperMesh decks put the reference plane outside the section (offsets of
+/// about one thickness are common on stiffened panels); the section integrals about the reference surface (A, B = A e, D with
+/// e²) are exact for any offset, membrane and bending coupled as Nastran's offset plate is. Ten
+/// thicknesses only catches a units mistake.
+pub const MAX_SHELL_OFFSET: f64 = 10.0;
 
 /// Bounds every cross-section's properties obey, refused by name when a general profile breaks
 /// them:
@@ -575,8 +584,10 @@ impl SectionKind {
             SectionKind::Solid {} => {}
             SectionKind::Shell { thickness, offset, points } => {
                 positive("thickness", *thickness)?;
-                if !(finite("offset", *offset)?.abs() <= 0.5) {
-                    return Err(Error::Invalid(format!("a shell offset is a fraction of the thickness in -0.5..=0.5, got {offset}")));
+                if !(finite("offset", *offset)?.abs() <= MAX_SHELL_OFFSET) {
+                    return Err(Error::Invalid(format!(
+                        "a shell offset is a fraction of the thickness within ±{MAX_SHELL_OFFSET}, got {offset} (a larger one is a units mistake)"
+                    )));
                 }
                 if !(1..=MAX_SHELL_POINTS).contains(points) {
                     return Err(Error::Invalid(format!(
@@ -599,8 +610,10 @@ impl SectionKind {
                         return Err(at(Error::Invalid(format!("a ply has 1 to {MAX_SHELL_POINTS} integration points, got {}", ply.points))));
                     }
                 }
-                if !(finite("offset", *offset)?.abs() <= 0.5) {
-                    return Err(Error::Invalid(format!("a shell offset is a fraction of the thickness in -0.5..=0.5, got {offset}")));
+                if !(finite("offset", *offset)?.abs() <= MAX_SHELL_OFFSET) {
+                    return Err(Error::Invalid(format!(
+                        "a shell offset is a fraction of the thickness within ±{MAX_SHELL_OFFSET}, got {offset} (a larger one is a units mistake)"
+                    )));
                 }
                 orientation.validate()?;
             }

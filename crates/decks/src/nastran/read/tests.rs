@@ -42,6 +42,28 @@ fn a_pbeam_rounded_at_the_disc_bound_keeps_its_numbers() {
     assert!(fails(&input.replace(".7853982", ".784").replace("1.5707964", "1.5")).contains("below A²/2π"));
 }
 
+/// Areas and inertias printed to seven digits can put I1 + I2 a fraction of a ppm under A²/2π:
+/// read as given, with a warning; a shortfall of a tenth of a percent is still a units mistake.
+#[test]
+fn a_pbeam_a_fraction_of_a_ppm_under_the_disc_bound_reads_with_a_warning() {
+    // A² / 2π = 1.000000552 · (I1 + I2)
+    let a = (2.0 * std::f64::consts::PI * 2.0 * 1.000000552f64).sqrt();
+    let input = format!("GRID,1,,0.,0.,0.\nGRID,2,,10.,0.,0.\nCBEAM,1,2,1,2,0.,1.,0.\nPBEAM,2,1,{a:.9},1.,1.,0.,1.\nMAT1,1,100000.,,.3\n");
+    let r = read(&input);
+    assert!(r.warnings.iter().any(|w| w.contains("ppm below A²/2π")), "{:?}", r.warnings);
+}
+
+/// A shell's reference plane may lie outside its section (ZOFFS beyond half the thickness), as
+/// Nastran allows: the offset is kept as given, in thicknesses.
+#[test]
+fn zoffs_beyond_half_the_thickness_reads_as_given() {
+    let input = "GRID,1,,0.,0.,0.\nGRID,2,,10.,0.,0.\nGRID,3,,10.,10.,0.\nGRID,4,,0.,10.,0.\nCQUAD4,1,1,1,2,3,4,,1.5\nPSHELL,1,1,2.,1,,1\nMAT1,1,210000.,,.3\n";
+    let r = read(input);
+    let section = r.model.sections().values().next().unwrap();
+    let SectionKind::Shell { offset, .. } = section.kind else { panic!("{section:?}") };
+    assert!((offset + 0.75).abs() < 1e-12, "{offset}");
+}
+
 /// The same two grids and a shell in small, large and free fields.
 #[test]
 fn small_large_and_free_fields_read_alike() {
