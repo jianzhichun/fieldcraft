@@ -30,6 +30,7 @@ mod hex8;
 pub mod hm;
 pub mod hm_report;
 pub mod jacobian;
+pub mod structured;
 mod report;
 pub(crate) mod shape;
 
@@ -39,6 +40,7 @@ pub use conformity::{Conformity, conformity};
 pub use hm::{HmQuad, HmTri, QualityProfile, hm_quad, hm_tri};
 pub use hm_report::{HmReport, ShellElement, hm_report};
 pub use jacobian::{JacobianCheck, Validity};
+pub use structured::{PartElement, StructuredReport, structured_report};
 pub use report::{
     GateOptions, GateReport, Marked, MetricStats, QualityReport, VOLUME_TOLERANCE, enclosed_volume, mark_elements, quality_report, validity_gate,
     validity_gate_checks, validity_gate_elements,
