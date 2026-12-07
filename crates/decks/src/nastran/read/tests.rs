@@ -534,3 +534,15 @@ CQUAD4,1,1,1,2,3,4\nPSHELL,1,5,2.,5,,5\nCBAR,2,2,1,5,1.,0.,0.\nPBAR,2,5,10.,8.,8
     assert_eq!(young, 71e9);
     assert!((young / (2.0 * (1.0 + poisson)) - 27.579e9).abs() < 1.0, "{poisson}");
 }
+
+
+/// Regression of 12-07: a MAT1 whose E and G give no beam Poisson's ratio (G 25 % low) reads when
+/// only shells use it, and is refused by its property's line when a beam does.
+#[test]
+fn a_mat1_g_no_beam_can_carry_reads_for_shells_and_refuses_the_beam() {
+    let shells = "GRID,1,,0.,0.,0.\nGRID,2,,10.,0.,0.\nGRID,3,,10.,10.,0.\nGRID,4,,0.,10.,0.\nCQUAD4,1,1,1,2,3,4\nPSHELL,1,5,2.,5,,5\nMAT1,5,71000.,20000.,.33\n";
+    let r = read(&format!("{shells}ENDDATA\n"));
+    assert!(r.model.sections().values().any(|s| matches!(s.kind, SectionKind::Composite { .. })));
+    let err = fails(&format!("{shells}GRID,5,,0.,0.,10.\nCBAR,2,2,1,5,1.,0.,0.\nPBAR,2,5,10.,8.,8.,16.\nENDDATA\n"));
+    assert!(err.contains("property 2") && err.contains("beam Poisson"), "{err}");
+}

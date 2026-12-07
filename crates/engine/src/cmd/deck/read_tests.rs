@@ -562,3 +562,37 @@ fn element_output_asks_section_forces_of_general_beam_sections() {
     assert!(text.contains(&format!("*ELEMENT OUTPUT, ELSET={rod}\nS, E\n")), "{text}");
     assert!(text.contains(&format!("*ELEMENT OUTPUT, ELSET={bar}\nSF, SE\n")) && !text.contains("*ELEMENT OUTPUT\n"), "{text}");
 }
+
+/// Regressions of 12-07 (Nastran customer decks): an RBE3 whose reference grid is on no element
+/// takes a moment (it has six degrees of freedom; the model check counts it as rotational), and a
+/// CONM2 on that grid under gravity solves (its translations needed by the mass do not take the
+/// rotations away).
+#[test]
+fn an_rbe3_reference_off_the_mesh_takes_a_moment_and_a_point_mass() {
+    let mut d = String::from("SOL 101\nCEND\nSUBCASE 1\n  LABEL = MX\n  SPC = 1\n  LOAD = 42\nSUBCASE 2\n  LABEL = GZ\n  SPC = 1\n  LOAD = 40\nBEGIN BULK\n");
+    for j in 0..3 {
+        for i in 0..3 {
+            d.push_str(&format!("GRID,{},,{}.,{}.,0.\n", 3 * j + i + 1, 10 * i, 10 * j));
+        }
+    }
+    for (e, (a, b, c, q)) in [(1, 2, 5, 4), (2, 3, 6, 5), (4, 5, 8, 7), (5, 6, 9, 8)].into_iter().enumerate() {
+        d.push_str(&format!("CQUAD4,{},1,{a},{b},{c},{q}\n", e + 1));
+    }
+    d.push_str("PSHELL,1,1,2.,1,,1\nMAT1,1,210000.,,.3,7.85-9\nSPC1,1,123456,1,4,7\n");
+    d.push_str("GRID,800,,25.,10.,15.\nRBE3,801,,800,123456,1.0,123,2,3,5\n,6,8,9\nCONM2,802,800,0,.002,0.,0.,0.\n");
+    d.push_str("MOMENT,42,800,,500.,1.,0.,0.\nGRAV,40,,9810.,0.,0.,-1.\nENDDATA\n");
+    let dir = folder();
+    let path = dir.join("rbe3.bdf");
+    std::fs::write(&path, d).unwrap();
+    let mut s = Session::default();
+    let read = s.execute("deck.read", &json!({"format": "nastran", "path": path, "units": "mm-t-s-N-MPa"})).unwrap();
+    assert_eq!(read["unknown_count"], 0, "{read}");
+    for (step, k) in [("MX", 3usize), ("GZ", 2)] {
+        let r = s.execute("solve.static", &json!({"step": step})).unwrap();
+        assert!(r["energy"]["residual"].as_f64().unwrap() < 1e-9, "{step}: {r}");
+        let p = s.execute("solve.probe", &json!({"step": step, "nodes": [800]})).unwrap();
+        let n = &p["nodes"][0];
+        let v = if k < 3 { n["displacement"][k].as_f64().unwrap() } else { n["rotation"][k - 3].as_f64().unwrap() };
+        assert!(v.abs() > 0.0 && v.is_finite(), "{step}: {p}");
+    }
+}
