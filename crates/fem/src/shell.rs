@@ -95,6 +95,23 @@ pub const SHEAR_CORRECTION: f64 = 5.0 / 6.0;
 /// The drilling penalty γ as a fraction of the shear modulus.
 pub const DRILLING: f64 = 1e-2;
 
+/// Diagnostics for comparisons with other solvers only (not a model setting, read once per
+/// process): `FIELDCRAFT_SHELL_DRILLING` replaces [`DRILLING`], and `FIELDCRAFT_SHELL_WARP_LINK=0`
+/// drops the rigid links of a warped quadrilateral's corners to its mean plane (the projected
+/// flat element alone).
+struct Diagnostics {
+    drilling: f64,
+    warp_link: bool,
+}
+
+fn diagnostics() -> &'static Diagnostics {
+    static D: std::sync::OnceLock<Diagnostics> = std::sync::OnceLock::new();
+    D.get_or_init(|| Diagnostics {
+        drilling: std::env::var("FIELDCRAFT_SHELL_DRILLING").ok().and_then(|v| v.parse::<f64>().ok()).filter(|v| *v > 0.0 && v.is_finite()).unwrap_or(DRILLING),
+        warp_link: std::env::var("FIELDCRAFT_SHELL_WARP_LINK").map_or(true, |v| v != "0"),
+    })
+}
+
 /// Degrees of freedom per shell node: translations along local (or global) x, y, z, then
 /// rotations about them.
 pub const NODE_DOFS: usize = 6;
@@ -254,7 +271,7 @@ impl ShellSection {
             (shear, stress, inertia)
         };
         let section =
-            ShellSection { thickness: t, eccentricity: e, abd, shear, shear_stress, drilling: DRILLING * abd[2][2], inertia, plies: out_plies };
+            ShellSection { thickness: t, eccentricity: e, abd, shear, shear_stress, drilling: diagnostics().drilling * abd[2][2], inertia, plies: out_plies };
         if !(section.shear.iter().all(|h| *h > 0.0 && h.is_finite()) && section.drilling > 0.0) {
             return Err(Error::Invalid("the layered shell section has no transverse shear or in-plane shear stiffness".into()));
         }
@@ -524,7 +541,8 @@ impl Shell {
                 "a quad4 shell element is warped by {warp:.3e} out of its plane (more than a tenth of its size); split it into triangles"
             )));
         }
-        let mut shell = Shell { kind, nodes, axes, local, section, area: 0.0, offsets: [h, -h, h, -h] };
+        let link = if diagnostics().warp_link { h } else { 0.0 };
+        let mut shell = Shell { kind, nodes, axes, local, section, area: 0.0, offsets: [link, -link, link, -link] };
         shell.area = shell.rule().points().iter().map(|q| shell.map(q.xi[0], q.xi[1]).map_or(0.0, |m| m.det * q.weight)).sum();
         if !(shell.area > 0.0) {
             return Err(degenerate());
