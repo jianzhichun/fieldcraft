@@ -586,8 +586,6 @@ fn combine(mut terms: Vec<(usize, f64)>) -> Vec<(usize, f64)> {
     out
 }
 
-/// The map from the free equations and prescribed values to every degree of freedom.
-#[derive(Debug, Clone)]
 /// What the reduced matrix T_fᵀ K T_f depends on: the free equations and their terms. Two
 /// reductions with the same key reduce one K to the same matrix, so its factorization serves both
 /// (the prescribed values change only the right-hand side).
@@ -598,6 +596,8 @@ pub(crate) struct MatrixKey {
     has_dependents: bool,
 }
 
+/// The map from the free equations and prescribed values to every degree of freedom.
+#[derive(Debug, Clone)]
 pub struct Reduction {
     /// The degree of freedom of each free equation.
     pub eq_dof: Vec<usize>,
