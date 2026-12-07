@@ -124,8 +124,8 @@ fn structured(s: &Session, selection: Option<&[u32]>) -> Result<Value> {
     Ok(json!({
         "profile": structured::PROFILE,
         "summary": format!(
-            "{} quads, {} trias in {} part regions ({} fail): irregular interior nodes {}/{} counted ({}), {} on hole rings, {} in transitions; {} back-to-back tria pairs, {} trias on a plate edge, {} irregular nodes on curved transitions; {} holes ({} odd rims, {} rims with segments beyond {}, {}/{} washers in place): {}",
-            r.quads, r.trias, r.units.len(), failing.len(),
+            "{} quads, {} trias in {} part regions with interior nodes ({} fail; {} regions in all): irregular interior nodes {}/{} counted ({}), {} on hole rings, {} in transitions; {} back-to-back tria pairs, {} trias on a plate edge, {} irregular nodes on curved transitions; {} holes ({} odd rims, {} rims with segments beyond {}, {}/{} washers in place): {}",
+            r.quads, r.trias, r.units.iter().filter(|u| u.interior > 0).count(), failing.len(), r.units.len(),
             t.gated_irregular(), t.gated_interior(),
             t.ratio().map_or("n/a".to_string(), |v| format!("{:.2} %", 100.0 * v)),
             t.ring_irregular, t.transition_irregular,
@@ -147,7 +147,9 @@ fn structured(s: &Session, selection: Option<&[u32]>) -> Result<Value> {
             "ratio": ratio(t.ratio()),
             "ratio_all": ratio((t.interior > 0).then(|| t.irregular as f64 / t.interior as f64)),
             "limit": 0.02,
-            "units": r.units.len(),
+            // a region with no interior node has no ratio to judge: units count those with one
+            "units": r.units.iter().filter(|u| u.interior > 0).count(),
+            "regions": r.units.len(),
             "units_failing": failing.len(),
             "worst": r.units.iter().take(SAMPLE).map(unit_json).collect::<Vec<_>>(),
         },
