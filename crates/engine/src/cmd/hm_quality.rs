@@ -52,26 +52,20 @@ fn shells(s: &Session, selection: Option<&[u32]>) -> Result<(Vec<ShellElement>, 
 }
 
 /// The tri3 and quad4 elements of the selection with their part, and the part names (0: in no
-/// shell section). A part is a shell section; sections that differ only in their offset are one
-/// part (a Nastran property whose elements carry several ZOFFS is read as one section per offset),
-/// named after the first.
+/// shell section). A part is a shell section, as a Nastran property (PID) is; a property whose
+/// elements carry several ZOFFS is read as one section per offset, and its offset groups count as
+/// parts of their own (a change of offset is a step in the mid-surface).
 fn parts(s: &Session, selection: Option<&[u32]>) -> Result<(Vec<PartElement>, Vec<String>, usize)> {
     let m = &s.model;
     let mut part: BTreeMap<u32, u32> = BTreeMap::new();
     let mut names = vec![String::new()];
-    let mut by_key: BTreeMap<String, u32> = BTreeMap::new();
     for (name, section) in m.sections() {
-        let mut kind = section.kind.clone();
-        match &mut kind {
-            SectionKind::Shell { offset, .. } | SectionKind::Composite { offset, .. } => *offset = 0.0,
-            _ => continue,
+        if !matches!(section.kind, SectionKind::Shell { .. } | SectionKind::Composite { .. }) {
+            continue;
         }
         let Some(set) = m.set(&section.set) else { continue };
-        let key = serde_json::to_string(&(&section.material, &kind, &section.formulation)).unwrap_or_else(|_| name.clone());
-        let id = *by_key.entry(key).or_insert_with(|| {
-            names.push(name.clone());
-            (names.len() - 1) as u32
-        });
+        names.push(name.clone());
+        let id = (names.len() - 1) as u32;
         for e in &set.elements {
             part.entry(*e).or_insert(id);
         }
