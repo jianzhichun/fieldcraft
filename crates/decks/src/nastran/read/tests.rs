@@ -510,3 +510,27 @@ fn conm1_reads_back_as_written() {
     assert!(i.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-12), "{i:?}");
     assert!(fails(&format!("{base}CONM1,5,1,,2.,0.,2.,0.,0.\n,2.,1.,0.,0.\nENDDATA\n")).contains("translations coupled to rotations"));
 }
+
+
+/// A MAT1 whose G is not E/2(1+ν), as Nastran uses it: shells isotropic in their plane with G in
+/// transverse shear (a one-ply lamina), beams with E in bending and G in torsion.
+#[test]
+fn mat1_with_its_own_g_is_read_as_nastran_uses_it() {
+    let input = "GRID,1,,0.,0.,0.\nGRID,2,,10.,0.,0.\nGRID,3,,10.,10.,0.\nGRID,4,,0.,10.,0.\nGRID,5,,0.,0.,10.\n\
+CQUAD4,1,1,1,2,3,4\nPSHELL,1,5,2.,5,,5\nCBAR,2,2,1,5,1.,0.,0.\nPBAR,2,5,10.,8.,8.,16.\nMAT1,5,71000.,27579.,.33\nENDDATA\n";
+    let r = read(input);
+    let m = &r.model;
+    assert!(r.warnings.iter().any(|w| w.contains("MAT1 5") && w.contains("Nastran uses the three")), "{:?}", r.warnings);
+    // the shell: a one-ply lamina, G12 = E/2(1+ν), G13 = G23 = the card's G
+    let shell = m.sections().values().find(|s| matches!(s.kind, SectionKind::Composite { .. })).expect("the shell as a lamina");
+    let SectionKind::Composite { plies, .. } = &shell.kind else { unreachable!() };
+    let Some(Elastic::EngineeringConstants { young, poisson, shear }) = &m.materials()[&plies[0].material].elastic else { panic!() };
+    assert_eq!(*young, [71e9; 3]);
+    assert_eq!(*poisson, [0.33; 3]);
+    assert!((shear[0] - 71e9 / 2.66).abs() < 1.0 && (shear[1] - 27.579e9).abs() < 1.0 && shear[1] == shear[2], "{shear:?}");
+    // the bar: E, and the ν that gives the card's G
+    let bar = m.sections().values().find(|s| matches!(s.kind, SectionKind::Beam { .. })).unwrap();
+    let Some(Elastic::Isotropic { young, poisson }) = m.materials()[&bar.material].elastic else { panic!() };
+    assert_eq!(young, 71e9);
+    assert!((young / (2.0 * (1.0 + poisson)) - 27.579e9).abs() < 1.0, "{poisson}");
+}

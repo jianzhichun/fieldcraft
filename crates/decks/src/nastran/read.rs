@@ -637,6 +637,10 @@ struct MaterialRecord {
     material: Material,
     lamina: bool,
     line: usize,
+    /// A MAT1's G when E, G and ν are all given and G is not E/2(1+ν): Nastran uses all three --
+    /// E and ν in the plane of a shell, G in its transverse shear; E in a beam's extension and
+    /// bending, G in its torsion and transverse shear (Quick Reference Guide, MAT1).
+    shear: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -954,13 +958,19 @@ fn bulk(entries: &[Entry], limits: Limits) -> Result<Bulk> {
             }
             "MAT1" => {
                 let mid = e.id(0, "MID")?;
-                let (young, shear, nu) = (e.real(1, "E")?, e.real(2, "G")?, e.real(3, "NU")?);
-                let (young, poisson) = match (young, shear, nu) {
+                let (young, g_given, nu) = (e.real(1, "E")?, e.real(2, "G")?, e.real(3, "NU")?);
+                let mut shear = None;
+                let (young, poisson) = match (young, g_given, nu) {
                     (Some(y), g, Some(n)) => {
                         if let Some(g) = g
                             && ((y / (2.0 * (1.0 + n)) - g) / g).abs() > 0.01
                         {
-                            b.warnings.push(format!("MAT1 {mid} (line {}): G {g} differs from E/2(1+ν); E and ν are read", e.line));
+                            b.warnings.push(format!(
+                                "MAT1 {mid} (line {}): G {g} differs from E/2(1+ν) = {:.6}; read as Nastran uses the three: E and ν in a shell's plane and a beam's bending, G in transverse shear and torsion",
+                                e.line,
+                                y / (2.0 * (1.0 + n))
+                            ));
+                            shear = Some(g);
                         }
                         (y, n)
                     }
@@ -971,7 +981,7 @@ fn bulk(entries: &[Entry], limits: Limits) -> Result<Bulk> {
                 // a blank density is Nastran's 0: massless, not unknown
                 let density = Some(e.real_or(4, "RHO", 0.0)?);
                 let material = Material { elastic: Some(Elastic::Isotropic { young, poisson }), density, ..Material::default() };
-                insert_once(&mut b.materials, mid, MaterialRecord { material, lamina: false, line: e.line }, e, "material")?;
+                insert_once(&mut b.materials, mid, MaterialRecord { material, lamina: false, line: e.line, shear }, e, "material")?;
             }
             "MAT8" => {
                 let mid = e.id(0, "MID")?;
@@ -990,7 +1000,7 @@ fn bulk(entries: &[Entry], limits: Limits) -> Result<Bulk> {
                 let density = Some(e.real_or(7, "RHO", 0.0)?);
                 let elastic = Elastic::EngineeringConstants { young: [e1, e2, e2], poisson: [nu12, 0.0, 0.0], shear: [g12, g1z, g2z] };
                 let material = Material { elastic: Some(elastic), density, ..Material::default() };
-                insert_once(&mut b.materials, mid, MaterialRecord { material, lamina: true, line: e.line }, e, "material")?;
+                insert_once(&mut b.materials, mid, MaterialRecord { material, lamina: true, line: e.line, shear: None }, e, "material")?;
             }
             "PBAR" => {
                 // PID MID A I1 I2 J NSM; C1…F2 (stress points); K1 K2 I12
@@ -1341,6 +1351,8 @@ pub fn read_limited(text: &str, preset: Preset, limits: Limits) -> Result<Read> 
 
     // Materials (densities scaled by WTMASS).
     let mut materials: BTreeMap<u32, (String, bool)> = BTreeMap::new();
+    // a MAT1 whose G is its own: the beams' material (E, and the ν giving that G)
+    let mut beam_materials: BTreeMap<u32, String> = BTreeMap::new();
     for (&mid, m) in &b.materials {
         let mut material = m.material.clone();
         material.elastic = match material.elastic {
@@ -1365,6 +1377,25 @@ pub fn read_limited(text: &str, preset: Preset, limits: Limits) -> Result<Read> 
             None => None,
         };
         let name = out.name(lexed.hypermesh.materials.get(&mid).cloned().unwrap_or_else(|| material_name(mid, m)));
+        if let (Some(g), Some(Elastic::Isotropic { young, poisson })) = (m.shear, material.elastic.clone()) {
+            let g = out.si(Quantity::Pressure, g, m.line)?;
+            // shells: isotropic in the plane (G12 = E/2(1+ν)), G in transverse shear, as a one-ply lamina
+            let in_plane = young / (2.0 * (1.0 + poisson));
+            let lamina =
+                Material { elastic: Some(Elastic::EngineeringConstants { young: [young; 3], poisson: [poisson; 3], shear: [in_plane, g, g] }), ..material.clone() };
+            out.model.add_material(&name, lamina).map_err(|e| error(m.line, e.to_string()))?;
+            materials.insert(mid, (name.clone(), true));
+            // beams: E in extension and bending, G = E/2(1+ν′) in torsion and shear
+            let nu_beam = young / (2.0 * g) - 1.0;
+            if !(nu_beam > -1.0 && nu_beam < 0.5) {
+                return Err(error(m.line, format!("MAT1 {mid}: E and G give a beam Poisson's ratio E/2G − 1 = {nu_beam:.4}, outside −1…0.5")));
+            }
+            let beam_name = out.name(format!("{name}_beam"));
+            let beam = Material { elastic: Some(Elastic::Isotropic { young, poisson: nu_beam }), ..material };
+            out.model.add_material(&beam_name, beam).map_err(|e| error(m.line, e.to_string()))?;
+            beam_materials.insert(mid, beam_name);
+            continue;
+        }
         out.model.add_material(&name, material).map_err(|e| error(m.line, e.to_string()))?;
         materials.insert(mid, (name, m.lamina));
     }
@@ -1453,7 +1484,10 @@ pub fn read_limited(text: &str, preset: Preset, limits: Limits) -> Result<Read> 
         let formulation = Formulation::default();
         let (material, kind, formulation) = match property {
             Property::Beam { mid, profile, theory, line, .. } => {
-                let (material, lamina) = material_of(mid, line, &format!("property {pid}"))?;
+                let (material, lamina) = match beam_materials.get(&mid) {
+                    Some(name) => (name.clone(), false),
+                    None => material_of(mid, line, &format!("property {pid}"))?,
+                };
                 if lamina {
                     return Err(error(line, format!("property {pid}: a beam of a lamina (MAT8) is not read")));
                 }
