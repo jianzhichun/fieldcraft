@@ -1237,7 +1237,7 @@ mod edge_sample_tests {
         }
         let mut bad = |p: serde_json::Value| s.execute("geometry.edge.sample", &p).unwrap_err().to_string();
         assert!(bad(json!({"edges": []})).contains("edges"));
-        assert!(bad(json!({"edges": [{"body": body, "edge": edges[0], "fractions": [1.5]}]})).contains("from 0 to 1"));
+        assert!(bad(json!({"edges": [{"body": body, "edge": edges[0], "fractions": [1.5]}]})).contains("at most 1"));
         assert!(bad(json!({"edges": [{"body": body, "edge": edges[0]}]})).contains("give one of"));
         assert!(bad(json!({"edges": [{"body": body, "edge": "nope", "count": 2}]})).contains("has no edge"));
         let _ = std::fs::remove_dir_all(&dir);
