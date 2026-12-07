@@ -195,9 +195,13 @@ fn a_run_reads_with_its_subcases() {
     let m = &r.model;
     assert_eq!(m.nodes().len(), 7);
     assert_eq!(m.elements().len(), 4);
-    // the unread entry and nothing else
-    assert_eq!(r.unknown_count, 1, "{:?}", r.unknown_all);
-    assert_eq!(r.unknown[0].keyword, "CONM2");
+    // every entry read
+    assert_eq!(r.unknown_count, 0, "{:?}", r.unknown_all);
+    // the CONM2: 1 t at grid 3, doubled by WTMASS as densities are
+    assert_eq!(m.masses().len(), 1);
+    let (_, mass) = m.masses().iter().next().unwrap();
+    assert_eq!(mass.mass, Some(fieldcraft_model::Mass::Isotropic(2000.0)), "{mass:?}");
+    assert_eq!(mass.inertia, None);
 
     // The laminate: Z0 = -T/2, so on the mid-surface; plies bottom to top; the triangle's own angle.
     let pcomp = &m.sections()["Laminate_5"];
@@ -421,4 +425,72 @@ fn written_and_read_back_alike() {
         "{:?}",
         second.sections().keys().collect::<Vec<_>>()
     );
+}
+
+
+/// CBAR with PBAR (no shear factors: no transverse shear flexibility), RBE3 as a distributing
+/// coupling, an RBE3 sharing an RBE2's id, and a subcase whose LOAD combines a set no card defines.
+#[test]
+fn bars_rbe3_and_an_undefined_load_set_read() {
+    let input = "\
+SOL 101
+CEND
+SUBCASE 1
+  LABEL = fwd_9g
+  SPC = 1
+  LOAD = 35
+BEGIN BULK
+GRID,1,,0.,0.,0.
+GRID,2,,10.,0.,0.
+GRID,3,,10.,10.,0.
+GRID,4,,0.,10.,0.
+GRID,5,,5.,5.,20.
+GRID,6,,5.,5.,30.
+GRID,7,,20.,20.,0.
+CQUAD4,1,1,1,2,3,4
+PSHELL,1,1,2.,1,,1
+CBAR,7,2,5,6,1.,0.,0.,BGG
+PBAR,2,1,18.29214,26.62681,26.62681,53.25362,0.
+MAT1,1,210000.,,.3,7.85-9
+RBE3,8,,5,123456,1.0,123,1,2
+,3,4
+RBE2,8,6,123456,7
+CONM2,9,5,0,.0005,0.,0.,0.
+SPC1,1,123456,1,2
+FORCE,5,3,,1.,0.,0.,1.
+LOAD,35,1.,-9.,2,9.,5
+ENDDATA
+";
+    let r = read(input);
+    let m = &r.model;
+    assert_eq!(r.unknown_count, 0, "{:?}", r.unknown_all);
+    // the bar: an Euler-Bernoulli general section, its section named after the PBAR
+    let bar = m.sections().iter().find(|(n, _)| n.starts_with("PBAR")).map(|(_, s)| s).expect("a PBAR section");
+    assert!(matches!(bar.kind, SectionKind::Beam { profile: BeamProfile::General { .. }, .. }), "{bar:?}");
+    assert_eq!(bar.formulation.beam_theory, fieldcraft_model::BeamTheory::EulerBernoulli);
+    // A²/2π a fraction of a ppm over I1 + I2: read, said
+    assert!(r.warnings.iter().any(|w| w.contains("PBAR 2") && w.contains("ppm below")), "{:?}", r.warnings);
+    // the RBE3: distributing, from grid 5, all six of its components, over the four corners
+    let rbe3 = m.couplings().iter().find(|(n, _)| n.starts_with("RBE3")).map(|(_, c)| c).expect("an RBE3 coupling");
+    assert_eq!(rbe3.kind, CouplingKind::Distributing);
+    assert_eq!(rbe3.reference_node, Some(5));
+    assert_eq!(m.sets()[&rbe3.set].nodes, vec![1, 2, 3, 4]);
+    // the RBE2 of the same id is read too, and said
+    assert!(m.couplings().values().any(|c| c.kind == CouplingKind::Kinematic && c.reference_node == Some(6)));
+    assert!(r.warnings.iter().any(|w| w.contains("RBE3 8") && w.contains("RBE2 8")), "{:?}", r.warnings);
+    // the CONM2
+    assert_eq!(m.masses().len(), 1);
+    // LOAD 35 combines set 2, which nothing defines: the step is read with set 5 only, and said
+    assert!(r.warnings.iter().any(|w| w.contains("load set 2") && w.contains("incomplete")), "{:?}", r.warnings);
+    let step = m.steps().iter().next().unwrap();
+    assert_eq!(step.loads.len(), 1, "{:?}", step.loads);
+}
+
+/// RBE3 forms FieldZ's distributing coupling cannot carry are refused by line.
+#[test]
+fn rbe3_with_unequal_weights_or_um_is_refused() {
+    let base = "GRID,1,,0.,0.,0.\nGRID,2,,10.,0.,0.\nGRID,3,,10.,10.,0.\nGRID,5,,5.,5.,20.\n";
+    assert!(fails(&format!("{base}RBE3,8,,5,123456,1.0,123,1,2\n,2.0,123,3\nENDDATA\n")).contains("unequal weights"));
+    assert!(fails(&format!("{base}RBE3,8,,5,123456,1.0,123456,1,2,3\nENDDATA\n")).contains("components other than 123"));
+    assert!(fails(&format!("{base}RBE3,8,,5,123456,1.0,123,1,2\n,3,UM,1,123\nENDDATA\n")).contains("UM"));
 }
