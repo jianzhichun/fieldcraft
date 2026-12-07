@@ -546,6 +546,7 @@ pub fn structured_report(elements: &[PartElement], metre: f64) -> StructuredRepo
         tria_pairs,
         trias_on_edge,
         curved_irregular,
+        holes: Vec::new(),
         holes_odd: small_holes.iter().filter(|h| !h.even).count(),
         holes_not_mult4: small_holes.iter().filter(|h| !h.mult4).count(),
         holes_segment_ratio: small_holes.iter().filter(|h| !(h.segment_ratio <= SEGMENT_RATIO_LIMIT)).count(),
@@ -560,6 +561,7 @@ pub fn structured_report(elements: &[PartElement], metre: f64) -> StructuredRepo
             report.washers_ok += usize::from(w.passes(h.diameter));
         }
     }
+    report.holes = holes;
     report.units = units.into_values().collect();
     report.units.sort_by_key(|u| (std::cmp::Reverse(u.gated_irregular()), u.pid, u.first));
     report

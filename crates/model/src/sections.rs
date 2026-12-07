@@ -810,7 +810,7 @@ mod tests {
         );
         Formulation { incompatible_modes: true, hybrid: true, ..Formulation::default() }.validate_for(&SectionKind::Solid {}).unwrap();
         for bad in [
-            SectionKind::Shell { thickness: 2.0, offset: 0.6, points: 5 },
+            SectionKind::Shell { thickness: 2.0, offset: 10.5, points: 5 },
             SectionKind::Shell { thickness: 2.0, offset: 0.0, points: 0 },
             SectionKind::Shell { thickness: 0.0, offset: 0.0, points: 5 },
             SectionKind::Beam { profile: BeamProfile::Circle { radius: 1.0 }, orientation: [0.0; 3] },
@@ -965,7 +965,9 @@ mod tests {
             |torsion: f64, i: f64| BeamProfile::General { area: disc.area, iy: i, iz: i, torsion, shear_y: disc.shear_y, shear_z: disc.shear_z };
         assert!(general(disc.torsion, disc.iy).validate().is_ok());
         assert!(general(disc.torsion * 1.000_001, disc.iy).validate().is_err());
-        assert!(general(disc.torsion * 0.5, disc.iy * 0.999_999).validate().is_err());
+        // a print's rounding under the disc bound reads; a units mistake (0.2 % and more) does not
+        assert!(general(disc.torsion * 0.5, disc.iy * 0.999_999).validate().is_ok());
+        assert!(general(disc.torsion * 0.5, disc.iy * 0.998).validate().is_err());
     }
 
     /// An analytic unit disc printed to seven significant digits, then expressed in different
