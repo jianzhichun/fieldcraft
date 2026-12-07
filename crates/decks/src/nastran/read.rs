@@ -556,10 +556,17 @@ fn control(lexed: &Lexed) -> Result<Control> {
         let key = key.split('(').next().unwrap_or("").trim().to_ascii_uppercase();
         let value = value.trim();
         let target = subcases.last_mut().unwrap_or(&mut global);
+        // the same selection given twice in one subcase: the last, as Nastran takes it (UWM 602), and said
+        let mut again = |slot: &mut Option<u32>, what: &str, value: u32| {
+            if slot.is_some_and(|old| old != value) {
+                warnings.push(format!("{what} given twice (line {line}): {what} = {value} is read, the last, as Nastran does"));
+            }
+            *slot = Some(value);
+        };
         match key.as_str() {
-            "SPC" => target.spc = Some(int_value(line, "SPC", value)?),
-            "MPC" => target.mpc = Some(int_value(line, "MPC", value)?),
-            "LOAD" => target.load = Some(int_value(line, "LOAD", value)?),
+            "SPC" => again(&mut target.spc, "SPC", int_value(line, "SPC", value)?),
+            "MPC" => again(&mut target.mpc, "MPC", int_value(line, "MPC", value)?),
+            "LOAD" => again(&mut target.load, "LOAD", int_value(line, "LOAD", value)?),
             "LABEL" => target.label = Some(value.to_string()),
             "ANALYSIS" if value.eq_ignore_ascii_case("STATICS") => {}
             "ANALYSIS" => return Err(case_error(line, format!("ANALYSIS = {value} is not read: this reader takes statics"))),
