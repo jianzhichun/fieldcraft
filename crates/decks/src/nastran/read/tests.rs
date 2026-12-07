@@ -494,3 +494,19 @@ fn rbe3_with_unequal_weights_or_um_is_refused() {
     assert!(fails(&format!("{base}RBE3,8,,5,123456,1.0,123456,1,2,3\nENDDATA\n")).contains("components other than 123"));
     assert!(fails(&format!("{base}RBE3,8,,5,123456,1.0,123,1,2\n,3,UM,1,123\nENDDATA\n")).contains("UM"));
 }
+
+
+/// CONM1 as the writer writes a point mass (masses per direction, the inertia tensor on the
+/// rotations): read back the same; coupled terms are refused by line.
+#[test]
+fn conm1_reads_back_as_written() {
+    let base = "GRID,1,,0.,0.,0.\n";
+    let r = read(&format!("{base}CONM1,5,1,,2.,0.,2.,0.,0.\n,3.,0.,0.,0.,4.,0.,0.,0.\n,-.5,6.,0.,0.,0.,.1,.2,7.\nENDDATA\n"));
+    let (_, pm) = r.model.masses().iter().next().unwrap();
+    // 2, 2, 3 t; the inertia tensor in t·mm²: [I11, I22, I33, I12, I13, I23] = [4, 6, 7, −0.5, 0.1, 0.2]
+    assert_eq!(pm.mass, Some(fieldcraft_model::Mass::Directional([2000.0, 2000.0, 3000.0])), "{pm:?}");
+    let i = pm.inertia.unwrap();
+    let want = [4.0, 6.0, 7.0, -0.5, 0.1, 0.2].map(|v| v * 1e-3);
+    assert!(i.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-12), "{i:?}");
+    assert!(fails(&format!("{base}CONM1,5,1,,2.,0.,2.,0.,0.\n,2.,1.,0.,0.\nENDDATA\n")).contains("translations coupled to rotations"));
+}

@@ -659,8 +659,9 @@ struct Bulk {
     rbe2: Vec<(u32, u32, Vec<u8>, Vec<u32>, usize, Option<u32>)>,
     /// RBE3s as read: eid, reference grid, its components, the weighted grids, line, component.
     rbe3: Vec<(u32, u32, Vec<u8>, Vec<u32>, usize, Option<u32>)>,
-    /// CONM2s: eid, grid, mass, inertia (the model's [I11, I22, I33, I12, I13, I23]), line, component.
-    masses: Vec<(u32, u32, f64, Option<[f64; 6]>, usize, Option<u32>)>,
+    /// CONM1s and CONM2s: eid, grid, card, mass per direction, inertia (the model's [I11, I22, I33,
+    /// I12, I13, I23]), line, component.
+    masses: Vec<(u32, u32, &'static str, [f64; 3], Option<[f64; 6]>, usize, Option<u32>)>,
     mpc: BTreeMap<u32, Vec<(Vec<(u32, u8, f64)>, usize)>>,
     mpcadd: BTreeMap<u32, (Vec<u32>, usize)>,
     spc1: BTreeMap<u32, BTreeMap<Vec<u8>, BTreeSet<u32>>>,
@@ -1028,7 +1029,29 @@ fn bulk(entries: &[Entry], limits: Limits) -> Result<Bulk> {
                 let c = (8..14).map(|i| e.real_or(i, "inertia", 0.0)).collect::<Result<Vec<f64>>>()?;
                 // Nastran's [I11 −I21 −I31; −I21 I22 −I32; −I31 −I32 I33]: the tensor's products are −I21, −I31, −I32
                 let inertia = c.iter().any(|v| *v != 0.0).then(|| [c[0], c[2], c[5], -c[1], -c[3], -c[4]]);
-                b.masses.push((eid, g, m, inertia, e.line, e.component));
+                b.masses.push((eid, g, "CONM2", [m; 3], inertia, e.line, e.component));
+            }
+            "CONM1" => {
+                // EID G CID M11 M21 M22 M31 M32; M33 M41 … M53; M54 … M66: the grid's 6 × 6 mass matrix
+                let eid = e.id(0, "EID")?;
+                let g = e.id(1, "G")?;
+                if e.int(2, "CID")?.is_some_and(|c| c != 0) {
+                    return Err(e.fail(format!("CONM1 {eid}: coordinate system CID {} is not read (basic only)", e.raw(2))));
+                }
+                let m = (3..24).map(|i| e.real_or(i, "Mij", 0.0)).collect::<Result<Vec<f64>>>()?;
+                // lower triangle by rows from M11: index of Mij (i ≥ j, 1-based) in m
+                let at = |i: usize, j: usize| i * (i - 1) / 2 + j - 1;
+                if [(2, 1), (3, 1), (3, 2)].iter().any(|&(i, j)| m[at(i, j)] != 0.0) {
+                    return Err(e.fail(format!("CONM1 {eid}: translational masses coupled between directions are not read")));
+                }
+                if (4..=6).any(|i| (1..=3).any(|j| m[at(i, j)] != 0.0)) {
+                    return Err(e.fail(format!("CONM1 {eid}: translations coupled to rotations (a mass offset from its grid) are not read")));
+                }
+                let mass = [m[at(1, 1)], m[at(2, 2)], m[at(3, 3)]];
+                // the rotations' block is the inertia tensor itself (no product-of-inertia sign convention)
+                let t = [m[at(4, 4)], m[at(5, 5)], m[at(6, 6)], m[at(5, 4)], m[at(6, 4)], m[at(6, 5)]];
+                let inertia = t.iter().any(|v| *v != 0.0).then_some(t);
+                b.masses.push((eid, g, "CONM1", mass, inertia, e.line, e.component));
             }
             "RBE3" => {
                 // EID (blank) REFGRID REFC; groups WTi Ci Gi,1 …; UM … not read
@@ -1552,22 +1575,29 @@ pub fn read_limited(text: &str, preset: Preset, limits: Limits) -> Result<Read> 
         out.model.add_coupling(&set, coupling).map_err(|e| error(*line, e.to_string()))?;
     }
 
-    // Point masses (CONM2), with WTMASS as on densities.
-    for (eid, g, m, inertia, line, _component) in &b.masses {
+    // Point masses (CONM1, CONM2), with WTMASS as on densities.
+    for (eid, g, card, m, inertia, line, _component) in &b.masses {
         point(*g, *line)?;
-        if *m == 0.0 && inertia.is_none() {
-            out.warnings.push(format!("CONM2 {eid} (line {line}): no mass and no inertia; left out"));
+        if m.iter().all(|v| *v == 0.0) && inertia.is_none() {
+            out.warnings.push(format!("{card} {eid} (line {line}): no mass and no inertia; left out"));
             continue;
         }
-        let mass = out.si(Quantity::Mass, m * b.wtmass, *line)?;
+        let m = [out.si(Quantity::Mass, m[0] * b.wtmass, *line)?, out.si(Quantity::Mass, m[1] * b.wtmass, *line)?, out.si(Quantity::Mass, m[2] * b.wtmass, *line)?];
         let inertia = match inertia {
             Some(i) => Some(
                 i.iter().map(|v| out.si(Quantity::RotaryInertia, v * b.wtmass, *line)).collect::<Result<Vec<f64>>>()?.try_into().unwrap_or([0.0; 6]),
             ),
             None => None,
         };
-        let set = out.add_set(format!("CONM2 {eid}"), Set { nodes: vec![*g], ..Set::default() }, *line)?;
-        let pm = PointMass { target: Target::Set(set.clone()), mass: (mass != 0.0).then_some(Mass::Isotropic(mass)), inertia };
+        let set = out.add_set(format!("{card} {eid}"), Set { nodes: vec![*g], ..Set::default() }, *line)?;
+        let mass = if m.iter().all(|v| *v == 0.0) {
+            None
+        } else if m[0] == m[1] && m[1] == m[2] {
+            Some(Mass::Isotropic(m[0]))
+        } else {
+            Some(Mass::Directional(m))
+        };
+        let pm = PointMass { target: Target::Set(set.clone()), mass, inertia };
         out.model.add_mass(&set, pm).map_err(|e| error(*line, e.to_string()))?;
     }
 
