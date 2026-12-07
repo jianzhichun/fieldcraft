@@ -2682,6 +2682,22 @@ pub const CENTRE: &[Field] = &[
     .help("Faces or edges (a hole's faces or rim give its centre), or one vertex."),
     labels("nodes", "Nodes", LabelOf::Node).help("Mesh node labels: their mean.").hint("none"),
 ];
+const SAMPLE_FRACTION: Field = range("", "Fraction", D::None, 0.0, 1.0);
+
+pub const EDGE_SAMPLE: &[Field] = &[rows_up_to(
+    "edges",
+    "Edges",
+    &[
+        reference("body", "Body", C::Body).help("A body of the open design.").req(),
+        topology("edge", "Edge", Side3::Edge, "body").help("A persistent edge name of the body.").req(),
+        list("fractions", "Fractions", &SAMPLE_FRACTION, 100_000).help("Fractions of the edge's length from its start, 0 to 1."),
+        int("count", "Count", 2, 100_000).help("Points evenly by length, both ends included (instead of fractions)."),
+    ],
+    2000,
+)
+.help("The edges to sample, each by fractions or a count.")
+.req()];
+
 pub const DATUM_POINT: &[Field] = &[
     NAME,
     variants(

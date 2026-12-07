@@ -20,6 +20,7 @@
 pub mod check;
 pub mod defeature;
 mod design;
+mod edge_sample;
 mod edges;
 pub mod face_split;
 pub mod features;
@@ -33,6 +34,7 @@ pub mod stitch;
 pub mod virtual_faces;
 
 pub use design::{DESIGN_FORMAT, Design, FeatureError, MAX_DESIGN_BYTES, design_file_limit, is_exchange_file, open_design, open_geometry};
+pub use edge_sample::EdgeSamples;
 pub use edges::{EDGE_TOLERANCE, Edge, Vertex};
 pub use features::{BodyFeatures, Curve, FeatureNode, ProfileGeometry, SketchGeometry};
 pub use heal::{Heal, HealReport, KeepEdge, StepReport};

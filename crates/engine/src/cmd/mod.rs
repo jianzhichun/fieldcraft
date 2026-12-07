@@ -88,6 +88,7 @@ pub static ALL: &[CommandSpec] = &[
     geometry::INCLUDE,
     geometry::FEATURES,
     geometry::CENTRE,
+    geometry::EDGE_SAMPLE,
     geometry::CHECK,
     geometry::TESSELLATE,
     geometry::IMPORT_MESH,

@@ -770,6 +770,7 @@ const GEOMETRY_REPLIES: &[(&str, Numbers)] = &[
         ],
     ),
     ("geometry.centre", &[("/point", Dim::Length)]),
+    ("geometry.edge.sample", &[("/edges/*/length", Dim::Length), ("/edges/*/points/*", Dim::Length)]),
     ("geometry.import.mesh", &[("/size", Dim::Length)]),
     (
         "geometry.check",

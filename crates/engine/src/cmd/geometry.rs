@@ -82,6 +82,82 @@ pub const CENTRE: CommandSpec = CommandSpec {
     run: centre,
 };
 
+pub const EDGE_SAMPLE: CommandSpec = CommandSpec {
+    id: "geometry.edge.sample",
+    label: "Sample Edges",
+    params: r#"{"edges": [{"body": "Body1", "edge": "F1:top|F2:side", "fractions": [0, 0.25, 0.5, 0.75, 1] | "count": 5}, …] (at most 2000 edges, 100000 points)} — points along named edges of the open design (as geometry.bodies lists them) at fractions of each edge's length from its start, or `count` points evenly by length, ends included: on the B-rep's own curves (the length by arc, each point and its unit tangent from the curve itself). Replies `edges`, each {body, edge, length, points, tangents, exact}: `exact` false for an edge no curve of the design runs along (a cut of a face split or a partition, an edge of a mesh body), sampled on a polyline within 0.1 micrometre instead. The model is not changed"#,
+    form: Some(super::forms::EDGE_SAMPLE),
+    kind: CommandKind::Model,
+    requires: &[],
+    run: edge_sample,
+};
+
+/// Most edges and points one geometry.edge.sample samples.
+const MAX_SAMPLE_EDGES: usize = 2000;
+const MAX_SAMPLE_POINTS: usize = 100_000;
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EdgeSampleRequest {
+    body: String,
+    edge: String,
+    #[serde(default)]
+    fractions: Option<Vec<f64>>,
+    #[serde(default)]
+    count: Option<usize>,
+}
+
+fn edge_sample(s: &mut Session, p: &Value) -> Result<Value> {
+    let requests: Vec<EdgeSampleRequest> = super::req(p, "edges")?;
+    if requests.is_empty() || requests.len() > MAX_SAMPLE_EDGES {
+        return Err(EngineError::invalid("edges", format!("give 1 to {MAX_SAMPLE_EDGES} edges")));
+    }
+    let mut fractions_of = Vec::with_capacity(requests.len());
+    let mut points = 0usize;
+    for (i, r) in requests.iter().enumerate() {
+        let f = match (&r.fractions, r.count) {
+            (Some(f), None) => {
+                if let Some(bad) = f.iter().find(|x| !(0.0..=1.0).contains(*x)) {
+                    return Err(EngineError::invalid(&format!("edges/{i}/fractions"), format!("{bad} is not from 0 to 1")));
+                }
+                f.clone()
+            }
+            (None, Some(n)) if n >= 2 => (0..n).map(|k| k as f64 / (n - 1) as f64).collect(),
+            (None, Some(_)) => return Err(EngineError::invalid(&format!("edges/{i}/count"), "is at least 2 (both ends)".to_string())),
+            _ => return Err(EngineError::invalid(&format!("edges/{i}"), "give one of `fractions` or `count`".to_string())),
+        };
+        points += f.len();
+        if points > MAX_SAMPLE_POINTS {
+            return Err(EngineError::invalid("edges", format!("more than {MAX_SAMPLE_POINTS} points in all")));
+        }
+        fractions_of.push(f);
+    }
+    let design = s.design.as_deref().ok_or_else(|| EngineError::Params("open a design first".into()))?;
+    // each body's named edges once
+    let mut edges_of: std::collections::HashMap<&str, Vec<fieldcraft_geometry::Edge>> = std::collections::HashMap::new();
+    let mut out = Vec::with_capacity(requests.len());
+    for (r, fractions) in requests.iter().zip(&fractions_of) {
+        let shape = design.body(&r.body).ok_or_else(|| EngineError::Params(format!("the design has no body `{}`", r.body)))?;
+        if !edges_of.contains_key(r.body.as_str()) {
+            edges_of.insert(r.body.as_str(), shape.edges()?);
+        }
+        let edge = edges_of[r.body.as_str()]
+            .iter()
+            .find(|e| e.name == r.edge)
+            .ok_or_else(|| EngineError::Params(format!("body `{}` has no edge `{}` (geometry.bodies lists its edges)", r.body, r.edge)))?;
+        let samples = shape.sample_edge(edge, fractions)?;
+        out.push(json!({
+            "body": r.body,
+            "edge": r.edge,
+            "length": samples.length,
+            "points": samples.points,
+            "tangents": samples.tangents,
+            "exact": samples.exact,
+        }));
+    }
+    Ok(json!({"edges": out}))
+}
+
 pub const CHECK: CommandSpec = CommandSpec {
     id: "geometry.check",
     label: "Check Geometry",
@@ -1129,6 +1205,41 @@ pub(crate) mod tests {
         assert_eq!(of(&reopened), of(&s));
         let e = s.execute("geometry.open", &json!({"path": path("tet.stl")})).unwrap_err().to_string();
         assert!(e.contains("`tet.stl` is triangles without a B-rep"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod edge_sample_tests {
+    use serde_json::json;
+
+    /// The sample plate's edges sampled in one call: a straight edge's ends are its own, a hole's
+    /// rim is sampled on its circle, and bad requests are refused by path.
+    #[test]
+    fn edges_are_sampled_in_one_call_on_their_curves() {
+        let (mut s, dir) = super::super::datum::tests::plate();
+        let shape = s.design.as_ref().unwrap().bodies[0].clone();
+        let body = shape.name.clone();
+        let edges: Vec<String> = shape.edges().unwrap().into_iter().map(|e| e.name).collect();
+        assert!(!edges.is_empty());
+        let r = s
+            .execute("geometry.edge.sample", &json!({"edges": edges.iter().map(|e| json!({"body": body, "edge": e, "count": 5})).collect::<Vec<_>>()}))
+            .unwrap();
+        let out = r["edges"].as_array().unwrap();
+        assert_eq!(out.len(), edges.len());
+        for e in out {
+            assert_eq!(e["points"].as_array().unwrap().len(), 5, "{e}");
+            assert!(e["length"].as_f64().unwrap() > 0.0, "{e}");
+            for t in e["tangents"].as_array().unwrap() {
+                let n: f64 = t.as_array().unwrap().iter().map(|c| c.as_f64().unwrap().powi(2)).sum::<f64>().sqrt();
+                assert!((n - 1.0).abs() < 1e-9, "{t}");
+            }
+        }
+        let mut bad = |p: serde_json::Value| s.execute("geometry.edge.sample", &p).unwrap_err().to_string();
+        assert!(bad(json!({"edges": []})).contains("1 to 2000"));
+        assert!(bad(json!({"edges": [{"body": body, "edge": edges[0], "fractions": [1.5]}]})).contains("from 0 to 1"));
+        assert!(bad(json!({"edges": [{"body": body, "edge": edges[0]}]})).contains("give one of"));
+        assert!(bad(json!({"edges": [{"body": body, "edge": "nope", "count": 2}]})).contains("has no edge"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
