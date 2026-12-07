@@ -160,12 +160,14 @@ impl Lamina {
     }
 }
 
-/// A ply as one element sees it: its z range from the reference surface and its plane stress
-/// matrix in the element axes.
+/// A ply as one element sees it: its z range from the reference surface, its plane stress
+/// matrix in the element axes and the angle (radians, about the normal) from the element's x axis
+/// to its 1-axis.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Ply {
     z: [f64; 2],
     q: [[f64; 3]; 3],
+    angle: f64,
 }
 
 /// A shell section as one element sees it, in the element axes: membrane–bending stiffness about
@@ -196,10 +198,8 @@ impl ShellSection {
     /// thickness, 0.5 puts the nodes on the side the normal points to).
     pub fn new(thickness: f64, offset: f64, elastic: &Elastic) -> Result<ShellSection> {
         crate::material::isotropic_constants(elastic, "shell")?;
-        if !(thickness > 0.0 && thickness.is_finite() && offset.abs() <= 0.5) {
-            return Err(Error::Invalid(format!(
-                "a shell section needs a positive thickness and an offset in −0.5..=0.5, got {thickness} and {offset}"
-            )));
+        if !(thickness > 0.0 && thickness.is_finite() && offset.is_finite()) {
+            return Err(Error::Invalid(format!("a shell section needs a positive thickness and a finite offset, got {thickness} and {offset}")));
         }
         ShellSection::layered(&[Lamina::new(thickness, 0.0, elastic, 1.0)?], offset, 0.0)
     }
@@ -210,8 +210,8 @@ impl ShellSection {
     /// stiffness of the equilibrium shear stress distribution in cylindrical bending (Whitney
     /// 1973), which is k = 5/6 for one material and G_c d²/c for a sandwich with a soft core.
     pub fn layered(plies: &[Lamina], offset: f64, theta: f64) -> Result<ShellSection> {
-        if plies.is_empty() || !(offset.abs() <= 0.5) || !theta.is_finite() {
-            return Err(Error::Invalid(format!("a layered shell section needs plies and an offset in −0.5..=0.5, got {} and {offset}", plies.len())));
+        if plies.is_empty() || !offset.is_finite() || !theta.is_finite() {
+            return Err(Error::Invalid(format!("a layered shell section needs plies and a finite offset, got {} and {offset}", plies.len())));
         }
         let t: f64 = plies.iter().map(|p| p.thickness).sum();
         let e = -offset * t;
@@ -223,7 +223,7 @@ impl ShellSection {
             let (q, g) = turned[0];
             let (a, b, d) = (t, t * e, t * t * t / 12.0 + t * e * e);
             put(&mut abd, &q, [a, b, d]);
-            out_plies.push(Ply { z: [e - t / 2.0, e + t / 2.0], q });
+            out_plies.push(Ply { z: [e - t / 2.0, e + t / 2.0], q, angle: theta + only.angle });
             let rho = only.density;
             (g.map(|g| SHEAR_CORRECTION * g * t), [1.5 / t; 2], [rho * t, rho * t * e, rho * (t * t * t / 12.0 + t * e * e)])
         } else {
@@ -237,7 +237,7 @@ impl ShellSection {
             for (k, (p, (q, _))) in plies.iter().zip(&turned).enumerate() {
                 let (z1, z2) = (z[k], z[k + 1]);
                 put(&mut abd, q, [z2 - z1, (z2 * z2 - z1 * z1) / 2.0, (z2 * z2 * z2 - z1 * z1 * z1) / 3.0]);
-                out_plies.push(Ply { z: [z1, z2], q: *q });
+                out_plies.push(Ply { z: [z1, z2], q: *q, angle: theta + p.angle });
                 inertia[0] += p.density * (z2 - z1);
                 inertia[1] += p.density * (z2 * z2 - z1 * z1) / 2.0;
                 inertia[2] += p.density * (z2 * z2 * z2 - z1 * z1 * z1) / 3.0;
@@ -277,6 +277,26 @@ impl ShellSection {
         let ply = self.plies.iter().find(|p| z <= p.z[1]).or(self.plies.last());
         let strain = [e[0] + z * k[0], e[1] + z * k[1], e[2] + z * k[2]];
         ply.map_or([0.0; 3], |p| std::array::from_fn(|a| (0..3).map(|b| p.q[a][b] * strain[b]).sum()))
+    }
+
+    /// Each ply's stress at its middle, in its own material axes: σ₁, σ₂, τ₁₂ (bottom ply first),
+    /// for membrane strains `e` and curvatures `k` -- what a Nastran composite stress table reports
+    /// per ply.
+    fn ply_stresses(&self, e: [f64; 3], k: [f64; 3]) -> Vec<[f64; 3]> {
+        self.plies
+            .iter()
+            .map(|p| {
+                let z = 0.5 * (p.z[0] + p.z[1]);
+                let strain = [e[0] + z * k[0], e[1] + z * k[1], e[2] + z * k[2]];
+                let s: [f64; 3] = std::array::from_fn(|a| (0..3).map(|b| p.q[a][b] * strain[b]).sum());
+                let (m, n) = (p.angle.cos(), p.angle.sin());
+                [
+                    m * m * s[0] + n * n * s[1] + 2.0 * m * n * s[2],
+                    n * n * s[0] + m * m * s[1] - 2.0 * m * n * s[2],
+                    -m * n * s[0] + m * n * s[1] + (m * m - n * n) * s[2],
+                ]
+            })
+            .collect()
     }
 }
 
@@ -338,6 +358,10 @@ pub struct ShellStress {
     pub bottom: Vec<[f64; 6]>,
     pub middle: Vec<[f64; 6]>,
     pub top: Vec<[f64; 6]>,
+    /// Per node, each ply's stress at its middle in its material axes (σ₁, σ₂, τ₁₂), bottom ply
+    /// first; one ply for a homogeneous section.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plies: Vec<Vec<[f64; 3]>>,
 }
 
 /// The angle about e₃ from e₁ to the projection of `axis` onto the element plane; when `axis` is
@@ -843,7 +867,7 @@ impl Shell {
         let section = &self.section;
         let abd = section.abd;
         let (t, e) = (section.thickness, section.eccentricity);
-        let mut out = ShellStress { axes: self.axes, forces: Vec::new(), bottom: Vec::new(), middle: Vec::new(), top: Vec::new() };
+        let mut out = ShellStress { axes: self.axes, forces: Vec::new(), bottom: Vec::new(), middle: Vec::new(), top: Vec::new(), plies: Vec::new() };
         for g in &nodal {
             let mut f = [0.0; 8];
             for a in 0..6 {
@@ -860,6 +884,7 @@ impl Shell {
             out.bottom.push(at(e - t / 2.0, false));
             out.middle.push(at(e, true));
             out.top.push(at(e + t / 2.0, false));
+            out.plies.push(section.ply_stresses([g[0], g[1], g[2]], [g[3], g[4], g[5]]));
         }
         Ok(out)
     }
@@ -868,6 +893,30 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A ply's stress is the section's plane stress at its middle turned into its material axes:
+    /// one isotropic ply at 30° under a membrane strain, and two plies whose middles see the
+    /// curvature with opposite signs.
+    #[test]
+    fn ply_stresses_are_in_the_material_axes_at_each_ply_middle() {
+        let (e, nu) = (210e3, 0.3);
+        let iso = Elastic::Isotropic { young: e, poisson: nu };
+        let one = ShellSection::layered(&[Lamina::new(2.0, 30.0, &iso, 1.0).unwrap()], 0.0, 0.0).unwrap();
+        let ex = 1e-3;
+        let (sx, sy) = (e / (1.0 - nu * nu) * ex, nu * e / (1.0 - nu * nu) * ex);
+        let (m, n) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
+        let got = one.ply_stresses([ex, 0.0, 0.0], [0.0; 3]);
+        let want = [m * m * sx + n * n * sy, n * n * sx + m * m * sy, -m * n * sx + m * n * sy];
+        assert_eq!(got.len(), 1);
+        for c in 0..3 {
+            assert!((got[0][c] - want[c]).abs() < 1e-9 * sx, "{got:?} {want:?}");
+        }
+        let two = ShellSection::layered(&[Lamina::new(1.0, 0.0, &iso, 1.0).unwrap(), Lamina::new(1.0, 0.0, &iso, 1.0).unwrap()], 0.0, 0.0).unwrap();
+        let k = 1e-3;
+        let p = two.ply_stresses([0.0; 3], [k, 0.0, 0.0]);
+        // ply middles at z = −0.5 and +0.5
+        assert!((p[0][0] + 0.5 * k * e / (1.0 - nu * nu)).abs() < 1e-9 && (p[1][0] - 0.5 * k * e / (1.0 - nu * nu)).abs() < 1e-9, "{p:?}");
+    }
 
     const STEEL: Elastic = Elastic::Isotropic { young: 210e3, poisson: 0.3 };
 

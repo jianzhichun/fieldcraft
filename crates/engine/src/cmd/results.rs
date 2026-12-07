@@ -167,7 +167,7 @@ fn bands(s: &mut Session, p: &Value) -> Result<Value> {
 pub const EXPORT_VTU: CommandSpec = CommandSpec {
     id: "results.export.vtu",
     label: "Export VTU",
-    params: r#"{"step": "Load", "path": "out.vtu" | "out.pvd", "mode": 1, "frames": "all|last", "encoding": "ascii|binary"} — writes a solved step as VTK XML unstructured grids for ParaView: the mesh (points in node label order, cells in element label order, arrays `node_label` and `element_label`), the step's nodal fields as point data and per-element fields as cell data. Static: displacement, rotation (with shells or beams), reaction, stress (6 components in VTK order XX, YY, ZZ, XY, YZ, XZ), von_mises, temperature (coupled steps); nonlinear static: displacement per frame, with stress and von_mises when the step's `output` requests stress, the final fields on the last; frequency: mode_shape, with mode, frequency and eigenvalue as field data; explicit: displacement and velocity per frame, cell stress, plastic_strain, damage, eroded; heat: temperature per frame, heat_flux on the last. Point array `has_result` is 0 at nodes the step has no values for (written as 0, as are values that are not finite). A `.vtu` path writes one state (the last frame, or `mode`, default 1); a `.pvd` path writes every frame or mode (`frames: "last"` only the last) as `out_0000.vtu`, … beside it and the collection listing each with its time (load factor, mode number). `encoding` ascii (default) or binary (inline base64). Fluid steps are not supported yet. Replies {files, bytes, points, cells}"#,
+    params: r#"{"step": "Load", "path": "out.vtu" | "out.pvd", "mode": 1, "frames": "all|last", "encoding": "ascii|binary"} — writes a solved step as VTK XML unstructured grids for ParaView: the mesh (points in node label order, cells in element label order, arrays `node_label` and `element_label`), the step's nodal fields as point data and per-element fields as cell data. Static: displacement, rotation (with shells or beams), reaction, reaction_moment (with shells or beams), stress (6 components in VTK order XX, YY, ZZ, XY, YZ, XZ, averaged at the nodes), von_mises, temperature (coupled steps), and per element: shell_bottom_stress / shell_middle_stress / shell_top_stress (global, VTK order, the mean of the element's corners), ply_count and ply_stress (σ1, σ2, τ12 per ply at its middle in its material axes, bottom ply first, padded with zeros to the most plies), beam_end_forces and beam_end_moments (N, V2, V3 then T, M2, M3 at end A then end B, in the beam's axes); nonlinear static: displacement per frame, with stress and von_mises when the step's `output` requests stress, the final fields on the last; frequency: mode_shape, with mode, frequency and eigenvalue as field data; explicit: displacement and velocity per frame, cell stress, plastic_strain, damage, eroded; heat: temperature per frame, heat_flux on the last. Point array `has_result` is 0 at nodes the step has no values for (written as 0, as are values that are not finite). A `.vtu` path writes one state (the last frame, or `mode`, default 1); a `.pvd` path writes every frame or mode (`frames: "last"` only the last) as `out_0000.vtu`, … beside it and the collection listing each with its time (load factor, mode number). `encoding` ascii (default) or binary (inline base64). Fluid steps are not supported yet. Replies {files, bytes, points, cells}"#,
     form: Some(super::forms::EXPORT_VTU),
     kind: CommandKind::Session,
     requires: &[Requirement::Result],
@@ -1054,7 +1054,9 @@ fn vtu_fields(
             "rotation" => Unit::Of(Q::Angle),
             "reaction" if heat => Unit::Of(Q::Power),
             "reaction" => Unit::Of(Q::Force),
-            "stress" | "von_mises" => Unit::Of(Q::Pressure),
+            "reaction_moment" | "beam_end_moments" => Unit::Of(Q::Moment),
+            "beam_end_forces" => Unit::Of(Q::Force),
+            "stress" | "von_mises" | "shell_bottom_stress" | "shell_middle_stress" | "shell_top_stress" | "ply_stress" => Unit::Of(Q::Pressure),
             "temperature" => Unit::Of(Q::Temperature),
             "velocity" => Unit::Of(Q::Velocity),
             "heat_flux" => Unit::Of(Q::HeatFlux),
@@ -1093,6 +1095,58 @@ fn vtu_fields(
                     add("rotation", point, 3, spread(nodes, &st.nodes, &st.rotation), false);
                 }
                 add("reaction", point, 3, spread(nodes, &st.nodes, &st.reaction), false);
+                if !st.shells.is_empty() || !st.beams.is_empty() {
+                    add("reaction_moment", point, 3, spread(nodes, &st.nodes, &st.reaction_moment), false);
+                }
+                // Per element (Nastran-comparable): a shell's stresses at the bottom, middle and top of
+                // its section, the mean of its corner values (the centroid of a bilinear element), and
+                // each ply's stress in its material axes; a beam's end forces and moments in its axes.
+                if !st.shells.is_empty() {
+                    let labels: Vec<u32> = st.shells.iter().map(|s| s.label).collect();
+                    let mean = |v: &[[f64; 6]]| -> [f64; 6] {
+                        let n = v.len().max(1) as f64;
+                        vtk_tensor(&std::array::from_fn(|c| v.iter().map(|x| x[c]).sum::<f64>() / n))
+                    };
+                    for (name, pick) in [
+                        ("shell_bottom_stress", 0usize),
+                        ("shell_middle_stress", 1),
+                        ("shell_top_stress", 2),
+                    ] {
+                        let values: Vec<[f64; 6]> = st
+                            .shells
+                            .iter()
+                            .map(|s| mean(match pick { 0 => &s.stress.bottom, 1 => &s.stress.middle, _ => &s.stress.top }))
+                            .collect();
+                        add(name, cell, 6, spread(elements, &labels, &values), false);
+                    }
+                    let most = st.shells.iter().map(|s| s.stress.plies.first().map_or(0, Vec::len)).max().unwrap_or(0);
+                    if most > 0 {
+                        let mut values = vec![0.0; elements.len() * 3 * most];
+                        let mut count = vec![0.0; elements.len()];
+                        for s in &st.shells {
+                            let Ok(i) = elements.binary_search(&s.label) else { continue };
+                            let corners = s.stress.plies.len().max(1) as f64;
+                            let plies = s.stress.plies.first().map_or(0, Vec::len);
+                            count[i] = plies as f64;
+                            for corner in &s.stress.plies {
+                                for (k, ply) in corner.iter().enumerate() {
+                                    for c in 0..3 {
+                                        values[i * 3 * most + 3 * k + c] += ply[c] / corners;
+                                    }
+                                }
+                            }
+                        }
+                        add("ply_count", cell, 1, count, true);
+                        add("ply_stress", cell, 3 * most, values, false);
+                    }
+                }
+                if !st.beams.is_empty() {
+                    let labels: Vec<u32> = st.beams.iter().map(|b| b.label).collect();
+                    let forces: Vec<[f64; 6]> = st.beams.iter().map(|b| { let e = &b.forces.ends; [e[0][0], e[0][1], e[0][2], e[1][0], e[1][1], e[1][2]] }).collect();
+                    let moments: Vec<[f64; 6]> = st.beams.iter().map(|b| { let e = &b.forces.ends; [e[0][3], e[0][4], e[0][5], e[1][3], e[1][4], e[1][5]] }).collect();
+                    add("beam_end_forces", cell, 6, spread(elements, &labels, &forces), false);
+                    add("beam_end_moments", cell, 6, spread(elements, &labels, &moments), false);
+                }
             }
             // The final stress on the last state, a nonlinear frame's own before it (#205).
             let (stress, von_mises) = if last {
