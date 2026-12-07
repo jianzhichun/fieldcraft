@@ -1358,7 +1358,8 @@ pub fn read_limited(text: &str, preset: Preset, limits: Limits) -> Result<Read> 
 
     // Materials (densities scaled by WTMASS).
     let mut materials: BTreeMap<u32, (String, bool)> = BTreeMap::new();
-    // a MAT1 whose G is its own: the beams' material (E, and the ν giving that G)
+    // a MAT1 whose G is its own: the beams' material (E, and the ν giving that G), made on first use
+    let mut beam_specs: BTreeMap<u32, (Material, String)> = BTreeMap::new();
     let mut beam_materials: BTreeMap<u32, String> = BTreeMap::new();
     for (&mid, m) in &b.materials {
         let mut material = m.material.clone();
@@ -1392,15 +1393,9 @@ pub fn read_limited(text: &str, preset: Preset, limits: Limits) -> Result<Read> 
                 Material { elastic: Some(Elastic::EngineeringConstants { young: [young; 3], poisson: [poisson; 3], shear: [in_plane, g, g] }), ..material.clone() };
             out.model.add_material(&name, lamina).map_err(|e| error(m.line, e.to_string()))?;
             materials.insert(mid, (name.clone(), true));
-            // beams: E in extension and bending, G = E/2(1+ν′) in torsion and shear
-            let nu_beam = young / (2.0 * g) - 1.0;
-            if !(nu_beam > -1.0 && nu_beam < 0.5) {
-                return Err(error(m.line, format!("MAT1 {mid}: E and G give a beam Poisson's ratio E/2G − 1 = {nu_beam:.4}, outside −1…0.5")));
-            }
-            let beam_name = out.name(format!("{name}_beam"));
-            let beam = Material { elastic: Some(Elastic::Isotropic { young, poisson: nu_beam }), ..material };
-            out.model.add_material(&beam_name, beam).map_err(|e| error(m.line, e.to_string()))?;
-            beam_materials.insert(mid, beam_name);
+            // beams: E in extension and bending, G = E/2(1+ν′) in torsion and shear; made when a
+            // beam uses it
+            beam_specs.insert(mid, (Material { elastic: Some(Elastic::Isotropic { young, poisson: young / (2.0 * g) - 1.0 }), ..material }, name));
             continue;
         }
         out.model.add_material(&name, material).map_err(|e| error(m.line, e.to_string()))?;
@@ -1491,6 +1486,19 @@ pub fn read_limited(text: &str, preset: Preset, limits: Limits) -> Result<Read> 
         let formulation = Formulation::default();
         let (material, kind, formulation) = match property {
             Property::Beam { mid, profile, theory, line, .. } => {
+                if let Some((beam, name)) = beam_specs.get(&mid)
+                    && !beam_materials.contains_key(&mid)
+                {
+                    let Some(Elastic::Isotropic { poisson, .. }) = beam.elastic else { unreachable!() };
+                    if !(poisson > -1.0 && poisson < 0.5) {
+                        return Err(error(line, format!(
+                            "property {pid}: MAT1 {mid}'s E and G give a beam Poisson's ratio E/2G − 1 = {poisson:.4}, outside −1…0.5; a beam of it is not read"
+                        )));
+                    }
+                    let beam_name = out.name(format!("{name}_beam"));
+                    out.model.add_material(&beam_name, beam.clone()).map_err(|e| error(line, e.to_string()))?;
+                    beam_materials.insert(mid, beam_name);
+                }
                 let (material, lamina) = match beam_materials.get(&mid) {
                     Some(name) => (name.clone(), false),
                     None => material_of(mid, line, &format!("property {pid}"))?,

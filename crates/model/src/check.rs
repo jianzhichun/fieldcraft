@@ -541,11 +541,14 @@ impl Model {
         // Nodes with rotational degrees of freedom: those of shells and beams, and reference points
         // (worked out only when a boundary condition or load needs it).
         let rotational = std::cell::OnceCell::new();
+        // a coupling's reference node has six degrees of freedom wherever it is (the solver gives a
+        // node of no element those its constraints need; one of solids it refuses by name)
+        let references: BTreeSet<u32> = self.couplings.values().filter_map(|c| c.reference_node).collect();
         let has_rotations = |t: &Target| match t {
             Target::ReferencePoint(_) => true,
             Target::Set(s) => {
                 let rotational = rotational.get_or_init(|| self.rotational_nodes(|l| resolved.planar.contains_key(&l)));
-                set_of(s).nodes.iter().any(|n| rotational.contains(n))
+                set_of(s).nodes.iter().any(|n| rotational.contains(n) || references.contains(n))
             }
         };
 

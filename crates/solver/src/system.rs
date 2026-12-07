@@ -749,6 +749,11 @@ impl Mesh {
         let mut labels: Vec<u32> = elements.iter().flat_map(|e| e.nodes.iter().copied()).collect();
         labels.extend(trusses.iter().flat_map(|e| e.2.iter().copied()));
         labels.extend(structural.iter().flat_map(|e| e.2.iter().copied()));
+        labels.sort_unstable();
+        labels.dedup();
+        // the nodes of elements: a node of none that a constraint uses gets six degrees of freedom
+        // below, even when a point mass also needs its translations there
+        let on_elements = labels.clone();
         labels.extend(needs.iter().map(|n| n.0).filter(|l| model.node(*l).is_some()));
         labels.sort_unstable();
         labels.dedup();
@@ -758,9 +763,10 @@ impl Mesh {
             constrained.extend(c.reference_node);
             constrained.extend(resolved.sets.get(&c.set).map(|s| s.nodes.as_slice()).unwrap_or_default());
         }
-        let constraint_labels: Vec<u32> = constrained.into_iter().filter(|l| labels.binary_search(l).is_err() && model.node(*l).is_some()).collect();
+        let constraint_labels: Vec<u32> = constrained.into_iter().filter(|l| on_elements.binary_search(l).is_err() && model.node(*l).is_some()).collect();
         labels.extend(&constraint_labels);
         labels.sort_unstable();
+        labels.dedup();
         let mut coupled: BTreeSet<&str> = model.couplings().values().map(|c| c.reference_point.as_str()).filter(|n| !n.is_empty()).collect();
         coupled.extend(model.equations().values().flat_map(|e| e.reference_points()));
         let discrete_labels: BTreeSet<u32> = needs.iter().map(|n| n.0).collect();
