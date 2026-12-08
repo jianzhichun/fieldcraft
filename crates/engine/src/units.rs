@@ -848,6 +848,16 @@ const STATIC: &[(&str, Dim)] = &[
     ("/max_temperature/value", Dim::Temperature),
     ("/energy/strain_energy", Dim::Of(Quantity::Energy)),
     ("/energy/external_work", Dim::Of(Quantity::Energy)),
+    // a series (solve.static `steps`): the same summary per step
+    ("/steps/*/max_displacement/value", Dim::Length),
+    ("/steps/*/max_von_mises/value", Dim::Stress),
+    ("/steps/*/applied_total", Dim::Force),
+    ("/steps/*/reaction_total", Dim::Force),
+    ("/steps/*/reference_points/*/displacement", Dim::Motion),
+    ("/steps/*/reference_points/*/reaction", Dim::Reaction),
+    ("/steps/*/max_temperature/value", Dim::Temperature),
+    ("/steps/*/energy/strain_energy", Dim::Of(Quantity::Energy)),
+    ("/steps/*/energy/external_work", Dim::Of(Quantity::Energy)),
 ];
 
 /// A nonlinear static step's summary.

@@ -644,6 +644,12 @@ fn a_series_of_static_steps_solves_each_as_alone() {
     read(&mut series);
     let r = series.execute("solve.static", &json!({"steps": steps})).unwrap();
     assert_eq!(r["steps"].as_array().unwrap().len(), 4, "{r}");
+    // each step's summary in the display units, as the step's own reply gives it
+    let one = alone.execute("solve.static", &json!({"step": "C1"})).unwrap();
+    for key in ["max_displacement", "max_von_mises"] {
+        assert_eq!(r["steps"][0][key]["value"], one[key]["value"], "{key}: {r} against {one}");
+    }
+    assert_eq!(r["steps"][0]["reaction_total"], one["reaction_total"], "{r} against {one}");
     let mut all = Session::default();
     read(&mut all);
     all.execute("solve.run", &json!({})).unwrap();
