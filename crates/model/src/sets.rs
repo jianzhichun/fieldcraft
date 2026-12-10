@@ -67,6 +67,11 @@ impl Set {
         if self.is_empty() {
             return Err(Error::Invalid("a set needs geometry, nodes, elements, element faces or element edges".into()));
         }
+        if self.component && self.elements.is_empty() && self.geometry.is_empty() {
+            return Err(Error::Invalid(
+                "a component groups elements: give `elements` or `geometry`, not only nodes, element faces or element edges".into(),
+            ));
+        }
         if self.geometry.len() > MAX_SET_REFERENCES {
             return Err(Error::Limit(format!("a set names at most {MAX_SET_REFERENCES} geometry entities")));
         }

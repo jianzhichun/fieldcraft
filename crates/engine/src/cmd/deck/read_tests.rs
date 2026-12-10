@@ -831,4 +831,43 @@ fn generalized_plane_strain_rows_on_a_set_with_the_reference_node_solve_to_theor
     let expected = force * thickness / (constrained * area);
     let uz = reply["reference_points"][0]["displacement"][2].as_f64().unwrap();
     assert!(close(uz, expected, expected), "Uz {uz} vs {expected}");
+
+#[test]
+fn component_sets_write_as_hypermesh_components_and_read_back() {
+    let dir = folder();
+    let path = dir.join("components.bdf");
+    let mut s = Session::default();
+    s.execute("model.units", &json!({"system":"mm-t-s-N-MPa"})).unwrap();
+    let m = s
+        .execute("mesh.shell.faces", &json!({"plates":[{"name":"Floor","outline":[[0,0,0],[100,0,0],[100,60,0],[0,60,0]]}],"size":10,"name":"Shell"}))
+        .unwrap();
+    let n = m["elements"].as_u64().unwrap() as u32;
+    s.run_script(&json!([
+        {"command":"model.material.create","params":{"name":"Steel","elastic":{"type":"isotropic","young":"210 GPa","poisson":0.3}}},
+        {"command":"model.set.create","params":{"name":"FLOOR_PART","elements":(1..=n).collect::<Vec<u32>>(),"component":true}},
+        {"command":"model.section.create","params":{"name":"FloorSection","set":"FLOOR_PART","material":"Steel","kind":{"type":"shell","thickness":"2 mm"}}},
+        {"command":"model.step.create","params":{"name":"Load","procedure":{"type":"static"}}}
+    ]))
+    .unwrap();
+    // A component groups elements: a set of nodes alone is refused.
+    let e = s.execute("model.set.create", &json!({"name":"tips","nodes":[1],"component":true})).unwrap_err().to_string();
+    assert!(e.starts_with("invalid input: "), "{e}");
+    let r = s.execute("deck.write", &json!({"format":"nastran","path":path})).unwrap();
+    assert!(!r["warnings"].to_string().contains("also in component"), "{r}");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.lines().any(|l| l.starts_with("$HMNAME COMP") && l.contains("\"FLOOR_PART\"")), "{text}");
+    s.execute("deck.read", &json!({"format":"nastran","path":path,"units":"mm-t-s-N-MPa"})).unwrap();
+    assert!(s.model.sets().get("FLOOR_PART").is_some_and(|x| x.component), "{:?}", s.model.sets().keys().collect::<Vec<_>>());
+}
+
+#[test]
+fn overlapping_components_warn_when_written() {
+    let dir = folder();
+    let path = dir.join("overlap.bdf");
+    let mut s = bar();
+    s.execute("model.set.create", &json!({"name":"A","elements":[1, 2],"component":true})).unwrap();
+    s.execute("model.set.create", &json!({"name":"B","elements":[2],"component":true})).unwrap();
+    let r = s.execute("deck.write", &json!({"format":"nastran","path":path})).unwrap();
+    let w = r["warnings"].to_string();
+    assert!(w.contains("set `B`") && w.contains("1 of its elements are also in component `A`"), "{w}");
 }

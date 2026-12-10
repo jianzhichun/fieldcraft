@@ -111,6 +111,38 @@ pub fn component_map(model: &Model, r: &Resolved) -> Vec<(String, String)> {
     components(model, r).map
 }
 
+/// One warning per pair of component sets that share elements: a deck writes an element under
+/// one component only, the first in [`components`]' order (by first element), so the later set
+/// loses those elements.
+pub fn component_overlaps(model: &Model, r: &Resolved) -> Vec<fieldcraft_model::Diagnostic> {
+    let mut sets: Vec<(&str, &[u32])> = model
+        .sets()
+        .iter()
+        .filter(|(_, s)| s.component)
+        .map(|(n, _)| (n.as_str(), r.sets.get(n).map(|s| s.elements.as_slice()).unwrap_or_default()))
+        .collect();
+    sets.sort_by_key(|(_, e)| e.first().copied());
+    let mut owner: BTreeMap<u32, &str> = BTreeMap::new();
+    let mut lost: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+    for (name, elements) in sets {
+        for &e in elements {
+            match owner.get(&e) {
+                Some(&first) => *lost.entry((first, name)).or_default() += 1,
+                None => {
+                    owner.insert(e, name);
+                }
+            }
+        }
+    }
+    lost.into_iter()
+        .map(|((first, later), n)| fieldcraft_model::Diagnostic {
+            severity: fieldcraft_model::Severity::Warning,
+            subject: format!("set `{later}`"),
+            message: format!("{n} of its elements are also in component `{first}`; a deck writes them under `{first}` only"),
+        })
+        .collect()
+}
+
 /// The components a deck writes: its component sets first, then the elements they leave grouped
 /// by the geometry body they fill, in first-element order.
 pub(crate) struct Components<'m> {

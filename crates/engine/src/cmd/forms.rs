@@ -87,6 +87,9 @@ pub const SET: &[Field] = &[
     sides("edges", "Element edges", Side::Edge)
         .help("Element edges as element:edge (local edge number), ranges of elements sharing one: 1-20:3, 25:1.")
         .hint("element:edge, e.g. 1-20:3"),
+    flag("component", "Component")
+        .help("The set's elements are one component (a HyperMesh component): a deck that keeps components writes them together under the set's name. Element or geometry sets only.")
+        .def("false"),
 ];
 
 const ELASTIC: Field = variants(
