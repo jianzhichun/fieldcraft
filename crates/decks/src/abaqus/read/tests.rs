@@ -710,3 +710,31 @@ fn expansion_is_the_materials_thermal_strain() {
     assert!((a - 1.8e-5).abs() < 1e-12, "{a}");
     assert!((thermal.reference_temperature - 20.0).abs() < 1e-9);   // ZERO=20, the test reads in SI: temperatures are already kelvin
 }
+
+/// A `*CONTACT PAIR` of two element surfaces becomes a pair contact with the interaction's
+/// friction; the deck lists the secondary (slave) surface first.
+#[test]
+fn contact_pair_reads_surfaces_and_friction() {
+    let input = "*NODE\n1,0,0,0\n2,1,0,0\n3,1,1,0\n4,0,1,0\n5,0,0,1\n6,1,0,1\n7,1,1,1\n8,0,1,1\n\
+*ELEMENT,TYPE=C3D8,ELSET=Lower\n1,1,2,3,4,5,6,7,8\n\
+*SURFACE,NAME=S2;JGJ_BOTTOM,TYPE=ELEMENT\n1, S1\n*SURFACE,NAME=S1;TIM_TOP,TYPE=ELEMENT\n1, S2\n\
+*SURFACE INTERACTION,NAME=I1;DISK_SOFT\n*FRICTION\n0.2,\n\
+*CONTACT PAIR,INTERACTION=I1;DISK_SOFT,TYPE=SURFACE TO SURFACE\nS1;TIM_TOP, S2;JGJ_BOTTOM\n\
+*MATERIAL,NAME=Steel\n*ELASTIC\n1000.,0.3\n*SOLID SECTION,ELSET=Lower,MATERIAL=Steel\n";
+    let got = read(input).unwrap();
+    let contact = got.model.contacts().values().next().expect("one contact");
+    let fieldcraft_model::ContactSurfaces::Pair { main, secondary } = &contact.surfaces else { panic!() };
+    assert_eq!((main.as_str(), secondary.as_str()), ("S2_JGJ_BOTTOM", "S1_TIM_TOP"));
+    assert_eq!(contact.friction.static_coefficient, 0.2);
+    assert_eq!(contact.friction.kinetic, None);
+}
+
+/// An exponential (or any other non-hard) pressure-overclosure law is not a penalty contact: the
+/// read is refused at its line instead of silently solving a different interface.
+#[test]
+fn an_exponential_pressure_overclosure_is_refused() {
+    let input = "*NODE\n1,0,0,0\n*SURFACE INTERACTION,NAME=Soft\n*SURFACE BEHAVIOR,PRESSURE-OVERCLOSURE=EXPONENTIAL\n0.001, 0.1\n";
+    let message = read(input).unwrap_err().to_string();
+    assert!(message.contains("PRESSURE-OVERCLOSURE=EXPONENTIAL"), "{message}");
+    assert!(message.contains("penalty"), "{message}");
+}

@@ -134,6 +134,13 @@ the current document; save existing work before running it in a session you are 
   the values carry into later steps, as for `CLOAD`. `INITIAL CONDITIONS, TYPE=TEMPERATURE` becomes
   the model's initial temperature field. Temperatures are stored in kelvin (the deck's degrees).
   Gradients through a section and temperatures read from a file are refused.
+- Contact: `SURFACE INTERACTION` with `FRICTION` (one isotropic coefficient; the static and the
+  kinetic value are the same) and `CONTACT PAIR, TYPE=SURFACE TO SURFACE` between two element-based
+  surfaces (the deck lists the secondary, slave surface first) become a pair contact of the model,
+  solved by the nonlinear static step's mortar contact. `SURFACE BEHAVIOR` with a pressure-overclosure
+  law other than the default hard contact (exponential, linear, tabular) is refused by line: the
+  model's contact is an augmented-Lagrangian penalty, not that law. Node-based surfaces, other
+  contact types and a pair on a surface without element faces are refused as well.
 - `EXPANSION` (`ISO` one coefficient, `ORTHO` three, `ZERO` the zero-strain reference temperature)
   is the material's thermal expansion, so temperatures strain the model.
 - `STEP, PERTURBATION` on `STATIC`: the step's own loads about the base state's boundary

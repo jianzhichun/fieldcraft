@@ -450,6 +450,10 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
     let mut transform_targets = Vec::new();
     // *INITIAL CONDITIONS, TYPE=TEMPERATURE rows: (node or set as written, value, line).
     let mut initial_temperatures: Vec<(String, f64, usize)> = Vec::new();
+    // *SURFACE INTERACTION: name → (its friction, its line); the open one, and the pairs that use them.
+    let mut interactions: BTreeMap<String, (fieldcraft_model::Friction, usize)> = BTreeMap::new();
+    let mut interaction: Option<String> = None;
+    let mut contact_pairs: Vec<(String, String, fieldcraft_model::Friction, usize)> = Vec::new();
     // The node coordinate system (`*SYSTEM`), couplings and equations, applied after the sets.
     let mut system: Option<constraints::Frame> = None;
     let (mut kinematic, mut equation_list) = (Vec::new(), Vec::new());
@@ -764,6 +768,53 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
                         }
                         _ => return Err(error(line, format!("unsupported or incomplete constant *ELASTIC TYPE={typ}"))),
                     });
+                }
+            }
+            "SURFACEINTERACTION" => {
+                block.only(&["NAME"])?;
+                let name = named(block.required("NAME")?, line, renames)?.to_ascii_uppercase();
+                interaction = Some(name.clone());
+                interactions.entry(name).or_insert((fieldcraft_model::Friction::default(), line));
+            }
+            "FRICTION" => {
+                let name = interaction.clone().ok_or_else(|| error(line, "*FRICTION outside a *SURFACE INTERACTION"))?;
+                block.only(&[])?;
+                let v = values(block)?;
+                if v.len() != 1 {
+                    return Err(error(line, "*FRICTION: only the isotropic coefficient is read (one value per row)"));
+                }
+                if let Some(row) = interactions.get_mut(&name) {
+                    row.0 = fieldcraft_model::Friction { static_coefficient: v[0], kinetic: None, decay: 0.0 };
+                }
+            }
+            "SURFACEBEHAVIOR" => {
+                let name = interaction.clone().ok_or_else(|| error(line, "*SURFACE BEHAVIOR outside a *SURFACE INTERACTION"))?;
+                block.only(&["PRESSURE-OVERCLOSURE"])?;
+                let law = canonical(block.value("PRESSURE-OVERCLOSURE").unwrap_or("HARD"));
+                // The model's contact is an augmented-Lagrangian penalty: Abaqus's exponential,
+                // linear or tabular pressure-overclosure is a different law, so it is refused
+                // rather than silently swapped for a penalty.
+                if law != "HARD" {
+                    return Err(error(line, format!("*SURFACE BEHAVIOR PRESSURE-OVERCLOSURE={law} of interaction `{name}` is not read: the contact here is a penalty contact; use the default hard contact or remove the block")));
+                }
+            }
+            "CONTACTPAIR" => {
+                block.only(&["INTERACTION", "TYPE"])?;
+                let typ = canonical(block.value("TYPE").unwrap_or("SURFACETOSURFACE"));
+                if typ != "SURFACETOSURFACE" {
+                    return Err(error(line, format!("*CONTACT PAIR TYPE={typ} is not read: surface-to-surface only")));
+                }
+                let interaction_name = named(block.required("INTERACTION")?, line, renames)?.to_ascii_uppercase();
+                let (friction, at) = interactions.get(&interaction_name).cloned().ok_or_else(|| error(line, format!("*CONTACT PAIR names interaction `{interaction_name}`, which is not defined")))?;
+                for row in &block.rows {
+                    let f = row_fields(row.text, row.line)?;
+                    if f.len() != 2 || f.iter().any(|v| v.is_empty()) {
+                        return Err(error(row.line, "*CONTACT PAIR expects two element surfaces (secondary, main)"));
+                    }
+                    // Abaqus lists the slave surface first: it is the model's secondary.
+                    let secondary = key(&f[0], row.line, renames)?;
+                    let main = key(&f[1], row.line, renames)?;
+                    contact_pairs.push((main, secondary, friction, at));
                 }
             }
             "EXPANSION" => {
@@ -1138,6 +1189,22 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
         let spelling = names.get(&name).ok_or_else(|| error(1, "missing set spelling"))?;
         model.add_set(spelling, set).map_err(|e| error(1, e.to_string()))?;
     }
+    // *CONTACT PAIR: each row becomes a pair contact on the two element surfaces, with the
+    // interaction's friction. The surfaces must exist and carry element faces.
+    for (k, (main, secondary, friction, at)) in contact_pairs.into_iter().enumerate() {
+        let spelling = |key: String| names.get(&key).cloned().unwrap_or(key);
+        let (main, secondary) = (spelling(main), spelling(secondary));
+        for name in [&main, &secondary] {
+            let set = model.set(name).ok_or_else(|| error(at, format!("*CONTACT PAIR names surface `{name}`, which is not defined")))?;
+            if set.faces.is_empty() && set.edges.is_empty() {
+                return Err(error(at, format!("*CONTACT PAIR surface `{name}` has no element faces (an element-based *SURFACE is needed)")));
+            }
+        }
+        let mut contact = fieldcraft_model::Contact::new(fieldcraft_model::ContactSurfaces::Pair { main, secondary });
+        contact.friction = friction;
+        model.add_contact(&format!("ContactPair{}", k + 1), contact).map_err(|e| error(at, e.to_string()))?;
+    }
+
     let added = constraints::apply(&mut model, kinematic, couplings, &node_surfaces, equation_list, &expanded_nodes, &names, &units, renames)?;
     if model.couplings().len() - added.couplings > added.kinematic {
         warnings.push(format!(
