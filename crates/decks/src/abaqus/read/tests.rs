@@ -658,3 +658,55 @@ fn a_section_mixing_generalized_and_plain_plane_strain_is_refused() {
     let message = read(&deck).unwrap_err().to_string();
     assert!(message.contains("mixes element types"), "{message}");
 }
+
+/// Abaqus names may hold `;`, spaces and other punctuation: they become legal model names with the
+/// original kept in `renamed`; two deck names that would collapse into one are refused by line.
+#[test]
+fn punctuated_names_become_legal_and_keep_their_original() {
+    let input = "*NODE\n1,0,0,0\n2,1,0,0\n3,0,1,0\n*ELEMENT,TYPE=T3D2,ELSET=P1;DIE\n1,1,2\n*NSET,NSET=Top Set\n2\n*MATERIAL,NAME=M1;DIE ELASTIC\n*ELASTIC\n1000.,0.3\n*SOLID SECTION,ELSET=P1;DIE,MATERIAL=M1;DIE ELASTIC\n";
+    let got = read(input).unwrap();
+    assert!(got.model.set("P1_DIE").is_some(), "{:?}", got.model.sets().keys());
+    assert!(got.model.materials().contains_key("M1_DIEELASTIC"), "{:?}", got.model.materials().keys());
+    assert!(got.renamed.contains(&("P1;DIE".to_string(), "P1_DIE".to_string())), "{:?}", got.renamed);
+    // the lexer drops the blank in a parameter value
+    assert!(got.renamed.contains(&("M1;DIEELASTIC".to_string(), "M1_DIEELASTIC".to_string())), "{:?}", got.renamed);
+    let clash = "*NODE\n1,0,0,0\n*ELEMENT,TYPE=T3D2,ELSET=A;B\n1,1,1\n*ELEMENT,TYPE=T3D2,ELSET=A:B\n2,1,1\n";
+    let message = read(clash).unwrap_err().to_string();
+    assert!(message.contains("both become"), "{message}");
+}
+
+/// `*STEP INC` and the `*STATIC` increment row are the nonlinear step's controls; NLGEOM=YES turns
+/// the step into a large-displacement nonlinear static one instead of refusing the history.
+#[test]
+fn inc_increments_and_nlgeom_become_a_nonlinear_static_step() {
+    let input = "*NODE\n1,0,0,0\n2,1,0,0\n*ELEMENT,TYPE=T3D2,ELSET=Bar\n1,1,2\n*NSET,NSET=Root\n1\n*NSET,NSET=Tip\n2\n*MATERIAL,NAME=Steel\n*ELASTIC\n1000.,0.3\n*SOLID SECTION,ELSET=Bar,MATERIAL=Steel\n*INITIAL CONDITIONS,TYPE=TEMPERATURE\nRoot, 100.\n*STEP,NAME=Push,INC=1000,NLGEOM=YES\n*STATIC\n0.1, 1., 1.E-8, 0.1\n*BOUNDARY\nRoot,1,3,0.\n*TEMPERATURE\nTip, 250.\n*END STEP\n";
+    let got = read_analysis_limited(input, Preset::MmTonneS, Limits::default()).unwrap();
+    assert_eq!(got.model.steps().len(), 1, "{:?}", got.warnings);
+    let step = &got.model.steps()[0];
+    let Procedure::NonlinearStatic(nl) = &step.procedure else { panic!("{:?}", step.procedure) };
+    assert!(nl.nonlinear_geometry);
+    assert_eq!(nl.max_increments, 1000);
+    assert!((nl.initial_increment - 0.1).abs() < 1e-12 && (nl.max_increment - 0.1).abs() < 1e-12 && (nl.min_increment - 1e-8).abs() < 1e-15);
+    assert_eq!(step.boundary_conditions.len(), 1);
+    let temperatures: Vec<_> = step.loads.iter().filter_map(|n| match &got.model.loads()[n.as_str()] {
+        fieldcraft_model::Load::Temperature { target, value } => Some((target.set().map(str::to_string), *value)),
+        _ => None,
+    }).collect();
+    assert_eq!(temperatures.len(), 1, "{:?}", step.loads);
+    let (set, value) = &temperatures[0];
+    assert_eq!(got.model.set(set.as_deref().unwrap()).unwrap().nodes, vec![2]);
+    assert!((*value - 523.15).abs() < 1e-9, "{value}");   // 250 °C, stored in kelvin
+    let Some(fieldcraft_model::InitialField::Temperature { values, .. }) = got.model.initial_fields().values().next() else { panic!() };
+    assert_eq!(values.get(&1), Some(&373.15));   // 100 °C
+}
+
+/// The expansion coefficient and its zero-reference temperature are the material's thermal strain.
+#[test]
+fn expansion_is_the_materials_thermal_strain() {
+    let input = "*NODE\n1,0,0,0\n2,1,0,0\n*ELEMENT,TYPE=T3D2,ELSET=Bar\n1,1,2\n*MATERIAL,NAME=Steel\n*ELASTIC\n1000.,0.3\n*EXPANSION,TYPE=ISO,ZERO=20.\n1.8E-5,\n*SOLID SECTION,ELSET=Bar,MATERIAL=Steel\n";
+    let got = read(input).unwrap();
+    let thermal = got.model.materials()["Steel"].thermal.as_ref().unwrap();
+    let Some(fieldcraft_model::Directional::Isotropic(a)) = thermal.expansion else { panic!() };
+    assert!((a - 1.8e-5).abs() < 1e-12, "{a}");
+    assert!((thermal.reference_temperature - 20.0).abs() < 1e-9);   // ZERO=20, the test reads in SI: temperatures are already kelvin
+}

@@ -75,6 +75,8 @@ pub struct Read {
     pub(crate) unknown_all: Vec<Unknown>,
     pub unknown_count: usize,
     pub warnings: Vec<String>,
+    /// Deck names that had to change to be legal model names: (as written, as imported).
+    pub renamed: Vec<(String, String)>,
     pub(crate) transforms: Vec<TransformRecord>,
     /// Node-set names (upper case) that hold generalized plane strain reference nodes, mapped to
     /// those reference nodes' labels (sorted).
@@ -145,13 +147,62 @@ fn label(s: &str, line: usize) -> Result<u32> {
     }
     Ok(n)
 }
-fn named(value: &str, line: usize) -> Result<String> {
-    let name = unquote(value, line)?;
-    fieldcraft_model::check_name("imported", &name).map_err(|e| error(line, e.to_string()))?;
-    Ok(name)
+/// A name as Abaqus wrote it, made legal for the model: a letter, then letters, digits, `_` or
+/// `-`, at most 64 characters. Anything else (Abaqus allows spaces, `;`, `/`, …) becomes `_`, a
+/// name that does not start with a letter gets an `N` in front, an over-long one is cut. The
+/// original is kept in [`Renames`] so the reply can say which model name each deck name became.
+fn legal_name(name: &str) -> String {
+    if fieldcraft_model::check_name("imported", name).is_ok() {
+        return name.to_string();
+    }
+    let mut out = String::new();
+    for c in name.trim().chars() {
+        out.push(if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' });
+    }
+    while out.contains("__") {
+        out = out.replace("__", "_");
+    }
+    let out = out.trim_matches(['_', '-']).to_string();
+    let mut out = if out.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) { out } else { format!("N{out}") };
+    out.truncate(fieldcraft_model::MAX_NAME_LEN);
+    if out.is_empty() { out = "N".to_string(); }
+    out
 }
-fn key(value: &str, line: usize) -> Result<String> {
-    Ok(named(value, line)?.to_ascii_uppercase())
+
+/// The deck's names that had to change, and which legal name each one holds, so two different
+/// deck names cannot silently become one model name.
+#[derive(Debug, Default)]
+pub(crate) struct Renames {
+    /// legal name → the deck name it came from.
+    origin: std::cell::RefCell<BTreeMap<String, String>>,
+    /// (deck name, legal name) in first-seen order.
+    pub changed: std::cell::RefCell<Vec<(String, String)>>,
+}
+
+impl Renames {
+    fn legal(&self, raw: &str, line: usize) -> Result<String> {
+        let name = legal_name(raw);
+        let mut origin = self.origin.borrow_mut();
+        if let Some(old) = origin.get(&name) {
+            if old != raw {
+                return Err(error(line, format!("deck names `{old}` and `{raw}` both become `{name}`; rename one of them in the deck")));
+            }
+        } else {
+            if name != raw {
+                self.changed.borrow_mut().push((raw.to_string(), name.clone()));
+            }
+            origin.insert(name.clone(), raw.to_string());
+        }
+        Ok(name)
+    }
+}
+
+fn named(value: &str, line: usize, renames: &Renames) -> Result<String> {
+    let name = unquote(value, line)?;
+    renames.legal(&name, line)
+}
+fn key(value: &str, line: usize, renames: &Renames) -> Result<String> {
+    Ok(named(value, line, renames)?.to_ascii_uppercase())
 }
 fn row_fields(text: &str, line: usize) -> Result<Vec<String>> {
     let mut values = fields(text, line)?;
@@ -380,6 +431,7 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
     let units = DisplaySystem::new(preset);
     let mut model = Model::default();
     model.set_display_units(Some(units.clone()));
+    let renames = &Renames::default();
     let mut names = BTreeMap::new();
     let mut mat_names = BTreeMap::new();
     let mut materials: BTreeMap<String, (Material, usize)> = BTreeMap::new();
@@ -396,6 +448,8 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
     let mut distributions: BTreeMap<String, DistributionRecord> = BTreeMap::new();
     let (mut unknown, mut unknown_all, mut unknown_count) = (Vec::new(), Vec::new(), 0usize);
     let mut transform_targets = Vec::new();
+    // *INITIAL CONDITIONS, TYPE=TEMPERATURE rows: (node or set as written, value, line).
+    let mut initial_temperatures: Vec<(String, f64, usize)> = Vec::new();
     // The node coordinate system (`*SYSTEM`), couplings and equations, applied after the sets.
     let mut system: Option<constraints::Frame> = None;
     let (mut kinematic, mut equation_list) = (Vec::new(), Vec::new());
@@ -455,7 +509,7 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
                 if block.value("SYSTEM").is_some_and(|s| canonical(s) != "R") {
                     return Err(error(line, "*NODE coordinate-system transforms are unsupported; Cartesian SYSTEM=R only"));
                 }
-                let set = block.value("NSET").map(|s| named(s, line)).transpose()?.map(|name| name_entry(&mut names, &name, line)).transpose()?;
+                let set = block.value("NSET").map(|s| named(s, line, renames)).transpose()?.map(|name| name_entry(&mut names, &name, line)).transpose()?;
                 for (index, row) in block.rows.iter().enumerate() {
                     check_work(index)?;
                     let f = row_fields(row.text, row.line)?;
@@ -491,7 +545,7 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
             "ELEMENT" => {
                 block.only(&["TYPE", "ELSET"])?;
                 let typ = Type::parse(block.required("TYPE")?, line)?;
-                let set = block.value("ELSET").map(|s| named(s, line)).transpose()?.map(|name| name_entry(&mut names, &name, line)).transpose()?;
+                let set = block.value("ELSET").map(|s| named(s, line, renames)).transpose()?.map(|name| name_entry(&mut names, &name, line)).transpose()?;
                 let mut pending: Option<ElementRecord> = None;
                 for (index, row) in block.rows.iter().enumerate() {
                     check_work(index)?;
@@ -536,13 +590,13 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
             }
             "NSET" | "ELSET" => {
                 block.only(if k == "NSET" { &["NSET", "GENERATE", "ELSET"] } else { &["ELSET", "GENERATE"] })?;
-                let name = named(block.required(k)?, line)?;
+                let name = named(block.required(k)?, line, renames)?;
                 let name = name_entry(&mut names, &name, line)?;
                 if k == "NSET" && block.value("ELSET").is_some() {
                     if block.params.contains_key("GENERATE") || !block.rows.is_empty() {
                         return Err(error(line, "NSET from ELSET has no data or GENERATE"));
                     }
-                    node_from_element_sets.push((name, key(block.required("ELSET")?, line)?, line));
+                    node_from_element_sets.push((name, key(block.required("ELSET")?, line, renames)?, line));
                     continue;
                 }
                 let raw = if k == "NSET" { nsets.entry(name).or_default() } else { elsets.entry(name).or_default() };
@@ -591,7 +645,7 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
                             let member = if value.bytes().next().is_some_and(|c| c.is_ascii_digit() || c == b'-' || c == b'+') {
                                 Member::Label(label(&value, row.line)?, row.line)
                             } else {
-                                Member::Ref(key(&value, row.line)?, row.line)
+                                Member::Ref(key(&value, row.line, renames)?, row.line)
                             };
                             append_member(raw, member, &mut budget, member_limit, row.line)?;
                         }
@@ -600,7 +654,7 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
             }
             "SURFACE" if block.value("TYPE").is_some_and(|t| canonical(t) == "NODE") => {
                 block.only(&["TYPE", "NAME"])?;
-                let name = key(block.required("NAME")?, line)?;
+                let name = key(block.required("NAME")?, line, renames)?;
                 let mut rows = Vec::new();
                 for (index, row) in block.rows.iter().enumerate() {
                     check_work(index)?;
@@ -635,7 +689,7 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
                     }
                     continue;
                 }
-                let name = named(block.required("NAME")?, line)?;
+                let name = named(block.required("NAME")?, line, renames)?;
                 name_entry(&mut names, &name, line)?;
                 let mut rows = Vec::new();
                 for (index, row) in block.rows.iter().enumerate() {
@@ -653,7 +707,7 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
                 if !block.rows.is_empty() {
                     return Err(error(line, "*MATERIAL has no data lines"));
                 }
-                let name = named(block.required("NAME")?, line)?;
+                let name = named(block.required("NAME")?, line, renames)?;
                 let name = name_entry(&mut mat_names, &name, line)?;
                 if materials.insert(name.clone(), (Material::default(), line)).is_some() {
                     return Err(error(line, "duplicate material"));
@@ -712,6 +766,50 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
                     });
                 }
             }
+            "EXPANSION" => {
+                let name = material.as_ref().ok_or_else(|| error(line, "*EXPANSION outside a supported *MATERIAL block"))?;
+                block.only(&["TYPE", "ZERO"])?;
+                let v = values(block)?;
+                let m = materials.get_mut(name).ok_or_else(|| error(line, "missing active material"))?;
+                let typ = canonical(block.value("TYPE").unwrap_or("ISO"));
+                let thermal = m.0.thermal.get_or_insert_with(fieldcraft_model::Thermal::default);
+                if thermal.expansion.is_some() {
+                    return Err(error(line, "duplicate *EXPANSION"));
+                }
+                // ISO: one coefficient; ORTHO: three; a zero-reference temperature is in the deck's
+                // units, the material's reference_temperature in kelvin.
+                thermal.expansion = Some(match typ.as_str() {
+                    "ISO" | "ISOTROPIC" if v.len() == 1 => fieldcraft_model::Directional::Isotropic(quantity(&units, Quantity::ThermalExpansion, v[0], line)?),
+                    "ORTHO" | "ORTHOTROPIC" if v.len() == 3 => fieldcraft_model::Directional::Orthotropic([
+                        quantity(&units, Quantity::ThermalExpansion, v[0], line)?,
+                        quantity(&units, Quantity::ThermalExpansion, v[1], line)?,
+                        quantity(&units, Quantity::ThermalExpansion, v[2], line)?,
+                    ]),
+                    _ => return Err(error(line, format!("*EXPANSION TYPE={typ} with {} values", v.len()))),
+                });
+                if let Some(zero) = block.value("ZERO").filter(|z| !z.is_empty()) {
+                    thermal.reference_temperature = quantity(&units, Quantity::Temperature, number(zero, line)?, line)?;
+                }
+            }
+            "INITIALCONDITIONS" => {
+                block.only(&["TYPE", "SET", "FILE", "INPUT"])?;
+                if block.params.contains_key("FILE") || block.params.contains_key("INPUT") {
+                    return Err(error(line, "*INITIAL CONDITIONS from a file"));
+                }
+                if canonical(block.value("TYPE").unwrap_or_default()) != "TEMPERATURE" {
+                    return Err(error(line, format!("*INITIAL CONDITIONS TYPE={}", block.value("TYPE").unwrap_or_default())));
+                }
+                let only = block.value("SET").filter(|s| !s.is_empty());
+                for row in &block.rows {
+                    let f = row_fields(row.text, row.line)?;
+                    if f.len() != 2 {
+                        return Err(error(row.line, "INITIAL CONDITIONS TEMPERATURE expects a node or node set and its temperature"));
+                    }
+                    let target = only.map(str::to_string).unwrap_or_else(|| f[0].clone());
+                    let value = number(&f[1], row.line)?;
+                    initial_temperatures.push((target, value, row.line));
+                }
+            }
             "SHELLSECTION" if block.params.contains_key("COMPOSITE") => {
                 for (param, value) in &block.params {
                     let given = value.as_ref().is_some_and(|v| !v.is_empty());
@@ -729,9 +827,9 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
                         }
                     }
                 }
-                let set = key(block.required("ELSET")?, line)?;
+                let set = key(block.required("ELSET")?, line, renames)?;
                 let offset = shell_offset(block.value("OFFSET"), line)?;
-                let orientation = block.value("ORIENTATION").map(|o| key(o, line)).transpose()?;
+                let orientation = block.value("ORIENTATION").map(|o| key(o, line, renames)).transpose()?;
                 let mut plies = Vec::new();
                 for (index, row) in block.rows.iter().enumerate() {
                     check_work(index)?;
@@ -754,7 +852,7 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
                     plies.push(PlyRecord {
                         thickness: number(f.first().map(String::as_str).unwrap_or_default(), row.line)?,
                         points: points as u32,
-                        material: key(f.get(2).map(String::as_str).unwrap_or_default(), row.line)?,
+                        material: key(f.get(2).map(String::as_str).unwrap_or_default(), row.line, renames)?,
                         angle,
                         line: row.line,
                     });
@@ -772,11 +870,11 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
                 if block.value("DEFINITION").is_some_and(|s| canonical(s) != "COORDINATES") {
                     return Err(error(line, "only *ORIENTATION DEFINITION=COORDINATES is supported"));
                 }
-                let name = key(block.required("NAME")?, line)?;
+                let name = key(block.required("NAME")?, line, renames)?;
                 let first = block.rows.first().ok_or_else(|| error(line, "*ORIENTATION needs a data line"))?;
                 let f = row_fields(first.text, first.line)?;
                 let source = match f.as_slice() {
-                    [only] if only.parse::<f64>().is_err() => OrientationSource::Distribution(key(only, first.line)?),
+                    [only] if only.parse::<f64>().is_err() => OrientationSource::Distribution(key(only, first.line, renames)?),
                     _ => {
                         if f.len() != 6 && f.len() != 9 {
                             return Err(error(first.line, "a rectangular *ORIENTATION needs points a and b and an optional origin c"));
@@ -808,7 +906,7 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
             }
             "DISTRIBUTIONTABLE" => {
                 block.only(&["NAME"])?;
-                let name = key(block.required("NAME")?, line)?;
+                let name = key(block.required("NAME")?, line, renames)?;
                 let mut columns = Vec::new();
                 for row in &block.rows {
                     columns.extend(row_fields(row.text, row.line)?.iter().map(|c| canonical(c)));
@@ -822,8 +920,8 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
                 if block.value("LOCATION").map(canonical).as_deref() != Some("ELEMENT") {
                     return Err(error(line, "only *DISTRIBUTION LOCATION=ELEMENT is supported"));
                 }
-                let name = key(block.required("NAME")?, line)?;
-                let mut d = DistributionRecord { table: key(block.required("TABLE")?, line)?, line, ..DistributionRecord::default() };
+                let name = key(block.required("NAME")?, line, renames)?;
+                let mut d = DistributionRecord { table: key(block.required("TABLE")?, line, renames)?, line, ..DistributionRecord::default() };
                 for (index, row) in block.rows.iter().enumerate() {
                     check_work(index)?;
                     let f = row_fields(row.text, row.line)?;
@@ -850,23 +948,23 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
                 }
             }
             "SYSTEM" => system = constraints::system(block)?,
-            "KINEMATICCOUPLING" => kinematic.push(constraints::kinematic(block)?),
+            "KINEMATICCOUPLING" => kinematic.push(constraints::kinematic(block, renames)?),
             "COUPLING" => {
-                couplings.push(constraints::coupling(block)?);
+                couplings.push(constraints::coupling(block, renames)?);
                 open_coupling = true;
             }
             "KINEMATIC" | "DISTRIBUTING" => {
                 constraints::coupling_kind(couplings.last_mut().filter(|_| open_coupling), block)?;
                 open_coupling = false;
             }
-            "EQUATION" => equation_list.extend(constraints::equations(block)?.into_iter().map(|e| (e, line))),
+            "EQUATION" => equation_list.extend(constraints::equations(block, renames)?.into_iter().map(|e| (e, line))),
             "BEAMGENERALSECTION" => {
                 block.only(&["ELSET", "MATERIAL", "SECTION"])?;
                 if block.value("SECTION").is_some_and(|s| canonical(s) != "GENERAL") {
                     return Err(error(line, "*BEAM GENERAL SECTION: only SECTION=GENERAL (given properties) is read"));
                 }
-                let set = key(block.required("ELSET")?, line)?;
-                let material = key(block.required("MATERIAL")?, line)?;
+                let set = key(block.required("ELSET")?, line, renames)?;
+                let material = key(block.required("MATERIAL")?, line, renames)?;
                 sections.push(SectionRecord { set, material, keyword: k.to_string(), params: block.params.clone(), values: values(block)?, line });
             }
             // FieldCraft's shells are fully integrated MITC elements: hourglass controls of
@@ -886,8 +984,8 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
                     "BEAMSECTION" => &["ELSET", "MATERIAL", "SECTION"],
                     _ => &["ELSET", "MATERIAL", "REFNODE"],
                 })?;
-                let set = key(block.required("ELSET")?, line)?;
-                let material = key(block.required("MATERIAL")?, line)?;
+                let set = key(block.required("ELSET")?, line, renames)?;
+                let material = key(block.required("MATERIAL")?, line, renames)?;
                 sections.push(SectionRecord { set, material, keyword: k.to_string(), params: block.params.clone(), values: values(block)?, line });
             }
             _ => {
@@ -951,7 +1049,24 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
         }
     }
     let mut reference_sets = BTreeMap::new();
-    let reference_by_line = reference_nodes(&mut model, &sections, &types, &expanded_elements, &mut expanded_nodes, &mut reference_sets, &surfaces)?;
+    let reference_by_line = reference_nodes(&mut model, &sections, &types, &expanded_elements, &mut expanded_nodes, &mut reference_sets, &surfaces, renames)?;
+    if !initial_temperatures.is_empty() {
+        let mut values: BTreeMap<u32, f64> = BTreeMap::new();
+        for (target, value, line) in initial_temperatures {
+            let nodes = match target.parse::<u32>() {
+                Ok(n) => vec![n],
+                Err(_) => expanded_nodes.get(&target.to_ascii_uppercase()).cloned().ok_or_else(|| error(line, format!("*INITIAL CONDITIONS: node set `{target}` is not defined")))?,
+            };
+            for n in nodes {
+                if model.node(n).is_none() {
+                    return Err(error(line, format!("*INITIAL CONDITIONS names missing node {n}")));
+                }
+                values.insert(n, quantity(&units, Quantity::Temperature, value, line)?);
+            }
+        }
+        model.set_initial_field("InitialTemperature", fieldcraft_model::InitialField::Temperature { values, source: "*INITIAL CONDITIONS, TYPE=TEMPERATURE".to_string() })
+            .map_err(|e| error(1, e.to_string()))?;
+    }
     let mut sets: BTreeMap<String, Set> = BTreeMap::new();
     for (name, labels) in &expanded_nodes {
         progress::check()?;
@@ -971,7 +1086,7 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
                 vec![label(&target, line)?]
             } else {
                 expanded_elements
-                    .get(&key(&target, line)?)
+                    .get(&key(&target, line, renames)?)
                     .cloned()
                     .ok_or_else(|| error(line, format!("surface `{}` names missing element set `{target}`", surface.name)))?
             };
@@ -1023,7 +1138,7 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
         let spelling = names.get(&name).ok_or_else(|| error(1, "missing set spelling"))?;
         model.add_set(spelling, set).map_err(|e| error(1, e.to_string()))?;
     }
-    let added = constraints::apply(&mut model, kinematic, couplings, &node_surfaces, equation_list, &expanded_nodes, &names, &units)?;
+    let added = constraints::apply(&mut model, kinematic, couplings, &node_surfaces, equation_list, &expanded_nodes, &names, &units, renames)?;
     if model.couplings().len() - added.couplings > added.kinematic {
         warnings.push(format!(
             "{} *KINEMATIC COUPLING blocks became {} couplings: one per set of degrees of freedom their nodes are tied in",
@@ -1171,7 +1286,7 @@ fn parse(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
             "{unassigned} mesh elements have no section: their input family/formulation is not stored on the mesh element. Assign compatible sections before analysis; reduced/hybrid/shell/plane context is not retained without them."
         ));
     }
-    Ok(Read { model, unknown, unknown_all, unknown_count, warnings, transforms, reference_sets })
+    Ok(Read { model, unknown, unknown_all, unknown_count, warnings, transforms, reference_sets, renamed: std::mem::take(&mut renames.changed.borrow_mut()) })
 }
 
 /// Generalized plane strain reference nodes. Each `*SOLID SECTION` of such elements names its
@@ -1188,6 +1303,7 @@ fn reference_nodes(
     expanded_nodes: &mut BTreeMap<String, Vec<u32>>,
     reference_sets: &mut BTreeMap<String, Vec<u32>>,
     surfaces: &[Surface],
+    renames: &Renames,
 ) -> Result<BTreeMap<usize, String>> {
     let mut points: BTreeMap<u32, (String, [f64; 3], usize)> = BTreeMap::new();
     let mut by_line = BTreeMap::new();
@@ -1207,7 +1323,7 @@ fn reference_nodes(
         let node = if value.bytes().next().is_some_and(|c| c.is_ascii_digit()) {
             label(value, line)?
         } else {
-            match expanded_nodes.get(&key(value, line)?).map(Vec::as_slice) {
+            match expanded_nodes.get(&key(value, line, renames)?).map(Vec::as_slice) {
                 Some([only]) => *only,
                 Some(_) => return Err(error(line, format!("REF NODE node set `{value}` must hold exactly one node"))),
                 None => return Err(error(line, format!("REF NODE names missing node set `{value}`"))),

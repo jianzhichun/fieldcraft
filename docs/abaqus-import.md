@@ -125,6 +125,17 @@ the current document; save existing work before running it in a session you are 
   axis and the axis direction). `OP=NEW` and `OP=MOD` follow the same rules as `CLOAD`; a zero pressure, gravity magnitude or squared angular velocity removes
   the load. A zero body-force component clears only that component: the body force stays while any other component is
   non-zero, and is removed once all three are zero.
+- `STEP, INC=n` and the `STATIC` data row (initial increment, period, smallest and largest
+  increment) are read. `NLGEOM=YES` makes the step a nonlinear static step with large-displacement
+  kinematics; the increments and the cap are its own (a linear step's row only paces the print-out).
+  `NLGEOM` on a frequency or buckling step is refused.
+- `TEMPERATURE` in a step: a node or node set and its temperature, one load per distinct value on a
+  set of the nodes at it; `OP=NEW` clears the earlier steps' temperatures, `OP=MOD` adds to them and
+  the values carry into later steps, as for `CLOAD`. `INITIAL CONDITIONS, TYPE=TEMPERATURE` becomes
+  the model's initial temperature field. Temperatures are stored in kelvin (the deck's degrees).
+  Gradients through a section and temperatures read from a file are refused.
+- `EXPANSION` (`ISO` one coefficient, `ORTHO` three, `ZERO` the zero-strain reference temperature)
+  is the material's thermal expansion, so temperatures strain the model.
 - `STEP, PERTURBATION` on `STATIC`: the step's own loads about the base state's boundary
   conditions; nothing of it carries into later steps. A step name with characters a FieldCraft
   name cannot hold (`LC2_2.7g`) is read with `_` for each, and a warning.
@@ -149,7 +160,10 @@ data, and supported linear history, not comment text or unsupported history. Som
 recover extra metadata: a reduced tet4, for example, is written as C3D4 without a separate
 integration marker.
 
-Automatically generated sets, boundary conditions and loads are named `InpAnalysisN`. Input step
+Names Abaqus allows but the model does not (`;`, spaces, `/`, …) are read with `_` for each illegal
+character, an `N` in front when the result does not start with a letter, cut to 64 characters; the
+reply's `renamed` lists every (deck name, model name) pair, and two deck names that would collapse
+into one model name are refused by line. Automatically generated sets, boundary conditions and loads are named `InpAnalysisN`. Input step
 names remain the step names, so `*STEP, NAME=Bend` creates a step named `Bend`; step names are
 case-insensitive and a name differing only by case from an earlier imported step leaves that step
 and all following history unread. Unnamed steps receive `ImportedStepN`, with the number chosen to

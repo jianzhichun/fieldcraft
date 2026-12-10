@@ -115,6 +115,8 @@ enum Family {
     /// `*DLOAD` pressures on a shell (`P`, along the element normal) or on a solid's face (`Pn`),
     /// element by element: the key's target is the element label and its code the loaded face.
     Face,
+    /// `*TEMPERATURE`: the nodes' temperature (absolute), one value per target; the key's code is 1.
+    Temperature,
 }
 
 /// `*DLOAD` element pressures: the code is this plus the loaded edge (an axisymmetric shell's `P`
@@ -703,6 +705,48 @@ fn family_mode(body: &[Block<'_>], keyword: &str) -> Result<Option<bool>> {
     Ok(found.then_some(has_new))
 }
 
+/// `*TEMPERATURE` rows: a node or a node set, then its temperature. Later columns (a gradient
+/// through a shell or a beam) are not mapped. `OP=NEW` clears the temperatures of earlier steps.
+fn apply_temperature(
+    block: &Block<'_>,
+    state: &mut HistoryState,
+    model: &Model,
+    input_sets: &InputSets,
+    references: &BTreeMap<String, Vec<u32>>,
+    limits: Limits,
+    seen: &mut BTreeSet<StateKey>,
+    clear_family: bool,
+    initial: Option<usize>,
+) -> Result<()> {
+    allow(block, &["OP"])?;
+    let op = canonical(value(block, "OP", "MOD")?);
+    if !matches!(op.as_str(), "MOD" | "NEW") {
+        return Err(error(block.line, "OP must be NEW or MOD"));
+    }
+    if clear_family {
+        remove_family(state, Family::Temperature);
+    }
+    for row in &block.rows {
+        let fields = row_fields(row.text, row.line)?;
+        if !(1..=2).contains(&fields.len()) || fields.first().is_some_and(|f| f.is_empty()) {
+            return Err(error(row.line, "TEMPERATURE expects a node or node set and its temperature"));
+        }
+        if fields.len() == 2 && fields[1].is_empty() {
+            return Err(unsupported(row.line, "a temperature row without a value"));
+        }
+        let target = target_name(fields[0].as_str(), row.line)?;
+        let value = number(fields.get(1).map(String::as_str).unwrap_or_default(), row.line)?;
+        let nodes = members(model, input_sets, references, fields[0].as_str(), row.line)?;
+        let key = (Family::Temperature, target, 1);
+        if !seen.insert(key.clone()) {
+            return Err(unsupported(row.line, "duplicate temperature for the same target in one step"));
+        }
+        let driven = Driven { value, line: row.line, boundary: None, members: nodes.len(), initial, data: [0.0; 6] };
+        insert(state, key, driven, limits, row.line)?;
+    }
+    Ok(())
+}
+
 fn prepare(
     block: &Block<'_>,
     body: &[Block<'_>],
@@ -714,7 +758,19 @@ fn prepare(
     target_ids: &mut TargetIds,
     transformed_nodes: &BTreeSet<u32>,
 ) -> Result<(Procedure, HistoryState, bool)> {
-    allow(block, &["NAME", "NLGEOM", "PERTURBATION"])?;
+    allow(block, &["NAME", "NLGEOM", "PERTURBATION", "INC"])?;
+    // *STEP, INC=n: the cap on increments (cutbacks included), as the nonlinear step's own cap.
+    let inc = match block.params.get("INC") {
+        None => None,
+        Some(Some(v)) => {
+            let n = v.trim().parse::<u32>().map_err(|_| error(block.line, format!("*STEP INC `{v}` is not a whole number")))?;
+            if n == 0 {
+                return Err(error(block.line, "*STEP INC must be at least 1"));
+            }
+            Some(n)
+        }
+        Some(None) => return Err(error(block.line, "*STEP INC takes a number (INC=1000)")),
+    };
     // A linear perturbation step: its loads alone act, about the base state's boundary
     // conditions (Abaqus Analysis User's Guide 6.1.3); nothing of it carries forward.
     let perturbation = match block.params.get("PERTURBATION") {
@@ -722,9 +778,9 @@ fn prepare(
         Some(None) => true,
         Some(Some(_)) => return Err(error(block.line, "PERTURBATION is a flag and takes no value")),
     };
-    if canonical(value(block, "NLGEOM", "NO")?) != "NO" {
-        return Err(unsupported(block.line, "nonlinear geometry"));
-    }
+    // NLGEOM=YES: a nonlinear static step with large-displacement kinematics (the solver's
+    // total-Lagrangian elements), instead of refusing the whole history.
+    let nlgeom = canonical(value(block, "NLGEOM", "NO")?) != "NO";
     if !block.rows.is_empty() {
         return Err(unsupported(block.line, "step description rows are not mapped"));
     }
@@ -732,6 +788,7 @@ fn prepare(
     let force_mode = family_mode(body, "CLOAD")?;
     let dsload_mode = family_mode(body, "DSLOAD")?;
     let dload_mode = family_mode(body, "DLOAD")?;
+    let temperature_mode = family_mode(body, "TEMPERATURE")?;
     let mut procedure = None;
     let mut has_force_block = false;
     for part in body {
@@ -755,7 +812,31 @@ fn prepare(
                         }
                     }
                 }
-                procedure = Some(Procedure::Static {});
+                // *STATIC row: initial increment, the step's period, the smallest and the largest
+                // increment. On a linear step they only pace the print-out; on NLGEOM=YES (or with
+                // *STEP INC) they are the nonlinear step's increment controls.
+                let mut increments: [Option<f64>; 4] = [None; 4];
+                if let Some(row) = part.rows.first() {
+                    for (k, value) in row_fields(row.text, row.line)?.iter().enumerate() {
+                        if !value.is_empty() {
+                            increments[k] = Some(number(value, row.line)?);
+                        }
+                    }
+                }
+                procedure = Some(if nlgeom || inc.is_some() {
+                    let base = fieldcraft_model::NonlinearStatic::default();
+                    let period = increments[1].unwrap_or(1.0);
+                    Procedure::NonlinearStatic(fieldcraft_model::NonlinearStatic {
+                        nonlinear_geometry: nlgeom,
+                        initial_increment: increments[0].map(|v| v / period).unwrap_or(base.initial_increment),
+                        min_increment: increments[2].map(|v| v / period).unwrap_or(base.min_increment),
+                        max_increment: increments[3].map(|v| v / period).unwrap_or(base.max_increment),
+                        max_increments: inc.unwrap_or(base.max_increments),
+                        ..base
+                    })
+                } else {
+                    Procedure::Static {}
+                });
             }
             "FREQUENCY" | "BUCKLE" => {
                 allow(part, &["EIGENSOLVER"])?;
@@ -789,13 +870,17 @@ fn prepare(
             }
             "BOUNDARY" => {}
             "CLOAD" | "DSLOAD" | "DLOAD" => has_force_block = true,
-            "OUTPUT" | "NODEOUTPUT" | "ELEMENTOUTPUT" | "NODEPRINT" | "ELPRINT" | "ENERGYOUTPUT" | "PREPRINT" => {}
+            "OUTPUT" | "NODEOUTPUT" | "ELEMENTOUTPUT" | "CONTACTOUTPUT" | "NODEPRINT" | "ELPRINT" | "CONTACTPRINT" | "ENERGYOUTPUT" | "PREPRINT" => {}
+            "TEMPERATURE" => {}
             _ => return Err(unsupported(part.line, format!("*{} in STEP", part.keyword))),
         }
     }
     let procedure = procedure.ok_or_else(|| unsupported(block.line, "STEP has no supported procedure"))?;
     if matches!(procedure, Procedure::Frequency { .. }) && has_force_block {
         return Err(unsupported(block.line, "CLOAD, DSLOAD and DLOAD have no effect in a frequency step"));
+    }
+    if nlgeom && !matches!(procedure, Procedure::Static {} | Procedure::NonlinearStatic(_)) {
+        return Err(unsupported(block.line, "NLGEOM on a step other than STATIC"));
     }
     if perturbation && !matches!(procedure, Procedure::Static {}) {
         return Err(unsupported(block.line, "PERTURBATION on a step other than STATIC"));
@@ -813,6 +898,7 @@ fn prepare(
     let mut force_cleared = false;
     let mut dsload_cleared = false;
     let mut dload_cleared = false;
+    let mut temperature_cleared = false;
     let axisymmetric = model.sections().values().any(|section| section.kind.extent() == Some(Extent::Revolved));
     for part in body {
         match part.keyword.as_str() {
@@ -845,6 +931,11 @@ fn prepare(
                     axisymmetric,
                 )?;
                 *done |= clear;
+            }
+            "TEMPERATURE" => {
+                let clear = temperature_mode == Some(true) && !temperature_cleared;
+                apply_temperature(part, &mut next, model, input_sets, references, limits, &mut seen, clear, None)?;
+                temperature_cleared |= clear;
             }
             _ => {}
         }
@@ -1175,9 +1266,20 @@ fn materialize(
     // Face pressures of shells and solids, one pressure field per step.
     let mut pressures: Vec<FacePressure> = Vec::new();
     let mut pressure_line = 0usize;
+    // *TEMPERATURE: one load per distinct value, on a set of the nodes at that temperature.
+    let mut temperatures: BTreeMap<u64, (f64, Vec<u32>, usize)> = BTreeMap::new();
     for ((family, target, dof), driven) in &state.values {
         check_work(work)?;
         work = work.saturating_add(1);
+        if *family == Family::Temperature {
+            if frequency {
+                continue;
+            }
+            let nodes = cached_members(model, input_sets, references, target_cache, target, driven.line)?;
+            let entry = temperatures.entry(driven.value.to_bits()).or_insert_with(|| (driven.value, Vec::new(), driven.line));
+            entry.1.extend(nodes);
+            continue;
+        }
         if *family == Family::Face {
             // A zero pressure adds nothing to the field.
             if frequency || driven.value == 0.0 {
@@ -1269,6 +1371,8 @@ fn materialize(
             (Vec::new(), mesh_nodes)
         };
         match family {
+            // handled above, before the reference-point split
+            Family::Temperature => {}
             Family::Boundary => {
                 let Some(kind) = driven.boundary else { continue };
                 for label in ref_nodes {
@@ -1483,6 +1587,17 @@ fn materialize(
             loads.push((name.clone(), load));
             name
         };
+        step.loads.insert(name);
+    }
+    for (_, (value, mut nodes, line)) in temperatures {
+        nodes.sort_unstable();
+        nodes.dedup();
+        if nodes.is_empty() {
+            continue;
+        }
+        let name = allocate_name(reserved, &mut sequence, line)?;
+        sets.push((name.clone(), Set { nodes, ..Set::default() }));
+        loads.push((name.clone(), Load::Temperature { target: Target::Set(name.clone()), value: quantity(units, Quantity::Temperature, value, line)? }));
         step.loads.insert(name);
     }
     Ok(Materialized { sets, boundaries, loads, step, sequence })
@@ -1787,7 +1902,7 @@ pub(super) fn import(text: &str, read: &mut Read, preset: Preset, limits: Limits
         imported_step_names.insert(step_key);
         let initial_used: BTreeSet<usize> = visible.values.values().filter_map(|driven| driven.initial).collect();
         consumed.extend(initial_used);
-        if matches!(procedure, Procedure::Static {}) && !perturbation {
+        if matches!(procedure, Procedure::Static {} | Procedure::NonlinearStatic(_)) && !perturbation {
             state = next;
             seen_general_step = true;
         }
@@ -1798,7 +1913,7 @@ pub(super) fn import(text: &str, read: &mut Read, preset: Preset, limits: Limits
         }
         consumed.extend(
             body.iter()
-                .filter(|part| matches!(part.keyword.as_str(), "STATIC" | "FREQUENCY" | "BUCKLE" | "BOUNDARY" | "CLOAD" | "DSLOAD" | "DLOAD"))
+                .filter(|part| matches!(part.keyword.as_str(), "STATIC" | "FREQUENCY" | "BUCKLE" | "BOUNDARY" | "CLOAD" | "DSLOAD" | "DLOAD" | "TEMPERATURE"))
                 .map(|part| part.line),
         );
         index = end.saturating_add(1);
@@ -2047,7 +2162,7 @@ mod tests {
             .unknown_all
             .iter()
             .filter(|unknown| {
-                !matches!(unknown.keyword.as_str(), "OUTPUT" | "NODEOUTPUT" | "ELEMENTOUTPUT" | "NODEPRINT" | "ELPRINT" | "ENERGYOUTPUT" | "PREPRINT")
+                !matches!(unknown.keyword.as_str(), "OUTPUT" | "NODEOUTPUT" | "ELEMENTOUTPUT" | "CONTACTOUTPUT" | "NODEPRINT" | "ELPRINT" | "CONTACTPRINT" | "ENERGYOUTPUT" | "PREPRINT")
             })
             .map(|unknown| format!("{}@{}", unknown.keyword, unknown.line))
             .collect();

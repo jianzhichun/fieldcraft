@@ -73,7 +73,7 @@ fn read(s: &mut Session, p: &Value) -> Result<Value> {
         "sets":model.sets().len(),"materials":model.materials().len(),"sections":model.sections().len(),
         "couplings":model.couplings().len(),"equations":model.equations().len(),
         "steps":model.steps().len(),"boundary_conditions":model.boundary_conditions().len(),"loads":model.loads().len(),"unknown":unknown,
-        "unknown_count":imported.unknown_count,"warnings":imported.warnings,"history_imported":!model.steps().is_empty()});
+        "unknown_count":imported.unknown_count,"warnings":imported.warnings,"renamed":imported.renamed,"history_imported":!model.steps().is_empty()});
     // The new, unsaved document has no journal, but still needs its own dirty revision.
     let opened = Session { model: imported.model, revision: crate::next_revision(), non_journalled_base: true, ..Session::default() };
     s.replace_with(opened);

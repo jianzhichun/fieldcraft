@@ -82,8 +82,8 @@ pub(super) enum Target {
     Set(String),
 }
 
-fn target(token: &str, line: usize) -> Result<Target> {
-    if token.bytes().next().is_some_and(|c| c.is_ascii_digit()) { Ok(Target::Node(label(token, line)?)) } else { Ok(Target::Set(key(token, line)?)) }
+fn target(token: &str, line: usize, renames: &super::Renames) -> Result<Target> {
+    if token.bytes().next().is_some_and(|c| c.is_ascii_digit()) { Ok(Target::Node(label(token, line)?)) } else { Ok(Target::Set(key(token, line, renames)?)) }
 }
 
 fn dof(token: &str, line: usize) -> Result<u8> {
@@ -100,10 +100,10 @@ pub(super) struct KinematicRecord {
     line: usize,
 }
 
-pub(super) fn kinematic(block: &Block<'_>) -> Result<KinematicRecord> {
+pub(super) fn kinematic(block: &Block<'_>, renames: &super::Renames) -> Result<KinematicRecord> {
     block.only(&["REFNODE"])?;
     let line = block.line;
-    let reference = target(block.required("REFNODE")?, line)?;
+    let reference = target(block.required("REFNODE")?, line, renames)?;
     let mut rows = Vec::with_capacity(block.rows.len());
     for (index, row) in block.rows.iter().enumerate() {
         check_work(index)?;
@@ -125,7 +125,7 @@ pub(super) fn kinematic(block: &Block<'_>) -> Result<KinematicRecord> {
             return Err(error(row.line, "*KINEMATIC COUPLING data lines are: node or node set, first and last degree of freedom"));
         }
         let node = f.first().filter(|s| !s.is_empty()).ok_or_else(|| error(row.line, "a coupling line needs a node or node set"))?;
-        rows.push((target(node, row.line)?, dofs, row.line));
+        rows.push((target(node, row.line, renames)?, dofs, row.line));
     }
     if rows.is_empty() {
         return Err(error(line, "*KINEMATIC COUPLING has no data lines"));
@@ -147,16 +147,16 @@ pub(super) struct CouplingRecord {
 /// A node surface (`*SURFACE, TYPE=NODE`): (node or node set, weight, line) rows.
 pub(super) type NodeSurface = Vec<(String, Option<f64>, usize)>;
 
-pub(super) fn coupling(block: &Block<'_>) -> Result<CouplingRecord> {
+pub(super) fn coupling(block: &Block<'_>, renames: &super::Renames) -> Result<CouplingRecord> {
     block.only(&["CONSTRAINTNAME", "REFNODE", "SURFACE"])?;
     let line = block.line;
     if !block.rows.is_empty() {
         return Err(error(line, "*COUPLING has no data lines; its *KINEMATIC or *DISTRIBUTING block follows it"));
     }
     Ok(CouplingRecord {
-        name: super::named(block.required("CONSTRAINTNAME")?, line)?,
-        reference: target(block.required("REFNODE")?, line)?,
-        surface: key(block.required("SURFACE")?, line)?,
+        name: super::named(block.required("CONSTRAINTNAME")?, line, renames)?,
+        reference: target(block.required("REFNODE")?, line, renames)?,
+        surface: key(block.required("SURFACE")?, line, renames)?,
         kind: None,
         dofs: BTreeSet::new(),
         line,
@@ -202,7 +202,7 @@ pub(super) fn coupling_kind(record: Option<&mut CouplingRecord>, block: &Block<'
 }
 
 /// The equations of one `*EQUATION` block: (target, degree of freedom, coefficient, line) terms.
-pub(super) fn equations(block: &Block<'_>) -> Result<Vec<Vec<(Target, u8, f64, usize)>>> {
+pub(super) fn equations(block: &Block<'_>, renames: &super::Renames) -> Result<Vec<Vec<(Target, u8, f64, usize)>>> {
     block.only(&[])?;
     let mut out: Vec<Vec<(Target, u8, f64, usize)>> = Vec::new();
     let mut wanted = 0usize;
@@ -227,7 +227,7 @@ pub(super) fn equations(block: &Block<'_>) -> Result<Vec<Vec<(Target, u8, f64, u
             if terms.len() == wanted {
                 return Err(error(row.line, format!("more terms than the {wanted} the equation announced")));
             }
-            terms.push((target(node, row.line)?, dof(d, row.line)?, number(c, row.line)?, row.line));
+            terms.push((target(node, row.line, renames)?, dof(d, row.line)?, number(c, row.line)?, row.line));
         }
         if terms.len() == wanted {
             wanted = 0;
@@ -277,6 +277,7 @@ pub(super) fn apply(
     sets: &BTreeMap<String, Vec<u32>>,
     names: &BTreeMap<String, String>,
     units: &DisplaySystem,
+    renames: &super::Renames,
 ) -> Result<Added> {
     let mut added = Added::default();
     let mut taken: BTreeSet<String> = names.keys().cloned().collect();
@@ -296,7 +297,7 @@ pub(super) fn apply(
         };
         let mut nodes = Vec::new();
         for (t, _, row) in rows {
-            match target(t, *row)? {
+            match target(t, *row, renames)? {
                 Target::Node(n) => nodes.push(node_of(&Target::Node(n), sets, model, *row)?),
                 Target::Set(s) => nodes.extend(sets.get(&s).ok_or_else(|| error(*row, format!("missing node set `{s}`")))?),
             }
