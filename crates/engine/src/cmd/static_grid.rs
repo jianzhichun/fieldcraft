@@ -289,6 +289,8 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let display = sampled::display(&solved.sampled)?;
     let result = StaticResult {
         step: step.name.clone(),
+        // the finite element solution's energy and residual; the grid's strain energy is in the reply
+        energy: None,
         nodes: display.nodes.iter().map(|node| node.label).collect(),
         displacement: solved.sampled.values.iter().map(|read| read.map_or([f64::NAN; 3], |(u, _)| u)).collect(),
         rotation: Vec::new(),

@@ -314,7 +314,7 @@ fn shell_faces(s: &mut Session, p: &Value) -> Result<Value> {
             let (complex, skipped) = PlateComplex::from_surface(&surface, &input.surfaces, faces.as_deref(), &input.face_names)
                 .map_err(|e| EngineError::of_body(&input.name, e))?;
             opts.seeds = super::seeds::edge_seeds(s)?;
-            opts.chordal_tolerance = tolerance.unwrap_or(super::hex::DEFAULT_RELATIVE_TOLERANCE * input.diagonal);
+            opts.chordal_tolerance = tolerance.unwrap_or(fieldcraft_mesh::DEFAULT_RELATIVE_TOLERANCE * input.diagonal);
             opts.seed_tolerance = fieldcraft_mesh::shellfaces::seed_tolerance(opts.chordal_tolerance, input.diagonal);
             let edges = shape.edges()?;
             (shape.name.clone(), complex, Source::Body { face_names: input.face_names.clone(), edges, skipped }, input.diagonal)
@@ -627,6 +627,8 @@ fn imported_surface(s: &Session, index: usize) -> Result<super::hex::Input> {
         diagonal,
         seeds: Vec::new(),
         pieces: Vec::new(),
+        // a triangle mesh carries no B-rep edges: not a sheet by its edges
+        sheet: 0,
     })
 }
 

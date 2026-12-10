@@ -1087,11 +1087,11 @@ mod tests {
             formulation: Formulation::default(),
             reference_point: reference_point.map(Into::into),
         };
-        assert!(m.add_section("g", section(None, kind)).is_err(), "a reference point is required");
-        assert!(m.add_section("g", section(Some("RP"), kind)).is_err(), "it must exist");
+        assert!(m.add_section("g", section(None, kind.clone())).is_err(), "a reference point is required");
+        assert!(m.add_section("g", section(Some("RP"), kind.clone())).is_err(), "it must exist");
         m.add_reference_point("RP", crate::ReferencePoint { xyz: [1.0, 2.0, 0.0], label: 0 }).unwrap();
         assert!(m.add_section("p", section(Some("RP"), SectionKind::PlaneStrain { thickness: 1.0 })).is_err(), "plane strain takes none");
-        m.add_section("g", section(Some("RP"), kind)).unwrap();
+        m.add_section("g", section(Some("RP"), kind.clone())).unwrap();
         assert_eq!(m.reference_point_users("RP"), vec!["section `g`".to_string()]);
         assert!(m.remove_reference_point("RP").is_err());
         let hybrid = Formulation { hybrid: true, ..Formulation::default() };

@@ -572,6 +572,10 @@ impl Design {
             history: base.history.clone(),
             defeat: base.defeat.clone(),
             heal: Some(Arc::new(Applied { original: base.clone(), heals: heals.to_vec(), reports: reports.clone() })),
+            // healing redraws faces, not the assembly: the instances stay as opened
+            instances: base.instances.clone(),
+            instance_warnings: base.instance_warnings.clone(),
+            source_instances: base.source_instances.clone(),
         };
         Ok((healed, reports))
     }

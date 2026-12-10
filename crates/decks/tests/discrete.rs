@@ -541,6 +541,8 @@ fn decks_handle_connectors_honestly() {
                 reference_point: "RP".into(),
                 set: "couple_nodes".into(),
                 dofs: fieldcraft_model::Dofs::from_bits(0b111),
+                reference_node: None,
+                component: None,
             },
         )
         .unwrap();

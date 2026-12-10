@@ -40,6 +40,7 @@ fn square(step: &str) -> GridResult {
     let stress: Vec<[f64; 6]> = corners.iter().map(|p| [STRESS + RISE * p[0], 0.0, 0.0, 0.0, 0.0, 0.0]).collect();
     let result = StaticResult {
         step: step.into(),
+        energy: None,
         displacement: corners.iter().map(|p| [p[0] / 1000.0, 0.0, 0.0]).collect(),
         rotation: Vec::new(),
         reaction: Vec::new(),

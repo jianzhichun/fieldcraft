@@ -1860,7 +1860,7 @@ pub fn read_limited(text: &str, preset: Preset, limits: Limits) -> Result<Read> 
     unknown_all.sort_by_key(|u| u.line);
     let unknown_count = unknown_all.len();
     let unknown = unknown_all.iter().take(MAX_UNKNOWN_SHOWN).cloned().collect();
-    Ok(Read { model: out.model, unknown, unknown_all, unknown_count, warnings: out.warnings, transforms: Vec::new() })
+    Ok(Read { model: out.model, unknown, unknown_all, unknown_count, warnings: out.warnings, transforms: Vec::new(), reference_sets: Default::default() })
 }
 
 impl ElementData {

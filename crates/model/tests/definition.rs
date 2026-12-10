@@ -800,7 +800,7 @@ fn meridian(points: &[[f64; 2]], kind: SectionKind) -> Model {
 #[test]
 fn axisymmetric_shell_sections_sit_on_beam2_meridians() {
     let shell = SectionKind::AxisymmetricShell { thickness: 0.01 };
-    assert_eq!(serde_json::to_value(shell).unwrap(), serde_json::json!({"type": "axisymmetric_shell", "thickness": 0.01}));
+    assert_eq!(serde_json::to_value(&shell).unwrap(), serde_json::json!({"type": "axisymmetric_shell", "thickness": 0.01}));
     assert_eq!(serde_json::from_value::<SectionKind>(serde_json::json!({"type": "axisymmetric_shell", "thickness": 0.01})).unwrap(), shell);
     assert!(serde_json::from_value::<SectionKind>(serde_json::json!({"type": "axisymmetric_shell"})).is_err(), "needs a thickness");
     assert_eq!((shell.name(), shell.dimension(), shell.extent()), ("axisymmetric_shell", 1, Some(Extent::Revolved)));
@@ -819,14 +819,14 @@ fn axisymmetric_shell_sections_sit_on_beam2_meridians() {
     let errors = |m: &Model| -> Vec<String> { m.check().into_iter().filter(|d| d.severity == Severity::Error).map(|d| d.to_string()).collect() };
     let pi = std::f64::consts::PI;
     // A cylinder of radius 2 and height 1 in two elements, going up: the model is axisymmetric.
-    let m = meridian(&[[2.0, 0.0], [2.0, 0.5], [2.0, 1.0]], shell);
+    let m = meridian(&[[2.0, 0.0], [2.0, 0.5], [2.0, 1.0]], shell.clone());
     assert!(errors(&m).is_empty(), "{:#?}", errors(&m));
     let r = m.resolve().unwrap();
     assert!(r.is_planar() && r.extent() == Some(Extent::Revolved) && !r.twist);
     assert_eq!(r.planar_edges("skin"), vec![ElementEdge { element: 1, edge: 1 }, ElementEdge { element: 2, edge: 1 }]);
     assert_eq!(m.rotating_nodes().into_iter().collect::<Vec<_>>(), vec![1, 2, 3]);
     // A traction spreads over the surface 2π·2·1; a total force by the same weights; a ring moment about Z.
-    let mut m = meridian(&[[2.0, 0.0], [2.0, 0.5], [2.0, 1.0]], shell);
+    let mut m = meridian(&[[2.0, 0.0], [2.0, 0.5], [2.0, 1.0]], shell.clone());
     m.add_load("pull", Load::Traction { set: "skin".into(), vector: [0.0, 3.0, 0.0] }).unwrap();
     m.add_load("push", Load::Force { target: Target::Set("skin".into()), vector: [8.0, 0.0, 0.0], distribution: Distribution::Total }).unwrap();
     m.add_load("turn", Load::Moment { target: Target::Set("ends".into()), vector: [0.0, 0.0, 6.0], distribution: Distribution::Total }).unwrap();
@@ -842,19 +842,19 @@ fn axisymmetric_shell_sections_sit_on_beam2_meridians() {
 
     // What the check refuses, each by name.
     let has = |m: &Model, what: &str| errors(m).iter().any(|e| e.contains(what));
-    assert!(has(&meridian(&[[-1.0, 0.0], [2.0, 1.0]], shell), "negative x"));
-    assert!(has(&meridian(&[[0.0, 0.0], [0.0, 1.0]], shell), "on the axis"));
-    assert!(!has(&meridian(&[[0.0, 1.0], [1.0, 0.8]], shell), "on the axis"), "a pole element is fine");
-    assert!(!has(&meridian(&[[2.0, 0.0], [2.0, 1.0]], shell), "clockwise"), "a line has no area to check");
-    let mut m = meridian(&[[2.0, 0.0], [2.0, 1.0]], shell);
+    assert!(has(&meridian(&[[-1.0, 0.0], [2.0, 1.0]], shell.clone()), "negative x"));
+    assert!(has(&meridian(&[[0.0, 0.0], [0.0, 1.0]], shell.clone()), "on the axis"));
+    assert!(!has(&meridian(&[[0.0, 1.0], [1.0, 0.8]], shell.clone()), "on the axis"), "a pole element is fine");
+    assert!(!has(&meridian(&[[2.0, 0.0], [2.0, 1.0]], shell.clone()), "clockwise"), "a line has no area to check");
+    let mut m = meridian(&[[2.0, 0.0], [2.0, 1.0]], shell.clone());
     m.set_node(2, [2.0, 1.0, 0.5]).unwrap();
     assert!(has(&m, "off the XY plane"));
-    let mut m = meridian(&[[2.0, 0.0], [2.0, 1.0]], shell);
+    let mut m = meridian(&[[2.0, 0.0], [2.0, 1.0]], shell.clone());
     m.add_load("bent", Load::Moment { target: Target::Set("ends".into()), vector: [1.0, 0.0, 0.0], distribution: Distribution::Total }).unwrap();
     m.add_load("side", Load::Force { target: Target::Set("ends".into()), vector: [0.0, 0.0, 1.0], distribution: Distribution::Total }).unwrap();
     assert!(has(&m, "about the Z axis") && has(&m, "Z component"));
     // The section holds beam2 only.
-    let mut m = meridian(&[[2.0, 0.0], [2.0, 1.0]], shell);
+    let mut m = meridian(&[[2.0, 0.0], [2.0, 1.0]], shell.clone());
     m.set_element(1, ElementKind::Rod2, vec![1, 2]).unwrap();
     assert!(has(&m, "axisymmetric_shell section cannot hold elements 1"));
 
@@ -864,7 +864,7 @@ fn axisymmetric_shell_sections_sit_on_beam2_meridians() {
         (SectionKind::Axisymmetric { twist: true }, Some("with twist")),
         (SectionKind::PlaneStress { thickness: 1.0 }, Some("cannot be mixed")),
     ] {
-        let mut m = meridian(&[[2.0, 0.0], [2.0, 1.0]], shell);
+        let mut m = meridian(&[[2.0, 0.0], [2.0, 1.0]], shell.clone());
         m.set_node(3, [1.0, 0.0, 0.0]).unwrap();
         m.set_node(4, [1.0, 1.0, 0.0]).unwrap();
         m.set_element(2, ElementKind::Quad4, vec![3, 1, 2, 4]).unwrap();

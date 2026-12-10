@@ -224,6 +224,76 @@ pub struct SharedEdge {
     pub faces_total: u32,
 }
 
+/// A point on face `face` of the record, for a message that has to locate the face in CAD: the
+/// first vertex of its first loop (a boundary vertex, in the record's millimetres). None for a
+/// face index the record does not have or a face with no loop.
+fn face_point(record: &solidcore_record::brep::Brep, face: usize) -> Option<[f64; 3]> {
+    let vertex = match record.faces.get(face)?.loops.first()? {
+        solidcore_record::brep::Loop::Edges { edges } => {
+            let e = edges.first()?;
+            let edge = record.edges.get(e.edge as usize)?;
+            edge.vertices[if e.forward { 0 } else { 1 }]
+        }
+        solidcore_record::brep::Loop::Vertex { vertex } => *vertex,
+    };
+    record.vertices.get(vertex as usize).map(|v| v.point)
+}
+
+/// Most triangles and faces one [`SharedEdge`] lists, and most edges listed (all are counted).
+const MAX_LISTED_TRIANGLES: usize = 8;
+const MAX_LISTED_FACES: usize = 8;
+const MAX_REPORTED_EDGES: usize = 1024;
+
+/// The undirected edges of a welded mesh used by more than two triangles, ascending by vertex
+/// pair, at most [`MAX_REPORTED_EDGES`], and how many there are in all: a face the record lists
+/// twice, two faces whose boundaries coincide exactly, or sheets meeting along one curve. A
+/// report only; the mesh is not changed.
+fn edge_census(triangles: &[[u32; 3]], tri_face: &[u32], positions: &[[f64; 3]]) -> (Vec<SharedEdge>, usize) {
+    use std::collections::{BTreeMap, BTreeSet};
+    // (uses, net): net counts a use from the lower vertex to the higher +1 and the other way −1
+    let mut tally: std::collections::HashMap<(u32, u32), (u32, i32)> = std::collections::HashMap::with_capacity(triangles.len() * 3 / 2);
+    for t in triangles {
+        for k in 0..3 {
+            let (a, b) = (t[k], t[(k + 1) % 3]);
+            let e = tally.entry((a.min(b), a.max(b))).or_insert((0, 0));
+            e.0 = e.0.saturating_add(1);
+            e.1 += if a < b { 1 } else { -1 };
+        }
+    }
+    let mut keys: Vec<(u32, u32)> = tally.iter().filter(|(_, v)| v.0 > 2).map(|(k, _)| *k).collect();
+    let total = keys.len();
+    if keys.is_empty() {
+        return (Vec::new(), 0);
+    }
+    keys.sort_unstable();
+    keys.truncate(MAX_REPORTED_EDGES);
+    let index: BTreeMap<(u32, u32), usize> = keys.iter().enumerate().map(|(i, k)| (*k, i)).collect();
+    let mut found: Vec<(Vec<u32>, BTreeSet<u32>)> = vec![(Vec::new(), BTreeSet::new()); keys.len()];
+    for (ti, t) in triangles.iter().enumerate() {
+        for k in 0..3 {
+            let (a, b) = (t[k], t[(k + 1) % 3]);
+            if let Some(&i) = index.get(&(a.min(b), a.max(b))) {
+                let (ids, faces) = &mut found[i];
+                if ids.len() < MAX_LISTED_TRIANGLES {
+                    ids.push(u32::try_from(ti).unwrap_or(u32::MAX));
+                }
+                faces.insert(tri_face.get(ti).copied().unwrap_or(u32::MAX));
+            }
+        }
+    }
+    let at = |v: u32| positions.get(v as usize).copied().unwrap_or([0.0; 3]);
+    let edges = keys
+        .iter()
+        .zip(found)
+        .map(|(&(lo, hi), (triangles, faces))| {
+            let (uses, net) = tally.get(&(lo, hi)).copied().unwrap_or((0, 0));
+            let faces_total = u32::try_from(faces.len()).unwrap_or(u32::MAX);
+            SharedEdge { at: [at(lo), at(hi)], uses, net, triangles, faces: faces.into_iter().take(MAX_LISTED_FACES).collect(), faces_total }
+        })
+        .collect();
+    (edges, total)
+}
+
 fn xyz(v: solidcore_record::Vec3) -> [f64; 3] {
     [v.x, v.y, v.z]
 }
@@ -433,7 +503,7 @@ impl Shape {
             // The kernel names a point on the face (one of its boundary vertices in the record's
             // millimetres) when it had one; a design with thousands of faces needs it to locate
             // the face in CAD.
-            let at = f.at.map(|p| format!(", at [{:.4}, {:.4}, {:.4}]", p.x, p.y, p.z)).unwrap_or_default();
+            let at = face_point(record, f.face).map(|p| format!(", at [{:.4}, {:.4}, {:.4}]", p[0], p[1], p[2])).unwrap_or_default();
             return Err(Error::Failed(format!(
                 "SolidCraft could not triangulate {} of the faces of body `{}` (face {} first: {}{at})",
                 refused.len(),
@@ -443,10 +513,7 @@ impl Shape {
             )));
         }
         for f in &stats.lenient {
-            let at = match f.at {
-                Some(p) => format!(" at [{:.4}, {:.4}, {:.4}]", p.x, p.y, p.z),
-                None => String::new(),
-            };
+            let at = face_point(record, f.face).map(|p| format!(" at [{:.4}, {:.4}, {:.4}]", p[0], p[1], p[2])).unwrap_or_default();
             log::warn!("body `{}`: face {} filled leniently ({}): its boundary does not follow its edges{at}", self.name, name(f.face), f.reason);
         }
         let positions: Vec<[f64; 3]> = m.positions.into_iter().map(xyz).collect();
@@ -466,18 +533,7 @@ impl Shape {
         }
         // The faces each edge separates, once each, in the order of the edge's uses.
         let edge_faces = plan.edge_faces.clone();
-        let non_manifold_edges = m
-            .non_manifold_edges
-            .iter()
-            .map(|e| SharedEdge {
-                at: e.at.map(xyz),
-                uses: e.uses,
-                net: e.net,
-                triangles: e.triangles.clone(),
-                faces: e.faces.clone(),
-                faces_total: e.faces_total,
-            })
-            .collect();
+        let (non_manifold_edges, non_manifold_total) = edge_census(&m.triangles, &m.tri_face, &positions);
         Ok(SurfaceMesh {
             positions,
             triangles: m.triangles,
@@ -486,7 +542,7 @@ impl Shape {
             edges,
             edge_faces,
             non_manifold_edges,
-            non_manifold_total: m.non_manifold_total,
+            non_manifold_total,
         })
     }
 

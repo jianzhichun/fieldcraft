@@ -692,7 +692,6 @@ pub struct Material {
 impl Material {
     pub fn validate(&self) -> Result<()> {
         if let Some(label) = &self.label {
-            let mut chars = label.chars();
             let ok = !label.is_empty() && label.chars().count() <= MAX_NAME_LEN && !label.chars().any(char::is_control);
             if !ok {
                 return Err(Error::Invalid(format!(

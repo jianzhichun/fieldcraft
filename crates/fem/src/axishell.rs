@@ -380,7 +380,7 @@ mod tests {
             vec![[1.0, 0.0, 0.0]],
             vec![[f64::NAN, 0.0, 0.0], [1.0, 1.0, 0.0]],
         ] {
-            assert!(AxiShell::new(&xyz, section).is_err(), "{xyz:?}");
+            assert!(AxiShell::new(&xyz, section.clone()).is_err(), "{xyz:?}");
         }
         assert!(AxiShell::new(&[[1.0, 0.0, 0.0], [1.0, 1.0, 0.0]], ShellSection::new(0.1, 0.25, &STEEL).unwrap()).is_err());
     }

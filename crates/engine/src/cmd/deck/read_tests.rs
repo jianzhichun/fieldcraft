@@ -831,6 +831,7 @@ fn generalized_plane_strain_rows_on_a_set_with_the_reference_node_solve_to_theor
     let expected = force * thickness / (constrained * area);
     let uz = reply["reference_points"][0]["displacement"][2].as_f64().unwrap();
     assert!(close(uz, expected, expected), "Uz {uz} vs {expected}");
+}
 
 #[test]
 fn component_sets_write_as_hypermesh_components_and_read_back() {

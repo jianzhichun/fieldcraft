@@ -2295,6 +2295,7 @@ dependencies = [
  "quick-xml 0.42.0",
  "serde",
  "serde_json",
+ "solidcore-ops",
  "solidcore-record",
  "solidcore-tess",
  "solidcraft-doc",
@@ -2543,6 +2544,27 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+]
+
+[[package]]
+name = "fieldz-render-server"
+version = "0.10.1"
+dependencies = [
+ "egui",
+ "egui-wgpu",
+ "fieldcraft-engine",
+ "fieldcraft-gpu",
+ "fieldcraft-render",
+ "fieldcraft-ui-egui",
+ "image",
+ "log",
+ "pollster 1.0.3",
+ "rayon",
+ "serde",
+ "serde_json",
+ "solidcraft-ui-text",
+ "thiserror 2.0.21",
+ "wgpu",
 ]
 
 [[package]]
