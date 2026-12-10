@@ -31,7 +31,9 @@
 //!   grids), its dependent component one no `SPC` or rigid element constrains;
 //! - forces, moments and tractions: `FORCE` and `MOMENT` at the nodal values the model resolves,
 //!   so every writer and the solver share one distribution; pressure: `PLOAD4` per element face;
-//!   gravity: `GRAV`; a step with several loads combines them with `LOAD`;
+//!   gravity: `GRAV`; a step with several loads combines them with `LOAD`; more gravity loads
+//!   than a run selects (nine): three unit `GRAV` along X, Y and Z (`GRAV_X/Y/Z`, as the engineer
+//!   decks write them) and each step's gravity as its components in its `LOAD`;
 //! - kinematic coupling: `RBE2` (the reference point independent); distributing coupling: `RBE3`
 //!   (each node weighted by ∫ N dA over the set's faces; a set of nodes only: equal weights; the
 //!   reference point dependent);
@@ -85,7 +87,7 @@ use card::Card;
 /// The format's name in errors.
 pub const FORMAT: &str = "Nastran";
 
-/// Most `GRAV` entries one run may select.
+/// Most `GRAV` entries one run may select; past it gravity is written along the axes.
 const MAX_GRAV: usize = 9;
 
 /// Grids per `SPC1` entry; longer lists are split over entries of the same set.
@@ -447,8 +449,11 @@ struct Deck<'m> {
     beam_orientation: BTreeMap<u32, [f64; 3]>,
     /// Load name → load set id.
     load_sids: BTreeMap<&'m str, u32>,
-    /// Combinations: (id, load set ids).
-    combinations: Vec<(u32, Vec<u32>)>,
+    /// Combinations: (id, (scale, load set id) terms).
+    combinations: Vec<(u32, Vec<(f64, u32)>)>,
+    /// Gravity written along the axes (more gravity loads than a run selects): the unit `GRAV`
+    /// set ids along X, Y and Z that some step uses.
+    gravity_axes: Option<[Option<u32>; 3]>,
 }
 
 /// The solution sequence of a list of steps, or why there is none.
@@ -514,6 +519,7 @@ impl<'m> Deck<'m> {
             beam_orientation: BTreeMap::new(),
             load_sids: BTreeMap::new(),
             combinations: Vec::new(),
+            gravity_axes: None,
         }
     }
 
@@ -1145,7 +1151,18 @@ impl<'m> Deck<'m> {
     /// Load set ids for the static steps' loads, and their combinations.
     fn plan_loads(&mut self) -> Result<()> {
         let (model, r) = (self.model, self.r);
-        let mut gravity = 0usize;
+        let whole = |set: &Option<String>| set.as_ref().is_none_or(|s| r.sets.get(s).map(|s| s.elements.len()) == Some(model.elements().len()));
+        // More gravity loads than a run selects: each becomes its components on three unit GRAV
+        // sets, so any number of gravity steps fits one deck.
+        let gravity: BTreeSet<&str> = (self.subcases.iter())
+            .filter(|s| matches!(s.step.procedure, Procedure::Static {}))
+            .flat_map(|s| s.step.loads.iter())
+            .filter(|n| matches!(model.load(n), Some(Load::Gravity { set, .. }) if whole(set)))
+            .map(String::as_str)
+            .collect();
+        if gravity.len() > MAX_GRAV {
+            self.gravity_axes = Some([None; 3]);
+        }
         for sub in &mut self.subcases {
             // Electromagnetic sources, in whatever subcase names them.
             for name in &sub.step.loads {
@@ -1156,10 +1173,11 @@ impl<'m> Deck<'m> {
             if !matches!(sub.step.procedure, Procedure::Static {}) {
                 continue;
             }
-            let mut sids = Vec::new();
+            let mut terms = Vec::new();
+            let mut along = [0.0f64; 3];
             for name in &sub.step.loads {
                 if let Some(sid) = self.load_sids.get(name.as_str()) {
-                    sids.push(*sid);
+                    terms.push((1.0, *sid));
                     continue;
                 }
                 let Some(load) = model.load(name) else { continue };
@@ -1176,7 +1194,6 @@ impl<'m> Deck<'m> {
                     Load::Gravity { set: Some(s), .. } if r.sets.get(s).map(|s| s.elements.len()) != Some(model.elements().len()) => {
                         self.problems.insert(format!("load `{name}`: gravity on part of the model (set `{s}`); Nastran's gravity acts on all of it"));
                     }
-                    Load::Gravity { .. } => gravity += 1,
                     Load::Centrifugal { set: Some(s), .. } if r.sets.get(s).map(|s| s.elements.len()) != Some(model.elements().len()) => {
                         self.problems
                             .insert(format!("load `{name}`: a rotation of part of the model (set `{s}`); Nastran's RFORCE acts on all of it"));
@@ -1195,18 +1212,34 @@ impl<'m> Deck<'m> {
                     }
                     _ => {}
                 }
+                if let (Some(_), Load::Gravity { acceleration, set }) = (self.gravity_axes, load)
+                    && whole(set)
+                {
+                    for (a, g) in along.iter_mut().zip(acceleration) {
+                        *a += g;
+                    }
+                    continue;
+                }
                 let sid = next_id(&mut self.next_sid)?;
                 self.load_sids.insert(name.as_str(), sid);
-                sids.push(sid);
+                terms.push((1.0, sid));
             }
-            sub.load = match sids.as_slice() {
+            if let Some(axes) = self.gravity_axes.as_mut() {
+                for (axis, a) in axes.iter_mut().zip(along) {
+                    if a != 0.0 {
+                        let sid = match axis {
+                            Some(sid) => *sid,
+                            None => *axis.insert(next_id(&mut self.next_sid)?),
+                        };
+                        terms.push((a, sid));
+                    }
+                }
+            }
+            sub.load = match terms.as_slice() {
                 [] => None,
-                [one] => Some(*one),
-                _ => Some(intern(&mut self.combinations, &mut self.next_sid, sids)?),
+                [(s, one)] if *s == 1.0 => Some(*one),
+                _ => Some(intern(&mut self.combinations, &mut self.next_sid, terms)?),
             };
-        }
-        if gravity > MAX_GRAV {
-            self.problems.insert(format!("{gravity} gravity loads (a run selects at most {MAX_GRAV})"));
         }
         Ok(())
     }
@@ -1585,7 +1618,7 @@ impl<'m> Deck<'m> {
 
     /// Load sets and their combinations.
     fn emit_loads(&self, out: &mut String) -> Result<()> {
-        if !self.load_sids.is_empty() {
+        if !self.load_sids.is_empty() || self.gravity_axes.is_some() {
             comment(out, "loads");
         }
         for (name, sid) in &self.load_sids {
@@ -1661,10 +1694,18 @@ impl<'m> Deck<'m> {
                 | Load::PlaneWave { .. } => {}
             }
         }
-        for (sid, loads) in &self.combinations {
+        for (k, sid) in self.gravity_axes.iter().flatten().enumerate().filter_map(|(k, s)| s.map(|s| (k, s))) {
+            let name = ["GRAV_X", "GRAV_Y", "GRAV_Z"][k];
+            hm_name(out, "LOADCOL", sid, name, "");
+            comment(out, &format!("load {name}: GRAV {sid}, a unit acceleration along {}; each step's LOAD scales it", ["x", "y", "z"][k]));
+            let mut n = [0.0; 3];
+            n[k] = 1.0;
+            Card::new("GRAV").int(sid).blank().real(1.0).reals(n).write(out)?;
+        }
+        for (sid, terms) in &self.combinations {
             let mut card = Card::new("LOAD").int(*sid).real(1.0);
-            for l in loads {
-                card = card.real(1.0).int(*l);
+            for (s, l) in terms {
+                card = card.real(*s).int(*l);
             }
             card.write(out)?;
         }
