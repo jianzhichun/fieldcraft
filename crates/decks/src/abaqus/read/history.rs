@@ -823,7 +823,10 @@ fn prepare(
                         }
                     }
                 }
-                procedure = Some(if nlgeom || inc.is_some() {
+                // Contact is nonlinear even when NLGEOM=NO (Abaqus solves such a step with
+                // iterations too): small-displacement kinematics, but a nonlinear static step.
+                let contact = !model.contacts().is_empty();
+                procedure = Some(if nlgeom || inc.is_some() || contact {
                     let base = fieldcraft_model::NonlinearStatic::default();
                     let period = increments[1].unwrap_or(1.0);
                     Procedure::NonlinearStatic(fieldcraft_model::NonlinearStatic {
