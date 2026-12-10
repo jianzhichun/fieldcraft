@@ -35,6 +35,8 @@ pub enum OpenFileKind {
     Mesh,
     /// A `.msh` orphan mesh replaces the mesh (`mesh.import.orphan`).
     Orphan,
+    /// A VTU result grid or PVD time series is displayed on its own sampling mesh.
+    Results,
 }
 
 impl OpenFileKind {
@@ -49,6 +51,7 @@ impl OpenFileKind {
         match Path::new(path).extension()?.to_str()?.to_ascii_lowercase().as_str() {
             "fieldcraft" => Some(OpenFileKind::Model),
             "msh" => Some(OpenFileKind::Orphan),
+            "vtu" | "pvtu" | "pvd" => Some(OpenFileKind::Results),
             _ => None,
         }
     }
@@ -60,6 +63,7 @@ impl OpenFileKind {
             OpenFileKind::Design => "geometry.open",
             OpenFileKind::Mesh => "geometry.import.mesh",
             OpenFileKind::Orphan => "mesh.import.orphan",
+            OpenFileKind::Results => "results.import.vtu",
         }
     }
 }
@@ -87,7 +91,7 @@ pub const OPEN: CommandSpec = CommandSpec {
 pub const SAVE: CommandSpec = CommandSpec {
     id: "file.save",
     label: "Save Model",
-    params: r#"{"path"?: "bracket.fieldcraft", "results"?: true, "geometry"?: "refer" | "embed"} — saves to `path`, else to the file the model was opened from or last saved to; written atomically, the previous version kept as `<file>.bak`. The file keeps every solved step's latest result with the definition it was solved from (`results: false` leaves them out: a smaller file, and one that diffs by its text parts). `"geometry": "embed"` also keeps a copy of the design and imported meshes inside the file (`geometry/<file>`, opened when a referenced file is missing: whoever gets the file gets the geometry too), `"refer"` only the references (the default, unless the model's file embeds them); the reply's `contents` says what the file holds. A file there that is not a model of the current format (one this model was migrated from, a later or damaged one, any other file) is first copied to `<stem>.v<N>.fieldcraft` (`<stem>.backup.<ext>` when it is not a model), never replaced later (`backup` in the reply)"#,
+    params: r#"{"path"?: "bracket.fieldcraft", "results"?: true, "geometry"?: "refer" | "embed"} — saves to `path`, else to the file the model was opened from or last saved to; written atomically, the previous version kept as `<file>.bak`. The file keeps every solved step's latest result with the definition it was solved from and any imported VTU/PVD frames (`results: false` leaves them out: a smaller file, and one that diffs by its text parts). `"geometry": "embed"` also keeps a copy of the design and imported meshes inside the file (`geometry/<file>`, opened when a referenced file is missing: whoever gets the file gets the geometry too), `"refer"` only the references (the default, unless the model's file embeds them); the reply's `contents` says what the file holds. A file there that is not a model of the current format (one this model was migrated from, a later or damaged one, any other file) is first copied to `<stem>.v<N>.fieldcraft` (`<stem>.backup.<ext>` when it is not a model), never replaced later (`backup` in the reply)"#,
     form: Some(super::forms::FILE_SAVE),
     kind: CommandKind::Session,
     requires: &[],
@@ -159,13 +163,15 @@ fn open_sample(s: &mut Session, p: &Value) -> Result<Value> {
     let sample = crate::sample::find(name).ok_or_else(|| EngineError::Params(format!("no sample `{name}` (samples: {})", names())))?;
     let mut opened = Session::default();
     if let Some(recipe) = sample.design {
-        opened.design = Some(Arc::new(open_design(&fieldcraft_geometry::script_design(recipe)?)?));
+        let design = open_design(&fieldcraft_geometry::script_design(recipe)?)?;
+        super::instances::sync_model_instances(&mut opened.model, &design, false)?;
+        opened.design = Some(Arc::new(design));
     }
     if let Some(prepare) = sample.prepare {
         opened.run_script(&prepare())?;
     }
     let bodies = opened.design.as_ref().map_or(&[][..], |d| d.bodies.as_slice());
-    let script = (sample.script)(bodies);
+    let script = (sample.script)(bodies)?;
     opened.run_script(&script)?;
     // A sample just opened has nothing to save: it opens again the same way.
     opened.saved_revision = Some(opened.revision);
@@ -181,7 +187,7 @@ fn open_sample(s: &mut Session, p: &Value) -> Result<Value> {
 /// A file of at most `max` bytes, through FieldCraft's file edge ([`fieldcraft_io::fs`]: the disk,
 /// or the page's files in the browser).
 pub(crate) fn read_file(path: &str, max: u64) -> Result<Vec<u8>> {
-    Ok(fieldcraft_io::fs::read_capped(Path::new(path), max)?)
+    fieldcraft_io::fs::read_capped(Path::new(path), max).map_err(|e| super::typed_path::explain_missing(path, e).into())
 }
 
 /// `path` made absolute against the working folder (as given where there is none).
@@ -263,7 +269,7 @@ pub(crate) fn frame_geometry(model: &fieldcraft_model::Model) -> std::result::Re
 /// What a saved file keeps besides the model, its mesh, journal and view.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Keep {
-    /// The solved results (`results.bin`).
+    /// Solved and imported results (`results.bin` and `external.bin`).
     pub results: bool,
     /// Copies of the geometry files (`geometry/…`), besides the references to them.
     pub geometry: bool,
@@ -271,22 +277,41 @@ pub struct Keep {
 
 impl Session {
     /// The bytes of the `.fieldcraft` file holding this session's model, mesh, journal and view
-    /// (no results: what autosaves, crash and bug reports keep), with geometry paths inside
+    /// without result data (for example, in a bug report), with geometry paths inside
     /// `base` (the folder the file goes to) stored relative to it.
     pub fn file_bytes(&self, base: Option<&Path>) -> Result<Vec<u8>> {
         self.file_bytes_with(base, Keep::default())
     }
 
+    /// Recovery snapshots include imported frames, whose source may have moved or changed.
+    /// Native solver results follow the existing recovery policy and can be recomputed.
+    pub(crate) fn recovery_bytes(&self) -> Result<Vec<u8>> {
+        self.package_bytes(None, Keep::default(), self.external_results())
+    }
+
     /// [`Session::file_bytes`], keeping what `keep` says.
     pub fn file_bytes_with(&self, base: Option<&Path>, keep: Keep) -> Result<Vec<u8>> {
+        self.package_bytes(base, keep, if keep.results { self.external_results() } else { None })
+    }
+
+    fn package_bytes(&self, base: Option<&Path>, keep: Keep, external: Option<&fieldcraft_io::external::Series>) -> Result<Vec<u8>> {
         let stored = |s: &SourceFile| s.with_path(stored_path(s.path(), base));
         let geometry = Geometry {
             design: self.sources.design.as_ref().map(stored).transpose()?,
             meshes: self.sources.meshes.iter().map(stored).collect::<fieldcraft_io::Result<_>>()?,
         };
         let copies = if keep.geometry { self.geometry_copies()? } else { Vec::new() };
+        let external_view = match (external, self.external_view.as_ref()) {
+            (Some(series), Some(view)) => {
+                view.validate(series).map_err(EngineError::Params)?;
+                Some(serde_json::to_value(view).map_err(|e| EngineError::Params(format!("cannot save external result view: {e}")))?)
+            }
+            _ => None,
+        };
         let extras = fieldcraft_io::Extras {
             results: if keep.results { self.stored_results() } else { Vec::new() },
+            external,
+            external_view,
             embed: copies.iter().map(|(sha, b)| (sha.clone(), b.as_slice())).collect(),
             // The settings of steps the model still has.
             run: self.run.iter().filter(|(step, _)| self.model.step(step).is_some()).map(|(k, v)| (k.clone(), *v)).collect(),
@@ -373,6 +398,12 @@ impl Session {
                 }
             });
             if let Some(d) = &design {
+                let stored = model.instances().to_vec();
+                if let Err(e) = super::instances::sync_model_instances(&mut model, d, false) {
+                    let _ = model.set_instances(Vec::new());
+                    warnings.push(format!("the design's instances could not be synced ({e})"));
+                }
+                names.instances_changed = stored != model.instances();
                 warnings.extend(
                     d.errors
                         .iter()
@@ -402,12 +433,28 @@ impl Session {
             surfaces.extend(opened.into_iter().flatten().map(Arc::new));
             sources.meshes.push(source.without_embedded());
         }
+        let external_view = file.external.as_ref().map(|series| {
+            if let Some(params) = file.external_view {
+                let parsed = serde_json::from_value::<crate::external_view::ExternalView>(params).map_err(|e| e.to_string());
+                match parsed.and_then(|view| view.validate(series).map(|()| view)) {
+                    Ok(view) => return view,
+                    Err(e) => warnings.push(format!("the saved external result view could not be restored: {e}")),
+                }
+            }
+            crate::external_view::ExternalView::initial(series)
+        });
+        let external_generation = if file.external.is_some() { next_revision() } else { 0 };
         let mut session = Session {
             model,
+            saved_external_view: external_view.clone(),
+            external_view,
+            external_generation,
+            saved_external_generation: external_generation,
+            external: file.external.map(Arc::new),
             design,
             surfaces,
-            sources,
-            journal: file.journal,
+            sources: sources.clone(),
+            journal: file.journal.clone(),
             journal_header: file.journal_header,
             revision: next_revision(),
             saved_view: file.view.clone(),
@@ -419,6 +466,7 @@ impl Session {
             run: file.run,
             ..Session::default()
         };
+        session.populate_embedded_paths(&sources, &file.journal);
         let (_, failed) = super::stitch::restitch_surfaces(&mut session.surfaces, &framed);
         warnings.extend(failed.into_iter().map(|(n, why)| format!("stitch `{n}`: {why}")));
         // The results come back current when the model is still the one they were solved from.
@@ -443,7 +491,9 @@ impl Session {
         opened.crash_journal = self.crash_journal;
         opened.solver_diagnostics = self.solver_diagnostics.take();
         opened.origin = self.origin;
+        opened.usage = self.usage.clone();
         opened.default_units = self.default_units.clone();
+        opened.spacemouse = self.spacemouse;
         // The hosts count camera requests across documents.
         opened.camera_requests = self.camera_requests;
         opened.clear_history();
@@ -461,6 +511,7 @@ fn summary(s: &Session, warnings: &[String]) -> Value {
         "design": s.design.as_ref().map(|d| d.name.clone()),
         "surfaces": s.surfaces.len(),
         "results": s.result_steps().map(|(step, current)| json!({"step": step, "stale": !current})).collect::<Vec<_>>(),
+        "external_frames": s.external_results().map_or(0, |data| data.frames.len()),
         "migrated_from": s.migrated_from,
         "warnings": warnings,
     })
@@ -493,7 +544,7 @@ fn load(s: &mut Session, bytes: &[u8], path: Option<String>, saved: bool) -> Res
     // The view the file was saved showing comes back (once its step is solved, when it is not).
     let mut warnings = warnings;
     let shown = match s.view.current.clone() {
-        Some(name) => match super::views::show(s, &name) {
+        Some(name) => match super::views::show_on_open(s, &name) {
             Ok(r) => {
                 warnings.extend(r["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str().map(str::to_string)));
                 json!({"name": name, "pending": r["pending"], "camera": r["camera"]})
@@ -544,6 +595,12 @@ fn contents(s: &Session, keep: Keep) -> Vec<String> {
     if keep.results && !steps.is_empty() {
         let count = if steps.len() == 1 { "1 step".to_string() } else { format!("{} steps", steps.len()) };
         out.push(format!("the results of {count} ({})", steps.join(", ")));
+    }
+    if keep.results
+        && let Some(series) = s.external_results()
+    {
+        let count = series.frames.len();
+        out.push(format!("{count} imported result frame{}", if count == 1 { "" } else { "s" }));
     }
     let named: Vec<&str> = s.sources.design.iter().chain(&s.sources.meshes).map(|f| f.path()).collect();
     if !named.is_empty() && keep.geometry {
@@ -663,6 +720,75 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn imported_frames_and_selected_deformation_survive_a_project_round_trip() {
+        use fieldcraft_io::external::{Cell, Field, Frame, Grid, Series};
+        let frame = |time| Frame {
+            displacement_unit: None,
+            time,
+            grid: Grid { points: vec![[0.0; 3], [1.0, 0.0, 0.0]], cells: vec![Cell { vtk_type: 3, points: vec![0, 1] }] },
+            point_data: std::collections::BTreeMap::from([(
+                "deflection".into(),
+                Field { components: 3, values: vec![0.0, 0.0, 0.0, 0.0, time, 0.0] },
+            )]),
+            cell_data: Default::default(),
+        };
+        let series = Series { frames: vec![frame(0.0), frame(0.125)] };
+        let base = dir("imported-frames");
+        let path = base.join("result.fieldcraft");
+        let mut s = Session::default();
+        crate::cmd::solve::tests::cantilever(&mut s);
+        s.execute("solve.static", &json!({"step": "Bend"})).unwrap();
+        s.execute("results.contour", &json!({"step": "Bend", "field": "von_mises"})).unwrap();
+        s.execute("view.save", &json!({"name": "Native stress", "camera": {"yaw": 45.0, "pitch": 15.0, "fit": true}})).unwrap();
+        s.execute("file.save_as", &json!({"path": path})).unwrap();
+        let revision = s.revision();
+        s.set_external_results(series.clone()).unwrap();
+        assert!(s.is_dirty());
+        assert_eq!(s.revision(), revision);
+        assert!(s.result("Bend").is_some());
+        let view = s.external_view.as_mut().unwrap();
+        view.frame = 1;
+        view.displacement = Some("deflection".into());
+        view.scale = 8.0;
+        let selected = view.clone();
+        s.execute("file.save", &json!({})).unwrap();
+        assert!(!s.is_dirty());
+        let mut reopened = Session::default();
+        let summary = reopened.execute("file.open", &json!({"path": path})).unwrap();
+        assert_eq!(summary["external_frames"], 2);
+        assert_eq!(summary["view"]["name"], "Native stress");
+        assert!(summary["view"]["camera"].is_null(), "the imported display fits its own grid");
+        assert!(!reopened.is_dirty());
+        assert_eq!(reopened.external_results(), Some(&series));
+        assert_eq!(reopened.external_view.as_ref(), Some(&selected));
+        assert!(reopened.result("Bend").is_some());
+        let damaged = base.join("truncated.fieldcraft");
+        let bytes = with_part_edited(&std::fs::read(&path).unwrap(), "external.bin", |b| b.truncate(b.len() - 1));
+        std::fs::write(&damaged, bytes).unwrap();
+        assert!(reopened.execute("file.open", &json!({"path": damaged})).is_err());
+        assert_eq!(reopened.external_view.as_ref(), Some(&selected));
+        let design = base.join("different.solidcraft");
+        std::fs::write(&design, plate_design(&Plate::default()).unwrap()).unwrap();
+        reopened.execute("geometry.open", &json!({"path": design, "model": "new"})).unwrap();
+        assert!(reopened.external_results().is_none());
+        reopened.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(reopened.external_results(), Some(&series));
+        assert_eq!(reopened.external_view.as_ref(), Some(&selected));
+        reopened.external_view.as_mut().unwrap().scale = 4.0;
+        assert!(reopened.is_dirty());
+        let lean = base.join("mesh-only.fieldcraft");
+        reopened.execute("file.save_as", &json!({"path": lean, "results": false})).unwrap();
+        reopened.execute("file.open", &json!({"path": lean})).unwrap();
+        assert!(reopened.external_results().is_none() && reopened.external_view.is_none());
+        reopened.set_external_results(series).unwrap();
+        reopened.execute("file.new", &json!({})).unwrap();
+        assert!(reopened.external_results().is_none() && reopened.external_view.is_none());
+        assert_eq!(OpenFileKind::of("step.PvTu"), Some(OpenFileKind::Results));
+        assert_eq!(OpenFileKind::of("run.PvD"), Some(OpenFileKind::Results));
+        assert_eq!(OpenFileKind::of("run.VtU").unwrap().command(), "results.import.vtu");
     }
 
     fn defined(s: &mut Session) {
@@ -1521,8 +1647,8 @@ mod tests {
         u.execute("model.material.edit", &json!({"name": "Mat", "elastic": {"type": "isotropic", "young": 1000, "poisson": 0}, "density": 1}))
             .unwrap();
         assert_eq!(u.result_steps().collect::<Vec<_>>(), vec![("Bend", true), ("Modes", true)]);
-        // Autosaves keep no results.
-        assert!(fieldcraft_io::read(&u.file_bytes(None).unwrap()).unwrap().results.is_empty());
+        // Autosaves omit native solver results.
+        assert!(fieldcraft_io::read(&u.recovery_bytes().unwrap()).unwrap().results.is_empty());
 
         // Results of another results encoding: the model opens without them, saying why.
         let later = with_part_edited(&std::fs::read(&path).unwrap(), "results.bin", |b| b[6..8].copy_from_slice(b"77"));
@@ -1672,6 +1798,81 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// The cantilever with a harmonic step `Shake` (#881): its tip load swept over 0.8 to 1.2 times
+    /// the first natural frequency `f1` in 5 frequencies (the middle one is `f1`), with 2 %
+    /// structural damping.
+    pub(crate) fn shaken_cantilever(s: &mut Session) -> f64 {
+        crate::cmd::solve::tests::cantilever(s);
+        let modes = s.execute("solve.frequency", &json!({"step": "Modes"})).unwrap();
+        let f1 = modes["modes"][0]["frequency"].as_f64().unwrap();
+        s.execute(
+            "model.step.create",
+            &json!({"name": "Shake", "procedure": {"type": "harmonic", "start_hz": 0.8 * f1, "stop_hz": 1.2 * f1, "points": 5,
+                "damping": {"structural": 0.02}}, "boundary_conditions": ["clamp"], "loads": ["push"]}),
+        )
+        .unwrap();
+        f1
+    }
+
+    /// A harmonic step (#881) solves with solve.run, plots its tip's frequency response (peaking
+    /// at the natural frequency, a quarter cycle behind the load there), and reopens from a file
+    /// bit for bit, frames, plot and probe alike.
+    #[test]
+    fn harmonic_results_plot_against_frequency_and_reopen() {
+        use crate::results::Kind;
+        let d = dir("harmonic");
+        let mut s = Session::default();
+        let f1 = shaken_cantilever(&mut s);
+        let run = s.execute("solve.run", &json!({})).unwrap();
+        let procedures: Vec<(&str, &str)> =
+            run["steps"].as_array().unwrap().iter().map(|x| (x["step"].as_str().unwrap(), x["procedure"].as_str().unwrap())).collect();
+        assert_eq!(procedures, [("Bend", "static"), ("Modes", "frequency"), ("Shake", "harmonic")], "{run}");
+        assert_eq!(run["steps"][2]["summary"]["frequencies"].as_array().map(Vec::len), Some(5), "{run}");
+        let solved = s.execute("solve.harmonic", &json!({"step": "Shake"})).unwrap();
+        let frequencies: Vec<f64> = solved["frequencies"].as_array().unwrap().iter().map(|f| f.as_f64().unwrap()).collect();
+        assert_eq!(frequencies.len(), 5, "{solved}");
+        assert!((frequencies[2] / f1 - 1.0).abs() < 1e-12 && (frequencies[4] / (1.2 * f1) - 1.0).abs() < 1e-12, "{solved}");
+        assert!((solved["peak"]["frequency"].as_f64().unwrap() / f1 - 1.0).abs() < 1e-12, "the peak is at f1: {solved}");
+        assert!(matches!(s.latest_result("Shake").map(|(r, _)| r.kind()), Some(Kind::Harmonic(_))));
+
+        // The tip's amplitude against frequency: one point per frequency, peaking at f1.
+        let xy_params = json!({"step": "Shake", "y": {"field": "amplitude", "node": 11}});
+        let xy = s.execute("results.xy", &xy_params).unwrap();
+        assert_eq!(xy["x"]["axis"], "frequency", "{xy}");
+        let x: Vec<f64> = xy["x"]["values"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+        let y: Vec<f64> = xy["y"]["values"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+        assert_eq!(x, frequencies, "{xy}");
+        let peak = (0..y.len()).max_by(|&a, &b| y[a].total_cmp(&y[b]));
+        assert_eq!(peak, Some(2), "{xy}");
+        assert!(y[2] > 5.0 * y[0] && y[2] > 5.0 * y[4], "a resonance, not a slope: {xy}");
+
+        // At f1 the bending mode lags the load by a quarter cycle: the load pushes along −z, so the
+        // tip's z motion leads −z by −π/2, a phase of +π/2 (the other modes add a little in phase).
+        let probe = s.execute("solve.probe", &json!({"step": "Shake", "nodes": [11], "frame": 2})).unwrap();
+        let node = &probe["nodes"][0];
+        let phase_z = node["phase"][2].as_f64().unwrap();
+        assert!((phase_z - std::f64::consts::FRAC_PI_2).abs() < 0.05, "{probe}");
+        let amplitude: f64 = node["amplitude"].as_array().unwrap().iter().map(|a| a.as_f64().unwrap().powi(2)).sum::<f64>().sqrt();
+        assert!((amplitude / y[2] - 1.0).abs() < 1e-12, "the plot's amplitude is the probe's: {probe}");
+        assert!((probe["frequency"].as_f64().unwrap() / f1 - 1.0).abs() < 1e-12, "{probe}");
+        let frame = s.execute("results.frame", &json!({"step": "Shake", "frame": 2})).unwrap();
+        assert!(s.execute("results.frame", &json!({"step": "Shake", "time": 0.5})).is_err(), "a harmonic frame is picked by `frame`");
+        assert!(s.execute("results.frame", &json!({"step": "Shake", "frame": 5})).is_err());
+
+        let path = d.join("shaken.fieldcraft");
+        s.execute("file.save_as", &json!({"path": path})).unwrap();
+        let mut t = Session::default();
+        let r = t.execute("file.open", &json!({"path": path})).unwrap();
+        assert_eq!(r["warnings"], json!([]), "{r}");
+        assert!(r["results"].as_array().unwrap().contains(&json!({"step": "Shake", "stale": false})), "{r}");
+        assert!(matches!(t.latest_result("Shake").map(|(r, _)| r.kind()), Some(Kind::Harmonic(_))));
+        assert_eq!(bits(&t, "Shake"), bits(&s, "Shake"));
+        assert_eq!(t.execute("results.xy", &xy_params).unwrap(), xy);
+        assert_eq!(t.execute("solve.probe", &json!({"step": "Shake", "nodes": [11], "frame": 2})).unwrap(), probe);
+        assert_eq!(t.execute("results.frame", &json!({"step": "Shake", "frame": 2})).unwrap(), frame);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// The results fixtures: files whose results.bin this version's encoding wrote, one per kind
     /// of result (crates/engine/tests/results/).
     fn results_fixtures() -> std::path::PathBuf {
@@ -1698,8 +1899,47 @@ mod tests {
         let mut contact = Session::default();
         crate::cmd::solve::tests::pressed_blocks(&mut contact);
         contact.execute("solve.nonlinear", &json!({"step": "Squeeze"})).unwrap();
-        for (s, name) in [(&mut implicit, "cantilever"), (&mut fluid, "couette"), (&mut explicit, "impact"), (&mut contact, "blocks")] {
+        // A harmonic step (since MCRSLT10), with the frequency step its sweep is centred on.
+        let mut harmonic = Session::default();
+        shaken_cantilever(&mut harmonic);
+        harmonic.execute("solve.harmonic", &json!({"step": "Shake"})).unwrap();
+        // A magnetostatic step (since MCRSLT11).
+        let mut magnetic = Session::default();
+        crate::cmd::solve::tests::magnetostatic_plate(&mut magnetic);
+        magnetic.execute("solve.magnetostatic", &json!({"step": "Motor"})).unwrap();
+        // A finite-volume step (since MCRSLT15).
+        let mut finite_volume = crate::fv::case::tests::channel([8, 4, 1]);
+        finite_volume.execute("solve.fluid", &json!({"step": "Flow", "backend": "cpu"})).unwrap();
+        for (s, name) in [
+            (&mut implicit, "cantilever"),
+            (&mut fluid, "couette"),
+            (&mut explicit, "impact"),
+            (&mut contact, "blocks"),
+            (&mut harmonic, "harmonic"),
+            (&mut magnetic, "magnetostatic"),
+            (&mut finite_volume, "finite-volume"),
+        ] {
             s.execute("file.save_as", &json!({"path": d.join(format!("{name}.fieldcraft"))})).unwrap();
+        }
+    }
+
+    /// Files the previous encoding (MCRSLT14) wrote open with their results and no note: this encoding only adds a kind.
+    #[test]
+    fn results_of_the_previous_encoding_open() {
+        let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/results/MCRSLT14");
+        for (name, steps) in [
+            ("cantilever", &["Bend", "Modes"][..]),
+            ("couette", &["Shear"]),
+            ("impact", &["Impact"]),
+            ("blocks", &["Squeeze"]),
+            ("harmonic", &["Modes", "Shake"]),
+            ("magnetostatic", &["Motor"]),
+        ] {
+            let bytes = std::fs::read(d.join(format!("{name}.fieldcraft"))).unwrap();
+            let file = fieldcraft_io::read(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(file.results_note.is_none(), "{name}: {:?}", file.results_note);
+            let read: Vec<&str> = file.results.iter().map(|r| r.result.step()).collect();
+            assert_eq!(read, steps, "{name}");
         }
     }
 
@@ -1708,7 +1948,15 @@ mod tests {
     #[test]
     fn results_of_this_encoding_read_back() {
         let d = results_fixtures();
-        for (name, steps) in [("cantilever", &["Bend", "Modes"][..]), ("couette", &["Shear"]), ("impact", &["Impact"]), ("blocks", &["Squeeze"])] {
+        for (name, steps) in [
+            ("cantilever", &["Bend", "Modes"][..]),
+            ("couette", &["Shear"]),
+            ("impact", &["Impact"]),
+            ("blocks", &["Squeeze"]),
+            ("harmonic", &["Modes", "Shake"]),
+            ("magnetostatic", &["Motor"]),
+            ("finite-volume", &["Flow"]),
+        ] {
             let bytes = std::fs::read(d.join(format!("{name}.fieldcraft"))).unwrap();
             let file = fieldcraft_io::read(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert!(file.results_note.is_none(), "{name}: {:?}", file.results_note);
@@ -1726,6 +1974,39 @@ mod tests {
             s.execute("file.open", &json!({"path": d.join(format!("{name}.fieldcraft"))})).unwrap();
             assert_eq!(s.result_steps().count(), steps.len(), "{name}");
         }
+    }
+
+    /// A finite-volume result is saved with its model (kind 8) and opens as the step's current result.
+    #[test]
+    fn a_finite_volume_result_survives_save_and_open() {
+        use fieldcraft_fv::result::{ForceGroup, FvFrame, FvHistory, FvResult, FvStats, Reference, StopReason};
+        let mut s = crate::fv::case::tests::channel([2, 2, 2]);
+        let result = FvResult {
+            step: "Flow".into(),
+            cells: vec![0, 1, 2],
+            nodes: vec![1, 2, 3],
+            frames: vec![FvFrame { time: 0.0, velocity: vec![[1.0, 0.0, 0.0]; 3], pressure: vec![0.0, 0.5, -0.5], vorticity: vec![0.0; 3] }],
+            history: FvHistory {
+                times: vec![0.0],
+                groups: vec![ForceGroup { name: "Wall".into(), about: [0.0; 3], forces: vec![[1.0, 0.0, 0.0]], moments: vec![[0.0; 3]] }],
+                probes: vec![],
+            },
+            reference: Some(Reference { density: 1.2, speed: 1.0, length: 1.0, depth: 1.0, drag: [1.0, 0.0, 0.0], lift: [0.0, 0.0, 1.0] }),
+            stats: FvStats { cells: 3, steps: 1, dt: 1e-3, sound_speed: 340.0, mach: 0.003, line_bound: 1.0, sweeps: 1, backend: "cpu".into() },
+            monitors: vec![],
+            warnings: vec![],
+            stop: StopReason::Completed {},
+            normal: None,
+            wall_cells: Vec::new(),
+        };
+        s.store_result(crate::StepResult::FluidFv(Box::new(result.clone())));
+        let d = dir("fv-result");
+        s.execute("file.save_as", &json!({"path": d.join("flow.fieldcraft")})).unwrap();
+        let mut opened = Session::default();
+        opened.execute("file.open", &json!({"path": d.join("flow.fieldcraft")})).unwrap();
+        let Some((r, current)) = opened.latest_result("Flow") else { panic!("the finite-volume result opens") };
+        assert!(current, "the result is the one solved for this model");
+        assert_eq!(r.as_ref(), &crate::StepResult::FluidFv(Box::new(result)));
     }
 
     /// A fluid frame's density is checked where a file is read: one value per cell, and positive
@@ -1769,7 +2050,10 @@ mod tests {
     #[test]
     fn older_result_encodings_open_without_their_results() {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/results");
-        for encoding in ["MCRSLT01", "MCRSLT02", "MCRSLT03", "MCRSLT04", "MCRSLT05"] {
+        for encoding in [
+            "MCRSLT01", "MCRSLT02", "MCRSLT03", "MCRSLT04", "MCRSLT05", "MCRSLT06", "MCRSLT07", "MCRSLT08", "MCRSLT09", "MCRSLT10", "MCRSLT11",
+            "MCRSLT12", "MCRSLT13",
+        ] {
             for (name, step) in [("cantilever", "Bend"), ("couette", "Shear"), ("impact", "Impact")] {
                 let bytes = std::fs::read(fixtures.join(encoding).join(format!("{name}.fieldcraft"))).unwrap();
                 let file = fieldcraft_io::read(&bytes).unwrap();
@@ -1835,8 +2119,8 @@ mod tests {
     }
 
     /// The models FieldCraft 0.8.0 and 0.8.1 wrote (format 3, crates/io/tests/formats/v3) open
-    /// through the 3 → 4 step and say so, with their design, imported surface and results; saving
-    /// writes format 4 and keeps the format 3 file as it was.
+    /// through the migration chain with their design, imported surface and results. Saving
+    /// writes the current format and keeps the original format 3 file.
     #[test]
     fn format_3_models_open_migrated() {
         let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../io/tests/formats/v3");

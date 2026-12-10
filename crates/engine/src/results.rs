@@ -12,13 +12,15 @@ use fieldcraft_explicit::{ExplicitResult, Frame};
 use fieldcraft_model::Model;
 use fieldcraft_model::units::DisplaySystem;
 pub use fieldcraft_model::units::Quantity;
-use fieldcraft_solver::{BucklingResult, CavityResult, FrequencyResult, HeatResult, Mode, StaticResult};
+use fieldcraft_render::DisplayMesh;
+use fieldcraft_solver::{BucklingResult, CavityResult, FrequencyResult, HarmonicResult, HeatResult, MagnetostaticResult, Mode, StaticResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{EngineError, Result, Session, StepResult};
 
 /// Loads and reactions balance when they differ by less than this fraction of the largest.
+pub use fieldcraft_fv::result::StopReason;
 pub use fieldcraft_lbm::{ComponentCheck, FluidResult, Peak};
 pub use fieldcraft_solver::system::BALANCE_TOLERANCE;
 
@@ -26,7 +28,13 @@ pub use fieldcraft_solver::system::BALANCE_TOLERANCE;
 pub const MAX_DEFORMATION_SCALE: f64 = 1e12; // unit-factors: a cap on a scale factor
 
 pub mod electromagnetic;
-pub use electromagnetic::ElectricField;
+pub use electromagnetic::{ElectricField, MagneticField};
+
+pub mod harmonic;
+pub use harmonic::HarmonicField;
+
+#[cfg(test)]
+mod grid_tests;
 
 impl From<Field> for &'static str {
     fn from(f: Field) -> &'static str {
@@ -50,9 +58,16 @@ pub enum Kind<'a> {
     Explicit(&'a ExplicitResult),
     /// Per cell, not per node: drawn by [`crate::flow`].
     Fluid(&'a fieldcraft_lbm::FluidResult),
+    /// Per cell of the model's mesh.
+    FluidFv(&'a fieldcraft_fv::result::FvResult),
     Heat(&'a HeatResult),
     /// An electromagnetic cavity's modes: their electric fields at the nodes.
     Cavity(&'a CavityResult),
+    /// A harmonic step's response, a frame per frequency: the displacement fields are its real
+    /// part, [`HarmonicField`] its amplitude, phase and imaginary part.
+    Harmonic(&'a HarmonicResult),
+    /// Linear 2D magnetostatics: nodal \(A_z\) and \(\mathbf{B}\).
+    Magnetostatic(&'a MagnetostaticResult),
 }
 
 /// What a frequency result and a buckling result share: the modes' shapes at the nodes.
@@ -65,6 +80,29 @@ pub struct Modal<'a> {
 }
 
 impl<'a> Kind<'a> {
+    /// Whether it is a fluid flow (lattice or finite-volume): fields per cell, no displacements.
+    pub fn is_flow(&self) -> bool {
+        matches!(self, Kind::Fluid(_) | Kind::FluidFv(_))
+    }
+
+    /// Whether Animate has something to play: a proportional or modal shape to scale, or two or more frames. A steady
+    /// state (one frame), a temperature field, a cavity or a magnetostatic field has none.
+    pub fn animates(&self) -> bool {
+        match self {
+            Kind::Static(r) => r.nonlinear.as_ref().is_none_or(|h| h.frames.len() > 1),
+            Kind::Frequency(_) | Kind::Buckling(_) | Kind::Harmonic(_) => true,
+            Kind::Explicit(e) => e.frames.len() > 1,
+            Kind::Fluid(f) => f.frames.len() > 1,
+            Kind::FluidFv(f) => f.frames.len() > 1,
+            Kind::Heat(_) | Kind::Cavity(_) | Kind::Magnetostatic(_) => false,
+        }
+    }
+
+    /// Whether its nodes move: [`displacements`] has a shape for it.
+    pub fn has_displacements(&self) -> bool {
+        matches!(self, Kind::Static(_) | Kind::Frequency(_) | Kind::Buckling(_) | Kind::Explicit(_) | Kind::Harmonic(_))
+    }
+
     /// How many modes it has (frequency, buckling and cavity steps, a mode picked from 1); `None`
     /// for a result of frames or of one state.
     pub fn modes(&self) -> Option<usize> {
@@ -72,7 +110,9 @@ impl<'a> Kind<'a> {
             Kind::Frequency(f) => Some(f.modes.len()),
             Kind::Buckling(b) => Some(b.modes.len()),
             Kind::Cavity(c) => Some(c.modes.len()),
-            Kind::Static(_) | Kind::Explicit(_) | Kind::Fluid(_) | Kind::Heat(_) => None,
+            Kind::Static(_) | Kind::Explicit(_) | Kind::Fluid(_) | Kind::FluidFv(_) | Kind::Heat(_) | Kind::Harmonic(_) | Kind::Magnetostatic(_) => {
+                None
+            }
         }
     }
 
@@ -81,7 +121,14 @@ impl<'a> Kind<'a> {
         match *self {
             Kind::Frequency(f) => Some(Modal { nodes: &f.nodes, modes: &f.modes, buckling: false }),
             Kind::Buckling(b) => Some(Modal { nodes: &b.nodes, modes: &b.modes, buckling: true }),
-            Kind::Static(_) | Kind::Explicit(_) | Kind::Fluid(_) | Kind::Heat(_) | Kind::Cavity(_) => None,
+            Kind::Static(_)
+            | Kind::Explicit(_)
+            | Kind::Fluid(_)
+            | Kind::FluidFv(_)
+            | Kind::Heat(_)
+            | Kind::Cavity(_)
+            | Kind::Harmonic(_)
+            | Kind::Magnetostatic(_) => None,
         }
     }
 }
@@ -94,14 +141,161 @@ impl StepResult {
             StepResult::Implicit(fieldcraft_solver::StepResult::Buckling(r)) => Kind::Buckling(r),
             StepResult::Implicit(fieldcraft_solver::StepResult::Heat(r)) => Kind::Heat(r),
             StepResult::Implicit(fieldcraft_solver::StepResult::Cavity(r)) => Kind::Cavity(r),
+            StepResult::Implicit(fieldcraft_solver::StepResult::Harmonic(r)) => Kind::Harmonic(r),
+            StepResult::Implicit(fieldcraft_solver::StepResult::Magnetostatic(r)) => Kind::Magnetostatic(r),
             StepResult::Explicit(r) => Kind::Explicit(r),
             StepResult::Fluid(r) => Kind::Fluid(r),
+            // A static result like any other to the display: its nodes are points of a surface.
+            StepResult::Grid(r) => Kind::Static(&r.result),
+            StepResult::FluidFv(r) => Kind::FluidFv(r),
+        }
+    }
+
+    /// The result of a grid solve (`solve.static.grid`), kept on the body's surface.
+    pub fn grid(&self) -> Option<&GridResult> {
+        match self {
+            StepResult::Grid(r) => Some(r),
+            StepResult::Implicit(_) | StepResult::Explicit(_) | StepResult::Fluid(_) | StepResult::FluidFv(_) => None,
+        }
+    }
+
+    /// Whether `s` shows what the result is drawn on. A grid solve's result is drawn on its
+    /// body, so it has nothing to draw while that body is hidden; the model is drawn instead.
+    pub fn drawn_in(&self, s: &Session) -> bool {
+        self.grid().is_none_or(|g| s.shows(fieldcraft_io::ItemKind::Body, &g.body))
+    }
+
+    /// What the result is drawn on when that is not the model's mesh: the surface a grid
+    /// solve's result is sampled on, in place of its body. `base` is the session's display and
+    /// `bodies` names its first surfaces in order (the design's bodies; imported surfaces may
+    /// follow, named or not). Every other surface of `base` stays beside the result as its
+    /// geometry, as bodies without elements stay beside a mesh. The model's mesh is not drawn
+    /// with this result, so a body with elements is drawn as its geometry too.
+    pub fn own_display(&self, base: &DisplayMesh, bodies: &[&str]) -> Option<DisplayMesh> {
+        let g = self.grid()?;
+        let own = bodies.iter().position(|b| *b == g.body);
+        let mut d = g.display.clone();
+        (d.bodies, d.colors) = (base.bodies, base.colors.clone());
+        d.meshed = (0..base.bodies as usize).map(|k| Some(k) == own).collect();
+        d.surface_tris = base.surface_tris.iter().filter(|t| d.is_context(t.body)).copied().collect();
+        let edges = base.surface_edges.iter().zip(&base.surface_edge_bodies).filter(|(_, b)| d.is_context(**b));
+        (d.surface_edges, d.surface_edge_bodies) = edges.map(|(e, b)| (*e, *b)).unzip();
+        for p in d.surface_tris.iter().flat_map(|t| t.p) {
+            d.bounds.add(p);
+        }
+        Some(d)
+    }
+
+    /// Refuse a result that is not on the model's mesh, for `what`: a command that reads values
+    /// at the mesh's nodes and elements.
+    pub fn on_mesh(&self, what: &str) -> Result<()> {
+        match self.grid() {
+            Some(g) => Err(EngineError::Params(format!(
+                "step `{}` was solved on a grid (solve.static.grid): its result is kept on the surface of body `{}`, with no mesh, and {what} reads a result on a mesh (solve.static)",
+                short(self.step()),
+                short(&g.body)
+            ))),
+            None => Ok(()),
         }
     }
 }
 
+pub(crate) use fieldcraft_model::short;
+
+/// The first label of the points a grid result is sampled at: above every label a mesh can
+/// have ([`fieldcraft_model::MAX_LABEL`]), so a value kept on a body's surface is never read
+/// as a mesh node's.
+pub const GRID_LABELS: u32 = fieldcraft_model::MAX_LABEL + 1;
+
+/// The reaction of one supported face of a grid solve.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FaceReaction {
+    /// The face's name in the body.
+    pub face: String,
+    /// The force the support exerts on the body.
+    pub force: [f64; 3],
+}
+
+/// The design a result was solved on, by identity. The design is shared, so the session's is
+/// the same one until a command replaces it: a defeature, a partition, a face merge or split,
+/// another design opened, or an edit replayed from the start, which builds it again; undo
+/// brings the one before back. Mesh results do not need it, since they are solved on the mesh,
+/// which those edits leave as it is. The pointer is weak, which keeps the design's address from
+/// being reused while it is held.
+#[derive(Clone, Debug, Default)]
+pub struct DesignStamp(Option<std::sync::Weak<fieldcraft_geometry::Design>>);
+
+impl DesignStamp {
+    pub fn of(design: Option<&std::sync::Arc<fieldcraft_geometry::Design>>) -> DesignStamp {
+        DesignStamp(design.map(std::sync::Arc::downgrade))
+    }
+
+    /// Whether `design` is the one stamped (no design is no design).
+    pub fn is(&self, design: Option<&std::sync::Arc<fieldcraft_geometry::Design>>) -> bool {
+        match (&self.0, design) {
+            (Some(weak), Some(design)) => std::ptr::eq(weak.as_ptr(), std::sync::Arc::as_ptr(design)),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+impl PartialEq for DesignStamp {
+    fn eq(&self, other: &DesignStamp) -> bool {
+        match (&self.0, &other.0) {
+            (Some(a), Some(b)) => a.ptr_eq(b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+/// A static step solved on a grid for one body (`solve.static.grid`): the displacement and
+/// the stress read from the cells' polynomials at points of the body's triangulated surface.
+///
+/// [`Self::result`] is a [`StaticResult`] whose nodes are those points, labelled
+/// [`GRID_LABELS`], [`GRID_LABELS`] + 1, … in order as the nodes of [`Self::display`] are
+/// ([`Self::index`]), so the results display reads it as
+/// it reads a mesh solve's and draws it on [`Self::display`] in place of the model's mesh. A
+/// point in no cell that holds material has no value (NaN). Its reactions are per supported
+/// face, not per point. What reads a result through the mesh's elements refuses it
+/// ([`StepResult::on_mesh`]), and files do not keep it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GridResult {
+    /// The design it was solved on: the result is current only while the session's is that one.
+    pub design: DesignStamp,
+    /// The body solved.
+    pub body: String,
+    /// The values at the sampled points.
+    pub result: StaticResult,
+    /// The sampled surface as drawn: its triangles with their points' labels, the points as
+    /// nodes, and the sides where two faces of the body meet as feature lines.
+    pub display: DisplayMesh,
+    /// The face (its index in [`Self::faces`]) of every point, in the order of the points: that
+    /// of the first triangle that has it (a point on an edge between faces lies on several).
+    pub point_face: Vec<Option<u32>>,
+    /// The names of the body's faces.
+    pub faces: Vec<String>,
+    /// The reaction of every supported face.
+    pub reactions: Vec<FaceReaction>,
+}
+
+impl GridResult {
+    /// Where the values of point `label` are in [`Self::result`]'s lists.
+    pub fn index(&self, label: u32) -> Option<usize> {
+        let i = usize::try_from(label.checked_sub(GRID_LABELS)?).ok()?;
+        (i < self.result.nodes.len()).then_some(i)
+    }
+
+    /// The name of the face point `label` lies on.
+    pub fn face_of(&self, label: u32) -> Option<&str> {
+        let face = (*self.point_face.get(self.index(label)?)?)?;
+        self.faces.get(face as usize).map(String::as_str)
+    }
+}
+
 /// Which part of a result is shown: the mode (from 1, frequency steps) and the field frame
-/// (explicit steps; `None` is the last).
+/// (explicit steps, or a harmonic step's frequency; `None` is the last).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Pick {
     pub mode: usize,
@@ -136,6 +330,12 @@ pub enum Field {
     DisplacementZ,
     /// Velocity magnitude (explicit steps; per cell in fluid steps).
     Velocity,
+    /// A velocity component (finite-volume steps).
+    VelocityX,
+    VelocityY,
+    VelocityZ,
+    /// The vorticity of a finite-volume step: along the normal of a one-cell-deep mesh, else its magnitude.
+    Vorticity,
     /// Gauge pressure (per cell, fluid steps).
     Pressure,
     VonMises,
@@ -166,17 +366,25 @@ pub enum Field {
     ContactShear,
     /// A cavity mode's electric field ([`electromagnetic`]).
     Electric(ElectricField),
+    /// A harmonic step's amplitude, phase or imaginary displacement ([`harmonic`]).
+    Harmonic(HarmonicField),
+    /// A magnetostatic \(A_z\) or \(\mathbf{B}\) ([`electromagnetic::MagneticField`]).
+    Magnetic(MagneticField),
     /// The magnitude of the frictional slip over the last increment (secondary surfaces' nodes).
     ContactSlip,
 }
 
 impl Field {
-    pub const ALL: [Field; 28] = [
+    pub const ALL: [Field; 47] = [
         Field::Displacement,
         Field::DisplacementX,
         Field::DisplacementY,
         Field::DisplacementZ,
         Field::Velocity,
+        Field::VelocityX,
+        Field::VelocityY,
+        Field::VelocityZ,
+        Field::Vorticity,
         Field::Pressure,
         Field::VonMises,
         Field::MaxPrincipal,
@@ -200,6 +408,21 @@ impl Field {
         Field::Electric(ElectricField::X),
         Field::Electric(ElectricField::Y),
         Field::Electric(ElectricField::Z),
+        Field::Harmonic(HarmonicField::Amplitude),
+        Field::Harmonic(HarmonicField::AmplitudeX),
+        Field::Harmonic(HarmonicField::AmplitudeY),
+        Field::Harmonic(HarmonicField::AmplitudeZ),
+        Field::Harmonic(HarmonicField::PhaseX),
+        Field::Harmonic(HarmonicField::PhaseY),
+        Field::Harmonic(HarmonicField::PhaseZ),
+        Field::Harmonic(HarmonicField::ImaginaryX),
+        Field::Harmonic(HarmonicField::ImaginaryY),
+        Field::Harmonic(HarmonicField::ImaginaryZ),
+        Field::Magnetic(MagneticField::Potential),
+        Field::Magnetic(MagneticField::Magnitude),
+        Field::Magnetic(MagneticField::X),
+        Field::Magnetic(MagneticField::Y),
+        Field::Magnetic(MagneticField::Z),
     ];
 
     /// The id commands take (`von_mises`…).
@@ -210,6 +433,10 @@ impl Field {
             Field::DisplacementY => "displacement_y",
             Field::DisplacementZ => "displacement_z",
             Field::Velocity => "velocity",
+            Field::VelocityX => "velocity_x",
+            Field::VelocityY => "velocity_y",
+            Field::VelocityZ => "velocity_z",
+            Field::Vorticity => "vorticity",
             Field::Pressure => "pressure",
             Field::VonMises => "von_mises",
             Field::MaxPrincipal => "max_principal",
@@ -230,6 +457,8 @@ impl Field {
             Field::ContactShear => "contact_shear",
             Field::ContactSlip => "contact_slip",
             Field::Electric(e) => e.id(),
+            Field::Harmonic(h) => h.id(),
+            Field::Magnetic(m) => m.id(),
         }
     }
 
@@ -240,6 +469,10 @@ impl Field {
             Field::DisplacementY => "Displacement Y",
             Field::DisplacementZ => "Displacement Z",
             Field::Velocity => "Velocity magnitude",
+            Field::VelocityX => "Velocity X",
+            Field::VelocityY => "Velocity Y",
+            Field::VelocityZ => "Velocity Z",
+            Field::Vorticity => "Vorticity",
             Field::Pressure => "Pressure (gauge)",
             Field::VonMises => "Von Mises stress",
             Field::MaxPrincipal => "Max. principal stress",
@@ -260,6 +493,8 @@ impl Field {
             Field::ContactShear => "Contact shear traction",
             Field::ContactSlip => "Contact slip",
             Field::Electric(e) => e.label(),
+            Field::Harmonic(h) => h.label(),
+            Field::Magnetic(m) => m.label(),
         }
     }
 
@@ -269,12 +504,15 @@ impl Field {
             Field::Displacement | Field::DisplacementX | Field::DisplacementY | Field::DisplacementZ | Field::ContactSlip | Field::ContactGap => {
                 Quantity::Length
             }
-            Field::Velocity => Quantity::Velocity,
+            Field::Velocity | Field::VelocityX | Field::VelocityY | Field::VelocityZ => Quantity::Velocity,
+            Field::Vorticity => Quantity::StrainRate,
             Field::Pressure => Quantity::Pressure,
             Field::Temperature => Quantity::Temperature,
             Field::HeatFlux | Field::WallHeatFlux => Quantity::HeatFlux,
-            // A status code; a cavity mode's field, normalised.
-            Field::ContactStatus | Field::Electric(_) => return None,
+            // A status code; a cavity mode's field, normalised; magnetostatic A_z and B in SI
+            // (the units system has no current dimension).
+            Field::ContactStatus | Field::Electric(_) | Field::Magnetic(_) => return None,
+            Field::Harmonic(h) => h.quantity(),
             Field::ContactPressure
             | Field::ContactShear
             | Field::VonMises
@@ -308,7 +546,7 @@ impl Field {
             return format!("{label} (mode shape, normalised)");
         }
         // A cavity mode's field has no scale of its own: its largest |E| is 1.
-        if self.is_electromagnetic() {
+        if matches!(self, Field::Electric(_)) {
             return format!("{} (normalised)", self.label());
         }
         with_unit(self.label(), self.unit(r, display).as_deref())
@@ -356,13 +594,31 @@ impl Field {
                 | Field::Temperature
                 | Field::HeatFlux
                 | Field::WallHeatFlux
-        ) && !self.is_contact()
+        ) && !self.is_finite_volume()
+            && !self.is_contact()
             && !self.is_electromagnetic()
+            && !self.is_harmonic()
+    }
+
+    /// Whether it changes sign by nature, so its bands are symmetric about zero and drawn with the diverging map
+    /// (a finite-volume velocity component or vorticity).
+    pub fn is_signed(self) -> bool {
+        self.is_finite_volume()
+    }
+
+    /// Whether it is a finite-volume step's velocity component or vorticity.
+    pub fn is_finite_volume(self) -> bool {
+        matches!(self, Field::VelocityX | Field::VelocityY | Field::VelocityZ | Field::Vorticity)
+    }
+
+    /// Whether it is a harmonic response quantity (amplitude, phase, imaginary part).
+    pub fn is_harmonic(self) -> bool {
+        matches!(self, Field::Harmonic(_))
     }
 
     /// Whether it is an electromagnetic quantity.
     pub fn is_electromagnetic(self) -> bool {
-        matches!(self, Field::Electric(_))
+        matches!(self, Field::Electric(_) | Field::Magnetic(_))
     }
 
     /// Whether it is a contact quantity.
@@ -375,6 +631,20 @@ impl Field {
         matches!(self, Field::Temperature | Field::HeatFlux)
     }
 
+    /// The ids a contour form offers for `step` (the shown step when `None`): that step's available fields, then
+    /// `none`; and the id it starts on, the field shown if it is one of them, else the first. `None` when the step has
+    /// no result.
+    pub fn form_choices(s: &Session, step: Option<&str>) -> Option<(Vec<&'static str>, &'static str)> {
+        let view = s.results_view.as_ref();
+        let step = step.or(view.map(|v| v.step.as_str()))?;
+        let (result, _) = s.latest_result(step)?;
+        let mut ids: Vec<&'static str> = Field::available(result).map(Field::id).collect();
+        let shown = view.filter(|v| v.step == step).and_then(|v| v.contour).map(Field::id).filter(|id| ids.contains(id));
+        let start = shown.or(ids.first().copied())?;
+        ids.push("none");
+        Some((ids, start))
+    }
+
     /// The fields a result has: displacements everywhere, stresses for static steps and explicit
     /// frames that kept them (mode shapes have no stress scale), velocity for explicit frames.
     pub fn available(r: &StepResult) -> impl Iterator<Item = Field> + '_ {
@@ -384,6 +654,11 @@ impl Field {
             Kind::Frequency(_) | Kind::Buckling(_) => (false, false, false, false),
             Kind::Explicit(e) => {
                 e.frames.last().map_or((false, false, false, false), |f| (!f.stress.is_empty(), !f.velocity.is_empty(), false, false))
+            }
+            // Cell fields averaged at the nodes ([`crate::fv::fields`]).
+            Kind::FluidFv(_) => {
+                let fields = [Field::Velocity, Field::VelocityX, Field::VelocityY, Field::VelocityZ, Field::Pressure, Field::Vorticity];
+                return fields.into_iter().collect::<Vec<_>>().into_iter();
             }
             // Cell fields, drawn by `crate::flow`.
             Kind::Fluid(f) => {
@@ -397,18 +672,27 @@ impl Field {
                 return fields.into_iter();
             }
             Kind::Heat(_) => return Field::ALL.into_iter().filter(|f| f.is_thermal()).collect::<Vec<_>>().into_iter(),
-            Kind::Cavity(_) => return Field::ALL.into_iter().filter(|f| f.is_electromagnetic()).collect::<Vec<_>>().into_iter(),
+            Kind::Cavity(_) => return Field::ALL.into_iter().filter(|f| matches!(f, Field::Electric(_))).collect::<Vec<_>>().into_iter(),
+            // The real part as displacements, then the amplitude, phase and imaginary part.
+            Kind::Harmonic(_) => {
+                let real = [Field::Displacement, Field::DisplacementX, Field::DisplacementY, Field::DisplacementZ];
+                return real.into_iter().chain(Field::ALL.into_iter().filter(|f| f.is_harmonic())).collect::<Vec<_>>().into_iter();
+            }
+            Kind::Magnetostatic(_) => {
+                return Field::ALL.into_iter().filter(|f| matches!(f, Field::Magnetic(_))).collect::<Vec<_>>().into_iter();
+            }
         };
         Field::ALL
             .into_iter()
             .filter(move |f| match f {
                 Field::Velocity => velocity,
                 Field::Pressure => false,
+                f if f.is_finite_volume() => false,
                 Field::WallHeatFlux => false,
                 Field::Temperature => temperature,
                 Field::HeatFlux => flux,
                 f if f.is_contact() => contact,
-                f if f.is_electromagnetic() => false,
+                f if f.is_electromagnetic() || f.is_harmonic() => false,
                 f => stress || !f.is_stress(),
             })
             .collect::<Vec<_>>()
@@ -456,7 +740,14 @@ pub fn deformation_unit(r: &StepResult, display: &DisplaySystem) -> f64 {
     match r.kind() {
         Kind::Frequency(_) => mode_scale(r, display).1,
         Kind::Buckling(_) => display.unit_ref(Quantity::Length).factor(),
-        Kind::Static(_) | Kind::Explicit(_) | Kind::Fluid(_) | Kind::Heat(_) | Kind::Cavity(_) => 1.0,
+        Kind::Static(_)
+        | Kind::Explicit(_)
+        | Kind::Fluid(_)
+        | Kind::FluidFv(_)
+        | Kind::Heat(_)
+        | Kind::Cavity(_)
+        | Kind::Harmonic(_)
+        | Kind::Magnetostatic(_) => 1.0,
     }
 }
 
@@ -516,6 +807,23 @@ pub struct ResultsView {
     pub flow: Option<crate::flow::FlowView>,
 }
 
+/// A finite-volume step's saved vorticity range, from the model's step: its multiple of U/D and the bound it gives,
+/// the multiple times the result's reference speed over its length. None without a saved range or a reference.
+fn saved_vorticity(model: &fieldcraft_model::Model, f: &fieldcraft_fv::result::FvResult) -> Option<(f64, f64)> {
+    let fieldcraft_model::Procedure::FluidFv(flow) = &model.step(&f.step)?.procedure else { return None };
+    let multiple = flow.vorticity_range?;
+    let reference = f.reference.as_ref()?;
+    Some((multiple, multiple * reference.rate()))
+}
+
+/// The automatic bound of a signed field of a finite-volume step: the largest magnitude off the wall layer. None when the
+/// field is zero everywhere.
+fn automatic_bound(model: &fieldcraft_model::Model, f: &fieldcraft_fv::result::FvResult, field: Field) -> Option<f64> {
+    let values = crate::fv::fields::node_values(model, f, field, Pick::default()).ok()?;
+    let range = fieldcraft_render::contour::layer_range(&f.nodes, &values, &crate::fv::fields::wall_nodes(model, f), true).range;
+    Some(range.1).filter(|m| *m > 0.0)
+}
+
 impl ResultsView {
     /// How a step's result is shown first: a linear static step undeformed with von Mises
     /// contours, so they are read on the true geometry (`results.deformed` shows the deformed
@@ -527,6 +835,9 @@ impl ResultsView {
     pub fn for_result(r: &StepResult, model: &fieldcraft_model::Model) -> ResultsView {
         let heat = matches!(r.kind(), Kind::Heat(_));
         let cavity = matches!(r.kind(), Kind::Cavity(_));
+        let harmonic = matches!(r.kind(), Kind::Harmonic(_));
+        let magnetostatic = matches!(r.kind(), Kind::Magnetostatic(_));
+        let fv = matches!(r.kind(), Kind::FluidFv(_));
         let flow = match r.kind() {
             Kind::Fluid(f) => Some(crate::flow::FlowView::for_result(f, crate::flow::symmetry_faces(model, f))),
             _ => None,
@@ -535,22 +846,38 @@ impl ResultsView {
             Field::Temperature
         } else if cavity {
             Field::Electric(ElectricField::Magnitude)
+        } else if harmonic {
+            Field::Harmonic(HarmonicField::Amplitude)
+        } else if magnetostatic {
+            Field::Magnetic(MagneticField::Magnitude)
         } else if flow.is_some() {
             Field::Velocity
+        } else if fv {
+            Field::Vorticity
         } else if Field::available(r).any(|f| f == Field::VonMises) {
             Field::VonMises
         } else {
             Field::Displacement
         };
         let true_scale = true_scale(r);
+        // A signed field's bands are symmetric about zero, over the nodes off the wall layer when there are any (the wall's
+        // shear would flatten the wake).
+        let largest = match r.kind() {
+            Kind::FluidFv(f) if contour.is_signed() => (contour == Field::Vorticity)
+                .then(|| saved_vorticity(model, f))
+                .flatten()
+                .map(|(_, bound)| bound)
+                .or_else(|| automatic_bound(model, f, contour)),
+            _ => None,
+        };
         ResultsView {
             step: r.step().to_string(),
-            deformed: true_scale || r.kind().modal().is_some(),
+            deformed: true_scale || r.kind().modal().is_some() || harmonic,
             scale: true_scale.then_some(1.0),
             contour: Some(contour),
             bands: DEFAULT_BANDS,
-            range_min: None,
-            range_max: None,
+            range_min: largest.map(|m| -m),
+            range_max: largest,
             mode: 1,
             frame: None,
             animate: false,
@@ -564,7 +891,9 @@ impl ResultsView {
 
     /// The contour bands for a field ranging from `min` to `max`, clamped to the view's range.
     pub fn bands(&self, min: f64, max: f64) -> fieldcraft_render::contour::Bands {
-        fieldcraft_render::contour::Bands::clamped(min, max, self.range_min, self.range_max, self.bands)
+        let bands = fieldcraft_render::contour::Bands::clamped(min, max, self.range_min, self.range_max, self.bands);
+        // A signed field has zero mid-band.
+        if self.contour.is_some_and(Field::is_signed) { bands.centred() } else { bands }
     }
 }
 
@@ -580,7 +909,14 @@ pub fn true_scale(r: &StepResult) -> bool {
     match r.kind() {
         Kind::Explicit(_) => true,
         Kind::Static(s) => s.nonlinear.is_some(),
-        Kind::Frequency(_) | Kind::Buckling(_) | Kind::Fluid(_) | Kind::Heat(_) | Kind::Cavity(_) => false,
+        Kind::Frequency(_)
+        | Kind::Buckling(_)
+        | Kind::Fluid(_)
+        | Kind::FluidFv(_)
+        | Kind::Heat(_)
+        | Kind::Cavity(_)
+        | Kind::Harmonic(_)
+        | Kind::Magnetostatic(_) => false,
     }
 }
 
@@ -591,7 +927,12 @@ pub fn auto_scale(r: &StepResult, pick: Pick, size: f64) -> f64 {
     if true_scale(r) {
         return 1.0;
     }
-    let largest = displacements(r, pick).map_or(0.0, |u| u.iter().map(|v| magnitude(*v)).filter(|m| m.is_finite()).fold(0.0, f64::max));
+    let largest = match r.kind() {
+        Kind::Harmonic(h) => {
+            harmonic::HarmonicField::Amplitude.values(h, pick).map_or(0.0, |v| v.into_iter().filter(|m| m.is_finite()).fold(0.0, f64::max))
+        }
+        _ => displacements(r, pick).map_or(0.0, |u| u.iter().map(|v| magnitude(*v)).filter(|m| m.is_finite()).fold(0.0, f64::max)),
+    };
     if largest > 0.0 && size.is_finite() && size > 0.0 { AUTO_FRACTION * size / largest } else { 0.0 }
 }
 
@@ -621,8 +962,12 @@ pub fn displacements(r: &StepResult, pick: Pick) -> Result<&[[f64; 3]]> {
             Ok(&f.displacement)
         }
         Kind::Fluid(f) => Err(EngineError::Params(format!("step `{}` is a fluid step: its fields are per cell (solve.probe)", f.step))),
+        Kind::FluidFv(f) => Err(EngineError::Params(format!("step `{}` is a finite-volume fluid step and has no displacements", f.step))),
         Kind::Heat(h) => Err(EngineError::Params(format!("step `{}` is heat transfer and has no displacements", h.step))),
         Kind::Cavity(c) => Err(EngineError::Params(format!("step `{}` is a cavity and has no displacements", c.step))),
+        // The real part: the response at phase 0.
+        Kind::Harmonic(h) => Ok(&harmonic::frame(h, pick)?.displacement),
+        Kind::Magnetostatic(m) => Err(EngineError::Params(format!("step `{}` is magnetostatic and has no displacements", m.step))),
     }
 }
 
@@ -659,7 +1004,14 @@ pub fn field_values(model: &Model, r: &StepResult, field: Field, pick: Pick) -> 
     let stresses = || -> Result<std::borrow::Cow<'_, [[f64; 6]]>> {
         match r.kind() {
             Kind::Static(s) => Ok(std::borrow::Cow::Borrowed(frame_fields.map_or(s.stress.as_slice(), |f| f.stress.as_slice()))),
-            Kind::Frequency(_) | Kind::Buckling(_) | Kind::Fluid(_) | Kind::Heat(_) | Kind::Cavity(_) => Err(unavailable()),
+            Kind::Frequency(_)
+            | Kind::Buckling(_)
+            | Kind::Fluid(_)
+            | Kind::FluidFv(_)
+            | Kind::Heat(_)
+            | Kind::Cavity(_)
+            | Kind::Harmonic(_)
+            | Kind::Magnetostatic(_) => Err(unavailable()),
             Kind::Explicit(e) => {
                 let f = frame(e, pick)?;
                 if f.stress.is_empty() {
@@ -681,10 +1033,22 @@ pub fn field_values(model: &Model, r: &StepResult, field: Field, pick: Pick) -> 
                 let f = frame(e, pick)?;
                 if f.velocity.is_empty() { Err(unavailable()) } else { Ok(f.velocity.iter().map(|v| magnitude(*v)).collect()) }
             }
-            Kind::Static(_) | Kind::Frequency(_) | Kind::Buckling(_) | Kind::Fluid(_) | Kind::Heat(_) | Kind::Cavity(_) => Err(unavailable()),
+            Kind::FluidFv(f) => crate::fv::fields::node_values(model, f, field, pick),
+            Kind::Static(_)
+            | Kind::Frequency(_)
+            | Kind::Buckling(_)
+            | Kind::Fluid(_)
+            | Kind::Heat(_)
+            | Kind::Cavity(_)
+            | Kind::Harmonic(_)
+            | Kind::Magnetostatic(_) => Err(unavailable()),
         },
-        // Per cell (crate::flow::cell_values), not per node.
-        Field::Pressure | Field::WallHeatFlux => Err(unavailable()),
+        // A lattice step's pressure is per cell (crate::flow::cell_values), not per node.
+        Field::VelocityX | Field::VelocityY | Field::VelocityZ | Field::Vorticity | Field::Pressure => match r.kind() {
+            Kind::FluidFv(f) => crate::fv::fields::node_values(model, f, field, pick),
+            _ => Err(unavailable()),
+        },
+        Field::WallHeatFlux => Err(unavailable()),
         Field::Temperature => match r.kind() {
             Kind::Heat(h) => Ok(heat_frame(h, pick)?.1.to_vec()),
             Kind::Static(StaticResult { temperature: Some(t), .. }) => Ok(t.clone()),
@@ -700,6 +1064,14 @@ pub fn field_values(model: &Model, r: &StepResult, field: Field, pick: Pick) -> 
         },
         Field::Electric(e) => match r.kind() {
             Kind::Cavity(c) => e.values(c, pick),
+            _ => Err(unavailable()),
+        },
+        Field::Harmonic(h) => match r.kind() {
+            Kind::Harmonic(hr) => h.values(hr, pick),
+            _ => Err(unavailable()),
+        },
+        Field::Magnetic(m) => match r.kind() {
+            Kind::Magnetostatic(r) => Ok(m.values(r)),
             _ => Err(unavailable()),
         },
         Field::VonMises => each(&fieldcraft_fem::von_mises),
@@ -833,6 +1205,13 @@ impl Session {
                         json!({"min": {"node": ln, "value": f.shown(r, lv, display)}, "max": {"node": hn, "value": f.shown(r, hv, display)}})
                     });
                     out["contour"] = json!({"field": f, "label": f.label(), "unit": f.unit(r, display), "range": ends});
+                    if let Kind::FluidFv(fv) = r.kind()
+                        && let Some((multiple, bound)) = saved_vorticity(&self.model, fv)
+                        && f == Field::Vorticity
+                        && v.range_max == Some(bound)
+                    {
+                        out["contour"]["range_source"] = json!(format!("the step's saved range ±{multiple} U/D"));
+                    }
                     if v.range_min.is_some() || v.range_max.is_some() {
                         out["contour"]["legend"] = legend(f);
                     }
@@ -867,6 +1246,12 @@ impl Session {
                 out["frames"] = e.frames.iter().map(|f| time(f.time)).collect();
                 if let Ok(f) = frame(e, v.pick()) {
                     out["time"] = json!(time(f.time));
+                }
+            }
+            Kind::FluidFv(f) => {
+                out["frames"] = f.frames.iter().map(|f| time(f.time)).collect();
+                if let Ok((_, frame)) = crate::fv::fields::pick_frame(f, v.pick()) {
+                    out["time"] = json!(time(frame.time));
                 }
             }
             Kind::Fluid(f) => {
@@ -915,11 +1300,33 @@ impl Session {
                     out["time"] = json!(time(t));
                 }
             }
+            Kind::Magnetostatic(m) => {
+                out["bodies"] = serde_json::Value::Array(
+                    m.bodies
+                        .iter()
+                        .map(|b| {
+                            json!({
+                                "name": b.name,
+                                "force": shown_all(Quantity::ForcePerLength, b.force, display),
+                                "torque": shown(Quantity::Force, b.torque, display),
+                            })
+                        })
+                        .collect(),
+                );
+            }
             Kind::Static(s) => {
                 if let Some(h) = &s.nonlinear {
                     out["frames"] = json!(h.load_factors());
                     let shown = v.frame.and_then(|k| h.frames.get(k)).or(h.frames.last());
                     out["load_factor"] = json!(shown.map(|f| f.load_factor));
+                }
+            }
+            // A frame per frequency of the sweep.
+            Kind::Harmonic(h) => {
+                let hz = |f: f64| shown(Quantity::Frequency, f, display);
+                out["frames"] = h.frames.iter().map(|f| hz(f.frequency)).collect();
+                if let Ok(f) = harmonic::frame(h, v.pick()) {
+                    out["frequency"] = json!(hz(f.frequency));
                 }
             }
         }
@@ -1029,6 +1436,38 @@ mod tests {
     use super::*;
     use crate::cmd::solve::tests::cantilever;
     use serde_json::json;
+
+    /// A vorticity view's symmetric range puts zero mid-band (an odd count); another field keeps its count.
+    /// The signed fields, drawn on the diverging map: the velocity components and vorticity; magnitudes and stresses are not.
+    #[test]
+    fn signed_fields_are_the_components_and_vorticity() {
+        for f in [Field::VelocityX, Field::VelocityY, Field::VelocityZ, Field::Vorticity] {
+            assert!(f.is_signed(), "{f:?}");
+        }
+        for f in [Field::Velocity, Field::Pressure, Field::VonMises] {
+            assert!(!f.is_signed(), "{f:?}");
+        }
+    }
+
+    #[test]
+    fn a_symmetric_vorticity_range_centres_its_bands() {
+        let mut view = ResultsView {
+            step: "Flow".into(),
+            deformed: false,
+            scale: None,
+            contour: Some(Field::Vorticity),
+            bands: 12,
+            range_min: Some(-2.0),
+            range_max: Some(2.0),
+            mode: 1,
+            frame: None,
+            animate: false,
+            flow: None,
+        };
+        assert_eq!(view.bands(-5.0, 5.0).count, 13);
+        view.contour = Some(Field::Velocity);
+        assert_eq!(view.bands(-5.0, 5.0).count, 12);
+    }
 
     /// #205: each frame of a nonlinear static step shows its own stress and contact fields. Two
     /// linear elastic blocks (ν = 0, small strain) squeezed by a prescribed travel ramped with the
@@ -1178,8 +1617,8 @@ mod tests {
         assert_eq!(Field::available(modes).count(), 4);
         assert_eq!(
             Field::available(bend).count(),
-            Field::ALL.len() - 14,
-            "all but velocity, pressure, the thermal, the contact and the electric fields"
+            Field::ALL.len() - 33,
+            "all but velocity, pressure, the thermal, the contact, the electromagnetic, the harmonic and the finite-volume fields"
         );
         assert!(field_values(&s.model, modes, Field::VonMises, Pick { mode: 1, frame: None }).is_err());
         assert!(field_values(&s.model, modes, Field::Displacement, Pick { mode: 9, frame: None }).is_err());
@@ -1218,6 +1657,79 @@ mod tests {
         s.execute("model.step.edit", &json!({"name": "Modes", "procedure": {"type": "frequency", "modes": 3}, "boundary_conditions": ["clamp"]}))
             .unwrap();
         assert_eq!(s.result_steps().collect::<Vec<_>>(), vec![("Bend", true), ("Modes", false)]);
+    }
+
+    /// Changing an earlier step (or its load/BC) marks continued nonlinear static steps stale too;
+    /// undoing makes both current again, while editing the later step leaves the earlier one current.
+    #[test]
+    fn continued_step_propagates_staleness_from_predecessor() {
+        let mut s = Session::default();
+        cantilever(&mut s);
+        s.run_script(&json!([
+            {"command": "model.section.edit", "params": {"name": "bar", "set": "all", "material": "Mat", "kind": {"type": "solid"}, "formulation": {}}},
+            {"command": "model.load.create", "params": {"name": "pull2", "type": "force", "target": {"set": "tip"}, "vector": [0, 0, -2]}},
+            {"command": "model.step.create", "params": {"name": "Preload", "procedure": {"type": "nonlinear_static", "nonlinear_geometry": false}, "boundary_conditions": ["clamp"], "loads": ["push"]}},
+            {"command": "model.step.create", "params": {"name": "Service", "procedure": {"type": "nonlinear_static", "nonlinear_geometry": false, "continues_from": "Preload"}, "boundary_conditions": ["clamp"], "loads": ["push", "pull2"]}},
+        ])).unwrap();
+        s.execute("solve.nonlinear", &json!({"step": "Preload"})).unwrap();
+        s.execute("solve.nonlinear", &json!({"step": "Service"})).unwrap();
+        assert_eq!(
+            s.result_steps().filter(|(k, _)| *k == "Preload" || *k == "Service").collect::<Vec<_>>(),
+            vec![("Preload", true), ("Service", true)]
+        );
+
+        // Edit Preload's load: BOTH Preload and Service go stale.
+        s.execute("model.load.edit", &json!({"name": "push", "type": "force", "target": {"set": "tip"}, "vector": [0, 0, -3]})).unwrap();
+        assert_eq!(
+            s.result_steps().filter(|(k, _)| *k == "Preload" || *k == "Service").collect::<Vec<_>>(),
+            vec![("Preload", false), ("Service", false)]
+        );
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(
+            s.result_steps().filter(|(k, _)| *k == "Preload" || *k == "Service").collect::<Vec<_>>(),
+            vec![("Preload", true), ("Service", true)]
+        );
+
+        // Re-solve Preload after editing Preload's load leaves Service stale.
+        s.execute("model.load.edit", &json!({"name": "push", "type": "force", "target": {"set": "tip"}, "vector": [0, 0, -3]})).unwrap();
+        s.execute("solve.nonlinear", &json!({"step": "Preload"})).unwrap();
+        assert_eq!(
+            s.result_steps().filter(|(k, _)| *k == "Preload" || *k == "Service").collect::<Vec<_>>(),
+            vec![("Preload", true), ("Service", false)]
+        );
+
+        // Solve Service, then edit Service's own load `pull2`: only Service goes stale.
+        s.execute("solve.nonlinear", &json!({"step": "Service"})).unwrap();
+        s.execute("model.load.edit", &json!({"name": "pull2", "type": "force", "target": {"set": "tip"}, "vector": [0, 0, -4]})).unwrap();
+        assert_eq!(
+            s.result_steps().filter(|(k, _)| *k == "Preload" || *k == "Service").collect::<Vec<_>>(),
+            vec![("Preload", true), ("Service", false)]
+        );
+    }
+
+    /// A material edit makes a whole continued chain stale, and solving the later step then solves
+    /// the chain again from its start: a predecessor of other material properties never seeds it.
+    #[test]
+    fn a_material_edit_makes_a_continued_chain_stale_and_it_is_solved_afresh() {
+        let mut s = Session::default();
+        cantilever(&mut s);
+        s.run_script(&json!([
+            {"command": "model.section.edit", "params": {"name": "bar", "set": "all", "material": "Mat", "kind": {"type": "solid"}, "formulation": {}}},
+            {"command": "model.step.create", "params": {"name": "Preload", "procedure": {"type": "nonlinear_static", "nonlinear_geometry": false}, "boundary_conditions": ["clamp"], "loads": ["push"]}},
+            {"command": "model.step.create", "params": {"name": "Service", "procedure": {"type": "nonlinear_static", "nonlinear_geometry": false, "continues_from": "Preload"}, "boundary_conditions": ["clamp"], "loads": ["push"]}},
+        ])).unwrap();
+        fn chain(s: &Session) -> Vec<(&str, bool)> {
+            s.result_steps().filter(|(k, _)| *k == "Preload" || *k == "Service").collect()
+        }
+        let tip = |s: &mut Session| s.execute("solve.nonlinear", &json!({"step": "Service"})).unwrap()["max_displacement"]["value"].as_f64().unwrap();
+        let soft = tip(&mut s);
+        assert_eq!(chain(&s), vec![("Preload", true), ("Service", true)]);
+        s.execute("model.material.edit", &json!({"name": "Mat", "elastic": {"type": "isotropic", "young": 3000.0, "poisson": 0.0}, "density": 1}))
+            .unwrap();
+        assert_eq!(chain(&s), vec![("Preload", false), ("Service", false)]);
+        let stiff = tip(&mut s);
+        assert_eq!(chain(&s), vec![("Preload", true), ("Service", true)]);
+        assert!(stiff != soft, "the chain was solved again with the new material: {soft} {stiff}");
     }
 
     #[test]
@@ -1269,5 +1781,104 @@ mod tests {
         assert_eq!(Field::parse("nope"), None);
         assert_eq!(range(&[1, 2], &[f64::NAN, f64::INFINITY]), None);
         assert_eq!(range(&[1, 2, 3], &[2.0, -1.0, 5.0]), Some(((2, -1.0), (3, 5.0))));
+    }
+
+    /// A solved 2D finite-volume channel at the end of its run: the shown step, its result and the case's ramp.
+    fn solved_channel() -> (Session, std::sync::Arc<StepResult>, f64) {
+        let mut s = crate::fv::case::tests::channel([8, 4, 1]);
+        let ramp = crate::fv::case::tests::built(&s).ramp.value;
+        s.execute("solve.fluid", &json!({"step": "Flow", "backend": "cpu"})).unwrap();
+        let r = s.latest_result("Flow").unwrap().0.clone();
+        (s, r, ramp)
+    }
+
+    /// A finite-volume step shows vorticity and speed at the nodes of its mesh: one finite value per node, the speed at the
+    /// inflow nodes the inflow speed times the start-up's rise.
+    #[test]
+    fn a_finite_volume_step_shows_its_vorticity_at_the_nodes() {
+        let (s, r, ramp) = solved_channel();
+        let StepResult::FluidFv(f) = r.as_ref() else { panic!("not a finite-volume result") };
+        let last = f.frames.last().unwrap().time;
+        let w = field_values(&s.model, &r, Field::Vorticity, Pick::default()).unwrap();
+        assert_eq!(w.len(), r.nodes().len());
+        assert!(!w.is_empty() && w.iter().all(|v| v.is_finite()));
+        let speed = field_values(&s.model, &r, Field::Velocity, Pick::default()).unwrap();
+        let rise = fieldcraft_fv::boundary::start_factors(ramp, last).0;
+        let x_min = r.nodes().iter().filter_map(|l| s.model.node(*l)).map(|n| n.xyz[0]).fold(f64::INFINITY, f64::min);
+        let inflow: Vec<f64> = r
+            .nodes()
+            .iter()
+            .zip(&speed)
+            .filter(|(l, _)| s.model.node(**l).is_some_and(|n| (n.xyz[0] - x_min).abs() < 1e-9))
+            .map(|(_, v)| *v)
+            .collect();
+        assert!(!inflow.is_empty());
+        for v in inflow {
+            assert!((v - rise).abs() < 0.1, "speed {v} at the inflow, rise {rise}");
+        }
+        assert!(Field::available(&r).any(|f| f == Field::Vorticity));
+        let view = ResultsView::for_result(&r, &s.model);
+        assert_eq!(view.contour, Some(Field::Vorticity));
+        assert_eq!(view.range_min.map(|v| -v), view.range_max);
+    }
+
+    /// A finite-volume step's saved vorticity range is its bound, the multiple of U/D its model carries; without one the
+    /// automatic range stands.
+    #[test]
+    fn a_saved_vorticity_range_bounds_the_shown_vorticity() {
+        let (mut s, r, _) = solved_channel();
+        let StepResult::FluidFv(f) = r.as_ref() else { panic!("not a finite-volume result") };
+        let reference = f.reference.as_ref().expect("the channel has walls to set the reference length");
+        let scale = reference.speed / reference.length;
+        let automatic = ResultsView::for_result(&r, &s.model).range_max.unwrap();
+        let mut step = s.model.step("Flow").cloned().unwrap();
+        let fieldcraft_model::Procedure::FluidFv(mut flow) = step.procedure.clone() else { panic!("a finite-volume step") };
+        flow.vorticity_range = Some(2.0);
+        step.set_procedure(fieldcraft_model::Procedure::FluidFv(flow));
+        s.model.replace_step(step).unwrap();
+        let view = ResultsView::for_result(&r, &s.model);
+        assert_eq!((view.range_min, view.range_max), (Some(-2.0 * scale), Some(2.0 * scale)));
+        assert_ne!(view.range_max, Some(automatic), "the saved range replaces the automatic one");
+        s.results_view = Some(view);
+        let report = s.results_report();
+        assert_eq!(report["contour"]["range_source"], "the step's saved range ±2 U/D", "{report}");
+    }
+
+    /// The first and last frames of a finite-volume step are picked by `results.frame`; one past the last is refused.
+    #[test]
+    fn frames_of_a_finite_volume_step_are_picked_and_played() {
+        let (mut s, r, _) = solved_channel();
+        let StepResult::FluidFv(f) = r.as_ref() else { panic!("not a finite-volume result") };
+        let reply = s.execute("results.frame", &json!({"step": "Flow", "frame": 0})).unwrap();
+        assert_eq!(reply["view"]["frame"], 0, "{reply}");
+        assert_eq!(reply["frames"].as_array().map(Vec::len), Some(f.frames.len()));
+        let last = f.frames.len() - 1;
+        s.execute("results.frame", &json!({"step": "Flow", "frame": last})).unwrap();
+        assert!(s.execute("results.frame", &json!({"step": "Flow", "frame": last + 1})).is_err());
+        let first = field_values(&s.model, &r, Field::Velocity, Pick { mode: 1, frame: Some(0) }).unwrap();
+        assert!(first.iter().all(|v| *v == 0.0), "the flow starts at rest");
+        let animated = s.execute("results.animate", &json!({}));
+        assert!(animated.is_ok(), "{animated:?}");
+    }
+
+    /// A probe at a cell's centre returns that cell's label and its stored velocity.
+    #[test]
+    fn a_probe_reads_the_nearest_cell() {
+        let (mut s, r, _) = solved_channel();
+        let StepResult::FluidFv(f) = r.as_ref() else { panic!("not a finite-volume result") };
+        let i = f.cells.len() / 2;
+        let e = s.model.element(f.cells[i]).unwrap();
+        let mut c = [0.0; 3];
+        for n in &e.nodes {
+            let x = s.model.node(*n).unwrap().xyz;
+            c.iter_mut().zip(x).for_each(|(a, b)| *a += b / e.nodes.len() as f64);
+        }
+        let reply = s.execute("solve.probe", &json!({"step": "Flow", "points": [c]})).unwrap();
+        let point = &reply["points"][0];
+        assert_eq!(point["cell"], f.cells[i], "{reply}");
+        let u = f.frames.last().unwrap().velocity[i];
+        assert_eq!(point["velocity"], json!(u.map(f64::from)));
+        assert!(point["distance"].as_f64().unwrap() < 1e-9);
+        assert!(s.execute("solve.probe", &json!({"step": "Flow", "points": [c], "frame": 9999})).is_err());
     }
 }

@@ -19,12 +19,17 @@ pub(crate) fn is_solve(id: &str) -> bool {
         id,
         "solve.run"
             | "solve.static"
+            | "solve.static.grid"
             | "solve.nonlinear"
             | "solve.heat"
             | "solve.frequency"
+            | "solve.harmonic"
             | "solve.cavity"
+            | "solve.driven"
+            | "solve.magnetostatic"
             | "solve.buckle"
             | "solve.explicit"
+            | "solve.implicit_dynamic"
             | "solve.fluid"
     )
 }

@@ -6,6 +6,10 @@
 //! error. In an axisymmetric model with twist a force or traction may have a Z (hoop) component,
 //! and a moment on a set is a torque about the Y axis, spread over element edges by the weights
 //! of a shear that grows with the radius (about r² ds per edge).
+//! An axisymmetric shell element takes a pressure or traction on its edge (the element itself); a
+//! positive pressure pushes against the element's normal (the direction from its first node to
+//! its second turned 90° clockwise), as on a 2D element's edge, and a moment at its nodes is about
+//! Z, a total over the circumference.
 
 use std::collections::BTreeMap;
 
@@ -17,6 +21,28 @@ use crate::{Error, Model, Result, context, finite, insert_new, nonnegative, not_
 /// The Stefan–Boltzmann constant σ in W/(m²·K⁴) (CODATA 2018, exact since the SI redefinition
 /// of 2019): the model is stored in SI, so it applies as it is.
 pub const STEFAN_BOLTZMANN: f64 = 5.670_374_419e-8;
+
+/// How far a plane wave's direction k̂ and field Ê that are exactly transverse can lean once
+/// rounded, relative to Σ |k̂ₐ| |Êₐ|: the model and the solver refuse |k̂ · Ê| beyond it. With the
+/// unit roundoff u = ε/2 and γₙ = nu/(1 − nu) (N. J. Higham, *Accuracy and Stability of
+/// Numerical Algorithms*, 2nd ed., SIAM 2002, §3.1 and eq. 3.5):
+/// - making a vector a unit vector rounds each component by at most γ₅ relative (the sum of
+///   three squares γ₃, halved by the square root, which adds u, and the division or a
+///   reciprocal and a product, 2u), and scaling the products k̂ₐ Êₐ by their largest part by u;
+/// - the dot product of three terms is within γ₃ Σ |xₐ| |yₐ| of its rounded factors' (eq. 3.5);
+/// - a complex field takes that for its real and its imaginary part, so its modulus within √2.
+///
+/// So a transverse pair leans at most √2 (2γ₅ + γ₃) Σ |k̂ₐ| |Êₐ| ≈ 18.4u ≈ 9.2ε, to first order
+/// in u, and 16ε leaves the bound's second-order terms and the rounding of the comparison's
+/// own sum room while refusing any field that leans further than rounding explains.
+pub const TRANSVERSE_ROUNDING: f64 = 16.0 * f64::EPSILON;
+
+/// The vacuum permeability μ₀ in N/A²: the conventional value \(4\pi\times10^{-7}\) the closed-form
+/// magnetostatic solutions use (D. J. Griffiths, *Introduction to Electrodynamics*, 4th ed.,
+/// Pearson 2013, §5.3; J. D. Jackson, *Classical Electrodynamics*, 3rd ed., Wiley 1999, §5.4).
+/// CODATA 2018 differs at the tenth significant digit, far below the oracle tolerances
+/// (docs/rfc/0004-magnetostatics.md).
+pub const VACUUM_PERMEABILITY: f64 = 4.0 * std::f64::consts::PI * 1e-7;
 
 /// Radiation from a surface to its surroundings: a heat flux ε σ (T⁴ − T_amb⁴) out of it
 /// ([`STEFAN_BOLTZMANN`]). The surface sees only the surroundings: radiation between
@@ -139,6 +165,9 @@ pub enum Load {
     Radiation { set: String, emissivity: f64, ambient: f64 },
     /// Heat generated per volume in the set's elements.
     HeatSource { set: String, power: f64 },
+    /// Uniform current density \(J_z\) (A/m²) in the set's elements, in a magnetostatic step
+    /// (docs/rfc/0004-magnetostatics.md). The current the set carries is \(I=\int J_z\,dA\).
+    CurrentDensity { set: String, density: f64 },
     /// A temperature field at the target's nodes in a stress step: it strains the material
     /// thermally (ε = α (T − T_ref)); nodes it does not reach stay at their material's reference
     /// temperature.
@@ -155,6 +184,50 @@ pub enum Load {
         #[serde(default)]
         external: f64,
     },
+    /// The pressure of a liquid at rest on the set's element faces: p(x) = ρ g max(0, h₀ − x·n̂),
+    /// with n̂ the unit up direction (opposite to gravity), positive pushing into the elements
+    /// below the free surface and zero above it (module `assembly_loads`).
+    HydrostaticPressure {
+        set: String,
+        /// The liquid's density ρ.
+        density: f64,
+        /// The free surface's height h₀ along the up direction (the plane x·n̂ = h₀).
+        level: f64,
+        /// The magnitude of gravity g; left out, that of the model's gravity load.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gravity: Option<f64>,
+        /// The up direction (any length); left out, opposite to the model's gravity load.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        up: Option<[f64; 3]>,
+    },
+    /// A bearing load on the set's cylindrical element faces about the axis through `origin`
+    /// along `axis`: a radial pressure p₀ cos φ on the half facing the force (φ from its
+    /// direction), zero on the other half; on an arc cut asymmetrically about the force, cos φ
+    /// (a + b sin φ), refused when that is negative somewhere. The faces carry `force` exactly
+    /// (module `assembly_loads`). The force is normal to the axis.
+    BearingLoad { set: String, origin: [f64; 3], axis: [f64; 3], force: [f64; 3] },
+    /// A force and a moment at the remote point `point`, carried to the set's faces or nodes by
+    /// nodal forces whose total force and total moment about the point are the given ones
+    /// (a distributing coupling's spread; module `assembly_loads`).
+    RemoteLoad {
+        set: String,
+        point: [f64; 3],
+        #[serde(default)]
+        force: [f64; 3],
+        #[serde(default)]
+        moment: [f64; 3],
+    },
+    /// A Hertzian dipole at `point`, in driven electromagnetic steps: a short current element of
+    /// moment I·l = `moment` (A·m, the peak of a phasor in phase at every frequency), radiating
+    /// the field of C. A. Balanis, *Antenna Theory*, 4th ed., Wiley 2016, §4.2. The moment is given
+    /// and stored in A·m, like a conductor's conductivity: the units carry no electric current.
+    Dipole { point: [f64; 3], moment: [f64; 3] },
+    /// A plane wave falling on the model, in driven electromagnetic steps: E = E₀ e^{−j k k̂·r}
+    /// travelling along `direction` (any length, not zero) with the field `field` = E₀ (V/m, peak,
+    /// at the origin, normal to the direction). The step solves for the field the model
+    /// scatters, the total field less the incident one (J.-M. Jin, *The Finite Element Method in
+    /// Electromagnetics*, 3rd ed., Wiley 2014, ch. 9). V/m is given and stored as it is.
+    PlaneWave { direction: [f64; 3], field: [f64; 3] },
 }
 
 /// The centrifugal acceleration ω² r at `x` of a rotation at `angular_velocity` about the axis
@@ -170,7 +243,8 @@ pub fn centrifugal_acceleration(angular_velocity: f64, point: [f64; 3], axis: [f
 
 impl Load {
     /// The `type` it is written with: `force`, `moment`, `traction`, `pressure`, `gravity`,
-    /// `body_force`, `centrifugal`, the heat loads, `temperature` or `pipe_pressure`.
+    /// `body_force`, `centrifugal`, the heat loads, `temperature`, `pipe_pressure`,
+    /// `hydrostatic_pressure`, `bearing_load` or `remote_load`.
     pub fn kind(&self) -> &'static str {
         match self {
             Load::Force { .. } => "force",
@@ -185,8 +259,14 @@ impl Load {
             Load::Convection { .. } => "convection",
             Load::Radiation { .. } => "radiation",
             Load::HeatSource { .. } => "heat_source",
+            Load::CurrentDensity { .. } => "current_density",
             Load::Temperature { .. } => "temperature",
             Load::PipePressure { .. } => "pipe_pressure",
+            Load::HydrostaticPressure { .. } => "hydrostatic_pressure",
+            Load::BearingLoad { .. } => "bearing_load",
+            Load::RemoteLoad { .. } => "remote_load",
+            Load::Dipole { .. } => "dipole",
+            Load::PlaneWave { .. } => "plane_wave",
         }
     }
 
@@ -194,6 +274,16 @@ impl Load {
     /// heat transfer and coupled temperature–displacement steps.
     pub fn is_thermal(&self) -> bool {
         matches!(self, Load::SurfaceFlux { .. } | Load::Convection { .. } | Load::Radiation { .. } | Load::HeatSource { .. })
+    }
+
+    /// Whether it is an electromagnetic source, active in driven electromagnetic steps only.
+    pub fn is_electromagnetic(&self) -> bool {
+        matches!(self, Load::Dipole { .. } | Load::PlaneWave { .. })
+    }
+
+    /// Whether it is a magnetostatic load (current density), active in magnetostatic steps.
+    pub fn is_magnetostatic(&self) -> bool {
+        matches!(self, Load::CurrentDensity { .. })
     }
 
     /// The set the load acts on, if any.
@@ -207,9 +297,13 @@ impl Load {
             | Load::Convection { set, .. }
             | Load::Radiation { set, .. }
             | Load::HeatSource { set, .. }
-            | Load::PipePressure { set, .. } => Some(set),
+            | Load::CurrentDensity { set, .. }
+            | Load::PipePressure { set, .. }
+            | Load::HydrostaticPressure { set, .. }
+            | Load::BearingLoad { set, .. }
+            | Load::RemoteLoad { set, .. } => Some(set),
             Load::Gravity { set, .. } | Load::Centrifugal { set, .. } => set.as_deref(),
-            Load::PressureField { .. } => None,
+            Load::PressureField { .. } | Load::Dipole { .. } | Load::PlaneWave { .. } => None,
         }
     }
 
@@ -256,7 +350,7 @@ impl Load {
                 }
                 return Ok(());
             }
-            Load::SurfaceFlux { flux: v, .. } | Load::HeatSource { power: v, .. } => {
+            Load::SurfaceFlux { flux: v, .. } | Load::HeatSource { power: v, .. } | Load::CurrentDensity { density: v, .. } => {
                 if finite(self.kind(), *v)? == 0.0 {
                     return Err(Error::Invalid(format!("a {} must not be zero", self.kind())));
                 }
@@ -280,6 +374,72 @@ impl Load {
                 finite("external pressure", *external)?;
                 if *internal == 0.0 && *external == 0.0 {
                     return Err(Error::Invalid("a pipe pressure needs an internal or an external pressure that is not zero".into()));
+                }
+                return Ok(());
+            }
+            Load::HydrostaticPressure { density, level, gravity, up, .. } => {
+                positive("liquid density", *density)?;
+                finite("free-surface level", *level)?;
+                if let Some(g) = gravity {
+                    positive("gravity", *g)?;
+                }
+                if let Some(up) = up {
+                    for c in up {
+                        finite("up direction", *c)?;
+                    }
+                    if up.iter().all(|c| *c == 0.0) {
+                        return Err(Error::Invalid("a hydrostatic pressure's up direction must not be zero".into()));
+                    }
+                }
+                return Ok(());
+            }
+            Load::BearingLoad { origin, axis, force, .. } => {
+                for c in origin.iter().chain(axis).chain(force) {
+                    finite("bearing load", *c)?;
+                }
+                let (Some(a), Some(f)) = (crate::assembly_loads::unit(*axis), crate::assembly_loads::unit(*force)) else {
+                    return Err(Error::Invalid("a bearing load's axis and force must not be zero".into()));
+                };
+                if (a[0] * f[0] + a[1] * f[1] + a[2] * f[2]).abs() > crate::assembly_loads::BEARING_AXIAL_TOLERANCE {
+                    return Err(Error::Invalid(
+                        "a bearing load's force must be perpendicular to its axis (an axial force is a force or traction on the faces)".into(),
+                    ));
+                }
+                return Ok(());
+            }
+            Load::RemoteLoad { point, force, moment, .. } => {
+                for c in point.iter().chain(force).chain(moment) {
+                    finite("remote load", *c)?;
+                }
+                if force.iter().chain(moment).all(|c| *c == 0.0) {
+                    return Err(Error::Invalid("a remote load needs a force or a moment that is not zero".into()));
+                }
+                return Ok(());
+            }
+            Load::Dipole { point, moment } => {
+                for c in point {
+                    finite("dipole position", *c)?;
+                }
+                moment
+            }
+            Load::PlaneWave { direction, field } => {
+                for c in direction.iter().chain(field) {
+                    finite("plane wave", *c)?;
+                }
+                let (Some(d), true) = (crate::bcs::unit(*direction), field.iter().any(|x| *x != 0.0)) else {
+                    return Err(Error::Invalid("a plane wave needs a direction and a field that are not zero".into()));
+                };
+                // The field of a plane wave is transverse: |k̂ · E| within the rounding of its
+                // products, [`TRANSVERSE_ROUNDING`] Σ |k̂ₐ| |Eₐ|, as the solver checks it: on the
+                // products scaled by their largest, so that a large part across the direction
+                // cannot round a small one along it away.
+                let products: [f64; 3] = std::array::from_fn(|a| d[a] * field[a]);
+                let largest = products.iter().fold(0.0f64, |m, p| m.max(p.abs()));
+                let scaled = if largest > 0.0 { products.map(|p| p / largest) } else { products };
+                let along: f64 = scaled.iter().sum();
+                let scale: f64 = scaled.iter().map(|p| p.abs()).sum();
+                if along.abs() > TRANSVERSE_ROUNDING * scale {
+                    return Err(Error::Invalid("a plane wave's field is normal to its direction; this one leans along it".into()));
                 }
                 return Ok(());
             }
@@ -321,6 +481,14 @@ impl Model {
 
     pub fn replace_load(&mut self, name: &str, load: Load) -> Result<()> {
         self.check_load(name, &load)?;
+        if let Some(a) = self.load_amplitudes.get(name)
+            && !load.takes_amplitude()
+        {
+            return Err(Error::Invalid(format!(
+                "load `{name}` follows amplitude `{a}`, which a {} load does not take: remove the amplitude first",
+                load.kind()
+            )));
+        }
         replace_existing(&mut self.loads, "load", name, load)
     }
 
@@ -329,10 +497,12 @@ impl Model {
         self.steps.iter().filter(|s| s.loads.contains(name)).map(|s| format!("step `{}`", s.name)).collect()
     }
 
-    /// Remove a load that no step lists.
+    /// Remove a load that no step lists (and the amplitude it follows, if any, lets go of it).
     pub fn remove_load(&mut self, name: &str) -> Result<()> {
         not_in_use("load", name, self.load_users(name))?;
-        remove_existing(&mut self.loads, "load", name).map(|_| ())
+        remove_existing(&mut self.loads, "load", name)?;
+        self.load_amplitudes.remove(name);
+        Ok(())
     }
 }
 
@@ -373,5 +543,55 @@ mod tests {
         }
         let typo = serde_json::json!({"type": "pipe_pressure", "set": "run", "inside": 1});
         assert!(serde_json::from_value::<Load>(typo).is_err(), "typos are errors");
+    }
+
+    /// Hydrostatic, bearing and remote loads: serde with their defaults, and what they refuse.
+    #[test]
+    fn assembly_loads_read_and_validate() {
+        use serde_json::json;
+        let read = |v: serde_json::Value| serde_json::from_value::<Load>(v);
+        let water = read(json!({"type": "hydrostatic_pressure", "set": "wall", "density": 1000, "level": 3})).unwrap();
+        assert_eq!(water, Load::HydrostaticPressure { set: "wall".into(), density: 1000.0, level: 3.0, gravity: None, up: None });
+        assert_eq!(serde_json::to_value(&water).unwrap(), json!({"type": "hydrostatic_pressure", "set": "wall", "density": 1000.0, "level": 3.0}));
+        assert!(water.validate().is_ok() && water.set() == Some("wall") && water.kind() == "hydrostatic_pressure" && !water.is_thermal());
+        let remote = read(json!({"type": "remote_load", "set": "end", "point": [1, 0, 0], "moment": [0, 0, 5]})).unwrap();
+        assert_eq!(remote, Load::RemoteLoad { set: "end".into(), point: [1.0, 0.0, 0.0], force: [0.0; 3], moment: [0.0, 0.0, 5.0] });
+        assert!(remote.validate().is_ok() && remote.kind() == "remote_load");
+        let bearing = read(json!({"type": "bearing_load", "set": "bore", "origin": [0, 0, 0], "axis": [0, 0, 1], "force": [0, 10, 0]})).unwrap();
+        assert!(bearing.validate().is_ok() && bearing.kind() == "bearing_load" && bearing.set() == Some("bore"));
+        for bad in [
+            json!({"type": "hydrostatic_pressure", "set": "wall", "density": 1000, "level": 3, "depth": 1}),
+            json!({"type": "bearing_load", "set": "bore", "origin": [0, 0, 0], "axis": [0, 0, 1]}),
+            json!({"type": "remote_load", "set": "end"}),
+        ] {
+            assert!(read(bad.clone()).is_err(), "{bad}");
+        }
+        let hydrostatic = |density: f64, level: f64, gravity: Option<f64>, up: Option<[f64; 3]>| {
+            Load::HydrostaticPressure { set: "wall".into(), density, level, gravity, up }.validate()
+        };
+        assert!(hydrostatic(1000.0, -2.0, Some(9.81), Some([0.0, 0.0, 1.0])).is_ok(), "a surface below the origin");
+        for (d, l, g, u) in [
+            (0.0, 1.0, None, None),
+            (f64::NAN, 1.0, None, None),
+            (1.0, f64::INFINITY, None, None),
+            (1.0, 1.0, Some(0.0), None),
+            (1.0, 1.0, Some(-9.81), None),
+            (1.0, 1.0, None, Some([0.0; 3])),
+            (1.0, 1.0, None, Some([f64::NAN, 0.0, 1.0])),
+        ] {
+            assert!(hydrostatic(d, l, g, u).is_err(), "{d} {l} {g:?} {u:?}");
+        }
+        let bearing = |axis: [f64; 3], force: [f64; 3]| Load::BearingLoad { set: "bore".into(), origin: [0.0; 3], axis, force }.validate();
+        assert!(bearing([0.0, 0.0, 1e-300], [1e300, 0.0, 0.0]).is_ok(), "extreme but perpendicular");
+        for (axis, force) in
+            [([0.0; 3], [1.0, 0.0, 0.0]), ([0.0, 0.0, 1.0], [0.0; 3]), ([0.0, 0.0, 1.0], [0.0, 1.0, 1.0]), ([0.0, 0.0, 1.0], [f64::NAN, 1.0, 0.0])]
+        {
+            assert!(bearing(axis, force).is_err(), "{axis:?} {force:?}");
+        }
+        let remote = |force: [f64; 3], moment: [f64; 3]| Load::RemoteLoad { set: "end".into(), point: [0.0; 3], force, moment }.validate();
+        assert!(remote([0.0; 3], [0.0; 3]).is_err() && remote([f64::INFINITY, 0.0, 0.0], [0.0; 3]).is_err());
+        // An old file's loads read as before.
+        let old = read(json!({"type": "pressure", "set": "s", "magnitude": 2})).unwrap();
+        assert_eq!(old, Load::Pressure { set: "s".into(), magnitude: 2.0 });
     }
 }

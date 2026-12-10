@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::curves::TemperatureDependent;
 use crate::pvt::Pvt;
-use crate::{Error, Model, Result, context, finite, insert_new, nonnegative, not_in_use, positive, remove_existing, replace_existing};
+use crate::{Error, MAX_NAME_LEN, Model, Result, context, finite, insert_new, nonnegative, not_in_use, positive, remove_existing, replace_existing};
 
 /// Names of the engineering constants' shear moduli, in order.
 pub(crate) const SHEAR_MODULI: [&str; 3] = ["G12", "G13", "G23"];
@@ -592,9 +592,14 @@ impl PhaseChange {
     }
 }
 
+fn magnetization_is_zero(m: &[f64; 2]) -> bool {
+    m[0] == 0.0 && m[1] == 0.0
+}
+
 /// What a material does to electric and magnetic fields: its relative permittivity εᵣ and
 /// permeability μᵣ (dimensionless, both 1 in vacuum and nearly so in air), real and constant: a
-/// lossless, linear, isotropic medium (docs/rfc/0001-electromagnetics.md §1).
+/// lossless, linear, isotropic medium (docs/rfc/0001-electromagnetics.md §1). Magnetostatic steps
+/// also take an optional in-plane remnant magnetization \(\mathbf{M}\) (docs/rfc/0004-magnetostatics.md).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Electromagnetic {
@@ -602,11 +607,15 @@ pub struct Electromagnetic {
     pub permittivity: f64,
     #[serde(default = "one")]
     pub permeability: f64,
+    /// Remnant magnetization in the XY plane (A/m). Magnetostatic steps use it as a piecewise-constant
+    /// \(\mathbf{M}\) per material; high-frequency steps ignore it.
+    #[serde(default, skip_serializing_if = "magnetization_is_zero")]
+    pub magnetization: [f64; 2],
 }
 
 impl Default for Electromagnetic {
     fn default() -> Electromagnetic {
-        Electromagnetic { permittivity: 1.0, permeability: 1.0 }
+        Electromagnetic { permittivity: 1.0, permeability: 1.0, magnetization: [0.0, 0.0] }
     }
 }
 
@@ -624,6 +633,12 @@ impl Electromagnetic {
                 return Err(Error::Invalid(format!("{what} must be between {:e} and {MAX_RELATIVE:e}, got {v}", 1.0 / MAX_RELATIVE)));
             }
         }
+        for (axis, v) in [("x", self.magnetization[0]), ("y", self.magnetization[1])] {
+            crate::finite(&format!("magnetization {axis}"), v)?;
+            if v.abs() > MAX_RELATIVE {
+                return Err(Error::Invalid(format!("magnetization {axis} is at most {MAX_RELATIVE:e} A/m, got {v}")));
+            }
+        }
         Ok(())
     }
 }
@@ -632,6 +647,10 @@ impl Electromagnetic {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Material {
+    /// A free-text display name (any script, up to 64 characters); the model's own name stays
+    /// ASCII so every deck format can carry it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elastic: Option<Elastic>,
     /// Relative permittivity and permeability, for electromagnetic steps.
@@ -672,6 +691,15 @@ pub struct Material {
 
 impl Material {
     pub fn validate(&self) -> Result<()> {
+        if let Some(label) = &self.label {
+            let ok = !label.is_empty() && label.chars().count() <= MAX_NAME_LEN && !label.chars().any(char::is_control);
+            if !ok {
+                return Err(Error::Invalid(format!(
+                    "material label `{}` must be 1 to {MAX_NAME_LEN} characters without control characters",
+                    label.chars().take(MAX_NAME_LEN).collect::<String>()
+                )));
+            }
+        }
         if self.elastic.is_none()
             && self.density.is_none()
             && self.fluid.is_none()
@@ -807,6 +835,7 @@ impl Model {
     pub fn replace_material(&mut self, name: &str, material: Material) -> Result<()> {
         material.validate().map_err(|e| context("material", name, e))?;
         self.check_material_fits_fluid_domains(name, &material)?;
+        self.check_material_fits_fluid_regions(name, &material)?;
         replace_existing(&mut self.materials, "material", name, material)
     }
 
@@ -815,6 +844,7 @@ impl Model {
         let mut users: Vec<String> =
             self.sections.iter().filter(|(_, s)| s.materials().contains(&name)).map(|(n, _)| format!("section `{n}`")).collect();
         users.extend(self.fluid_domains_of_material(name).map(|n| format!("fluid domain `{n}`")));
+        users.extend(self.fluid_regions_of_material(name).map(|n| format!("fluid region `{n}`")));
         users
     }
 
@@ -834,7 +864,7 @@ mod tests {
 
     #[test]
     fn electromagnetic_properties_are_within_the_range_of_materials() {
-        let em = |permittivity, permeability| Electromagnetic { permittivity, permeability }.validate();
+        let em = |permittivity, permeability| Electromagnetic { permittivity, permeability, magnetization: [0.0, 0.0] }.validate();
         assert!(em(1.0, 1.0).is_ok() && em(1e5, 1e6).is_ok() && em(1e-8, 1e8).is_ok());
         // 1/μᵣ of 5e-324 is infinite; 1e300 is no material.
         for (e, m) in [(1.0, 5e-324), (1e300, 1.0), (1.0, 0.0), (f64::NAN, 1.0), (1.0, 1e9), (1e-9, 1.0)] {

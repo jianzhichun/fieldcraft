@@ -2,12 +2,14 @@
 //! definitions use it (deleting and recreating is refused then).
 //!
 //! What refers to what: sets are named by sections, couplings, contacts, ties, point masses and
-//! springs, boundary conditions, loads and explicit steps (history nodes, initial velocities,
-//! rigid walls, mass scaling); materials by sections and fluid domains; reference points by
+//! springs, boundary conditions, loads, explicit steps (history nodes, initial velocities,
+//! rigid walls, mass scaling) and implicit dynamic steps (history nodes, initial velocities);
+//! materials by sections and fluid domains; reference points by
 //! couplings, boundary conditions, loads, point masses and springs; boundary conditions and
 //! loads by the steps they are active in; steps by the nonlinear steps whose imperfection is one
 //! of their buckling modes; fluid domains by fluid steps; datum planes by the partitions that
-//! cut by them. Partitions are not renamed: their cut faces are named after them.
+//! cut by them; amplitudes by the loads and boundary conditions that follow them (whose own
+//! renames carry the attachment along). Partitions are not renamed: their cut faces are named after them.
 
 use std::collections::BTreeMap;
 
@@ -28,8 +30,10 @@ pub enum Kind {
     Tie,
     PointMass,
     Spring,
+    Connector,
     FluidDomain,
     Datum,
+    Amplitude,
 }
 
 impl Kind {
@@ -48,8 +52,10 @@ impl Kind {
             Kind::Tie => "tie",
             Kind::PointMass => "point mass",
             Kind::Spring => "spring",
+            Kind::Connector => "connector",
             Kind::FluidDomain => "fluid domain",
             Kind::Datum => "datum",
+            Kind::Amplitude => "amplitude",
         }
     }
 }
@@ -107,8 +113,10 @@ impl Model {
             Kind::Tie => rekey(&mut self.ties, what, from, to)?,
             Kind::PointMass => rekey(&mut self.masses, what, from, to)?,
             Kind::Spring => rekey(&mut self.springs, what, from, to)?,
+            Kind::Connector => rekey(&mut self.connectors, what, from, to)?,
             Kind::FluidDomain => rekey(&mut self.fluid_domains, what, from, to)?,
             Kind::Datum => rekey(&mut self.datums, what, from, to)?,
+            Kind::Amplitude => rekey(&mut self.amplitudes, what, from, to)?,
             Kind::Step => {
                 if self.steps.iter().any(|s| s.name == to) {
                     return Err(Error::Invalid(format!("step `{to}` already exists")));
@@ -134,8 +142,10 @@ impl Model {
             Kind::Tie => self.ties.contains_key(name),
             Kind::PointMass => self.masses.contains_key(name),
             Kind::Spring => self.springs.contains_key(name),
+            Kind::Connector => self.connectors.contains_key(name),
             Kind::FluidDomain => self.fluid_domains.contains_key(name),
             Kind::Datum => self.datums.contains_key(name),
+            Kind::Amplitude => self.amplitudes.contains_key(name),
             Kind::Step => self.steps.iter().any(|s| s.name == name),
         };
         if found { Ok(()) } else { Err(Error::NotFound(format!("{} `{name}`", kind.word()))) }
@@ -164,9 +174,14 @@ impl Model {
                     | B::Displacement { target, .. }
                     | B::Symmetry { target, .. }
                     | B::Temperature { target, .. }
+                    | B::MagneticPotential { target, .. }
                     | B::PerfectConductor { target }
                     | B::Conductor { target, .. }
-                    | B::WaveguidePort { target, .. }) = b;
+                    | B::WaveguidePort { target, .. }
+                    | B::Frictionless { target }
+                    | B::Cylindrical { target, .. }
+                    | B::Absorbing { target }
+                    | B::MatchedLayer { target, .. }) = b;
                     swap_target(target, kind, from, to);
                 }
                 for l in self.loads.values_mut() {
@@ -180,7 +195,11 @@ impl Model {
                         | L::Convection { set: s, .. }
                         | L::Radiation { set: s, .. }
                         | L::HeatSource { set: s, .. }
-                        | L::PipePressure { set: s, .. } => {
+                        | L::CurrentDensity { set: s, .. }
+                        | L::PipePressure { set: s, .. }
+                        | L::HydrostaticPressure { set: s, .. }
+                        | L::BearingLoad { set: s, .. }
+                        | L::RemoteLoad { set: s, .. } => {
                             if set {
                                 swap(s, from, to);
                             }
@@ -192,6 +211,12 @@ impl Model {
                         }
                         // Elements by label, no names.
                         L::PressureField { .. } => {}
+                        L::Dipole { .. } | L::PlaneWave { .. } => {}
+                    }
+                }
+                if !set {
+                    for s in self.sections.values_mut() {
+                        swap_opt(&mut s.reference_point, from, to);
                     }
                 }
                 for m in self.masses.values_mut() {
@@ -202,6 +227,12 @@ impl Model {
                     let (S::Spring { first, second, .. } | S::Dashpot { first, second, .. }) = s;
                     swap_target(first, kind, from, to);
                     if let Some(t) = second {
+                        swap_target(t, kind, from, to);
+                    }
+                }
+                for c in self.connectors.values_mut() {
+                    swap_target(&mut c.first, kind, from, to);
+                    if let Some(t) = &mut c.second {
                         swap_target(t, kind, from, to);
                     }
                 }
@@ -226,6 +257,10 @@ impl Model {
                 }
             }
             Kind::BoundaryCondition | Kind::Load => {
+                let attached = if kind == Kind::Load { &mut self.load_amplitudes } else { &mut self.boundary_condition_amplitudes };
+                if let Some(a) = attached.remove(from) {
+                    attached.insert(to.to_string(), a);
+                }
                 for step in &mut self.steps {
                     let active = if kind == Kind::Load { &mut step.loads } else { &mut step.boundary_conditions };
                     if active.remove(from) {
@@ -237,14 +272,22 @@ impl Model {
                     {
                         n.load_paths.insert(to.to_string(), path);
                     }
+                    if kind == Kind::Load
+                        && let Procedure::Harmonic(h) = &mut step.procedure
+                    {
+                        for p in &mut h.phases {
+                            swap(&mut p.load, from, to);
+                        }
+                    }
                 }
             }
             Kind::Step => {
                 for step in &mut self.steps {
-                    if let Procedure::NonlinearStatic(n) = &mut step.procedure
-                        && let Some(i) = &mut n.imperfection
-                    {
-                        swap(&mut i.step, from, to);
+                    if let Procedure::NonlinearStatic(n) = &mut step.procedure {
+                        if let Some(i) = &mut n.imperfection {
+                            swap(&mut i.step, from, to);
+                        }
+                        swap_opt(&mut n.continues_from, from, to);
                     }
                 }
             }
@@ -255,6 +298,11 @@ impl Model {
                     }
                 }
             }
+            Kind::Amplitude => {
+                for a in self.load_amplitudes.values_mut().chain(self.boundary_condition_amplitudes.values_mut()) {
+                    swap(a, from, to);
+                }
+            }
             Kind::Datum => {
                 for p in &mut self.partitions {
                     swap(&mut p.datum, from, to);
@@ -263,11 +311,11 @@ impl Model {
                     self.suppressed_datums.insert(to.to_string());
                 }
             }
-            Kind::Section | Kind::Coupling | Kind::Contact | Kind::Tie | Kind::PointMass | Kind::Spring => {}
+            Kind::Section | Kind::Coupling | Kind::Contact | Kind::Tie | Kind::PointMass | Kind::Spring | Kind::Connector => {}
         }
     }
 
-    /// The references only a set has: sections, contacts, ties and explicit steps.
+    /// The references only a set has: sections, contacts, ties and dynamic steps.
     fn rewrite_set_only(&mut self, from: &str, to: &str) {
         for s in self.sections.values_mut() {
             swap(&mut s.set, from, to);
@@ -298,6 +346,12 @@ impl Model {
                     swap_opt(&mut m.set, from, to);
                 }
             }
+            if let Procedure::ImplicitDynamic(d) = &mut step.procedure {
+                swap_opt(&mut d.history_nodes, from, to);
+                for v in &mut d.initial_velocities {
+                    swap(&mut v.set, from, to);
+                }
+            }
         }
     }
 }
@@ -316,8 +370,17 @@ mod tests {
             m.add_set(s, Set { nodes: vec![1], ..Set::default() }).unwrap();
         }
         m.add_material("m", Material { elastic: Some(crate::Elastic::Isotropic { young: 1.0, poisson: 0.3 }), ..Material::default() }).unwrap();
-        m.add_section("sec", Section { set: "s".into(), material: "m".into(), kind: crate::SectionKind::Solid {}, formulation: Default::default() })
-            .unwrap();
+        m.add_section(
+            "sec",
+            Section {
+                set: "s".into(),
+                material: "m".into(),
+                kind: crate::SectionKind::Solid {},
+                formulation: Default::default(),
+                reference_point: None,
+            },
+        )
+        .unwrap();
         m.add_reference_point("rp", ReferencePoint { xyz: [0.0; 3], label: 0 }).unwrap();
         m.add_coupling(
             "c",
@@ -343,6 +406,19 @@ mod tests {
         m.add_datum("d", Datum::Plane { point: [0.0; 3], normal: [0.0, 0.0, 1.0] }).unwrap();
         m.add_partition(Partition { name: "half".into(), datum: "d".into(), bodies: Vec::new(), suppressed: false }).unwrap();
         m
+    }
+
+    /// Hydrostatic, bearing and remote loads follow a renamed set.
+    #[test]
+    fn assembly_loads_follow_a_renamed_set() {
+        let mut m = model();
+        m.add_load("w", Load::HydrostaticPressure { set: "s".into(), density: 1000.0, level: 1.0, gravity: Some(9.81), up: None }).unwrap();
+        m.add_load("b", Load::BearingLoad { set: "s".into(), origin: [0.0; 3], axis: [0.0, 0.0, 1.0], force: [1.0, 0.0, 0.0] }).unwrap();
+        m.add_load("r", Load::RemoteLoad { set: "s".into(), point: [1.0, 0.0, 0.0], force: [1.0, 0.0, 0.0], moment: [0.0; 3] }).unwrap();
+        m.rename(Kind::Set, "s", "S2").unwrap();
+        for name in ["w", "b", "r"] {
+            assert_eq!(m.load(name).and_then(Load::set), Some("S2"), "{name}");
+        }
     }
 
     /// Whatever is renamed, every reference follows: the old name has no users left, the new

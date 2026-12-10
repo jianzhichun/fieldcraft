@@ -127,12 +127,39 @@ const POOR: f64 = 0.3;
 /// Compass-search iterations per node.
 const SEARCH_STEPS: usize = 48;
 
+type Project<'a> = dyn Fn(&[[f64; 2]], usize, [f64; 2]) -> Option<[f64; 2]> + 'a;
+const UNCONSTRAINED: &Project<'static> = &|_, _, p| Some(p);
+
+/// The quality floor and the geometric constraint on each trial position.
+pub(crate) struct Limits<'a> {
+    pub floor: f64,
+    pub project: &'a Project<'a>,
+}
+
+impl Limits<'_> {
+    fn project_trial(&self, nodes: &[[f64; 2]], node: usize, trial: [f64; 2]) -> Option<[f64; 2]> {
+        let [x, y] = (self.project)(nodes, node, trial)?;
+        // Reject instead of snapping so an accepted constrained point stays on its curve.
+        Point2::new(x, y).ok()?;
+        Some([x, y])
+    }
+}
+
 /// Compass search for the best position of `v` ([`Local::key`]: untangle first, then maximize
-/// the smallest scaled Jacobian). Returns the new position when it improves.
-fn optimize(nodes: &[[f64; 2]], quads: &[[u32; 4]], incident: &[u32], neighbours: &[u32], v: u32) -> Result<Option<[f64; 2]>> {
+/// the smallest scaled Jacobian), stepping along `axis` (a unit vector), across it and along
+/// the diagonals between. Returns the new position when it improves.
+fn optimize(
+    nodes: &[[f64; 2]],
+    quads: &[[u32; 4]],
+    incident: &[u32],
+    neighbours: &[u32],
+    v: u32,
+    limits: &Limits,
+    axis: [f64; 2],
+) -> Result<Option<[f64; 2]>> {
     let old = nodes.get(v as usize).copied().ok_or_else(|| Error::Failed("node index".into()))?;
     let start = local(nodes, quads, incident, v, old)?;
-    if start.valid && start.sj >= POOR {
+    if start.valid && start.sj >= limits.floor {
         return Ok(None);
     }
     let mut reach = 0.0_f64;
@@ -144,14 +171,17 @@ fn optimize(nodes: &[[f64; 2]], quads: &[[u32; 4]], incident: &[u32], neighbours
     let mut step = 0.25 * reach;
     let floor = 1e-4 * step;
     const D: f64 = std::f64::consts::FRAC_1_SQRT_2;
-    const DIRS: [[f64; 2]; 8] = [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0], [D, D], [-D, D], [-D, -D], [D, -D]];
+    const LOCAL: [[f64; 2]; 8] = [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0], [D, D], [-D, D], [-D, -D], [D, -D]];
+    // On the plane's axes (`axis` = (1, 0)) these are LOCAL exactly.
+    let dirs = LOCAL.map(|[a, b]| [a * axis[0] - b * axis[1], a * axis[1] + b * axis[0]]);
     for _ in 0..SEARCH_STEPS {
         if !(step > floor) {
             break;
         }
         let mut moved = false;
-        for d in DIRS {
-            let to = [snap_to_domain(at[0] + step * d[0]), snap_to_domain(at[1] + step * d[1])];
+        for d in dirs {
+            let trial = [snap_to_domain(at[0] + step * d[0]), snap_to_domain(at[1] + step * d[1])];
+            let Some(to) = limits.project_trial(nodes, v as usize, trial) else { continue };
             let l = local(nodes, quads, incident, v, to)?;
             if l.better(&best) {
                 (at, best) = (to, l);
@@ -169,28 +199,42 @@ fn optimize(nodes: &[[f64; 2]], quads: &[[u32; 4]], incident: &[u32], neighbours
 /// Smooth the nodes from `first_free` on for at most `sweeps` sweeps. Returns the sweeps run and
 /// whether the largest move of the last sweep fell below `1e-4` of the mean edge length.
 pub(crate) fn smooth(nodes: &mut [[f64; 2]], quads: &[[u32; 4]], first_free: usize, sweeps: usize) -> Result<(usize, bool)> {
+    smooth_to(nodes, quads, first_free, sweeps, &Limits { floor: POOR, project: UNCONSTRAINED })
+}
+
+/// Apply the same smoothing to an assembled section with a caller's constraints.
+pub(crate) fn smooth_to(nodes: &mut [[f64; 2]], quads: &[[u32; 4]], first_free: usize, sweeps: usize, limits: &Limits) -> Result<(usize, bool)> {
+    let (neighbours, incident) = adjacency(nodes.len(), quads);
+    smooth_on(nodes, quads, first_free, sweeps, &neighbours, &incident, limits, [1.0, 0.0])
+}
+
+/// [`smooth`] on the given adjacency, the poor nodes' compass search stepping along `axis`.
+fn smooth_on(
+    nodes: &mut [[f64; 2]],
+    quads: &[[u32; 4]],
+    first_free: usize,
+    sweeps: usize,
+    neighbours: &Csr,
+    incident: &Csr,
+    limits: &Limits,
+    axis: [f64; 2],
+) -> Result<(usize, bool)> {
     let n = nodes.len();
-    let mut edges = Vec::with_capacity(8 * quads.len());
-    let mut inc = Vec::with_capacity(4 * quads.len());
+    if quads.is_empty() {
+        return Ok((0, true));
+    }
     let mut total = 0.0;
-    for (e, q) in quads.iter().enumerate() {
+    for q in quads {
         for k in 0..4 {
-            let (a, b) = (q[k], q[(k + 1) % 4]);
-            edges.push((a, b));
-            edges.push((b, a));
-            inc.push((a, e as u32));
-            if let (Some(pa), Some(pb)) = (nodes.get(a as usize), nodes.get(b as usize)) {
+            if let (Some(pa), Some(pb)) = (nodes.get(q[k] as usize), nodes.get(q[(k + 1) % 4] as usize)) {
                 total += ((pa[0] - pb[0]).powi(2) + (pa[1] - pb[1]).powi(2)).sqrt();
             }
         }
     }
-    if quads.is_empty() {
-        return Ok((0, true));
-    }
     let tolerance = 1e-4 * total / (4 * quads.len()) as f64;
-    let neighbours = Csr::of(n, &mut edges);
-    let incident = Csr::of(n, &mut inc);
+    let free: Vec<usize> = (first_free..n).collect();
     for sweep in 0..sweeps {
+        fieldcraft_model::progress::check()?;
         let mut largest = 0.0_f64;
         for v in first_free..n {
             let nb = neighbours.get(v);
@@ -207,7 +251,8 @@ pub(crate) fn smooth(nodes: &mut [[f64; 2]], quads: &[[u32; 4]], first_free: usi
             let quads_of_v = incident.get(v);
             let before = local(nodes, quads, quads_of_v, v as u32, old)?;
             for step in [1.0, 0.5, 0.25] {
-                let at = [snap_to_domain(old[0] + step * (avg[0] - old[0])), snap_to_domain(old[1] + step * (avg[1] - old[1]))];
+                let trial = [snap_to_domain(old[0] + step * (avg[0] - old[0])), snap_to_domain(old[1] + step * (avg[1] - old[1]))];
+                let Some(at) = limits.project_trial(nodes, v, trial) else { continue };
                 if at == old {
                     break;
                 }
@@ -221,21 +266,68 @@ pub(crate) fn smooth(nodes: &mut [[f64; 2]], quads: &[[u32; 4]], first_free: usi
             }
         }
         if largest <= tolerance {
-            let polished = polish(nodes, quads, first_free, &neighbours, &incident, sweeps)?;
+            let polished = polish(nodes, quads, &free, neighbours, incident, sweeps, limits, axis)?;
             return Ok((sweep + 1, polished));
         }
     }
-    polish(nodes, quads, first_free, &neighbours, &incident, sweeps)?;
+    polish(nodes, quads, &free, neighbours, incident, sweeps, limits, axis)?;
     Ok((sweeps, false))
 }
 
-/// Optimization-based smoothing of the poor and inverted nodes, at most `sweeps` sweeps.
-/// Returns whether a sweep ended with nothing left to improve.
-fn polish(nodes: &mut [[f64; 2]], quads: &[[u32; 4]], first_free: usize, neighbours: &Csr, incident: &Csr, sweeps: usize) -> Result<bool> {
+/// [`smooth`], then optimization-based smoothing (Freitag 1997's max–min objective) of the free
+/// irregular nodes (those not on four quadrilaterals) and the nodes next to them, whatever their
+/// score, for at most `sweeps` sweeps. Both passes' compass searches step along `axis` (a unit
+/// vector: the mesh's own frame, so a turned mesh is smoothed the same, turned). Returns the
+/// Laplacian pass's sweeps and whether both passes ran to completion within `sweeps`.
+pub(crate) fn smooth_max_min(nodes: &mut [[f64; 2]], quads: &[[u32; 4]], first_free: usize, sweeps: usize, axis: [f64; 2]) -> Result<(usize, bool)> {
+    let (neighbours, incident) = adjacency(nodes.len(), quads);
+    let limits = Limits { floor: POOR, project: UNCONSTRAINED };
+    let done = smooth_on(nodes, quads, first_free, sweeps, &neighbours, &incident, &limits, axis)?;
+    let mut focus: Vec<usize> = (first_free..nodes.len())
+        .filter(|&v| incident.get(v).len() != 4)
+        .flat_map(|v| std::iter::once(v).chain(neighbours.get(v).iter().map(|&u| u as usize)))
+        .filter(|&v| v >= first_free)
+        .collect();
+    focus.sort_unstable();
+    focus.dedup();
+    let limits = Limits { floor: f64::INFINITY, project: UNCONSTRAINED };
+    let polished = polish(nodes, quads, &focus, &neighbours, &incident, sweeps, &limits, axis)?;
+    Ok((done.0, done.1 && polished))
+}
+
+/// Edge neighbours and incident quadrilaterals of every node.
+fn adjacency(n: usize, quads: &[[u32; 4]]) -> (Csr, Csr) {
+    let mut edges = Vec::with_capacity(8 * quads.len());
+    let mut inc = Vec::with_capacity(4 * quads.len());
+    for (e, q) in quads.iter().enumerate() {
+        for k in 0..4 {
+            let (a, b) = (q[k], q[(k + 1) % 4]);
+            edges.push((a, b));
+            edges.push((b, a));
+            inc.push((a, e as u32));
+        }
+    }
+    (Csr::of(n, &mut edges), Csr::of(n, &mut inc))
+}
+
+/// Optimization-based smoothing of the nodes `which` that are inverted or score below the floor, at
+/// most `sweeps` sweeps. Returns whether a sweep ended with nothing left to improve.
+#[allow(clippy::too_many_arguments)]
+fn polish(
+    nodes: &mut [[f64; 2]],
+    quads: &[[u32; 4]],
+    which: &[usize],
+    neighbours: &Csr,
+    incident: &Csr,
+    sweeps: usize,
+    limits: &Limits,
+    axis: [f64; 2],
+) -> Result<bool> {
     for _ in 0..sweeps {
+        fieldcraft_model::progress::check()?;
         let mut changed = false;
-        for v in first_free..nodes.len() {
-            if let Some(at) = optimize(nodes, quads, incident.get(v), neighbours.get(v), v as u32)? {
+        for &v in which {
+            if let Some(at) = optimize(nodes, quads, incident.get(v), neighbours.get(v), v as u32, limits, axis)? {
                 if let Some(x) = nodes.get_mut(v) {
                     *x = at;
                 }
@@ -247,4 +339,16 @@ fn polish(nodes: &mut [[f64; 2]], quads: &[[u32; 4]], first_free: usize, neighbo
         }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_projection_outside_the_predicate_domain_is_skipped() {
+        let small = crate::predicates::MIN_MAGNITUDE / 2.0;
+        let limits = Limits { floor: POOR, project: &|_, _, [x, _]| Some([x, small]) };
+        assert_eq!(limits.project_trial(&[], 0, [1.0, 0.0]), None);
+    }
 }

@@ -31,6 +31,7 @@ impl ModelApp {
     pub(crate) fn document_replaced(&mut self) {
         let tab = stage_tab(&self.session.progress());
         let results_shown = self.session.results_view.is_some();
+        let monitoring = crate::monitor::active(self);
         let ModelApp {
             // The document itself, replaced by the command.
             session: _,
@@ -66,11 +67,17 @@ impl ModelApp {
             // The units the probe was read in, followed by [`ModelApp::follow_units`].
             shown_units: _,
             reactions,
+            fluid_forces,
             xy,
             path_editor,
             reply,
             features_open,
             results_shown: shown,
+            monitor_shown,
+            external_fit,
+            external_bounds,
+            external_clock,
+            external_display_error,
             shape_shown,
             // The framing the new document asks for ([`ModelApp::frame_new_document`]).
             reframe: _,
@@ -84,11 +91,15 @@ impl ModelApp {
             prepared,
             prepared_job: _,
             reframe_when_prepared: _,
+            preview_cache: _,
             scene: _,
             symbols: _,
             step_glyphs: _,
             // Window and host: theme, control channel, input, files, services, jobs.
-            styled: _,
+            shown_dark: _,
+            system_dark: _,
+            appearance: _,
+            pointer_held: _,
             synthetic: _,
             synthetic_mods: _,
             synthetic_drops: _,
@@ -125,25 +136,34 @@ impl ModelApp {
             // How this run presents the window, not the document.
             embedded: _,
             palette_text: _,
+            // A click on the ribbon's search field, opened next frame whatever the document.
+            search_opening: _,
             tree_open,
             timeline_open,
+            last_timeline_roll,
+            timeline_menu,
             selected,
             selected_seed,
             selected_mesh,
             pick,
             capturing: _,
+            clean: _,
             // The navigation bar's mode, the user's.
             nav: _,
             layout: _,
             panel_rects: _,
             timeline,
             // Keyed by the model revision they were read at.
-            element_counts: _,
+            mesh_rows,
             properties: _,
             mesh_made: _,
             search,
             panels: _,
             settings_edited: _,
+            // The device and its settings are the window's; the gesture's pivot is the old model's.
+            #[cfg(not(target_arch = "wasm32"))]
+            spacemouse,
+            spacemouse_unsaved: _,
         } = self;
         ui.document_replaced(tab);
         *dialog = None;
@@ -155,14 +175,24 @@ impl ModelApp {
         *node_drag = None;
         viewport.document_replaced();
         *prepared = Default::default();
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(nav) = spacemouse {
+            nav.document_replaced();
+        }
         *probe = None;
         *reactions = None;
+        *fluid_forces = None;
         *xy = None;
         *path_editor = None;
         *reply = None;
         features_open.clear();
         // The new document's stage chose the workspace: results it opens with bring no tab.
         *shown = results_shown;
+        *monitor_shown = monitoring;
+        *external_fit = None;
+        *external_bounds = fieldcraft_render::Aabb3::EMPTY;
+        *external_clock = None;
+        *external_display_error = None;
         *shape_shown = None;
         *refused = None;
         // A question about the old document (its unsaved changes, what a deletion or a remesh
@@ -173,7 +203,10 @@ impl ModelApp {
         }
         *tree_open = TREE_OPEN.into_iter().map(str::to_string).collect();
         timeline_open.clear();
+        *last_timeline_roll = None;
+        *timeline_menu = None;
         *timeline = None;
+        *mesh_rows = Default::default();
         *selected = None;
         *selected_seed = None;
         *selected_mesh = false;
@@ -206,9 +239,11 @@ impl UiState {
             browser_eye_left: _,
             show_timeline: _,
             history_dock: _,
+            legend_anchor: _,
             status_bar: _,
             nav_preset: _,
             reverse_zoom: _,
+            navigation: _,
             workspace: _,
             tab: _,
             // The command search is the window's.
@@ -240,12 +275,20 @@ impl Viewport {
             gpu_errors: _,
             overlays: _,
             recheck: _,
+            fitted: _,
             // A drag in progress keeps its gesture; what it turns about goes.
-            drag: _,
-            orbit_pivot,
+            drag,
+            gesture_pivot,
+            scroll_orbiting,
+            marker,
             menu_target,
         } = self;
-        *orbit_pivot = None;
+        if let Some(d) = drag {
+            d.pivot = None;
+        }
+        *gesture_pivot = None;
+        *scroll_orbiting = false;
+        *marker = None;
         *menu_target = None;
     }
 }

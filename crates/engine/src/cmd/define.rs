@@ -1,14 +1,14 @@
 //! Model definition commands: create, edit and delete sets, materials, sections, reference
 //! points, couplings, point masses, springs and dashpots, boundary conditions, loads, fluid
-//! domains and steps, and the step activity table.
+//! domains, amplitudes and steps, and the step activity table.
 //!
 //! Each definition's parameters are its JSON form in the model (the same form a `.fieldcraft`
 //! file stores), plus its `name`. `create` fails when the name is taken, `edit` replaces an
 //! existing definition, `delete` refuses while another definition refers to it.
 
 use fieldcraft_model::{
-    AbsorbingLayer, BoundaryCondition, BoxFace, Coupling, Equation, FaceCondition, FluidBoundary, FluidDomain, Load, Material, Model, PointMass,
-    ReferencePoint, Section, Set, Spring, Step, ThermalCondition,
+    AbsorbingLayer, ActuatorDisk, Amplitude, BoundaryCondition, BoxFace, Connector, Coupling, Equation, FaceCondition, FluidBoundary, FluidDomain,
+    FluidRegion, Load, Material, Model, PointMass, ReferencePoint, Section, Set, Spring, Step, ThermalCondition,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -72,6 +72,73 @@ macro_rules! definition_commands {
     };
 }
 
+/// The parameters other than `name` and `amplitude`, read as a definition's JSON form, and the
+/// amplitude it names (`None` when left out, null or empty).
+fn fields_and_amplitude<T: DeserializeOwned>(p: &Value, what: &str) -> Result<(T, Option<String>)> {
+    let mut obj = p.as_object().cloned().ok_or_else(|| EngineError::Params(format!("the parameters of a {what} are a JSON object")))?;
+    obj.remove("name");
+    let amplitude = match obj.remove("amplitude") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(a)) if a.is_empty() => None,
+        Some(Value::String(a)) => Some(a),
+        Some(other) => return Err(EngineError::Params(format!("{what}: `amplitude` is the name of an amplitude, got {other}"))),
+    };
+    let value = serde_json::from_value(Value::Object(obj)).map_err(|e| EngineError::Params(format!("{what}: {e}")))?;
+    Ok((value, amplitude))
+}
+
+/// [`definition_commands`] for a definition that may follow an amplitude (loads, boundary
+/// conditions): `amplitude` names it, and an edit that leaves it out follows none.
+macro_rules! attached_definition_commands {
+    ($what:literal, $ty:ty, $id:literal, $label:literal, $doc:literal, $form:expr, $delete_form:expr, $add:ident, $replace:ident, $remove:ident,
+     $attach:ident, $CREATE:ident, $EDIT:ident, $DELETE:ident, requires: $requires:expr, exists: $exists:ident) => {
+        pub const $CREATE: CommandSpec = CommandSpec {
+            id: concat!("model.", $id, ".create"),
+            label: concat!("New ", $label),
+            params: concat!($doc, " — fails if the name is taken"),
+            form: Some($form),
+            kind: CommandKind::Model,
+            requires: $requires,
+            run: |s: &mut Session, p: &Value| {
+                let n = name(p)?;
+                let (value, amplitude) = fields_and_amplitude::<$ty>(p, $what)?;
+                s.model.$add(n, value)?;
+                s.model.$attach(n, amplitude.as_deref())?;
+        Ok(json!({"name": n}))
+            },
+        };
+        pub const $EDIT: CommandSpec = CommandSpec {
+            id: concat!("model.", $id, ".edit"),
+            label: concat!("Edit ", $label),
+            params: concat!($doc, " — replaces the existing definition of that name"),
+            form: Some($form),
+            kind: CommandKind::Model,
+            requires: &[Requirement::$exists],
+            run: |s: &mut Session, p: &Value| {
+                let n = name(p)?;
+                let (value, amplitude) = fields_and_amplitude::<$ty>(p, $what)?;
+                // Let go of the old amplitude first: the new kind may take none.
+                s.model.$attach(n, None)?;
+                s.model.$replace(n, value)?;
+                s.model.$attach(n, amplitude.as_deref())?;
+        Ok(json!({"name": n}))
+            },
+        };
+        pub const $DELETE: CommandSpec = CommandSpec {
+            id: concat!("model.", $id, ".delete"),
+            label: concat!("Delete ", $label),
+            params: r#"{"name": "…"} — refused while another definition refers to it"#,
+            form: Some($delete_form),
+            kind: CommandKind::Model,
+            requires: &[Requirement::$exists],
+            run: |s: &mut Session, p: &Value| {
+                s.model.$remove(name(p)?)?;
+                Ok(Value::Null)
+            },
+        };
+    };
+}
+
 pub const MATERIAL_PHASE_CHANGE: CommandSpec = CommandSpec {
     id: "model.material.phase_change",
     label: "Phase Change",
@@ -92,7 +159,7 @@ definition_commands!(
     Set,
     "set",
     "Set",
-    r#"{"name": "root", "geometry": [{"body": "Body1", "face": "F2:top"}, {"body": "Body1", "edge": "…"}, {"body": "Body1", "vertex": "…"}, {"body": "Body1"}], "nodes": [labels], "elements": [labels], "faces": [{"element": 1, "face": 3}], "edges": [{"element": 1, "edge": 2}]} — any of the member lists (element edges: where a 2D model's surface loads act); geometry members resolve against the mesh's geometry tags after every remesh (a face name also selects its split pieces `name#0`, `name#1`, …)"#,
+    r#"{"name": "root", "geometry": [{"body": "Body1", "face": "F2:top"}, {"body": "Body1", "edge": "…"}, {"body": "Body1", "vertex": "…"}, {"body": "Body1"}], "nodes": [labels], "elements": [labels], "faces": [{"element": 1, "face": 3}], "edges": [{"element": 1, "edge": 2}], "component": false} — any of the member lists (element edges: where a 2D model's surface loads act); geometry members resolve against the mesh's geometry tags after every remesh (a face name also selects its split pieces `name#0`, `name#1`, …); `component`: true makes the set's elements one component (a HyperMesh component), which a deck that keeps components (Nastran's `$HMNAME COMP`) writes together under the set's name, an element in two components going to the one whose first element comes first, with a warning (element or geometry sets only)"#,
     super::forms::SET,
     super::forms::SET_DELETE,
     add_set,
@@ -110,7 +177,7 @@ definition_commands!(
     Material,
     "material",
     "Material",
-    r#"{"name": "Steel", "elastic": {"type": "isotropic", "young": 210000, "poisson": 0.3} | {"type": "engineering_constants", "young": [E1, E2, E3], "poisson": [ν12, ν13, ν23], "shear": [G12, G13, G23]}, "density": 7.85e-9, "fluid": {"type": "newtonian", "viscosity": 1.0e-9} (dynamic viscosity) | {"type": "power_law", "consistency": K, "index": n, "reference_shear_rate"?: 1 (default 1/s)} (η = K (γ̇/γ̇_ref)^(n−1): K is the viscosity at the reference rate) | {"type": "carreau_yasuda", "zero_shear_viscosity": η₀, "infinite_shear_viscosity"?: η∞ (default 0, at most η₀), "time_constant": λ, "a"?: 2, "index": n} (η = η∞ + (η₀ − η∞) (1 + (λγ̇)^a)^((n−1)/a)) | {"type": "cross", "zero_shear_viscosity": η₀, "time_constant": λ, "index": n (0 < n < 1)} (η = η₀ / (1 + (λγ̇)^(1−n))) | {"type": "cross_wlf", "d1", "d2" (temperature), "a1", "a2" (temperature difference), "critical_stress": τ*, "index": n (0 < n < 1)} (η = η₀ / (1 + (η₀ γ̇/τ*)^(1−n)), η₀ = D1 exp(−A1 (T − D2) / (A2 + T − D2)); needs heat in the fluid domain) (γ̇ the local shear rate; n from 0 to 5; a fluid needs a density), "plastic": {…} (see model.material.plasticity), "damage": {…}, "erosion": {…} (see model.material.damage), "hyperelastic": {"type": "neo_hookean"} | {"type": "mooney_rivlin", "c01": 0.1} (C10 = μ/2 − C01) | {"type": "yeoh", "c20": -0.01, "c30": 0.001} (C10 = μ/2) (large strain in nonlinear steps, from the isotropic constants: μ = E/(2(1 + ν)), κ = E/(3(1 − 2ν)); without it an elastic material is St Venant–Kirchhoff there), "thermal": {"conductivity": 0.05 | [kx, ky, kz], "specific_heat": 4.6e8, "expansion": 1.2e-5 | [αx, αy, αz], "reference_temperature": 20 (zero thermal strain; default 0 °C)} (heat transfer and thermal strain; each key optional), "electromagnetic": {"permittivity": 1, "permeability": 1} (relative εᵣ and μᵣ, for cavity steps; each defaults to 1), "pvt": {…} (see model.material.pvt), "phase_change": {…} (see model.material.phase_change)} — numbers in the display units (model.units), or with their unit ("210 GPa")"#,
+    r#"{"name": "Steel", "label"?: "交趾黄檀" (a free-text display name in any script; the name itself stays ASCII for the deck formats), "elastic": {"type": "isotropic", "young": 210000, "poisson": 0.3} | {"type": "engineering_constants", "young": [E1, E2, E3], "poisson": [ν12, ν13, ν23], "shear": [G12, G13, G23]}, "density": 7.85e-9, "fluid": {"type": "newtonian", "viscosity": 1.0e-9} (dynamic viscosity) | {"type": "power_law", "consistency": K, "index": n, "reference_shear_rate"?: 1 (default 1/s)} (η = K (γ̇/γ̇_ref)^(n−1): K is the viscosity at the reference rate) | {"type": "carreau_yasuda", "zero_shear_viscosity": η₀, "infinite_shear_viscosity"?: η∞ (default 0, at most η₀), "time_constant": λ, "a"?: 2, "index": n} (η = η∞ + (η₀ − η∞) (1 + (λγ̇)^a)^((n−1)/a)) | {"type": "cross", "zero_shear_viscosity": η₀, "time_constant": λ, "index": n (0 < n < 1)} (η = η₀ / (1 + (λγ̇)^(1−n))) | {"type": "cross_wlf", "d1", "d2" (temperature), "a1", "a2" (temperature difference), "critical_stress": τ*, "index": n (0 < n < 1)} (η = η₀ / (1 + (η₀ γ̇/τ*)^(1−n)), η₀ = D1 exp(−A1 (T − D2) / (A2 + T − D2)); needs heat in the fluid domain) (γ̇ the local shear rate; n from 0 to 5; a fluid needs a density), "plastic": {…} (see model.material.plasticity), "damage": {…}, "erosion": {…} (see model.material.damage), "hyperelastic": {"type": "neo_hookean"} | {"type": "mooney_rivlin", "c01": 0.1} (C10 = μ/2 − C01) | {"type": "yeoh", "c20": -0.01, "c30": 0.001} (C10 = μ/2) (large strain in nonlinear steps, from the isotropic constants: μ = E/(2(1 + ν)), κ = E/(3(1 − 2ν)); without it an elastic material is St Venant–Kirchhoff there), "thermal": {"conductivity": 0.05 | [kx, ky, kz], "specific_heat": 4.6e8, "expansion": 1.2e-5 | [αx, αy, αz], "reference_temperature": 20 (zero thermal strain; default 0 °C)} (heat transfer and thermal strain; each key optional), "electromagnetic": {"permittivity": 1, "permeability": 1} (relative εᵣ and μᵣ, for cavity steps; each defaults to 1), "pvt": {…} (see model.material.pvt), "phase_change": {…} (see model.material.phase_change)} — numbers in the display units (model.units), or with their unit ("210 GPa")"#,
     super::forms::MATERIAL,
     super::forms::MATERIAL_DELETE,
     add_material,
@@ -230,7 +297,7 @@ definition_commands!(
     Section,
     "section",
     "Section",
-    r#"{"name": "web", "set": "all", "material": "Steel", "kind": {"type": "solid"} | {"type": "shell", "thickness": 2, "offset": 0 (-0.5..=0.5 of the thickness), "points": 5} | {"type": "composite", "plies": [{"material", "thickness", "angle": 0 (degrees from the material 1-axis), "points": 3}, …] (bottom to top; no section material), "offset": 0, "orientation": {"axis": [1, 0, 0] (projected onto each element; global Z, then X, when along the normal), "rotation": 0 (degrees about the normal)}} | {"type": "beam", "profile": {"type": "rectangle", "width", "height"} | {"type": "circle", "radius"} | {"type": "pipe", "radius", "thickness"} | {"type": "i", "height", "width", "web", "flange"} | {"type": "box", "width", "height", "thickness"} | {"type": "general", "area", "iy", "iz", "torsion", "shear_y", "shear_z"} (section properties in the local axes: iy = ∫ z² dA, iz = ∫ y² dA, shear areas along local 1 and 2), "orientation": [x, y, z]} | {"type": "rod", "area": 10} | {"type": "plane_stress", "thickness": 1} | {"type": "plane_strain", "thickness": 1 (default)} | {"type": "axisymmetric", "twist": false} (2D: elements in the XY plane; axisymmetric about Y with x the radius, forces totals over the circumference; with the twist flag set to true the hoop displacement is added as degree of freedom 3, for torsion: forces and tractions may then have a Z (hoop) component and a moment [0, T, 0] on a set is a torque about the axis), "formulation": {"integration": "full|reduced", "incompatible_modes": false, "hybrid": false, "beam_theory": "timoshenko|euler_bernoulli" (beam sections)}}"#,
+    r#"{"name": "web", "set": "all", "material": "Steel", "kind": {"type": "solid"} | {"type": "shell", "thickness": 2, "offset": 0 (-0.5..=0.5 of the thickness), "points": 5} | {"type": "composite", "plies": [{"material", "thickness", "angle": 0 (degrees from the material 1-axis), "points": 3}, …] (bottom to top; no section material), "offset": 0, "orientation": {"axis": [1, 0, 0] (projected onto each element; global Z, then X, when along the normal), "rotation": 0 (degrees about the normal)}} | {"type": "beam", "profile": {"type": "rectangle", "width", "height"} | {"type": "circle", "radius"} | {"type": "pipe", "radius", "thickness"} | {"type": "i", "height", "width", "web", "flange"} | {"type": "box", "width", "height", "thickness"} | {"type": "general", "area", "iy", "iz", "torsion", "shear_y", "shear_z"} (section properties in the local axes: iy = ∫ z² dA, iz = ∫ y² dA, shear areas along local 1 and 2), "orientation": [x, y, z]} | {"type": "rod", "area": 10} | {"type": "plane_stress", "thickness": 1} | {"type": "plane_strain", "thickness": 1 (default)} | {"type": "generalized_plane_strain", "thickness": 1 (default)} (with "reference_point": "RP", whose Z motion and rotations about X and Y are the bounding planes' relative motion: εzz = (w + θx (y − y_RP) − θy (x − x_RP)) / thickness; an axial force and moments about X and Y act on it) | {"type": "axisymmetric", "twist": false} (2D: elements in the XY plane; axisymmetric about Y with x the radius, forces totals over the circumference; with the twist flag set to true the hoop displacement is added as degree of freedom 3, for torsion: forces and tractions may then have a Z (hoop) component and a moment [0, T, 0] on a set is a torque about the axis) | {"type": "axisymmetric_shell", "thickness": 2} (beam2 meridians of a shell of revolution about Y in an axisymmetric model, nodes on the mid-surface; the normal is node 1 → node 2 turned clockwise, and a positive pressure pushes against it), "formulation": {"integration": "full|reduced", "incompatible_modes": false, "hybrid": false, "beam_theory": "timoshenko|euler_bernoulli" (beam sections)}}"#,
     super::forms::SECTION,
     super::forms::SECTION_DELETE,
     add_section,
@@ -242,6 +309,97 @@ definition_commands!(
     requires: &[Requirement::Material, Requirement::Set],
     exists: Section
 );
+
+pub const SECTION_COMPUTE: CommandSpec = CommandSpec {
+    id: "model.section.compute",
+    label: "Section Properties",
+    params: r#"{"outline": [[y, z], ...], "holes": [[[y, z], ...], ...], "size": 1.0, "max_elements": 400000} — the properties of a beam section given by its outline, in the section's local axes (y along local 1, the profile's width; z along local 2, its height): the outer loop and optional holes, each three or more points in order round it (either way; a last point repeating the first is dropped). Exact by Green's theorem: `area`, `centroid`, the second moments about the centroid `iy` = ∫ z² dA, `iz` = ∫ y² dA and `iyz` = ∫ y z dA, and `principal` {`angle` from local 1 to the major axis, `i11` ≥ `i22`}. From Saint-Venant's warping function, solved on quadratic triangles of about `size`: the torsion constant `torsion` (J, from above), the `shear_centre` (Trefftz) and the warping constant `warping` (I_w, about the shear centre). `mesh` is the mesh solved; `convergence` is how much a solve on twice the size differs (`torsion` relative, `warping` and `shear_centre` absolute). A doubly symmetric section's numbers are a `general` profile's (its shear areas are not computed yet). Changes nothing in the model. Refusals name loop 0 (the outline) or loop k (hole k) and the point: fewer than three points, a crossing, touching or overlapping edge, a repeated point, a hole outside the outline or inside another hole; `max_elements` caps the finer mesh (4..=4000000)"#,
+    form: Some(super::forms::SECTION_COMPUTE),
+    kind: CommandKind::Model,
+    requires: &[],
+    run: section_compute,
+};
+
+/// A section outline's `[y, z]` points (a last point that repeats the first dropped); the
+/// solver refuses loops of fewer than three points by name.
+fn section_loop(v: &Value, what: &str) -> Result<Vec<[f64; 2]>> {
+    let max = fieldcraft_solver::section::MAX_POINTS;
+    let bad = || EngineError::Params(format!("`{what}` must be a list of at most {max} [y, z] points"));
+    let raw = v.as_array().filter(|a| a.len() <= max + 1).ok_or_else(bad)?;
+    let mut points = raw
+        .iter()
+        .map(|p| match p.as_array().map(Vec::as_slice) {
+            Some([y, z]) => y.as_f64().zip(z.as_f64()).map(|(y, z)| [y, z]).filter(|c| c.iter().all(|v| v.is_finite())),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(bad)?;
+    if points.len() > 3 && points.first() == points.last() {
+        points.pop();
+    }
+    if points.len() > max {
+        return Err(bad());
+    }
+    Ok(points)
+}
+
+fn section_compute(s: &mut Session, p: &Value) -> Result<Value> {
+    use fieldcraft_solver::section;
+
+    let mut loops = vec![section_loop(p.get("outline").ok_or_else(|| EngineError::Params("give the section's `outline`".into()))?, "outline")?];
+    if let Some(h) = p.get("holes") {
+        let list = h.as_array().ok_or_else(|| EngineError::Params("`holes` must be a list of outlines".into()))?;
+        // Counted before any hole is converted: empty holes add no points to the total below.
+        if list.len() > section::MAX_HOLES {
+            return Err(EngineError::Solver(fieldcraft_solver::Error::Limit(format!(
+                "the outline has {} holes; the limit is {}",
+                list.len(),
+                section::MAX_HOLES
+            ))));
+        }
+        let max = section::MAX_POINTS;
+        let mut points = loops.iter().map(Vec::len).sum::<usize>();
+        for hole in list {
+            let hole = section_loop(hole, "holes")?;
+            // Refused as the total passes the cap, not once every hole is stored.
+            points += hole.len();
+            if points > max {
+                return Err(EngineError::Solver(fieldcraft_solver::Error::Limit(format!(
+                    "the outline has more than {max} points; the limit is {max}"
+                ))));
+            }
+            loops.push(hole);
+        }
+    }
+    let size: f64 = req(p, "size")?;
+    let max_elements = super::mesh::optional_count(p, "max_elements", 400_000, 4..=4_000_000)?;
+    let opts = section::Options { size, max_elements, max_factor_entries: fieldcraft_solver::Limits::default().max_factor_entries };
+    let threads = s.limits.threads.clamp(1, fieldcraft_parallel::MAX_THREADS);
+    let r = fieldcraft_parallel::with_threads(threads, || section::compute(&loops, &opts)).map_err(|e| match e {
+        section::Error::Mesh(e) => EngineError::Mesh(e),
+        section::Error::Solve(e) => EngineError::Solver(e),
+    })?;
+    let g = r.geometric;
+    let (angle, i11, i22) = g.principal();
+    Ok(json!({
+        "area": g.area,
+        "centroid": g.centroid,
+        "iy": g.iy,
+        "iz": g.iz,
+        "iyz": g.iyz,
+        "principal": {"angle": angle, "i11": i11, "i22": i22},
+        "torsion": r.fine.torsion,
+        "shear_centre": r.fine.shear_centre,
+        "warping": r.fine.warping,
+        "mesh": {"size": size, "elements": r.fine.elements, "nodes": r.fine.nodes},
+        "convergence": {
+            "elements": r.coarse.elements,
+            "torsion": r.torsion_change(),
+            "warping": r.warping_change(),
+            "shear_centre": r.shear_centre_change(),
+        },
+    }))
+}
 
 definition_commands!(
     "equation",
@@ -320,7 +478,7 @@ definition_commands!(
     Spring,
     "spring",
     "Spring or Dashpot",
-    r#"{"name": "mount", "type": "spring", "stiffness": 1000 | "type": "dashpot", "coefficient": 5, "first": {"set": "…"} | {"reference_point": "…"}, "second": (optional; without it each node of `first` connects to the ground; with it each end is one node), "direction": {"dof": 1..6} (4–6: torsional) | {"vector": [x, y, z]} | "line" (along the two ends, two-point only)} — dashpots act in dynamic steps; static and frequency steps ignore them"#,
+    r#"{"name": "mount", "type": "spring", "stiffness": 1000 | "type": "dashpot", "coefficient": 5, "first": {"set": "…"} | {"reference_point": "…"}, "second": (optional; without it each node of `first` connects to the ground; with it each end is one node), "direction": {"dof": 1..6} (4–6: torsional) | {"vector": [x, y, z]} | "line" (along the two ends, two-point only)} — dashpots act in explicit dynamic and harmonic steps; static and frequency steps ignore them"#,
     super::forms::SPRING,
     super::forms::SPRING_DELETE,
     add_spring,
@@ -334,16 +492,35 @@ definition_commands!(
 );
 
 definition_commands!(
+    "connector",
+    Connector,
+    "connector",
+    "Connector",
+    r#"{"name": "pin", "kind": "rigid|hinge|slider|cylindrical|spherical|planar|bushing", "first": {"set": "…"} | {"reference_point": "…"}, "second": (optional; without it `first` connects to ground), "axis": [x, y, z] (optional local axis 1; default [1, 0, 0]), "axis2": [x, y, z] (optional vector in the 1–2 plane), "stiffness": [k1, k2, k3, kr1, kr2, kr3] (optional local stiffness on unconstrained DOFs), "damping": [c1, c2, c3, cr1, cr2, cr3] (optional local damping on unconstrained DOFs)}"#,
+    super::forms::CONNECTOR,
+    super::forms::CONNECTOR_DELETE,
+    add_connector,
+    replace_connector,
+    remove_connector,
+    CONNECTOR_CREATE,
+    CONNECTOR_EDIT,
+    CONNECTOR_DELETE,
+    requires: &[Requirement::Target],
+    exists: Connector
+);
+
+attached_definition_commands!(
     "boundary condition",
     BoundaryCondition,
     "boundary_condition",
     "Boundary Condition",
-    r#"{"name": "clamp", "type": "fixed", "target": {"set": "root"} | {"reference_point": "RP"}} | {"name", "type": "displacement", "target", "values": [u1, u2, u3, ur1, ur2, ur3] (null leaves a degree of freedom free)} | {"name", "type": "symmetry", "target", "plane": "x|y|z" | {"normal": [nx, ny, nz]} (the plane's normal; an inclined plane holds n · u = 0 and the rotations about its in-plane axes)} | {"name", "type": "perfect_conductor", "target": {"set": "…"} (element faces: E × n = 0)} | {"name", "type": "conductor", "target": {"set": "…"}, "conductivity": 5.8e7 (S/m), "permeability": 1 (relative, default 1)} (element faces of an unmeshed metal wall: cavity steps hold it as a perfect conductor and give each mode's quality factor from the power it absorbs through its surface resistance; driven steps take it by its surface impedance) | {"name", "type": "waveguide_port", "target": {"set": "…"}, "port": 1} (the element faces of a waveguide's cross-section where a driven step's mode enters and leaves; ports numbered 1 to 64) — active in the steps that list it (model.step.activate)"#,
+    r#"{"name": "clamp", "type": "fixed", "target": {"set": "root"} | {"reference_point": "RP"}} | {"name", "type": "displacement", "target", "values": [u1, u2, u3, ur1, ur2, ur3] (null leaves a degree of freedom free)} | {"name", "type": "symmetry", "target", "plane": "x|y|z" | {"normal": [nx, ny, nz]} (the plane's normal; an inclined plane holds n · u = 0 and the rotations about its in-plane axes)} | {"name", "type": "perfect_conductor", "target": {"set": "…"} (element faces: E × n = 0)} | {"name", "type": "conductor", "target": {"set": "…"}, "conductivity": 5.8e7 (electrical conductivity: S/m in every preset, or with its unit, "58 MS/m"), "permeability": 1 (relative, default 1)} (element faces of an unmeshed metal wall: cavity steps hold it as a perfect conductor and give each mode's quality factor from the power it absorbs through its surface resistance; driven steps take it by its surface impedance) | {"name", "type": "waveguide_port", "target": {"set": "…"}, "port": 1} (the element faces of a waveguide's cross-section where a driven step's mode enters and leaves; ports numbered 1 to 64) | {"name", "type": "absorbing", "target": {"set": "…"}} (element faces of the model's outer boundary where a driven step's waves leave as into open space) | {"name", "type": "matched_layer", "target": {"set": "…"}, "reflection": 1e-6} (elements of a shell around the rest of the model's box where a driven step's waves decay; reflection between 0 and 1, at normal incidence there and back) | {"name", "type": "frictionless", "target": {"set": "…"}} (element faces, flat or curved, or a 2D model's element edges: the motion normal to them is held at zero, along them free) | {"name", "type": "cylindrical", "target": {"set": "…"}, "origin": [x, y, z] (a point on the axis), "axis": [ax, ay, az], "radial": 0, "axial": null, "tangential": 0} (each node held about the axis in any of its radial, axial and tangential displacements, at zero or a value; null or left out is free; a node on the axis holds only its axial one); "amplitude": "ramp" (optional, a displacement or a temperature: its value times the amplitude's factor at each time of an explicit dynamic or transient heat step; refused in steps without a time) — active in the steps that list it (model.step.activate)"#,
     super::forms::BOUNDARY_CONDITION,
     super::forms::BOUNDARY_CONDITION_DELETE,
     add_boundary_condition,
     replace_boundary_condition,
     remove_boundary_condition,
+    set_boundary_condition_amplitude,
     BOUNDARY_CONDITION_CREATE,
     BOUNDARY_CONDITION_EDIT,
     BOUNDARY_CONDITION_DELETE,
@@ -351,17 +528,18 @@ definition_commands!(
     exists: BoundaryCondition
 );
 
-definition_commands!(
+attached_definition_commands!(
     "load",
     Load,
     "load",
     "Load",
-    r#"{"name": "push", "type": "force|moment", "target": {"set": "…"} | {"reference_point": "…"}, "vector": [x, y, z], "distribution": "total" (default: the vector is the total, split by area over the set's faces, or equally over its nodes) | "per_node" (at every node: depends on the mesh)} | {"name", "type": "traction", "set", "vector" (per area, on the set's faces)} | {"name", "type": "pressure", "set", "magnitude" (positive pushes in)} | {"name", "type": "gravity", "acceleration": [x, y, z], "set" (optional, default the whole model)} | {"name", "type": "body_force", "set", "vector" (per volume)} | {"name", "type": "pipe_pressure", "set" (beam elements whose profile is a pipe with a bore), "internal", "external" (the pressures inside and around the pipes, default 0, not both zero; they stress the wall and act on the pipes' closed ends)} | {"name", "type": "centrifugal", "angular_velocity" (rad per time unit), "point": [x, y, z] (on the axis), "axis": [x, y, z], "set" (optional)} | {"name", "type": "surface_flux", "set", "flux" (heat per area into the set's faces)} | {"name", "type": "convection", "set", "film" (film coefficient h), "sink" (surrounding temperature): heat flux h (sink − T) into the set's faces} | {"name", "type": "radiation", "set", "emissivity" (0 < ε ≤ 1), "ambient" (the surroundings' temperature): heat flux ε σ (T⁴ − ambient⁴) out of the set's faces, to the surroundings only (no view factors between faces)} | {"name", "type": "heat_source", "set", "power" (heat per volume in the set's elements)} | {"name", "type": "temperature", "target": {"set": "…"} | {"reference_point": "…"}, "value" (a temperature that strains the material in stress steps)} — heat loads act in heat transfer and coupled steps; 2D models: in-plane vectors, surface loads on element edges; active in the steps that list it (model.step.activate)"#,
+    r#"{"name": "push", "type": "force|moment", "target": {"set": "…"} | {"reference_point": "…"}, "vector": [x, y, z], "distribution": "total" (default: the vector is the total, split by area over the set's faces, or equally over its nodes) | "per_node" (at every node: depends on the mesh)} | {"name", "type": "traction", "set", "vector" (per area, on the set's faces)} | {"name", "type": "pressure", "set", "magnitude" (positive pushes in)} | {"name", "type": "gravity", "acceleration": [x, y, z], "set" (optional, default the whole model)} | {"name", "type": "body_force", "set", "vector" (per volume)} | {"name", "type": "pipe_pressure", "set" (beam elements whose profile is a pipe with a bore), "internal", "external" (the pressures inside and around the pipes, default 0, not both zero; they stress the wall and act on the pipes' closed ends)} | {"name", "type": "hydrostatic_pressure", "set" (element faces), "density" (the liquid's), "level" (the free surface's height along the up direction), "gravity" (optional, default the model's gravity load's magnitude), "up": [x, y, z] (optional, default opposite to the model's gravity load): pressure ρ g max(0, level − x·normalized(up)) pushing into the faces} | {"name", "type": "bearing_load", "set" (cylindrical element faces), "origin": [x, y, z] (on the axis), "axis": [x, y, z], "force": [x, y, z] (normal to the axis): radial compressive pressure cos φ (a + b sin φ) on the half of the faces the force points to (p₀ cos φ when symmetric), balancing the force with zero transverse resultant and refused if tension is needed} | {"name", "type": "remote_load", "set" (faces, edges or nodes), "point": [x, y, z], "force": [x, y, z], "moment": [x, y, z] (default 0, not both zero): nodal forces whose total force and moment about the point are these} | {"name", "type": "centrifugal", "angular_velocity" (rad per time unit), "point": [x, y, z] (on the axis), "axis": [x, y, z], "set" (optional)} | {"name", "type": "surface_flux", "set", "flux" (heat per area into the set's faces)} | {"name", "type": "convection", "set", "film" (film coefficient h), "sink" (surrounding temperature): heat flux h (sink − T) into the set's faces} | {"name", "type": "radiation", "set", "emissivity" (0 < ε ≤ 1), "ambient" (the surroundings' temperature): heat flux ε σ (T⁴ − ambient⁴) out of the set's faces, to the surroundings only (no view factors between faces)} | {"name", "type": "heat_source", "set", "power" (heat per volume in the set's elements)} | {"name", "type": "temperature", "target": {"set": "…"} | {"reference_point": "…"}, "value" (a temperature that strains the material in stress steps)} | {"name", "type": "dipole", "point": [x, y, z], "moment": [x, y, z] (current moment I·l in A·m)} | {"name", "type": "plane_wave", "direction": [x, y, z], "field": [x, y, z] (E₀ in V/m at the origin, normal to the direction; the step solves for the scattered field)} — electromagnetic sources drive driven steps; heat loads act in heat transfer and coupled steps; 2D models: in-plane vectors, surface loads on element edges; "amplitude": "ramp" (optional, forces, moments, tractions, pressures, gravity, body forces, surface fluxes and heat sources: the load times the amplitude's factor at each time of an explicit dynamic or transient heat step; refused in steps without a time); active in the steps that list it (model.step.activate)"#,
     super::forms::LOAD,
     super::forms::LOAD_DELETE,
     add_load,
     replace_load,
     remove_load,
+    set_load_amplitude,
     LOAD_CREATE,
     LOAD_EDIT,
     LOAD_DELETE,
@@ -370,11 +548,29 @@ definition_commands!(
 );
 
 definition_commands!(
+    "amplitude",
+    Amplitude,
+    "amplitude",
+    "Amplitude",
+    r#"{"name": "ramp", "type": "tabular", "points": [{"time": 0, "value": 0}, {"time": 1, "value": 1}] (1 to 10000 points, times rising strictly; linear between them, held at the first and last values outside them)} | {"name", "type": "smooth_step", "start_time": 0, "start_value": 0, "end_time": 1, "end_value": 1} (a0 + (a1 − a0)(10ξ³ − 15ξ⁴ + 6ξ⁵), ξ = (t − t0) / (t1 − t0) clamped to [0, 1]: no jump in rate or acceleration at either end) | {"name", "type": "periodic", "frequency": 6.283 (ω, radians per time unit), "start_time": 0 (t0, default 0), "a0": 0, "terms": [{"a": 0, "b": 1}] (1 to 64 terms: A0 + Σₙ Aₙ cos nω(t − t0) + Bₙ sin nω(t − t0); A0 before t0)} — a time history of a factor that scales the loads and boundary conditions naming it (their `amplitude`) in explicit dynamic and transient heat transfer steps; steps without a time (static, nonlinear static, buckling, steady heat) refuse it"#,
+    super::forms::AMPLITUDE,
+    super::forms::AMPLITUDE_DELETE,
+    add_amplitude,
+    replace_amplitude,
+    remove_amplitude,
+    AMPLITUDE_CREATE,
+    AMPLITUDE_EDIT,
+    AMPLITUDE_DELETE,
+    requires: &[],
+    exists: Amplitude
+);
+
+definition_commands!(
     "fluid domain",
     FluidDomain,
     "fluid_domain",
     "Fluid Domain",
-    r#"{"name": "Flow", "material": "Water" (a density and fluid behaviour), "min": [x, y, z], "max": [x, y, z], "spacing": 1.0 (cubic cells; every extent a whole number of spacings), "faces": {"x_min": {"type": "velocity", "velocity": [u, v, w], "profile": "uniform|parabolic"}, "x_max": {"type": "pressure", "pressure": 0, "outflow": "uniform|convective|characteristic" (default uniform: the face at the pressure, the flow crossing it normally; convective: each cell at the pressure, the flow leaving as it arrives, with reversed cells held normal: for outlets a wake or vortices reach; characteristic: as uniform, but partially non-reflecting, letting outgoing pressure waves leave while its pressure relaxes to the given one; one face at most, CPU only, no checkpoints), "sigma": 0.25 (characteristic only: the relaxation, above 0 and at most 1)}, "y_min": {"type": "wall"} | {"type": "moving_wall", "velocity": [u, v, w] (in the face's plane)} | {"type": "slip"} | {"type": "symmetry"} (a symmetry plane of a half model: the slip face's flow and no heat through it, in the fluid and in the conducting solids it cuts, so its thermal condition stays adiabatic; a parabolic inlet peaks at it; solve.fluid adds the whole model's totals) | {"type": "periodic"} (in opposite pairs), …} (default walls), "obstacles": ["Body1"] (solid bodies of the design or imported surfaces, by name), "surfaces": [{"face": {"body": "Body1", "face": "F2:top"}, "condition": {"type": "moving_wall", "velocity": [u, v, w]}}] (obstacle faces are walls unless listed), "initial_velocity": [u, v, w], "acceleration": [x, y, z] (gravity or a driving force per mass), "tolerance": 0.1 (obstacle triangulation; default a tenth of the spacing), "thermal": {"initial_temperature": 20, "gravity": [0, -9810, 0], "expansion": 2.1e-4 (β per temperature; buoyancy needs both, Boussinesq), "faces": {"y_min": {"type": "temperature", "value": 80} | {"type": "flux", "value": 1000 (heat per area into the fluid)} | {"type": "adiabatic"}, …} (default adiabatic; a velocity inlet carries its held temperature in, a pressure outlet lets heat leave), "surfaces": [{"face": {"body": "Body1", "face": "F2:top"}, "condition": {"type": "temperature", "value": 80}}] (obstacle faces are adiabatic unless listed), "solids": [{"body": "Sink", "material": "Aluminium" (a density, a conductivity: isotropic or [kx, ky, kz] along the box's axes, and a specific heat), "power": 5 (heat generated, spread over its volume; default 0; a body that reaches a symmetry plane is part of one body continued across it, and its power is that whole body's), "limit": 95 (optional: the highest temperature it may reach, a junction or case limit; the fluid solve reports its peak against it), "radiation": {"emissivity": 0.9 (0 < ε ≤ 1), "ambient": 20 (the surroundings' temperature)} (optional: its faces that touch the fluid radiate ε σ (T⁴ − ambient⁴) to the surroundings through the fluid, no view factors between faces; the solve reports each solid's radiated power; CPU backend only so far)}] (obstacles that conduct heat, coupled to the fluid across their faces, which take no thermal condition; a step run to steady state scales their heat capacity down, which the steady temperatures do not depend on), "contacts": [{"bodies": ["Die", "Lid"] (two touching conducting solids), "resistance": 1e-5 (per area: temperature drop over heat flux)} | {"bodies", "thickness": 0.05, "conductivity": 5 (a paste's or pad's layer: resistance thickness / conductivity)}] (thermal interface layers, not resolved in the lattice: each face between the two bodies' cells adds the resistance in series; solids not listed touch perfectly)} (heat in the fluid, carried by the flow and diffused with the material's conductivity and specific heat; left out, the flow is isothermal), "porous": [{"name": "Vent", "min": [x, y, z], "max": [x, y, z] (the cells whose centres it contains), "axis": "x|y|z" (the flow's direction through it), "resistance": {"type": "darcy_forchheimer", "permeability": K (length²), "inertial": C₂ (per length; default 0)} | {"type": "loss_coefficient", "coefficient": k (Δp = k ρ u²/2 across the zone)}}] (vents, grilles, filters, perforated plates: a force per volume −(μ/K) u − (ρ C₂/2)|u| u), "fans": [{"name": "Fan", "min": [x, y, z], "max": [x, y, z], "direction": "+x|-x|+y|-y|+z|-z", "curve": [[Q, Δp], …] (volume flow increasing from 0, pressure rise not increasing; linear between points; beyond the last point the fan holds its end value, so it never brakes the flow past free delivery), "relaxation": 0.01 (how far the rise moves toward the curve per time step)}] (the pressure rise pushes the fan's cells; the solve reports each fan's operating point and each vent's flow; a fan that reaches a symmetry plane is part of one fan continued across it, and its curve is that whole fan's); fans and zones stay off the inlet and outlet layers, "baffles": [{"name": "Sheet", "axis": "x|y|z" (the sheet's normal), "position": 5 (on a lattice face inside the box), "conductance": 500 (per area: conductivity / thickness; 0 insulates; used with heat)}] (thin walls: zero-thickness no-slip sheets spanning the whole box; with heat, the heat crosses them through the conductance and the solve reports each side's temperature and heat flux; where a sheet meets a moving box wall the links through its edge take the wall's motion; closed boxes (no inlets or outlets, no periodic faces normal to a sheet), sheets clear of obstacles, laminar, without phase change or a free surface, CPU only), "free_surface": {"liquid": [{"min": [x, y, z], "max": [x, y, z]}]} (a free surface: the cells whose centres the `liquid` regions contain hold liquid at the start, the rest of the box is gas at zero gauge pressure, and velocity inlets inject liquid, so `liquid` may be empty for a filling; the liquid moves through the gas as a collapsing column, a filling cavity or a wave; walls, slip and periodic faces and velocity inlets, isothermal Newtonian fluid, CPU only; no surface tension); numbers in the display units (model.units), or with their unit ("2 m/s")}"#,
+    r#"{"name": "Flow", "material": "Water" (a density and fluid behaviour), "min": [x, y, z], "max": [x, y, z], "spacing": 1.0 (cubic cells; every extent a whole number of spacings), "faces": {"x_min": {"type": "velocity", "velocity": [u, v, w], "profile": "uniform|parabolic"}, "x_max": {"type": "pressure", "pressure": 0, "outflow": "uniform|convective|characteristic" (default uniform: the face at the pressure, the flow crossing it normally; convective: each cell at the pressure, the flow leaving as it arrives, with reversed cells held normal: for outlets a wake or vortices reach; characteristic: as uniform, but partially non-reflecting, letting outgoing pressure waves leave while its pressure relaxes to the given one; one face at most, CPU only, no checkpoints), "sigma": 0.25 (characteristic only: the relaxation, above 0 and at most 1)}, "y_min": {"type": "wall"} | {"type": "moving_wall", "velocity": [u, v, w] (in the face's plane)} | {"type": "slip"} | {"type": "symmetry"} (a symmetry plane of a half model: the slip face's flow and no heat through it, in the fluid and in the conducting solids it cuts, so its thermal condition stays adiabatic; a parabolic inlet peaks at it; solve.fluid adds the whole model's totals) | {"type": "periodic"} (in opposite pairs), …} (default walls), "obstacles": ["Body1"] (solid bodies of the design or imported surfaces, by name), "surfaces": [{"face": {"body": "Body1", "face": "F2:top"}, "condition": {"type": "moving_wall", "velocity": [u, v, w]}}] (obstacle faces are walls unless listed), "initial_velocity": [u, v, w], "acceleration": [x, y, z] (gravity or a driving force per mass), "tolerance": 0.1 (obstacle triangulation; default a tenth of the spacing), "thermal": {"initial_temperature": 20, "gravity": [0, -9810, 0], "expansion": 2.1e-4 (β per temperature; buoyancy needs both, Boussinesq), "faces": {"y_min": {"type": "temperature", "value": 80} | {"type": "flux", "value": 1000 (heat per area into the fluid)} | {"type": "adiabatic"}, …} (default adiabatic; a velocity inlet carries its held temperature in, a pressure outlet lets heat leave), "surfaces": [{"face": {"body": "Body1", "face": "F2:top"}, "condition": {"type": "temperature", "value": 80}}] (obstacle faces are adiabatic unless listed), "solids": [{"body": "Sink", "material": "Aluminium" (a density, a conductivity: isotropic or [kx, ky, kz] along the box's axes, and a specific heat), "power": 5 (heat generated, spread over its volume; default 0; a body that reaches a symmetry plane is part of one body continued across it, and its power is that whole body's), "limit": 95 (optional: the highest temperature it may reach, a junction or case limit; the fluid solve reports its peak against it), "radiation": {"emissivity": 0.9 (0 < ε ≤ 1), "ambient": 20 (the surroundings' temperature)} (optional: its faces that touch the fluid radiate ε σ (T⁴ − ambient⁴) to the surroundings through the fluid, no view factors between faces; the solve reports each solid's radiated power; CPU backend only so far)}] (obstacles that conduct heat, coupled to the fluid across their faces, which take no thermal condition; a step run to steady state scales their heat capacity down, which the steady temperatures do not depend on), "contacts": [{"bodies": ["Die", "Lid"] (two touching conducting solids), "resistance": 1e-5 (per area: temperature drop over heat flux)} | {"bodies", "thickness": 0.05, "conductivity": 5 (a paste's or pad's layer: resistance thickness / conductivity)}] (thermal interface layers, not resolved in the lattice: each face between the two bodies' cells adds the resistance in series; solids not listed touch perfectly)} (heat in the fluid, carried by the flow and diffused with the material's conductivity and specific heat; left out, the flow is isothermal), "porous": [{"name": "Vent", "min": [x, y, z], "max": [x, y, z] (the cells whose centres it contains), "axis": "x|y|z" (the flow's direction through it), "resistance": {"type": "darcy_forchheimer", "permeability": K (length²), "inertial": C₂ (per length; default 0)} | {"type": "loss_coefficient", "coefficient": k (Δp = k ρ u²/2 across the zone)}}] (vents, grilles, filters, perforated plates: a force per volume −(μ/K) u − (ρ C₂/2)|u| u), "fans": [{"name": "Fan", "min": [x, y, z], "max": [x, y, z], "direction": "+x|-x|+y|-y|+z|-z", "curve": [[Q, Δp], …] (volume flow increasing from 0, pressure rise not increasing; linear between points; beyond the last point the fan holds its end value, so it never brakes the flow past free delivery), "relaxation": 0.01 (how far the rise moves toward the curve per time step)}] (the pressure rise pushes the fan's cells; the solve reports each fan's operating point and each vent's flow; a fan that reaches a symmetry plane is part of one fan continued across it, and its curve is that whole fan's), "actuator_disks": [{"name": "Rotor", "center": [x, y, z], "axis": [nx, ny, nz] (thrust direction, normalised), "radius": R, "hub_radius": 0 (optional inner cutout < radius), "thickness": h, "thrust": T (axial force along axis), "torque": 0 (optional shaft swirl torque about axis, right-hand rule)}] (cylindrical rotor/propeller momentum-source zones using Guo et al. 2002 forcing, CPU only); fans, porous zones and actuator disks stay off the inlet and outlet layers, "baffles": [{"name": "Sheet", "axis": "x|y|z" (the sheet's normal), "position": 5 (on a lattice face inside the box), "conductance": 500 (per area: conductivity / thickness; 0 insulates; used with heat)}] (thin walls: zero-thickness no-slip sheets spanning the whole box; with heat, the heat crosses them through the conductance and the solve reports each side's temperature and heat flux; where a sheet meets a moving box wall the links through its edge take the wall's motion; closed boxes (no inlets or outlets, no periodic faces normal to a sheet), sheets clear of obstacles, laminar, without phase change or a free surface, CPU only), "refinement": [{"level": 1, "min": [x, y, z], "max": [x, y, z]}] (boxes of finer cells, one per level; see model.fluid_domain.refine), "free_surface": {"liquid": [{"min": [x, y, z], "max": [x, y, z]}]} (a free surface: the cells whose centres the `liquid` regions contain hold liquid at the start, the rest of the box is gas at zero gauge pressure, and velocity inlets inject liquid, so `liquid` may be empty for a filling; the liquid moves through the gas as a collapsing column, a filling cavity or a wave; walls, slip and periodic faces and velocity inlets, isothermal Newtonian fluid, CPU only; no surface tension); numbers in the display units (model.units), or with their unit ("2 m/s")}"#,
     super::forms::FLUID_DOMAIN,
     super::forms::FLUID_DOMAIN_DELETE,
     add_fluid_domain,
@@ -385,6 +581,24 @@ definition_commands!(
     FLUID_DOMAIN_DELETE,
     requires: &[Requirement::Material],
     exists: FluidDomain
+);
+
+definition_commands!(
+    "fluid region",
+    FluidRegion,
+    "fluid_region",
+    "Fluid Region",
+    r#"{"name": "Wake", "material": "Air" (a density and a Newtonian viscosity), "bodies": ["Wake"] (optional: the bodies whose hex8 and wedge6 elements are the cells; empty: every such element), "boundaries": [{"faces": [{"body": "Wake", "face": "left"}], "condition": {"type": "wall"} | {"type": "moving_wall", "velocity": [u, v, w]} | {"type": "rotating_wall", "spin": [x, y, z], "about": [x, y, z]} | {"type": "inflow", "velocity": [u, v, w], "gust": 0.05 (optional, above 0 and at most 0.5 of the speed: a start-up kick that breaks a symmetric flow's symmetry)} | {"type": "outflow", "pressure": 0}}] (faces not listed are walls at rest), "periodic": [{"a": [{"body", "face"}], "b": [{"body", "face"}]}] (two face groups matched across a translation), "depth": "auto" (a mesh one cell deep between two parallel planes is two-dimensional, its plane faces paired periodic) | "three_dimensional", "initial_velocity": [u, v, w], "acceleration": [x, y, z], "mach": 0.01 (above 0 and at most 0.3: the artificial sound speed's Mach number); numbers in the display units (model.units), or with their unit ("2 m/s")}"#,
+    super::forms::FLUID_REGION,
+    super::forms::FLUID_REGION_DELETE,
+    add_fluid_region,
+    replace_fluid_region,
+    remove_fluid_region,
+    FLUID_REGION_CREATE,
+    FLUID_REGION_EDIT,
+    FLUID_REGION_DELETE,
+    requires: &[Requirement::Material],
+    exists: FluidRegion
 );
 
 pub const FLUID_BOUNDARY: CommandSpec = CommandSpec {
@@ -469,10 +683,64 @@ fn fluid_absorbing_layer(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"domain": domain, "face": face.name()}))
 }
 
+pub const FLUID_REFINE: CommandSpec = CommandSpec {
+    id: "model.fluid_domain.refine",
+    label: "Refinement Box",
+    params: r#"{"domain": "Flow", "level": 1 (1: half the domain's spacing, 2: a quarter, …; one box per level, each inside the level above), "min": [x, y, z], "max": [x, y, z] (the box, on cell faces of the level above; each face on the domain box's face or at least 2 cells of the level above inside it), "remove": true (removes that level's box; min and max are then left out)} — a box of finer cells (ratio 2 per level, the time step halved with the spacing; Qi, Klimach & Roller 2019); the fluid solve refuses a refined domain as not supported yet"#,
+    form: Some(super::forms::FLUID_REFINE),
+    kind: CommandKind::Model,
+    requires: &[Requirement::FluidDomain],
+    run: fluid_refine,
+};
+
+fn fluid_refine(s: &mut Session, p: &Value) -> Result<Value> {
+    let domain: &str = req(p, "domain")?;
+    let level: u32 = req(p, "level")?;
+    if opt::<bool>(p, "remove")? == Some(true) {
+        s.model.set_fluid_refinement(domain, level, None)?;
+    } else {
+        let min: [f64; 3] = req(p, "min")?;
+        let max: [f64; 3] = req(p, "max")?;
+        s.model.set_fluid_refinement(domain, level, Some((min, max)))?;
+    }
+    Ok(json!({"domain": domain, "level": level}))
+}
+
+pub const FLUID_ACTUATOR_DISK: CommandSpec = CommandSpec {
+    id: "model.fluid_domain.actuator_disk",
+    label: "Actuator Disk",
+    params: r#"{"domain": "Flow", "name": "Rotor", "center": [x, y, z], "axis": [nx, ny, nz] (thrust direction, normalised by the solver), "radius": R (outer radius > 0), "hub_radius": 0 (optional inner cutout, 0 <= hub_radius < radius), "thickness": h (axial disk thickness > 0), "thrust": T (total axial thrust force along axis; negative opposes axis), "torque": 0 (optional shaft swirl torque about axis, right-hand rule), "remove": true (removes the named actuator disk; the other keys are then left out)} — adds, replaces or removes a cylindrical actuator-disk momentum-source zone on a fluid domain for propeller and rotor downwash simulation (Guo et al. 2002 discrete forcing; CPU backend)"#,
+    form: Some(super::forms::FLUID_ACTUATOR_DISK),
+    kind: CommandKind::Model,
+    requires: &[Requirement::FluidDomain],
+    run: fluid_actuator_disk,
+};
+
+fn fluid_actuator_disk(s: &mut Session, p: &Value) -> Result<Value> {
+    let domain: &str = req(p, "domain")?;
+    let name: String = req(p, "name")?;
+    if opt::<bool>(p, "remove")? == Some(true) {
+        s.model.set_actuator_disk(domain, &name, None)?;
+    } else {
+        let disk = ActuatorDisk {
+            name: name.clone(),
+            center: req(p, "center")?,
+            axis: req(p, "axis")?,
+            radius: req(p, "radius")?,
+            hub_radius: opt::<f64>(p, "hub_radius")?.unwrap_or(0.0),
+            thickness: req(p, "thickness")?,
+            thrust: req(p, "thrust")?,
+            torque: opt::<f64>(p, "torque")?.unwrap_or(0.0),
+        };
+        s.model.set_actuator_disk(domain, &name, Some(disk))?;
+    }
+    Ok(json!({"domain": domain, "name": name}))
+}
+
 pub const STEP_CREATE: CommandSpec = CommandSpec {
     id: "model.step.create",
     label: "New Step",
-    params: r#"{"name": "Bend", "procedure": {"type": "static"} | {"type": "nonlinear_static", "nonlinear_geometry": true, "initial_increment": 0.1, "min_increment": 1e-5, "max_increment": 1.0 (fractions of the step), "max_increments": 100, "max_iterations": 16 (per increment), "tolerances": {"force": 1e-6, "displacement": 1e-5, "energy": 1e-10}, "line_search": false, "load_path": [[0, 0], [0.5, 1], [1, 0]] (optional: the load factor against the step fraction, piecewise linear from [0, 0] to fraction 1; increments end at its points), "load_paths": {"preload": [[0, 0], [0.5, 1], [1, 1]], "service": [[0, 0], [0.5, 0], [1, 1]]} (optional, not with load_path: single loads of the step on their own paths, the rest ramping from 0 to 1; not for temperature and heat loads or follower pressures)} (loads and prescribed displacements are the load factor times their values; it ramps from 0 to 1 without a load path) | {"type": "frequency", "modes": 10, "min_hz": 0, "max_hz": 500} | {"type": "buckle", "modes": 5, "shift"?: 0} | {"type": "heat_transfer", "transient"?: {"end_time": 10, "increment": 0.5, "theta": 1, "initial_temperature": 20}} (steady without `transient`) | {"type": "coupled_temperature_displacement"} (steady heat and the static equilibrium of its thermal strains) | {"type": "fluid", "domain": "Flow", "end_time": 1.0 | "steps": 1000, "time_step": (default: chosen for Mach 0.087 and τ ≤ 1), "frames": 10, "collision": "trt" (default) | "regularized" (recursive regularised: stable with τ close to ½) | "mrt" (multiple relaxation times, d'Humières et al. 2002, with Malaspinas & Sagaut's rates; refused below τ 0.50354, lattice viscosity 1.1801e-3, where it is linearly unstable at rest) | "hrr" (hybrid recursive regularised, Jacob, Malaspinas & Sagaut 2018: the regularised collision's stress blended with the finite-difference strain rate's, σ P + (1 − σ)(−2ρ c_s² τ S), a hyperviscosity that damps the shortest waves), "walls": "halfway" (default: every obstacle wall halfway between a fluid cell and a solid one, a staircase on curved walls) | "interpolated" (each link into an obstacle bounces back where the obstacle's surface crosses it, Bouzidi, Firdaouss & Lallemand 2001: curved walls second order; not mass conservative; the box's faces, thin walls and heat stay halfway; links with the surface nearer than half a link and no fluid cell behind them keep halfway and are reported in `wall_links`; the linear interpolation's wall moves with τ, so keep τ ≤ 1; not with a wall model or a free surface; on the CPU and the GPU) | "interpolated_quadratic" (the same crossings, the characteristic read from three nodes in line, Bouzidi et al.'s quadratic interpolation; a link on a moving wall or without the fluid cells in line keeps the linear form, counted in `wall_links` and warned; the same refusals; on the CPU and the GPU), "magic": 0.1875 (the two-relaxation-time Λ), "trace_bulk_one": false (hrr only, refused with another collision: relaxes the non-equilibrium density mode at the bulk rate 1 in every cell, bulk viscosity 1/9 lattice units; for steady and low-Mach flows, not for aeroacoustics or compressible transients; CPU and GPU), "sigma": 0.99 (hrr's σ, above 0 and at most 1, default 0.99; 1 is "regularized"; or "dynamic": per cell and step from the turbulence model's eddy viscosity so that the hyperviscous dissipation matches it (Jacob et al. eqs. 48–50), the model then not in τ; needs `turbulence`), "inlet_ramp": 2.0 (optional: the time over which every velocity face rises from the initial field to its velocity, as ½ (1 − cos(π t / T)); it rises from the initial field, which keeps the start from sending a pressure wave of ρ c_s U, 2/Ma dynamic pressures, through the box: with T₀ = 4 L / c_s for a box of length L between the velocity face and the pressure face, a ramp of m T₀ leaves a residual pressure coefficient of about (4/π)(2/Ma) |cos(π m)| / |4m² − 1| in the fundamental, so the time is chosen against the tolerance needed (the manual states the envelope)), "turbulence": {"type": "smagorinsky", "constant": 0.1, "prandtl": 0.9, "van_driest": 26, "wall_model": "musker"} | {"type": "vreman", "constant": 0.18, "prandtl": 0.9, "wall_model": "musker"} | {"type": "spalart_allmaras", "prandtl": 0.9, "inflow_ratio": 3 (ν̃/ν at inflows and initially, 0 to 100), "wall_model": "spalart_allmaras_bounce" (optional)} (optional: Spalart–Allmaras (1994) in its negative form (Allmaras et al. 2012), a Reynolds-averaged eddy viscosity ν̃ f_v1 from ν̃ transported on the lattice cells with each cell's exact wall distance, replacing a subgrid model; its only wall model is its own law; the dynamic σ and interpolated walls are refused as not supported yet, and no van_driest; on the GPU heat, fans and porous zones are refused too (`backend: "cpu"` runs them); Smagorinsky's subgrid eddy viscosity (C Δx)² |S|, C above 0 and at most 0.5; or Vreman's (Vreman 2004), c √(B_β / α:α) from the finite-difference velocity gradient α with c = 2.5 C_s², `constant` C_s above 0 and at most 0.5, zero in laminar shear, no van_driest; with heat the turbulent diffusivity ν_t / Pr_t, Pr_t 0.1 to 10, default 0.9; van_driest (optional, none by default) damps the length scale near no-slip walls, C Δx (1 − exp(−y⁺/A⁺)) with A⁺ its value from 1 to 100, 26 is usual, y⁺ from each wall cell's friction velocity by Spalding's law; wall_model "musker" (optional, none by default) rebuilds each fluid cell next to a no-slip wall from Musker's boundary-layer profile sampled at the second cell (Malaspinas & Sagaut 2014), for grids whose first cell lies above the viscous sublayer (y⁺ 30 to 100); or "spalding_bounce" is Han, Ooka & Kikumoto's wall-function bounce as their eq. 14 states it (2021): the outermost cell layer at each plane no-slip box face at rest is the wall (through its centres: a channel 2δ wide is 2δ + Δx high), bounces back and sends into the fluid the specular images of its incoming diagonals less Spalding's stress at the node one cell above (the box periodic along its walls; no obstacles, moving walls or heat); or "spalart_allmaras_bounce", the same on-node wall with the Spalart–Allmaras model's own constant-stress law (Spalart & Allmaras, AIAA-92-0439, eqs. 7–9: u⁺ the integral of 1/(1 + κy⁺ f_v1(κy⁺)), ν̃ = κ u_τ y at the first interior node; `spalart_allmaras` turbulence only); or "spalding_bounce_matched" (the same wall with Spalding's law read four cells from the wall and Malaspinas & Sagaut's mixing-length eddy viscosity on the three rows below; the same restrictions, no van_driest, the box at least 9 cells across its walls); "spalding_bounce_halfway", our halfway variant, reflects the populations at plane no-slip box faces at rest and gives each wall the stress of Spalding's law at its wall cells' own velocity, exactly (a moving wall is refused; Han et al.'s channel is not reproduced with it: its "mrt" run is void, below the collision's stability bound, docs/verification.md); it lets the fluid's own τ go down to 0.5001 (0.50354 with "mrt"); the reply's eddy_viscosity_ratio is the largest ν_t / ν; the subgrid models, van_driest, the wall models, hrr and its dynamic σ run on the CPU and the GPU, Spalart–Allmaras within the refusals above), "steady": {"tolerance": 1e-3, "window": (flow time the change is measured over, sampled 8 times; default a twentieth of the step), "min_time": 0, "divergence": (optional relative change that stops the run as diverged), "monitors": [{"type": "mass_flow", "face": "x_max"} | {"type": "force", "faces": ["x_min", {"body": "Body1", "face": "F3"}]} | {"type": "heat", "faces": […]} | {"type": "mean_temperature"}], "averaging": {"start": 0.5} (optional, for a turbulent flow that never stops fluctuating: from this flow time on, each quantity's running mean is what must settle, the start-up before it never counts, and solve.fluid's `stop.averages` reports each one's mean, root mean square about it and extremes)} (optional: stop once the velocity residual, the temperature residual with heat, and every monitor vary by less than the tolerance (relative change per window) for two windows in a row; end_time / steps is then the most it runs)} | {"type": "explicit_dynamic", "end_time": 0.001, "dt_scale": 0.9, "max_increments": 10000000, "output_interval", "history_interval", "history_nodes": "set", "initial_velocities": [{"set", "velocity": [vx, vy, vz]}], "rigid_walls": [{"set", "point", "normal", "friction": {"static": 0.3, "kinetic": 0.2, "decay": 10} (Coulomb; default frictionless)}], "hourglass": {"type": "viscous|stiffness", "coefficient": 0.1}, "bulk_viscosity": {"linear": 0.06, "quadratic": 1.5}, "mass_scaling": {"target_increment": 1e-6, "set": "…" (optional, default every element)} (opt-in: elements below the target increment get the density that reaches it; the added mass is reported)}, "output": ["displacement", "reaction_force", "stress", "strain"] (default by procedure), "boundary_conditions": [names], "loads": [names] (active in this step; nothing carries over between steps), "before": "step" (default: last)}"#,
+    params: r#"{"name": "Bend", "procedure": {"type": "static"} | {"type": "nonlinear_static", "continues_from": "Preload" (optional: an earlier nonlinear static step to continue from, carrying its displacements, stresses, plastic history and contact state), "nonlinear_geometry": true, "initial_increment": 0.1, "min_increment": 1e-5, "max_increment": 1.0 (fractions of the step), "max_increments": 100, "max_iterations": 16 (per increment), "tolerances": {"force": 1e-6, "displacement": 1e-5, "energy": 1e-10}, "line_search": false, "load_path": [[0, 0], [0.5, 1], [1, 0]] (optional: the load factor against the step fraction, piecewise linear from [0, 0] to fraction 1; increments end at its points), "load_paths": {"preload": [[0, 0], [0.5, 1], [1, 1]], "service": [[0, 0], [0.5, 0], [1, 1]]} (optional, not with load_path: single loads of the step on their own paths, the rest ramping from 0 to 1; not for temperature and heat loads or follower pressures)} (for an independent step the loads and prescribed displacements are the load factor times their values, it ramps from 0 to 1 without a load path; a step with `continues_from` starts from the predecessor's end state: a load or prescribed displacement it keeps stays at the predecessor's achieved value, a newly active one ramps from zero to its value, a removed one ramps down from the achieved value to zero, and a removed temperature field returns to the material's reference temperature) | {"type": "frequency", "modes": 10, "min_hz": 0, "max_hz": 500} | {"type": "harmonic", "start_hz": 10, "stop_hz": 200, "points": 50 (default 1; with 1, start_hz = stop_hz), "spacing": "linear|log" (default linear), "damping": {"alpha": 0 (mass-proportional; 1/s in SI), "beta": 0 (stiffness-proportional; s in SI), "structural": 0 (η, the stiffness's loss factor)}, "phases": [{"load": "push", "phase": 1.5708 (radians in SI)}] (optional: a load of the step not listed has phase 0)} (numbers in the active display system `model.units`; the steady-state response to the step's loads acting as F cos(ωt + phase), solved directly at each frequency by solve.harmonic; the boundary conditions hold at zero) | {"type": "buckle", "modes": 5, "shift"?: 0} | {"type": "heat_transfer", "transient"?: {"end_time": 10, "increment": 0.5, "theta": 1, "initial_temperature": 20}} (steady without `transient`) | {"type": "coupled_temperature_displacement"} (steady heat and the static equilibrium of its thermal strains) | {"type": "fluid", "domain": "Flow", "end_time": 1.0 | "steps": 1000, "time_step": (default: chosen for Mach 0.087 and τ ≤ 1), "frames": 10, "vorticity_range": 2 (optional: the saved vorticity contour range, ± this multiple of U/D, the reference speed over its length; none is the automatic range), "collision": "trt" (default) | "regularized" (recursive regularised: stable with τ close to ½) | "mrt" (multiple relaxation times, d'Humières et al. 2002, with Malaspinas & Sagaut's rates; refused below τ 0.50354, lattice viscosity 1.1801e-3, where it is linearly unstable at rest) | "hrr" (hybrid recursive regularised, Jacob, Malaspinas & Sagaut 2018: the regularised collision's stress blended with the finite-difference strain rate's, σ P + (1 − σ)(−2ρ c_s² τ S), a hyperviscosity that damps the shortest waves), "walls": "halfway" (default: every obstacle wall halfway between a fluid cell and a solid one, a staircase on curved walls) | "interpolated" (each link into an obstacle bounces back where the obstacle's surface crosses it, Bouzidi, Firdaouss & Lallemand 2001: curved walls second order; not mass conservative; the box's faces, thin walls and heat stay halfway; links with the surface nearer than half a link and no fluid cell behind them keep halfway and are reported in `wall_links`; the linear interpolation's wall moves with τ, so keep τ ≤ 1; not with a wall model or a free surface; on the CPU and the GPU) | "interpolated_quadratic" (the same crossings, the characteristic read from three nodes in line, Bouzidi et al.'s quadratic interpolation; a link on a moving wall or without the fluid cells in line keeps the linear form, counted in `wall_links` and warned; the same refusals; on the CPU and the GPU), "magic": 0.1875 (the two-relaxation-time Λ), "trace_bulk_one": false (hrr only, refused with another collision: relaxes the non-equilibrium density mode at the bulk rate 1 in every cell, bulk viscosity 1/9 lattice units; for steady and low-Mach flows, not for aeroacoustics or compressible transients; CPU and GPU), "sigma": 0.99 (hrr's σ, above 0 and at most 1, default 0.99; 1 is "regularized"; or "dynamic": per cell and step from the turbulence model's eddy viscosity so that the hyperviscous dissipation matches it (Jacob et al. eqs. 48–50), the model then not in τ; needs `turbulence`), "inlet_ramp": 2.0 (optional: the time over which every velocity face rises from the initial field to its velocity, as ½ (1 − cos(π t / T)); it rises from the initial field, which keeps the start from sending a pressure wave of ρ c_s U, 2/Ma dynamic pressures, through the box: with T₀ = 4 L / c_s for a box of length L between the velocity face and the pressure face, a ramp of m T₀ leaves a residual pressure coefficient of about (4/π)(2/Ma) |cos(π m)| / |4m² − 1| in the fundamental, so the time is chosen against the tolerance needed (the manual states the envelope)), "turbulence": {"type": "smagorinsky", "constant": 0.1, "prandtl": 0.9, "van_driest": 26, "wall_model": "musker"} | {"type": "vreman", "constant": 0.18, "prandtl": 0.9, "wall_model": "musker"} | {"type": "spalart_allmaras", "prandtl": 0.9, "inflow_ratio": 3 (ν̃/ν at inflows and initially, 0 to 100), "wall_model": "spalart_allmaras_bounce" (optional)} (optional: Spalart–Allmaras (1994) in its negative form (Allmaras et al. 2012), a Reynolds-averaged eddy viscosity ν̃ f_v1 from ν̃ transported on the lattice cells with each cell's exact wall distance, replacing a subgrid model; its only wall model is its own law; the dynamic σ and interpolated walls are refused as not supported yet, and no van_driest; on the GPU heat, fans and porous zones are refused too (`backend: "cpu"` runs them); Smagorinsky's subgrid eddy viscosity (C Δx)² |S|, C above 0 and at most 0.5; or Vreman's (Vreman 2004), c √(B_β / α:α) from the finite-difference velocity gradient α with c = 2.5 C_s², `constant` C_s above 0 and at most 0.5, zero in laminar shear, no van_driest; with heat the turbulent diffusivity ν_t / Pr_t, Pr_t 0.1 to 10, default 0.9; van_driest (optional, none by default) damps the length scale near no-slip walls, C Δx (1 − exp(−y⁺/A⁺)) with A⁺ its value from 1 to 100, 26 is usual, y⁺ from each wall cell's friction velocity by Spalding's law; wall_model "musker" (optional, none by default) rebuilds each fluid cell next to a no-slip wall from Musker's boundary-layer profile sampled at the second cell (Malaspinas & Sagaut 2014), for grids whose first cell lies above the viscous sublayer (y⁺ 30 to 100); or "spalding_bounce" is Han, Ooka & Kikumoto's wall-function bounce as their eq. 14 states it (2021): the outermost cell layer at each plane no-slip box face at rest is the wall (through its centres: a channel 2δ wide is 2δ + Δx high), bounces back and sends into the fluid the specular images of its incoming diagonals less Spalding's stress at the node one cell above (the box periodic along its walls; no obstacles, moving walls or heat); or "spalart_allmaras_bounce", the same on-node wall with the Spalart–Allmaras model's own constant-stress law (Spalart & Allmaras, AIAA-92-0439, eqs. 7–9: u⁺ the integral of 1/(1 + κy⁺ f_v1(κy⁺)), ν̃ = κ u_τ y at the first interior node; `spalart_allmaras` turbulence only); or "spalding_bounce_matched" (the same wall with Spalding's law read four cells from the wall and Malaspinas & Sagaut's mixing-length eddy viscosity on the three rows below; the same restrictions, no van_driest, the box at least 9 cells across its walls); "spalding_bounce_halfway", our halfway variant, reflects the populations at plane no-slip box faces at rest and gives each wall the stress of Spalding's law at its wall cells' own velocity, exactly (a moving wall is refused; Han et al.'s channel is not reproduced with it: its "mrt" run is void, below the collision's stability bound, docs/verification.md); it lets the fluid's own τ go down to 0.5001 (0.50354 with "mrt"); the reply's eddy_viscosity_ratio is the largest ν_t / ν; the subgrid models, van_driest, the wall models, hrr and its dynamic σ run on the CPU and the GPU, Spalart–Allmaras within the refusals above), "steady": {"tolerance": 1e-3, "window": (flow time the change is measured over, sampled 8 times; default a twentieth of the step), "min_time": 0, "divergence": (optional relative change that stops the run as diverged), "monitors": [{"type": "mass_flow", "face": "x_max"} | {"type": "force", "faces": ["x_min", {"body": "Body1", "face": "F3"}]} | {"type": "heat", "faces": […]} | {"type": "mean_temperature"}], "averaging": {"start": 0.5} (optional, for a turbulent flow that never stops fluctuating: from this flow time on, each quantity's running mean is what must settle, the start-up before it never counts, and solve.fluid's `stop.averages` reports each one's mean, root mean square about it and extremes)} (optional: stop once the velocity residual, the temperature residual with heat, and every monitor vary by less than the tolerance (relative change per window) for two windows in a row; end_time / steps is then the most it runs)} | {"type": "explicit_dynamic", "end_time": 0.001, "dt_scale": 0.9, "max_increments": 10000000, "output_interval", "history_interval", "history_nodes": "set", "initial_velocities": [{"set", "velocity": [vx, vy, vz]}], "rigid_walls": [{"set", "point", "normal", "friction": {"static": 0.3, "kinetic": 0.2, "decay": 10} (Coulomb; default frictionless)}], "hourglass": {"type": "viscous|stiffness", "coefficient": 0.1}, "bulk_viscosity": {"linear": 0.06, "quadratic": 1.5}, "mass_scaling": {"target_increment": 1e-6, "set": "…" (optional, default every element)} (opt-in: elements below the target increment get the density that reaches it; the added mass is reported)} | {"type": "implicit_dynamic", "end_time": 0.1, "increment": 1e-4, "hht_alpha": 0 (−1/3 to 0: 0 is Newmark's average acceleration, which damps no mode; below 0 the HHT-α method damps the modes the increment does not resolve), "damping": {"alpha": 0 (mass-proportional, 1/s), "beta": 0 (stiffness-proportional, s)} (Rayleigh, besides the dashpots), "output_interval" (default a twentieth of the step), "history_interval" (default a thousandth), "history_nodes": "set", "initial_velocities": [{"set", "velocity": [vx, vy, vz]}]} (linear transient dynamics, solved by solve.implicit_dynamic in ⌈end_time / increment⌉ equal increments: the step's loads act in full from t = 0⁺, the boundary conditions hold at zero, the model starts undeformed), "output": ["displacement", "reaction_force", "stress", "strain"] (default by procedure), "boundary_conditions": [names], "loads": [names] (active in this step; an independent step starts undeformed and nothing carries over from another step), "before": "step" (default: last)}"#,
     form: Some(super::forms::STEP_CREATE),
     kind: CommandKind::Model,
     requires: &[],
@@ -512,7 +780,7 @@ pub const STEP_ACTIVATE: CommandSpec = CommandSpec {
 pub const RENAME: CommandSpec = CommandSpec {
     id: "model.rename",
     label: "Rename",
-    params: r#"{"kind": "set" | "material" | "section" | "step" | "boundary_condition" | "load" | "reference_point" | "coupling" | "contact" | "tie" | "point_mass" | "spring" | "fluid_domain" | "datum", "from": "end", "to": "Tip"} — renames the definition and every reference to it (sets in sections, couplings, contacts, ties, discrete elements, boundary conditions, loads and explicit steps; materials in sections and fluid domains; reference points; boundary conditions and loads in the steps they are active in; steps in imperfections; fluid domains in fluid steps; datum planes in partitions). A name already taken is refused; the viewport's hidden items follow the new name"#,
+    params: r#"{"kind": "set" | "material" | "section" | "step" | "boundary_condition" | "load" | "reference_point" | "coupling" | "contact" | "tie" | "point_mass" | "spring" | "connector" | "fluid_domain" | "datum" | "amplitude", "from": "end", "to": "Tip"} — renames the definition and every reference to it (sets in sections, couplings, contacts, ties, discrete elements, boundary conditions, loads and explicit steps; materials in sections and fluid domains; reference points; boundary conditions and loads in the steps they are active in; steps in imperfections; fluid domains in fluid steps; datum planes in partitions). A name already taken is refused; the viewport's hidden items follow the new name"#,
     form: Some(super::forms::RENAME),
     kind: CommandKind::Model,
     requires: &[],
@@ -533,8 +801,10 @@ pub const RENAME_KINDS: &[(&str, RenameKind)] = &[
     ("tie", RenameKind::Tie),
     ("point_mass", RenameKind::PointMass),
     ("spring", RenameKind::Spring),
+    ("connector", RenameKind::Connector),
     ("fluid_domain", RenameKind::FluidDomain),
     ("datum", RenameKind::Datum),
+    ("amplitude", RenameKind::Amplitude),
 ];
 
 fn rename(s: &mut Session, p: &Value) -> Result<Value> {
@@ -676,6 +946,38 @@ pub(crate) mod tests {
         s.execute("mesh.tag", &json!({"geometry": {"body": "Bar", "face": "right"}, "faces": [{"element": 2, "face": 4}]})).unwrap();
     }
 
+    /// Hydrostatic, bearing and remote loads take their numbers in the display units and store
+    /// SI: in mm-t-s-N-MPa 1e-9 t/mm³ is 1000 kg/m³, 500 mm is 0.5 m, 9810 mm/s² is 9.81 m/s²,
+    /// 10 N is 10 N and 1000 N·mm is 1 N·m; directions keep their numbers.
+    #[test]
+    fn assembly_loads_store_si() {
+        use fieldcraft_model::Load;
+        let mut s = Session::default();
+        tagged_bar(&mut s);
+        s.execute("model.units", &json!({"system": "mm-t-s-N-MPa"})).unwrap();
+        s.execute("model.set.create", &json!({"name": "end", "faces": [{"element": 2, "face": 4}]})).unwrap();
+        let water =
+            json!({"name": "water", "type": "hydrostatic_pressure", "set": "end", "density": 1e-9, "level": 500, "gravity": 9810, "up": [0, 0, 2]});
+        s.execute("model.load.create", &water).unwrap();
+        let pin = json!({"name": "pin", "type": "bearing_load", "set": "end", "origin": [0, 500, 0], "axis": [1, 0, 0], "force": [0, 0, 10]});
+        s.execute("model.load.create", &pin).unwrap();
+        s.execute("model.load.create", &json!({"name": "far", "type": "remote_load", "set": "end", "point": [1000, 0, 0], "moment": [0, 0, 1000]}))
+            .unwrap();
+        let close = |a: f64, b: f64| (a - b).abs() <= 1e-12 * b.abs();
+        let Some(Load::HydrostaticPressure { density, level, gravity: Some(g), up: Some(up), .. }) = s.model.load("water").cloned() else {
+            panic!("{:?}", s.model.load("water"))
+        };
+        assert!(close(density, 1000.0) && close(level, 0.5) && close(g, 9.81) && up == [0.0, 0.0, 2.0]);
+        let Some(Load::BearingLoad { origin, axis, force, .. }) = s.model.load("pin").cloned() else { panic!("{:?}", s.model.load("pin")) };
+        assert!(close(origin[1], 0.5) && axis == [1.0, 0.0, 0.0] && close(force[2], 10.0));
+        let Some(Load::RemoteLoad { point, force, moment, .. }) = s.model.load("far").cloned() else { panic!("{:?}", s.model.load("far")) };
+        assert!(close(point[0], 1.0) && force == [0.0; 3] && close(moment[2], 1.0));
+        // Refused with the reason: a force along the bearing's axis, a remote load of nothing.
+        let along = json!({"name": "bad", "type": "bearing_load", "set": "end", "origin": [0, 0, 0], "axis": [1, 0, 0], "force": [5, 0, 0]});
+        assert!(s.execute("model.load.create", &along).is_err());
+        assert!(s.execute("model.load.create", &json!({"name": "bad", "type": "remote_load", "set": "end", "point": [0, 0, 0]})).is_err());
+    }
+
     #[test]
     fn a_beam_section_takes_a_beam_theory() {
         let mut s = Session::default();
@@ -699,6 +1001,53 @@ pub(crate) mod tests {
             fieldcraft_model::BeamTheory::EulerBernoulli,
             "the refused edit changed nothing"
         );
+    }
+
+    /// Amplitudes by command: times typed in the display units (milliseconds here) are stored in
+    /// seconds, a load follows one by name, an edit keeps what it is given, renames follow it,
+    /// removal is refused while it is followed, and a static step refuses it at the check.
+    #[test]
+    fn amplitudes_by_command() {
+        use fieldcraft_model::{Amplitude, AmplitudePoint};
+        let mut s = Session::default();
+        defined_bar(&mut s);
+        s.execute("model.units", &json!({"system": "mm-kg-ms-kN-GPa"})).unwrap();
+        // 500 ms is 0.5 s; "2 s" keeps its own unit.
+        let ramp = json!({"name": "ramp", "type": "tabular", "points": [{"time": 0, "value": 0}, {"time": 500, "value": 1}]});
+        s.execute("model.amplitude.create", &ramp).unwrap();
+        let Some(Amplitude::Tabular { points }) = s.model.amplitude("ramp") else { panic!("{:?}", s.model.amplitude("ramp")) };
+        assert_eq!(points.len(), 2);
+        assert_eq!(points[0], AmplitudePoint { time: 0.0, value: 0.0 });
+        assert!((points[1].time - 0.5).abs() < 1e-15 && points[1].value == 1.0, "{points:?}");
+        let soft = json!({"name": "soft", "type": "smooth_step", "start_time": 0, "start_value": 0, "end_time": "2 s", "end_value": 1});
+        s.execute("model.amplitude.create", &soft).unwrap();
+        assert!(matches!(s.model.amplitude("soft"), Some(Amplitude::SmoothStep { end_time, .. }) if *end_time == 2.0));
+        let bad = json!({"name": "bad", "type": "tabular", "points": [{"time": 1, "value": 0}, {"time": 1, "value": 1}]});
+        let e = s.execute("model.amplitude.create", &bad).unwrap_err().to_string();
+        assert!(e.contains("amplitude `bad`") && e.contains("strictly increasing"), "{e}");
+        // The pressure follows the ramp; an unknown amplitude or a condition that holds is refused.
+        let press = |amplitude: serde_json::Value| json!({"name": "press", "type": "pressure", "set": "end", "magnitude": 2, "amplitude": amplitude});
+        s.execute("model.load.edit", &press(json!("ramp"))).unwrap();
+        assert_eq!(s.model.load_amplitude("press"), Some("ramp"));
+        assert!(s.execute("model.load.edit", &press(json!("nope"))).is_err());
+        assert_eq!(s.model.load_amplitude("press"), Some("ramp"), "the refused edit changed nothing");
+        let clamp = json!({"name": "clamp", "type": "fixed", "target": {"set": "root"}, "amplitude": "ramp"});
+        let e = s.execute("model.boundary_condition.edit", &clamp).unwrap_err().to_string();
+        assert!(e.contains("prescribed displacement or temperature"), "{e}");
+        // Removal is refused while it is followed; a rename follows to the load.
+        let e = s.execute("model.amplitude.delete", &json!({"name": "ramp"})).unwrap_err().to_string();
+        assert!(e.contains("load `press`"), "{e}");
+        s.execute("model.rename", &json!({"kind": "amplitude", "from": "ramp", "to": "Ramp2"})).unwrap();
+        assert_eq!(s.model.load_amplitude("press"), Some("Ramp2"));
+        // A static step that activates it is refused at the check.
+        s.execute("model.step.activate", &json!({"step": "Bend", "loads": ["press"]})).unwrap();
+        let e = s.model.resolve().unwrap_err().to_string();
+        assert!(e.contains("load `press` follows amplitude `Ramp2`") && e.contains("static step has no time"), "{e}");
+        // An edit that leaves the amplitude out follows none; then the amplitude can go.
+        s.execute("model.load.edit", &json!({"name": "press", "type": "pressure", "set": "end", "magnitude": 2})).unwrap();
+        assert_eq!(s.model.load_amplitude("press"), None);
+        s.execute("model.amplitude.delete", &json!({"name": "Ramp2"})).unwrap();
+        assert!(s.model.amplitude("Ramp2").is_none());
     }
 
     pub(crate) fn defined_bar(s: &mut Session) {
@@ -868,6 +1217,50 @@ pub(crate) mod tests {
         assert!(s.execute("model.step.delete", &json!({"name": "Pre"})).is_err());
     }
 
+    /// A step that continues from another is appended with its link kept, and inserting it before
+    /// its predecessor is refused with the step list unchanged.
+    #[test]
+    fn a_continuing_step_cannot_be_inserted_before_its_predecessor() {
+        let mut s = Session::default();
+        defined_bar(&mut s);
+        let nonlinear = |extra: serde_json::Value| {
+            let mut p = json!({"type": "nonlinear_static", "nonlinear_geometry": false});
+            p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            p
+        };
+        let names = |s: &Session| s.model.steps().iter().map(|st| st.name.clone()).collect::<Vec<_>>();
+        s.execute(
+            "model.step.create",
+            &json!({"name": "Preload", "procedure": nonlinear(json!({})), "boundary_conditions": ["clamp"], "loads": ["push"]}),
+        )
+        .unwrap();
+        s.execute(
+            "model.step.create",
+            &json!({"name": "Service", "procedure": nonlinear(json!({"continues_from": "Preload"})), "boundary_conditions": ["clamp"]}),
+        )
+        .unwrap();
+        let link = |s: &Session| match s.model.step("Service").map(|st| &st.procedure) {
+            Some(fieldcraft_model::Procedure::NonlinearStatic(n)) => n.continues_from.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(link(&s), Some("Preload".to_string()));
+        let before = names(&s);
+        let journal = s.journal.len();
+        let refused = s.execute(
+            "model.step.create",
+            &json!({"name": "Early", "procedure": nonlinear(json!({"continues_from": "Preload"})), "before": "Preload", "boundary_conditions": ["clamp"]}),
+        );
+        assert!(refused.unwrap_err().to_string().contains("does not come before it"));
+        assert_eq!((names(&s), s.journal.len()), (before, journal), "a refusal changes nothing");
+        // An unrelated step may go before the predecessor.
+        s.execute(
+            "model.step.create",
+            &json!({"name": "Pre", "procedure": {"type": "static"}, "before": "Preload", "boundary_conditions": ["clamp"]}),
+        )
+        .unwrap();
+        assert_eq!(link(&s), Some("Preload".to_string()));
+    }
+
     #[test]
     fn the_check_names_the_bad_items_and_sets_follow_a_retag() {
         let mut s = Session::default();
@@ -1009,5 +1402,170 @@ pub(crate) mod tests {
         let r = s.execute("model.material.specific_volume", &json!({"name": "Steel", "temperature": 20, "pressure": 5})).unwrap();
         assert_eq!(r["model"], "constant");
         assert!(close(r["density"].as_f64().unwrap(), 7.85e-9) && close(r["specific_volume"].as_f64().unwrap(), 1.0 / 7.85e-9), "{r}");
+    }
+
+    /// A box section's properties by command, in the display units, leave the model unchanged.
+    #[test]
+    fn a_section_outline_gives_its_properties_in_the_display_units() {
+        let mut s = Session::default();
+        let p = json!({"outline": [[0, 0], [20, 0], [20, 60], [0, 60], [0, 0]], "holes": [[[2, 2], [18, 2], [18, 58], [2, 58]]], "size": 1});
+        let r = s.execute("model.section.compute", &p).unwrap();
+        let close = |key: &str, want: f64, tol: f64| {
+            let got = r.pointer(key).and_then(serde_json::Value::as_f64).unwrap_or(f64::NAN);
+            assert!((got - want).abs() <= tol * want.abs().max(1.0), "{key}: {got} vs {want}: {r}");
+        };
+        let b = fieldcraft_model::BeamProfile::Box { width: 20.0, height: 60.0, thickness: 2.0 }.properties(0.3);
+        close("/area", b.area, 1e-13);
+        close("/iy", b.iy, 1e-13);
+        close("/iz", b.iz, 1e-13);
+        close("/iyz", 0.0, 1e-9);
+        close("/centroid/0", 10.0, 1e-13);
+        close("/centroid/1", 30.0, 1e-13);
+        close("/principal/angle", 0.0, 1e-13);
+        close("/principal/i11", b.iy, 1e-13);
+        close("/principal/i22", b.iz, 1e-13);
+        close("/shear_centre/0", 10.0, 1e-6);
+        close("/shear_centre/1", 30.0, 1e-6);
+        // Bredt's thin-wall J (the box profile's) holds to first order in t/b (Pilkey 2002, ch. 6):
+        // t/b = 2/20 = 0.1 here.
+        close("/torsion", b.torsion, 0.1);
+        assert!(r["torsion"].as_f64().unwrap() < b.iy + b.iz);
+        assert!(
+            r["warping"].as_f64().unwrap() > 0.0 && r["mesh"]["elements"].as_u64().unwrap() > 4 * r["convergence"]["elements"].as_u64().unwrap() - 1
+        );
+        assert!(r["convergence"]["torsion"].as_f64().unwrap() < 1e-2, "{r}");
+        assert_eq!(r["units"]["second_moment_of_area"], "mm⁴", "{r}");
+        assert_eq!(r["units"]["warping_constant"], "mm⁶", "{r}");
+        assert_eq!(r["units"]["area"], "mm²", "{r}");
+        assert_eq!(r["mesh"]["size"], 1.0, "{r}");
+        assert!(s.model.sections().is_empty() && s.model.nodes().is_empty(), "nothing in the model changes");
+        // Typed with units: the same section in centimetres gives the same numbers.
+        let cm = json!({"outline": [["0 cm", "0 cm"], ["2 cm", "0 cm"], ["2 cm", "6 cm"], ["0 cm", "6 cm"]], "holes": [[["0.2 cm", "0.2 cm"], ["1.8 cm", "0.2 cm"], ["1.8 cm", "5.8 cm"], ["0.2 cm", "5.8 cm"]]], "size": "0.1 cm"});
+        let again = s.execute("model.section.compute", &cm).unwrap();
+        assert!((again["iy"].as_f64().unwrap() - b.iy).abs() < 1e-9 * b.iy, "{again}");
+    }
+
+    /// Outlines that are not sections, and work beyond the caps, are refused by name.
+    #[test]
+    fn hostile_section_outlines_are_refused_by_name() {
+        let mut s = Session::default();
+        let square = json!([[0, 0], [10, 0], [10, 10], [0, 10]]);
+        let many = vec![[0.0, 0.0]; fieldcraft_solver::section::MAX_POINTS + 2];
+        // Two holes within the cap each, over it together: refused before the second is stored.
+        let half = vec![[5.0, 5.0]; fieldcraft_solver::section::MAX_POINTS / 2 + 1];
+        for (params, says) in [
+            (json!({"outline": [[0, 0], [1, 0]], "size": 1}), "at least 3"),
+            (json!({"outline": [[0, 0], [2, 2], [2, 0], [0, 2]], "size": 0.5}), "cross"),
+            (json!({"outline": [[0, 0], [1, 0], [2, 0]], "size": 1}), "overlap"),
+            (json!({"outline": [[0, 0], [1, 0], [1, 0], [0, 1]], "size": 1}), "zero-length edge"),
+            (json!({"outline": square, "holes": [[[20, 20], [21, 20], [21, 21]]], "size": 1}), "outside the outer loop"),
+            (json!({"outline": square, "holes": [[[1, 1], [12, 1], [1, 5]]], "size": 1}), "cross"),
+            (json!({"outline": [[0, 0], [1e308, 0], [0, 1]], "size": 1}), "loop 0 point 1"),
+            (json!({"outline": [[0, 0], ["NaN", 0], [0, 1]], "size": 1}), "outline"),
+            (json!({"outline": many, "size": 1}), "100000"),
+            (json!({"outline": square, "holes": [half, half], "size": 1}), "more than 100000 points"),
+            (json!({"outline": square, "holes": vec![json!([]); fieldcraft_solver::section::MAX_HOLES + 1], "size": 1}), "holes; the limit is"),
+            (json!({"outline": square, "size": 0.1, "max_elements": 1000}), "the coarser mesh"),
+            (json!({"outline": square, "size": 0.01, "max_elements": 1000}), "at least 1000 segments"),
+            (json!({"outline": square, "size": 1e-6, "max_elements": 1000}), "divisions exceed the limit"),
+            (json!({"outline": square, "size": 1, "max_elements": 3}), "max_elements"),
+            (json!({"outline": square, "size": 0}), "size"),
+            (json!({"outline": square, "size": -1}), "size"),
+            (json!({"outline": square}), "size"),
+            (json!({"size": 1}), "outline"),
+            (json!({"outline": square, "holes": {"a": 1}, "size": 1}), "holes"),
+        ] {
+            let e = s.execute("model.section.compute", &params).unwrap_err().to_string();
+            assert!(e.contains(says), "{params}: {e}");
+        }
+    }
+
+    /// A tube's computed properties as a general profile give a cantilever P L³/(3 E I) and T L/(G J) (Timoshenko & Gere).
+    #[test]
+    fn computed_section_properties_give_a_cantilever_its_closed_form_deflections() {
+        let (outer, inner, sides) = (50.0_f64, 40.0_f64, 256);
+        let ring = |r: f64| -> Vec<[f64; 2]> {
+            (0..sides).map(|k| 2.0 * std::f64::consts::PI * f64::from(k) / f64::from(sides)).map(|a| [r * libm::cos(a), r * libm::sin(a)]).collect()
+        };
+        let mut s = Session::default();
+        let props = s.execute("model.section.compute", &json!({"outline": ring(outer), "holes": [ring(inner)], "size": 2})).unwrap();
+        let get = |k: &str| props[k].as_f64().unwrap();
+        assert!(get("iyz").abs() < 1e-9 * get("iy") && (get("iy") - get("iz")).abs() < 1e-9 * get("iy"), "{props}");
+        assert!(props["shear_centre"][0].as_f64().unwrap().abs() < 1e-6 && props["shear_centre"][1].as_f64().unwrap().abs() < 1e-6, "{props}");
+        let general = json!({"type": "general", "area": get("area"), "iy": get("iy"), "iz": get("iz"), "torsion": get("torsion"),
+            // Euler–Bernoulli beams take no shear strain, so the shear areas only need to be valid;
+            // A/2 is a thin circular tube's (shear coefficient 1/2, Timoshenko & Gere).
+            "shear_y": 0.5 * get("area"), "shear_z": 0.5 * get("area")});
+        let (length, young, poisson): (f64, f64, f64) = (500.0, 210_000.0, 0.3);
+        let (py, pz, torque) = (1000.0, -2000.0, 5.0e5);
+        let script = json!([
+            {"command": "mesh.node.add", "params": {"label": 1, "xyz": [0, 0, 0]}},
+            {"command": "mesh.node.add", "params": {"label": 2, "xyz": [250, 0, 0]}},
+            {"command": "mesh.node.add", "params": {"label": 3, "xyz": [length, 0, 0]}},
+            {"command": "mesh.element.add", "params": {"label": 1, "kind": "beam2", "nodes": [1, 2]}},
+            {"command": "mesh.element.add", "params": {"label": 2, "kind": "beam2", "nodes": [2, 3]}},
+            {"command": "model.set.create", "params": {"name": "tube", "elements": [1, 2]}},
+            {"command": "model.set.create", "params": {"name": "root", "nodes": [1]}},
+            {"command": "model.set.create", "params": {"name": "tip", "nodes": [3]}},
+            {"command": "model.material.create", "params": {"name": "Steel", "elastic": {"type": "isotropic", "young": young, "poisson": poisson}}},
+            {"command": "model.section.create", "params": {"name": "tube", "set": "tube", "material": "Steel",
+                "kind": {"type": "beam", "profile": general, "orientation": [0, 1, 0]}, "formulation": {"beam_theory": "euler_bernoulli"}}},
+            {"command": "model.boundary_condition.create", "params": {"name": "clamp", "type": "fixed", "target": {"set": "root"}}},
+            {"command": "model.load.create", "params": {"name": "force", "type": "force", "target": {"set": "tip"}, "vector": [0, py, pz], "distribution": "per_node"}},
+            {"command": "model.load.create", "params": {"name": "torque", "type": "moment", "target": {"set": "tip"}, "vector": [torque, 0, 0], "distribution": "per_node"}},
+            {"command": "model.step.create", "params": {"name": "Tip", "procedure": {"type": "static"}, "boundary_conditions": ["clamp"], "loads": ["force", "torque"]}},
+            {"command": "solve.static", "params": {"step": "Tip"}},
+            {"command": "solve.probe", "params": {"step": "Tip", "nodes": [3]}},
+        ]);
+        let replies = s.run_script(&script).unwrap();
+        let probe = replies.last().unwrap();
+        let at = |pointer: &str| probe.pointer(pointer).and_then(serde_json::Value::as_f64).unwrap();
+        let i = std::f64::consts::PI * (outer.powi(4) - inner.powi(4)) / 4.0;
+        let shear = young / (2.0 * (1.0 + poisson));
+        for (got, want, what) in [
+            (at("/nodes/0/displacement/1"), py * length.powi(3) / (3.0 * young * i), "u_y"),
+            (at("/nodes/0/displacement/2"), pz * length.powi(3) / (3.0 * young * i), "u_z"),
+            (at("/nodes/0/rotation/0"), torque * length / (shear * 2.0 * i), "θ_x"),
+        ] {
+            assert!((got - want).abs() < 1e-3 * want.abs(), "{what}: {got} vs the tube's {want}");
+        }
+    }
+
+    #[test]
+    fn connector_commands_round_trip_and_convert_units() {
+        let mut s = Session::default();
+        s.execute("model.reference_point.create", &json!({"name": "A", "xyz": [0, 0, 0]})).unwrap();
+        s.execute("model.reference_point.create", &json!({"name": "B", "xyz": [100, 0, 0]})).unwrap();
+        // Default display system is mm-t-s: translational stiffness in N/mm (10 N/mm = 10 000 N/m),
+        // rotational stiffness in N·mm/rad (2000 N·mm/rad = 2 N·m/rad).
+        s.execute(
+            "model.connector.create",
+            &json!({
+                "name": "J1",
+                "kind": "bushing",
+                "first": {"reference_point": "A"},
+                "second": {"reference_point": "B"},
+                "axis": [1, 0, 0],
+                "stiffness": [10, 20, 30, 2000, 3000, 4000],
+                "damping": [1, 2, 3, 500, 600, 700]
+            }),
+        )
+        .unwrap();
+        let c = s.model.connector("J1").unwrap();
+        let k = c.stiffness.unwrap();
+        let d = c.damping.unwrap();
+        assert!((k[0] - 10_000.0).abs() < 1e-8 && (k[3] - 2.0).abs() < 1e-9, "{k:?}");
+        assert!((d[0] - 1_000.0).abs() < 1e-8 && (d[3] - 0.5).abs() < 1e-9, "{d:?}");
+
+        s.execute(
+            "model.connector.edit",
+            &json!({"name": "J1", "kind": "hinge", "first": {"reference_point": "A"}, "second": {"reference_point": "B"}, "axis": [0, 0, 1]}),
+        )
+        .unwrap();
+        assert_eq!(s.model.connector("J1").unwrap().kind, fieldcraft_model::ConnectorKind::Hinge);
+        s.execute("model.rename", &json!({"kind": "connector", "from": "J1", "to": "Pin"})).unwrap();
+        assert!(s.model.connector("Pin").is_some());
+        s.execute("model.connector.delete", &json!({"name": "Pin"})).unwrap();
+        assert!(s.model.connectors().is_empty());
     }
 }

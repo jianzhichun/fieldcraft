@@ -42,6 +42,28 @@ fn a_pbeam_rounded_at_the_disc_bound_keeps_its_numbers() {
     assert!(fails(&input.replace(".7853982", ".784").replace("1.5707964", "1.5")).contains("below A²/2π"));
 }
 
+/// Areas and inertias printed to seven digits can put I1 + I2 a fraction of a ppm under A²/2π:
+/// read as given, with a warning; a shortfall of a tenth of a percent is still a units mistake.
+#[test]
+fn a_pbeam_a_fraction_of_a_ppm_under_the_disc_bound_reads_with_a_warning() {
+    // A² / 2π = 1.000000552 · (I1 + I2)
+    let a = (2.0 * std::f64::consts::PI * 2.0 * 1.000000552f64).sqrt();
+    let input = format!("GRID,1,,0.,0.,0.\nGRID,2,,10.,0.,0.\nCBEAM,1,2,1,2,0.,1.,0.\nPBEAM,2,1,{a:.9},1.,1.,0.,1.\nMAT1,1,100000.,,.3\n");
+    let r = read(&input);
+    assert!(r.warnings.iter().any(|w| w.contains("ppm below A²/2π")), "{:?}", r.warnings);
+}
+
+/// A shell's reference plane may lie outside its section (ZOFFS beyond half the thickness), as
+/// Nastran allows: the offset is kept as given, in thicknesses.
+#[test]
+fn zoffs_beyond_half_the_thickness_reads_as_given() {
+    let input = "GRID,1,,0.,0.,0.\nGRID,2,,10.,0.,0.\nGRID,3,,10.,10.,0.\nGRID,4,,0.,10.,0.\nCQUAD4,1,1,1,2,3,4,,1.5\nPSHELL,1,1,2.,1,,1\nMAT1,1,210000.,,.3\n";
+    let r = read(input);
+    let section = r.model.sections().values().next().unwrap();
+    let SectionKind::Shell { offset, .. } = section.kind else { panic!("{section:?}") };
+    assert!((offset + 0.75).abs() < 1e-12, "{offset}");
+}
+
 /// The same two grids and a shell in small, large and free fields.
 #[test]
 fn small_large_and_free_fields_read_alike() {
@@ -156,7 +178,9 @@ MPC*                   2               4               3              1.
 MPCADD,4,2
 SPC1,1,123,6,THRU,7
 SPC,1,6,456,0.
+$HMNAME LOADCOL              30"GRAV_X"
 GRAV,30,,9800.,0.,0.,-1.
+$HMNAME LOADCOL              31"LC1_FWD_9g_FRONT"
 PLOAD4,31,1,.01,,,,THRU,2
 LOAD,10,1.,1.,30,2.,31
 LOAD,20,1.,3.,30
@@ -171,9 +195,13 @@ fn a_run_reads_with_its_subcases() {
     let m = &r.model;
     assert_eq!(m.nodes().len(), 7);
     assert_eq!(m.elements().len(), 4);
-    // the unread entry and nothing else
-    assert_eq!(r.unknown_count, 1, "{:?}", r.unknown_all);
-    assert_eq!(r.unknown[0].keyword, "CONM2");
+    // every entry read
+    assert_eq!(r.unknown_count, 0, "{:?}", r.unknown_all);
+    // the CONM2: 1 t at grid 3, doubled by WTMASS as densities are
+    assert_eq!(m.masses().len(), 1);
+    let (_, mass) = m.masses().iter().next().unwrap();
+    assert_eq!(mass.mass, Some(fieldcraft_model::Mass::Isotropic(2000.0)), "{mass:?}");
+    assert_eq!(mass.inertia, None);
 
     // The laminate: Z0 = -T/2, so on the mid-surface; plies bottom to top; the triangle's own angle.
     let pcomp = &m.sections()["Laminate_5"];
@@ -233,11 +261,11 @@ fn a_run_reads_with_its_subcases() {
         m.boundary_conditions()["SPC_1_grid_6_456"],
         BoundaryCondition::Displacement { values: [None, None, None, Some(_), Some(_), Some(_)], .. }
     ));
-    assert_eq!(steps[0].loads.iter().cloned().collect::<Vec<_>>(), vec!["GRAV_30".to_string(), "PLOAD4_31_x2".to_string()]);
-    assert_eq!(steps[1].loads.iter().cloned().collect::<Vec<_>>(), vec!["GRAV_30_x3".to_string()]);
-    let Load::Gravity { acceleration, set: None } = m.loads()["GRAV_30_x3"] else { panic!() };
+    assert_eq!(steps[0].loads.iter().cloned().collect::<Vec<_>>(), vec!["GRAV_X".to_string(), "LC1_FWD_9g_FRONT".to_string()]);
+    assert_eq!(steps[1].loads.iter().cloned().collect::<Vec<_>>(), vec!["GRAV_X_2".to_string()]);
+    let Load::Gravity { acceleration, set: None } = m.loads()["GRAV_X_2"] else { panic!() };
     assert!((acceleration[2] + 3.0 * 9.8).abs() < 1e-12, "{acceleration:?}");
-    let Load::PressureField { faces } = &m.loads()["PLOAD4_31_x2"] else { panic!() };
+    let Load::PressureField { faces } = &m.loads()["LC1_FWD_9g_FRONT"] else { panic!() };
     // both shells (THRU), on the negative side pushing in: along the normal, 0.02 MPa
     assert_eq!(faces.iter().map(|f| (f.face.element, f.face.face)).collect::<Vec<_>>(), vec![(1, 2), (2, 2)]);
     assert!(faces.iter().all(|f| (f.magnitude - 2e4).abs() < 1e-9));
@@ -378,6 +406,11 @@ fn written_and_read_back_alike() {
         deck.contains("$HMNAME LOADSTEP               7\"UP 3.7g\"") && deck.contains("SUBCASE 7\n") && deck.contains("  LABEL = UP 3.7g"),
         "{deck}"
     );
+    // load collectors and the boundary-condition collector keep their HyperMesh names
+    for name in ["GRAV_X", "LC1_FWD_9g_FRONT"] {
+        assert!(deck.lines().any(|l| l.starts_with("$HMNAME LOADCOL") && l.contains(&format!("\"{name}\""))), "{name}: {deck}");
+    }
+    assert!(deck.lines().any(|l| l.starts_with("$HMNAME SPC") && l.contains("\"SPC_ALL\"")), "{deck}");
     // the subcases keep their numbers
     assert_eq!(second.steps().iter().map(|s| s.number).collect::<Vec<_>>(), vec![Some(1), Some(7)]);
     assert_eq!(second.steps()[1].label.as_deref(), Some("UP 3.7g"));
@@ -392,4 +425,124 @@ fn written_and_read_back_alike() {
         "{:?}",
         second.sections().keys().collect::<Vec<_>>()
     );
+}
+
+
+/// CBAR with PBAR (no shear factors: no transverse shear flexibility), RBE3 as a distributing
+/// coupling, an RBE3 sharing an RBE2's id, and a subcase whose LOAD combines a set no card defines.
+#[test]
+fn bars_rbe3_and_an_undefined_load_set_read() {
+    let input = "\
+SOL 101
+CEND
+SUBCASE 1
+  LABEL = fwd_9g
+  SPC = 1
+  LOAD = 35
+BEGIN BULK
+GRID,1,,0.,0.,0.
+GRID,2,,10.,0.,0.
+GRID,3,,10.,10.,0.
+GRID,4,,0.,10.,0.
+GRID,5,,5.,5.,20.
+GRID,6,,5.,5.,30.
+GRID,7,,20.,20.,0.
+CQUAD4,1,1,1,2,3,4
+PSHELL,1,1,2.,1,,1
+CBAR,7,2,5,6,1.,0.,0.,BGG
+PBAR,2,1,18.29214,26.62681,26.62681,53.25362,0.
+MAT1,1,210000.,,.3,7.85-9
+RBE3,8,,5,123456,1.0,123,1,2
+,3,4
+RBE2,8,6,123456,7
+CONM2,9,5,0,.0005,0.,0.,0.
+SPC1,1,123456,1,2
+FORCE,5,3,,1.,0.,0.,1.
+LOAD,35,1.,-9.,2,9.,5
+ENDDATA
+";
+    let r = read(input);
+    let m = &r.model;
+    assert_eq!(r.unknown_count, 0, "{:?}", r.unknown_all);
+    // the bar: an Euler-Bernoulli general section, its section named after the PBAR
+    let bar = m.sections().iter().find(|(n, _)| n.starts_with("PBAR")).map(|(_, s)| s).expect("a PBAR section");
+    assert!(matches!(bar.kind, SectionKind::Beam { profile: BeamProfile::General { .. }, .. }), "{bar:?}");
+    assert_eq!(bar.formulation.beam_theory, fieldcraft_model::BeamTheory::EulerBernoulli);
+    // A²/2π a fraction of a ppm over I1 + I2: read, said
+    assert!(r.warnings.iter().any(|w| w.contains("PBAR 2") && w.contains("ppm below")), "{:?}", r.warnings);
+    // the RBE3: distributing, from grid 5, all six of its components, over the four corners
+    let rbe3 = m.couplings().iter().find(|(n, _)| n.starts_with("RBE3")).map(|(_, c)| c).expect("an RBE3 coupling");
+    assert_eq!(rbe3.kind, CouplingKind::Distributing);
+    assert_eq!(rbe3.reference_node, Some(5));
+    assert_eq!(m.sets()[&rbe3.set].nodes, vec![1, 2, 3, 4]);
+    // the RBE2 of the same id is read too, and said
+    assert!(m.couplings().values().any(|c| c.kind == CouplingKind::Kinematic && c.reference_node == Some(6)));
+    assert!(r.warnings.iter().any(|w| w.contains("RBE3 8") && w.contains("RBE2 8")), "{:?}", r.warnings);
+    // the CONM2
+    assert_eq!(m.masses().len(), 1);
+    // LOAD 35 combines set 2, which nothing defines: the step is read with set 5 only, and said
+    assert!(r.warnings.iter().any(|w| w.contains("load set 2") && w.contains("incomplete")), "{:?}", r.warnings);
+    let step = m.steps().iter().next().unwrap();
+    assert_eq!(step.loads.len(), 1, "{:?}", step.loads);
+}
+
+/// RBE3 forms FieldZ's distributing coupling cannot carry are refused by line.
+#[test]
+fn rbe3_with_unequal_weights_or_um_is_refused() {
+    let base = "GRID,1,,0.,0.,0.\nGRID,2,,10.,0.,0.\nGRID,3,,10.,10.,0.\nGRID,5,,5.,5.,20.\n";
+    assert!(fails(&format!("{base}RBE3,8,,5,123456,1.0,123,1,2\n,2.0,123,3\nENDDATA\n")).contains("unequal weights"));
+    assert!(fails(&format!("{base}RBE3,8,,5,123456,1.0,123456,1,2,3\nENDDATA\n")).contains("components other than 123"));
+    assert!(fails(&format!("{base}RBE3,8,,5,123456,1.0,123,1,2\n,3,UM,1,123\nENDDATA\n")).contains("UM"));
+}
+
+
+/// CONM1 as the writer writes a point mass (masses per direction, the inertia tensor on the
+/// rotations): read back the same; coupled terms are refused by line.
+#[test]
+fn conm1_reads_back_as_written() {
+    let base = "GRID,1,,0.,0.,0.\n";
+    let r = read(&format!("{base}CONM1,5,1,,2.,0.,2.,0.,0.\n,3.,0.,0.,0.,4.,0.,0.,0.\n,-.5,6.,0.,0.,0.,.1,.2,7.\nENDDATA\n"));
+    let (_, pm) = r.model.masses().iter().next().unwrap();
+    // 2, 2, 3 t; the inertia tensor in t·mm²: [I11, I22, I33, I12, I13, I23] = [4, 6, 7, −0.5, 0.1, 0.2]
+    assert_eq!(pm.mass, Some(fieldcraft_model::Mass::Directional([2000.0, 2000.0, 3000.0])), "{pm:?}");
+    let i = pm.inertia.unwrap();
+    let want = [4.0, 6.0, 7.0, -0.5, 0.1, 0.2].map(|v| v * 1e-3);
+    assert!(i.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-12), "{i:?}");
+    assert!(fails(&format!("{base}CONM1,5,1,,2.,0.,2.,0.,0.\n,2.,1.,0.,0.\nENDDATA\n")).contains("translations coupled to rotations"));
+}
+
+
+/// A MAT1 whose G is not E/2(1+ν), as Nastran uses it: shells isotropic in their plane with G in
+/// transverse shear (a one-ply lamina), beams with E in bending and G in torsion.
+#[test]
+fn mat1_with_its_own_g_is_read_as_nastran_uses_it() {
+    let input = "GRID,1,,0.,0.,0.\nGRID,2,,10.,0.,0.\nGRID,3,,10.,10.,0.\nGRID,4,,0.,10.,0.\nGRID,5,,0.,0.,10.\n\
+CQUAD4,1,1,1,2,3,4\nPSHELL,1,5,2.,5,,5\nCBAR,2,2,1,5,1.,0.,0.\nPBAR,2,5,10.,8.,8.,16.\nMAT1,5,71000.,27579.,.33\nENDDATA\n";
+    let r = read(input);
+    let m = &r.model;
+    assert!(r.warnings.iter().any(|w| w.contains("MAT1 5") && w.contains("Nastran uses the three")), "{:?}", r.warnings);
+    // the shell: a one-ply lamina, G12 = E/2(1+ν), G13 = G23 = the card's G
+    let shell = m.sections().values().find(|s| matches!(s.kind, SectionKind::Composite { .. })).expect("the shell as a lamina");
+    let SectionKind::Composite { plies, .. } = &shell.kind else { unreachable!() };
+    let Some(Elastic::EngineeringConstants { young, poisson, shear }) = &m.materials()[&plies[0].material].elastic else { panic!() };
+    assert_eq!(*young, [71e9; 3]);
+    assert_eq!(*poisson, [0.33; 3]);
+    assert!((shear[0] - 71e9 / 2.66).abs() < 1.0 && (shear[1] - 27.579e9).abs() < 1.0 && shear[1] == shear[2], "{shear:?}");
+    // the bar: E, and the ν that gives the card's G
+    let bar = m.sections().values().find(|s| matches!(s.kind, SectionKind::Beam { .. })).unwrap();
+    let Some(Elastic::Isotropic { young, poisson }) = m.materials()[&bar.material].elastic else { panic!() };
+    assert_eq!(young, 71e9);
+    assert!((young / (2.0 * (1.0 + poisson)) - 27.579e9).abs() < 1.0, "{poisson}");
+}
+
+
+/// Regression of 12-07: a MAT1 whose E and G give no beam Poisson's ratio (G 25 % low) reads when
+/// only shells use it, and is refused by its property's line when a beam does.
+#[test]
+fn a_mat1_g_no_beam_can_carry_reads_for_shells_and_refuses_the_beam() {
+    let shells = "GRID,1,,0.,0.,0.\nGRID,2,,10.,0.,0.\nGRID,3,,10.,10.,0.\nGRID,4,,0.,10.,0.\nCQUAD4,1,1,1,2,3,4\nPSHELL,1,5,2.,5,,5\nMAT1,5,71000.,20000.,.33\n";
+    let r = read(&format!("{shells}ENDDATA\n"));
+    assert!(r.model.sections().values().any(|s| matches!(s.kind, SectionKind::Composite { .. })));
+    let err = fails(&format!("{shells}GRID,5,,0.,0.,10.\nCBAR,2,2,1,5,1.,0.,0.\nPBAR,2,5,10.,8.,8.,16.\nENDDATA\n"));
+    assert!(err.contains("property 2") && err.contains("beam Poisson"), "{err}");
 }

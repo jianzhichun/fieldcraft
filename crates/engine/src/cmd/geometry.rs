@@ -25,7 +25,7 @@ const SAME_AXIS: f64 = 1e-6; // unit-factors: relative to the body's size
 pub const OPEN: CommandSpec = CommandSpec {
     id: "geometry.open",
     label: "Open Design",
-    params: r#"{"path": "part.solidcraft", "model"?: "keep"} — opens a SolidCraft design (.sc, .solidcraft, .solvecraft) or imports a CAD file through SolidCraft as a base feature (STEP .step/.stp, IGES .iges/.igs, and FreeCAD .fcstd and Rhino .3dm in native builds: what SolidCraft's format table reads as B-rep) and makes its placed bodies the geometry; a triangle file is refused (geometry.import.mesh imports it as surfaces, never volume-meshed). `model`: "keep" (default) keeps the mesh and every definition, so opening the same design again after an edit picks up the change and sets follow their persistent face names; "new" starts a new model with the design (no mesh, sets, materials, sections, BCs, loads or steps; the unit system stays; the model is untitled until saved, and undo restores the previous file). The reply's `related` is false when the model (before the open) refers to bodies (mesh tags, set geometry) and the design has none of them, or refers to none but has a mesh or definitions and its design (if any) shares no body with this one, and `stale` lists what no longer resolves: `mesh_bodies` (bodies the mesh is tagged with that the design lacks) `sets` (sets naming a body or face it lacks) and `seeds` (seeds on edges or faces it lacks), and `references` every definition naming a face, edge or vertex of a body the design has but not that entity ({owner, reference, why}). Such a name is first looked for again as file.open does (`renamed`, `mismatched`). `errors` lists the features that failed to rebuild with the `bodies` each may change, and `warnings` says so in one line each. One undo step"#,
+    params: r#"{"path": "part.solidcraft", "model"?: "keep"} — opens a SolidCraft design (.sc, .solidcraft, .solvecraft) or imports a CAD file through SolidCraft as a base feature (STEP .step/.stp, IGES .iges/.igs, and FreeCAD .fcstd and Rhino .3dm in native builds: what SolidCraft's format table reads as B-rep) and makes its placed bodies the geometry; a triangle file is refused (geometry.import.mesh imports it as surfaces, never volume-meshed). When `path` is allowed by the session's folder roots, the file is not found on disk, and `path` matches a design copy embedded in the opened model, that embedded copy is opened instead with a warning in `warnings`. `model`: "keep" (default) keeps the mesh and every definition, so opening the same design again after an edit picks up the change and sets follow their persistent face names; "new" starts a new model with the design (no mesh, sets, materials, sections, BCs, loads or steps; the unit system stays; the model is untitled until saved, and undo restores the previous file). The reply's `related` is false when the model (before the open) refers to bodies (mesh tags, set geometry) and the design has none of them, or refers to none but has a mesh or definitions and its design (if any) shares no body with this one, and `stale` lists what no longer resolves: `mesh_bodies` (bodies the mesh is tagged with that the design lacks) `sets` (sets naming a body or face it lacks) and `seeds` (seeds on edges or faces it lacks), and `references` every definition naming a face, edge or vertex of a body the design has but not that entity ({owner, reference, why}). Such a name is first looked for again as file.open does (`renamed`, `mismatched`). `errors` lists the features that failed to rebuild with the `bodies` each may change, `surface_bodies` the bodies that are surfaces (open by design, enclosing no volume: a midsurface model for shell elements, mesh.shell, which tet and hex meshes cannot fill), and `warnings` says each in one line. One undo step"#,
     form: Some(super::forms::OPEN_DESIGN),
     kind: CommandKind::Model,
     requires: &[],
@@ -35,11 +35,31 @@ pub const OPEN: CommandSpec = CommandSpec {
 pub const BODIES: CommandSpec = CommandSpec {
     id: "geometry.bodies",
     label: "Bodies",
-    params: r#"{"body"?: "Body1" (default: every body)} — the open design's bodies: measures, persistent face names (by face index) and edges (persistent name `<face>|<face>`, `~k` when several separate the same faces, and length) and vertices (persistent name `<face>|<face>|<face>` after the faces that meet there, `~k` when several touch the same faces, and point). Always returns an array; a failed body's query names the body and fails, never silently omits it. `body` queries only that body, so another body's failure cannot block it"#,
+    params: r#"{"body"?: "Body1" (default: every body)} — the open design's bodies: measures, persistent face names (by face index) and edges (persistent name `<face>|<face>`, `~k` when several separate the same faces, and length) and vertices (persistent name `<face>|<face>|<face>` after the faces that meet there, `~k` when several touch the same faces, and point). Always returns an array and never silently omits a body: one SolidCraft cannot tessellate is listed with its measures and faces, no edges or vertices, and `error` saying why; one it cannot measure is listed by name with `failed` saying why. `body` queries only that body (a failure to measure it is then the command's error), so another body's failure cannot block it"#,
     form: Some(super::forms::BODIES),
     kind: CommandKind::Model,
     requires: &[], // No design is an answer too: no bodies.
     run: bodies,
+};
+
+pub const SUPPRESS: CommandSpec = CommandSpec {
+    id: "geometry.bodies.suppress",
+    label: "Suppress Bodies",
+    params: r#"{"bodies": ["Equip1", "Equip2"]} — leaves these bodies out of every mesh the meshers build by default (an analysis that treats them as lumped masses): `body` or `bodies` naming them still meshes them, and geometry queries still see them. The suppression is kept with the model and replays on open; a name the design no longer has is listed in the reply. Replies `added` and `suppressed` (every suppressed body)"#,
+    form: Some(super::forms::BODIES_SUPPRESS),
+    kind: CommandKind::Model,
+    requires: &[Requirement::Design],
+    run: suppress,
+};
+
+pub const INCLUDE: CommandSpec = CommandSpec {
+    id: "geometry.bodies.include",
+    label: "Include Bodies",
+    params: r#"{"bodies": ["Equip1"]} — lets suppressed bodies be meshed by default again (names the model does not suppress are reported in `missing`). Replies `removed` and `suppressed`"#,
+    form: Some(super::forms::BODIES_SUPPRESS),
+    kind: CommandKind::Model,
+    requires: &[],
+    run: include,
 };
 
 pub const FEATURES: CommandSpec = CommandSpec {
@@ -61,6 +81,82 @@ pub const CENTRE: CommandSpec = CommandSpec {
     requires: &[],
     run: centre,
 };
+
+pub const EDGE_SAMPLE: CommandSpec = CommandSpec {
+    id: "geometry.edge.sample",
+    label: "Sample Edges",
+    params: r#"{"edges": [{"body": "Body1", "edge": "F1:top|F2:side", "fractions": [0, 0.25, 0.5, 0.75, 1] | "count": 5}, …] (at most 2000 edges, 100000 points)} — points along named edges of the open design (as geometry.bodies lists them) at fractions of each edge's length from its start, or `count` points evenly by length, ends included: on the B-rep's own curves (the length by arc, each point and its unit tangent from the curve itself). Replies `edges`, each {body, edge, length, points, tangents, exact}: `exact` false for an edge no curve of the design runs along (a cut of a face split or a partition, an edge of a mesh body), sampled on a polyline within 0.1 micrometre instead. The model is not changed"#,
+    form: Some(super::forms::EDGE_SAMPLE),
+    kind: CommandKind::Model,
+    requires: &[],
+    run: edge_sample,
+};
+
+/// Most edges and points one geometry.edge.sample samples.
+const MAX_SAMPLE_EDGES: usize = 2000;
+const MAX_SAMPLE_POINTS: usize = 100_000;
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EdgeSampleRequest {
+    body: String,
+    edge: String,
+    #[serde(default)]
+    fractions: Option<Vec<f64>>,
+    #[serde(default)]
+    count: Option<usize>,
+}
+
+fn edge_sample(s: &mut Session, p: &Value) -> Result<Value> {
+    let requests: Vec<EdgeSampleRequest> = super::req(p, "edges")?;
+    if requests.is_empty() || requests.len() > MAX_SAMPLE_EDGES {
+        return Err(EngineError::invalid("edges", format!("give 1 to {MAX_SAMPLE_EDGES} edges")));
+    }
+    let mut fractions_of = Vec::with_capacity(requests.len());
+    let mut points = 0usize;
+    for (i, r) in requests.iter().enumerate() {
+        let f = match (&r.fractions, r.count) {
+            (Some(f), None) => {
+                if let Some(bad) = f.iter().find(|x| !(0.0..=1.0).contains(*x)) {
+                    return Err(EngineError::invalid(&format!("edges/{i}/fractions"), format!("{bad} is not from 0 to 1")));
+                }
+                f.clone()
+            }
+            (None, Some(n)) if n >= 2 => (0..n).map(|k| k as f64 / (n - 1) as f64).collect(),
+            (None, Some(_)) => return Err(EngineError::invalid(&format!("edges/{i}/count"), "is at least 2 (both ends)".to_string())),
+            _ => return Err(EngineError::invalid(&format!("edges/{i}"), "give one of `fractions` or `count`".to_string())),
+        };
+        points += f.len();
+        if points > MAX_SAMPLE_POINTS {
+            return Err(EngineError::invalid("edges", format!("more than {MAX_SAMPLE_POINTS} points in all")));
+        }
+        fractions_of.push(f);
+    }
+    let design = s.design.as_deref().ok_or_else(|| EngineError::Params("open a design first".into()))?;
+    // each body's named edges once
+    let mut edges_of: std::collections::HashMap<&str, Vec<fieldcraft_geometry::Edge>> = std::collections::HashMap::new();
+    let mut out = Vec::with_capacity(requests.len());
+    for (r, fractions) in requests.iter().zip(&fractions_of) {
+        let shape = design.body(&r.body).ok_or_else(|| EngineError::Params(format!("the design has no body `{}`", r.body)))?;
+        if !edges_of.contains_key(r.body.as_str()) {
+            edges_of.insert(r.body.as_str(), shape.edges()?);
+        }
+        let edge = edges_of[r.body.as_str()]
+            .iter()
+            .find(|e| e.name == r.edge)
+            .ok_or_else(|| EngineError::Params(format!("body `{}` has no edge `{}` (geometry.bodies lists its edges)", r.body, r.edge)))?;
+        let samples = shape.sample_edge(edge, fractions)?;
+        out.push(json!({
+            "body": r.body,
+            "edge": r.edge,
+            "length": samples.length,
+            "points": samples.points,
+            "tangents": samples.tangents,
+            "exact": samples.exact,
+        }));
+    }
+    Ok(json!({"edges": out}))
+}
 
 pub const CHECK: CommandSpec = CommandSpec {
     id: "geometry.check",
@@ -85,7 +181,7 @@ pub const TESSELLATE: CommandSpec = CommandSpec {
 pub const IMPORT_MESH: CommandSpec = CommandSpec {
     id: "geometry.import.mesh",
     label: "Import Triangle Mesh",
-    params: r#"{"path": "part.stl", "unit"?: "in"} — adds a triangle file as surfaces, for display, reference and fluid obstacles (they are never volume-meshed: mesh the CAD file instead): each build item of a 3MF package, whose triangles keep their B-rep face tags (docs/formats/tagged-mesh.md), or each mesh of an STL, OBJ, PLY or glTF file (one face each). `unit` (a length unit of the form's list: micrometres, millimetres, centimetres, metres, inches or feet, by symbol such as µm, in or m; default millimetres) is the unit of a file that states none (STL, OBJ, PLY, a 3MF without one) and is kept with the model, so opening it again reads the file alike; a 3MF that states its unit, and glTF (metres by its specification), are read in their own, and a `unit` for them is an error. An STL is binary of exactly 84 + 50·n bytes for its header's n triangles, or ASCII; every coordinate must be a finite number. Replies the `surfaces` added, the `unit` read in and the bounding box's `size` in the display units (what shows a wrong unit), and passes on what the reader said that left nothing out; a reader that left geometry out (an OBJ line, a PLY face, a glTF part or placement past its caps) refuses the file"#,
+    params: r#"{"path": "part.stl", "unit"?: "in"} — adds a triangle file as surfaces, for display, reference and fluid obstacles (they are never volume-meshed: mesh the CAD file instead): each build item of a 3MF package, whose triangles keep their B-rep face tags (docs/formats/tagged-mesh.md), or each mesh of an STL, OBJ, PLY or glTF file (one face each). When `path` is allowed by the session's folder roots, the file is not found on disk, and `path` matches a mesh copy embedded in the opened model, that embedded copy is opened instead with a warning in `warnings`. `unit` (a length unit of the form's list: micrometres, millimetres, centimetres, metres, inches or feet, by symbol such as µm, in or m; default millimetres) is the unit of a file that states none (STL, OBJ, PLY, a 3MF without one) and is kept with the model, so opening it again reads the file alike; a 3MF that states its unit, and glTF (metres by its specification), are read in their own, and a `unit` for them is an error. An STL is binary of exactly 84 + 50·n bytes for its header's n triangles, or ASCII; every coordinate must be a finite number. Replies the `surfaces` added, the `unit` read in and the bounding box's `size` in the display units (what shows a wrong unit), and passes on what the reader said that left nothing out; a reader that left geometry out (an OBJ line, a PLY face, a glTF part or placement past its caps) refuses the file"#,
     form: Some(super::forms::IMPORT_MESH),
     kind: CommandKind::Model,
     requires: &[],
@@ -101,10 +197,24 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
             _ => return Err(EngineError::Params(r#"`model` must be "keep" or "new""#.into())),
         },
     };
-    let path = super::path_param(p, "path")?;
-    let checked = s.checked_path(path, Access::Read)?;
+    let path = super::typed_path::resolve(super::path_param(p, "path")?);
+    let path = path.as_str();
     // A symlink's name selects the reader, including when the saved model reopens its source.
-    let bytes = super::file::read_file(&checked, design_file_limit(path) as u64)?;
+    let mut fallback_warning = None;
+    let checked = s.checked_path(path, Access::Read)?;
+    let bytes = match super::file::read_file(&checked, design_file_limit(path) as u64) {
+        Ok(b) => b,
+        Err(e @ EngineError::File(fieldcraft_io::Error::Io(_))) if super::typed_path::is_not_found(std::path::Path::new(&checked)) => {
+            match s.embedded_design_bytes(path) {
+                Some(copy) => {
+                    fallback_warning = Some(format!("design `{path}` was not found ({e}); the copy embedded in the model was opened instead"));
+                    copy.to_vec()
+                }
+                None => return Err(e),
+            }
+        }
+        Err(e) => return Err(e),
+    };
     let source = SourceFile::of(super::file::absolute(path), &bytes)?;
     let (opened, import_warnings) = open_geometry(path, &bytes)?;
     // The model's partitions cut the design again (a new model has none), and its names are
@@ -116,6 +226,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
         super::names::reconcile(&mut s.model, None, &opened, cut)?
     };
     let mut fit = fit(s, &design);
+    let surface_bodies: Vec<String> = design.bodies.iter().filter(|b| super::hex::is_surface_body(b)).map(|b| b.name.clone()).collect();
     if new_model {
         let mut model = Model::default();
         model.set_display_units(s.model.display_units().cloned());
@@ -130,13 +241,25 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
         fit.sets.clear();
         fit.seeds.clear();
     }
+    let mut warnings: Vec<String> = import_warnings
+        .into_iter()
+        .chain(fallback_warning)
+        .chain(design.errors.iter().map(|e| e.warning()))
+        .chain(names.warnings())
+        .chain(surface_bodies.iter().map(|b| surface_body_note(b)))
+        .collect();
+    if let Err(e) = super::instances::sync_model_instances(&mut s.model, &design, true) {
+        let _ = s.model.set_instances(Vec::new());
+        warnings.push(format!("the design's instances could not be synced ({e})"));
+    }
     let out = json!({
         "name": design.name,
         "bodies": design.bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(),
         "errors": design.errors.iter().map(|e| json!({"feature": e.feature, "message": e.message, "bodies": e.bodies})).collect::<Vec<_>>(),
         // Shown with the open: a body that differs from the design is never silent.
         // So is a definition whose name the design no longer has, or one it now names otherwise.
-        "warnings": import_warnings.into_iter().chain(design.errors.iter().map(|e| e.warning())).chain(names.warnings()).collect::<Vec<_>>(),
+        "warnings": warnings,
+        "surface_bodies": surface_bodies,
         "model": if new_model { "new" } else { "kept" },
         "related": fit.related,
         "renamed": names.json()["renamed"],
@@ -151,6 +274,13 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     s.design = Some(Arc::new(design));
     s.sources.design = Some(source);
     Ok(out)
+}
+
+/// What opening a surface body means for meshing: it is open by design, not broken.
+fn surface_body_note(body: &str) -> String {
+    format!(
+        "body `{body}` is a surface body: open by design, it encloses no volume. Mesh its faces with shell elements (mesh.shell); tet and hex meshes fill a closed solid only"
+    )
 }
 
 /// How the model's geometry references fit a design about to become the geometry.
@@ -225,24 +355,94 @@ fn bodies(s: &mut Session, p: &Value) -> Result<Value> {
     {
         return Err(EngineError::Params(format!("no body `{name}` in the open design")));
     }
+    let mut by_body: std::collections::HashMap<&str, &fieldcraft_model::PartInstance> = std::collections::HashMap::new();
+    for inst in design.instances() {
+        for name in &inst.bodies {
+            by_body.insert(name.as_str(), inst);
+        }
+    }
     let mut out = Vec::with_capacity(if body.is_some() { 1 } else { design.bodies.len() });
     for b in design.bodies.iter().filter(|b| body.is_none_or(|name| b.name == name)) {
         let named = |e: fieldcraft_geometry::Error| EngineError::Context { context: format!("body `{}`", b.name), source: Box::new(e.into()) };
-        let m = b.measure().map_err(named)?;
-        let edges: Vec<Value> = b.edges().map_err(named)?.iter().map(|e| json!({"name": e.name, "length": e.length()})).collect();
-        let vertices: Vec<Value> = b.vertices().map_err(named)?.iter().map(|v| json!({"name": v.name, "point": v.point})).collect();
-        out.push(json!({
+        // One body that cannot be measured (a face the kernel cannot classify) does not hide the
+        // others: the reply keeps a failed entry and names its body; asking for that one body
+        // alone still fails with the body's own error.
+        let m = match b.measure().map_err(named) {
+            Ok(m) => m,
+            Err(e) if body.is_none() => {
+                out.push(json!({"name": b.name, "failed": e.to_string()}));
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let mut entry = json!({
             "name": b.name,
+            "suppressed": s.model.is_body_suppressed(&b.name),
             "volume": m.volume,
             "area": m.area,
             "centroid": m.centroid,
             "bbox": [m.bbox_min, m.bbox_max],
-            "faces": b.faces().iter().map(|f| json!({"name": f.name, "exact": f.exact})).collect::<Vec<_>>(),
-            "edges": edges,
-            "vertices": vertices,
-        }));
+            "faces": b
+                .faces()
+                .iter()
+                .map(|f| if f.members.is_empty() { json!({"name": f.name, "exact": f.exact}) } else { json!({"name": f.name, "exact": f.exact, "members": f.members}) })
+                .collect::<Vec<_>>(),
+        });
+        let inst = by_body.get(b.name.as_str()).copied().or_else(|| design.source_of(&b.name).and_then(|src| by_body.get(src).copied()));
+        if let Some(inst) = inst {
+            entry["instance"] = json!({"id": inst.id, "name": inst.name, "path": inst.path, "component": inst.component});
+        }
+        // Edges and vertices are placed on a tessellation: a body SolidCraft cannot tessellate
+        // is still listed, with why, so one such part does not hide the rest of an assembly.
+        match b.edges_and_vertices() {
+            Ok((edges, vertices)) => {
+                entry["edges"] = edges.iter().map(|e| json!({"name": e.name, "length": e.length()})).collect();
+                entry["vertices"] = vertices.iter().map(|v| json!({"name": v.name, "point": v.point})).collect();
+            }
+            Err(e) => {
+                entry["edges"] = json!([]);
+                entry["vertices"] = json!([]);
+                entry["error"] = json!(e.to_string());
+            }
+        }
+        out.push(entry);
     }
     Ok(Value::Array(out))
+}
+
+/// The `bodies` list of suppress/include.
+fn body_names(p: &Value) -> Result<Vec<String>> {
+    let list: Vec<String> = super::opt(p, "bodies")?.ok_or_else(|| EngineError::param("bodies", ProblemKind::Required))?;
+    if list.is_empty() {
+        return Err(EngineError::invalid("bodies", "name at least one body"));
+    }
+    Ok(list)
+}
+
+fn suppress(s: &mut Session, p: &Value) -> Result<Value> {
+    let names = body_names(p)?;
+    let design = s.design.as_deref().ok_or_else(|| EngineError::Params("open a design first".into()))?;
+    let mut added = Vec::new();
+    let mut missing = Vec::new();
+    for n in &names {
+        if design.bodies.iter().any(|b| &b.name == n) {
+            added.push(n.clone());
+        } else {
+            missing.push(n.clone());
+        }
+    }
+    s.model.suppress_bodies(added.clone())?;
+    let suppressed: Vec<String> = s.model.suppressed_bodies().map(str::to_string).collect();
+    Ok(json!({"added": added, "missing": missing, "suppressed": suppressed}))
+}
+
+fn include(s: &mut Session, p: &Value) -> Result<Value> {
+    let names = body_names(p)?;
+    let suppressed_before: Vec<String> = s.model.suppressed_bodies().map(str::to_string).collect();
+    let (removed, missing): (Vec<String>, Vec<String>) = names.iter().cloned().partition(|n| suppressed_before.contains(n));
+    s.model.include_bodies(&removed);
+    let suppressed: Vec<String> = s.model.suppressed_bodies().map(str::to_string).collect();
+    Ok(json!({"removed": removed, "missing": missing, "suppressed": suppressed}))
 }
 
 fn features(s: &mut Session, p: &Value) -> Result<Value> {
@@ -579,7 +779,7 @@ fn tessellate(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn import_mesh(s: &mut Session, p: &Value) -> Result<Value> {
-    let path = super::file_param(s, p, "path", Access::Read)?;
+    let raw_path = super::typed_path::resolve(super::path_param(p, "path")?);
     if s.sources.meshes.len() >= fieldcraft_io::MAX_MESH_SOURCES {
         return Err(EngineError::Params(format!("a model imports at most {} meshes", fieldcraft_io::MAX_MESH_SOURCES)));
     }
@@ -591,9 +791,26 @@ fn import_mesh(s: &mut Session, p: &Value) -> Result<Value> {
             Some(unit)
         }
     };
-    let bytes = super::file::read_file(&path, tagged_mesh::MAX_FILE_BYTES as u64)?;
+    let mut fallback_warning = None;
+    let checked = s.checked_path(&raw_path, Access::Read)?;
+    let (path, bytes) = match super::file::read_file(&checked, tagged_mesh::MAX_FILE_BYTES as u64) {
+        Ok(b) => (checked, b),
+        Err(e @ EngineError::File(fieldcraft_io::Error::Io(_))) if super::typed_path::is_not_found(std::path::Path::new(&checked)) => {
+            match s.embedded_mesh_bytes(&raw_path) {
+                Some(copy) => {
+                    fallback_warning = Some(format!("mesh `{raw_path}` was not found ({e}); the copy embedded in the model was opened instead"));
+                    (raw_path, copy.to_vec())
+                }
+                None => return Err(e),
+            }
+        }
+        Err(e) => return Err(e),
+    };
     let source = SourceFile::of(super::file::absolute(&path), &bytes)?.with_unit(unit.as_ref().map(|u| u.symbol().to_string()))?;
     let triangles::Read { surfaces, mut warnings } = triangles::read_surfaces(&path, &bytes, unit.as_ref())?;
+    if let Some(w) = fallback_warning {
+        warnings.insert(0, w);
+    }
     // The unit read in and the size it gives, in the display units: what shows a wrong unit.
     let used = unit.as_ref().map_or("mm", Unit::symbol).to_string();
     let size = extent(&surfaces);
@@ -644,6 +861,33 @@ pub(crate) mod tests {
         (dir, s)
     }
 
+    /// A design of surface bodies only (an open cylinder and a flat patch, a midsurface model)
+    /// says so on opening, and that shell elements mesh it; a solid says nothing of the kind.
+    #[test]
+    fn opening_surface_bodies_says_they_are_open_by_design() {
+        let commands = json!([
+            {"command": "sketch.create", "params": {"plane": "XY"}},
+            {"command": "sketch.circle.center", "params": {"center": [0, 0], "radius": 100}},
+            {"command": "sketch.finish", "params": {}},
+            {"command": "surface.extrude", "params": {"distance": "300 mm"}},
+            {"command": "sketch.create", "params": {"plane": "XY"}},
+            {"command": "sketch.rectangle.two_point", "params": {"p0": [-150, -150], "p1": [150, 150]}},
+            {"command": "sketch.finish", "params": {}},
+            {"command": "surface.patch", "params": {}},
+        ]);
+        let bytes = fieldcraft_geometry::script_design(&commands.to_string()).unwrap();
+        let (_dir, path) = crate::tests::design_file(&bytes);
+        let mut s = Session::default();
+        let r = s.execute("geometry.open", &json!({"path": path})).unwrap();
+        assert_eq!(r["surface_bodies"], r["bodies"], "{r}");
+        let notes: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|w| w.contains("surface body")).collect();
+        assert_eq!(notes.len(), 2, "{r}");
+        assert!(notes.iter().all(|w| w.contains("open by design") && w.contains("no volume") && w.contains("mesh.shell")), "{notes:?}");
+        let (_dir, path) = crate::tests::sample_design_file(&fieldcraft_geometry::sample::Plate::default());
+        let r = Session::default().execute("geometry.open", &json!({"path": path})).unwrap();
+        assert_eq!(r["surface_bodies"], json!([]), "{r}");
+    }
+
     fn kinds(r: &Value) -> Vec<&str> {
         r["findings"].as_array().unwrap().iter().map(|f| f["kind"].as_str().unwrap()).collect()
     }
@@ -670,6 +914,155 @@ pub(crate) mod tests {
         assert!(error.contains("Missing"), "{error}");
         assert!(s.execute("geometry.bodies", &json!({"body": 42})).is_err());
         assert_eq!(s.journal.len(), journal, "queries must not change the model");
+    }
+
+    /// A suppressed body leaves every default mesh, can still be meshed by name, and returns.
+    #[test]
+    fn a_suppressed_body_is_left_out_of_default_meshing_and_can_be_included_again() {
+        let (_dir, mut s) = design(json!([
+            {"command": "solid.box", "params": {"length": 40, "width": 20, "height": 10, "body_name": "Base"}},
+            {"command": "solid.box", "params": {"length": 10, "width": 10, "height": 5, "body_name": "Other"}},
+        ]));
+        let r = s.execute("geometry.bodies.suppress", &json!({"bodies": ["Other"]})).unwrap();
+        assert_eq!((r["added"].clone(), r["suppressed"].clone()), (json!(["Other"]), json!(["Other"])), "{r}");
+        let all = s.execute("geometry.bodies", &json!({})).unwrap();
+        let other = all.as_array().unwrap().iter().find(|b| b["name"] == "Other").unwrap();
+        assert_eq!(other["suppressed"], json!(true), "{all}");
+        let m = s.execute("mesh.tet.generate", &json!({"size": 8.0, "tolerance": 0.2})).unwrap();
+        let meshed: Vec<&str> = m["bodies"].as_array().unwrap().iter().map(|b| b["body"].as_str().unwrap()).collect();
+        assert_eq!(meshed, ["Base"], "{m}");
+        let m = s.execute("mesh.tet.generate", &json!({"body": "Other", "size": 4.0, "tolerance": 0.1})).unwrap();
+        assert_eq!(m["bodies"][0]["body"], "Other");
+        let r = s.execute("geometry.bodies.include", &json!({"bodies": ["Other"]})).unwrap();
+        assert_eq!((r["removed"].clone(), r["suppressed"].clone()), (json!(["Other"]), json!([])), "{r}");
+        assert_eq!(s.execute("geometry.bodies", &json!({"body": "Other"})).unwrap()[0]["suppressed"], json!(false));
+    }
+
+    /// A STEP file of two bodies: a round rod (radius 5 mm, 10 mm long) and a flat sheet whose
+    /// outline crosses itself, which SolidCraft refuses to tessellate.
+    const ROD_AND_CROSSED_SHEET: &str = r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('a rod, and a flat sheet whose outline crosses itself'),'2;1');
+FILE_NAME('rod-and-sheet.step','2026-11-30T00:00:00',(''),(''),'','','');
+FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));
+ENDSEC;
+DATA;
+#1=CARTESIAN_POINT('',(0.,0.,0.));
+#2=DIRECTION('',(0.,0.,1.));
+#3=DIRECTION('',(1.,0.,0.));
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);
+#5=CARTESIAN_POINT('',(0.,0.,10.));
+#6=AXIS2_PLACEMENT_3D('',#5,#2,#3);
+#7=CIRCLE('',#4,5.);
+#8=CIRCLE('',#6,5.);
+#9=CARTESIAN_POINT('',(5.,0.,0.));
+#10=CARTESIAN_POINT('',(5.,0.,10.));
+#11=VERTEX_POINT('',#9);
+#12=VERTEX_POINT('',#10);
+#13=EDGE_CURVE('',#11,#11,#7,.T.);
+#14=EDGE_CURVE('',#12,#12,#8,.T.);
+#15=DIRECTION('',(0.,0.,1.));
+#16=VECTOR('',#15,1.);
+#17=LINE('',#9,#16);
+#18=EDGE_CURVE('',#11,#12,#17,.T.);
+#20=ORIENTED_EDGE('',*,*,#13,.T.);
+#21=ORIENTED_EDGE('',*,*,#18,.T.);
+#22=ORIENTED_EDGE('',*,*,#14,.F.);
+#23=ORIENTED_EDGE('',*,*,#18,.F.);
+#24=EDGE_LOOP('',(#20,#21,#22,#23));
+#25=FACE_OUTER_BOUND('',#24,.T.);
+#26=CYLINDRICAL_SURFACE('',#4,5.);
+#27=ADVANCED_FACE('',(#25),#26,.T.);
+#30=ORIENTED_EDGE('',*,*,#13,.F.);
+#31=EDGE_LOOP('',(#30));
+#32=FACE_OUTER_BOUND('',#31,.T.);
+#33=PLANE('',#4);
+#34=ADVANCED_FACE('',(#32),#33,.F.);
+#40=ORIENTED_EDGE('',*,*,#14,.T.);
+#41=EDGE_LOOP('',(#40));
+#42=FACE_OUTER_BOUND('',#41,.T.);
+#43=CARTESIAN_POINT('',(0.,0.,10.0));
+#44=AXIS2_PLACEMENT_3D('',#43,#2,#3);
+#45=PLANE('',#44);
+#46=ADVANCED_FACE('',(#42),#45,.T.);
+#50=CLOSED_SHELL('',(#27,#34,#46));
+#51=MANIFOLD_SOLID_BREP('Rod',#50);
+#60=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));
+#61=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));
+#62=(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT());
+#63=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-6),#60,'distance_accuracy_value','');
+#64=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#63))GLOBAL_UNIT_ASSIGNED_CONTEXT((#60,#61,#62))REPRESENTATION_CONTEXT('',''));
+#65=SHAPE_REPRESENTATION('',(#51,#136,#4),#64);
+#70=APPLICATION_CONTEXT('automotive design');
+#71=PRODUCT_CONTEXT('',#70,'mechanical');
+#72=PRODUCT('Rod','Rod','',(#71));
+#73=PRODUCT_DEFINITION_FORMATION('','',#72);
+#74=PRODUCT_DEFINITION_CONTEXT('part definition',#70,'design');
+#75=PRODUCT_DEFINITION('design','',#73,#74);
+#76=PRODUCT_DEFINITION_SHAPE('','',#75);
+#77=SHAPE_DEFINITION_REPRESENTATION(#76,#65);
+#101=CARTESIAN_POINT('',(0.0,0.0,0.));
+#102=CARTESIAN_POINT('',(10.0,10.0,0.));
+#103=CARTESIAN_POINT('',(10.0,0.0,0.));
+#104=CARTESIAN_POINT('',(0.0,6.0,0.));
+#105=VERTEX_POINT('',#101);
+#106=VERTEX_POINT('',#102);
+#107=VERTEX_POINT('',#103);
+#108=VERTEX_POINT('',#104);
+#109=DIRECTION('',(0.7071067811865475,0.7071067811865475,0.));
+#110=DIRECTION('',(0.0,-1.0,0.));
+#111=DIRECTION('',(-0.8574929257125441,0.5144957554275265,0.));
+#112=LINE('',#101,#113);
+#113=VECTOR('',#109,1.);
+#114=LINE('',#102,#115);
+#115=VECTOR('',#110,1.);
+#116=LINE('',#103,#117);
+#117=VECTOR('',#111,1.);
+#118=LINE('',#104,#119);
+#119=VECTOR('',#137,1.);
+#137=DIRECTION('',(0.0,-1.0,0.));
+#120=EDGE_CURVE('',#105,#106,#112,.T.);
+#121=EDGE_CURVE('',#106,#107,#114,.T.);
+#122=EDGE_CURVE('',#107,#108,#116,.T.);
+#123=EDGE_CURVE('',#108,#105,#118,.T.);
+#124=ORIENTED_EDGE('',*,*,#120,.T.);
+#125=ORIENTED_EDGE('',*,*,#121,.T.);
+#126=ORIENTED_EDGE('',*,*,#122,.T.);
+#127=ORIENTED_EDGE('',*,*,#123,.T.);
+#128=EDGE_LOOP('',(#124,#125,#126,#127));
+#129=FACE_OUTER_BOUND('',#128,.T.);
+#130=DIRECTION('',(0.,0.,1.));
+#131=DIRECTION('',(1.,0.,0.));
+#132=AXIS2_PLACEMENT_3D('',#101,#130,#131);
+#133=PLANE('',#132);
+#134=ADVANCED_FACE('',(#129),#133,.T.);
+#135=OPEN_SHELL('',(#134));
+#136=SHELL_BASED_SURFACE_MODEL('BowTie',(#135));
+ENDSEC;
+END-ISO-10303-21;
+"#;
+
+    /// One body SolidCraft cannot tessellate does not hide the others: every body is listed, the
+    /// refused one with its measures, no edges or vertices, and why.
+    #[test]
+    fn bodies_lists_every_body_when_one_cannot_be_tessellated() {
+        let dir = std::env::temp_dir().join(format!("fieldcraft-bodies-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rod-and-sheet.step");
+        std::fs::write(&path, ROD_AND_CROSSED_SHEET).unwrap();
+        let mut s = Session::default();
+        s.execute("geometry.open", &json!({"path": path.to_str().unwrap()})).unwrap();
+        let listed = s.execute("geometry.bodies", &json!({})).unwrap();
+        let bodies = listed.as_array().unwrap();
+        assert_eq!(bodies.len(), 2, "{listed}");
+        let rod = bodies.iter().find(|b| b["name"] == "Rod").unwrap();
+        assert!(rod.get("error").is_none(), "{rod}");
+        assert_eq!(rod["edges"].as_array().unwrap().len(), 3, "{rod}");
+        let sheet = bodies.iter().find(|b| b["name"] == "BowTie").unwrap();
+        assert!(sheet["error"].as_str().unwrap().contains("tessellat"), "{sheet}");
+        assert!(sheet["edges"].as_array().unwrap().is_empty() && sheet["vertices"].as_array().unwrap().is_empty(), "{sheet}");
+        assert_eq!(sheet["faces"].as_array().unwrap().len(), 1, "{sheet}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A design opened as a new model over a sample is untitled, not the sample; undo brings the
@@ -1037,6 +1430,41 @@ pub(crate) mod tests {
         assert_eq!(of(&reopened), of(&s));
         let e = s.execute("geometry.open", &json!({"path": path("tet.stl")})).unwrap_err().to_string();
         assert!(e.contains("`tet.stl` is triangles without a B-rep"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod edge_sample_tests {
+    use serde_json::json;
+
+    /// The sample plate's edges sampled in one call: a straight edge's ends are its own, a hole's
+    /// rim is sampled on its circle, and bad requests are refused by path.
+    #[test]
+    fn edges_are_sampled_in_one_call_on_their_curves() {
+        let (mut s, dir) = super::super::datum::tests::plate();
+        let shape = s.design.as_ref().unwrap().bodies[0].clone();
+        let body = shape.name.clone();
+        let edges: Vec<String> = shape.edges().unwrap().into_iter().map(|e| e.name).collect();
+        assert!(!edges.is_empty());
+        let r = s
+            .execute("geometry.edge.sample", &json!({"edges": edges.iter().map(|e| json!({"body": body, "edge": e, "count": 5})).collect::<Vec<_>>()}))
+            .unwrap();
+        let out = r["edges"].as_array().unwrap();
+        assert_eq!(out.len(), edges.len());
+        for e in out {
+            assert_eq!(e["points"].as_array().unwrap().len(), 5, "{e}");
+            assert!(e["length"].as_f64().unwrap() > 0.0, "{e}");
+            for t in e["tangents"].as_array().unwrap() {
+                let n: f64 = t.as_array().unwrap().iter().map(|c| c.as_f64().unwrap().powi(2)).sum::<f64>().sqrt();
+                assert!((n - 1.0).abs() < 1e-9, "{t}");
+            }
+        }
+        let mut bad = |p: serde_json::Value| s.execute("geometry.edge.sample", &p).unwrap_err().to_string();
+        assert!(bad(json!({"edges": []})).contains("edges"));
+        assert!(bad(json!({"edges": [{"body": body, "edge": edges[0], "fractions": [1.5]}]})).contains("at most 1"));
+        assert!(bad(json!({"edges": [{"body": body, "edge": edges[0]}]})).contains("give one of"));
+        assert!(bad(json!({"edges": [{"body": body, "edge": "nope", "count": 2}]})).contains("has no edge"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

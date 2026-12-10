@@ -109,7 +109,7 @@ The meshers have a regression gate of the same kind: every part of the meshing t
 (`tests/corpus`, docs/meshing/corpus.md) has a `fixture.json` with each stage's outcome and its
 deterministic measures, in the oracle's format, and every tet mesh the corpus makes is checked
 against validity invariants that do not depend on the mesher's own gate. `cargo xtask corpus` and
-the heavy test `corpus_matches_its_fixtures` (CI's heavy job) fail when a part moves from its
+the heavy test `corpus_matches_its_fixtures` (the monthly heavy run) fail when a part moves from its
 fixture or a mesh breaks an invariant; `cargo xtask corpus --bless <part>` rewrites a fixture.
 docs/meshing/corpus.md gives the bands and the rules for blessing.
 
@@ -157,9 +157,59 @@ showcase examples, are listed in [What works](manual/fluid/what-works.md). Large
 them: its measured errors, what blocks published accuracy and the options are in
 [RFC 0003](rfc/0003-lbm-les-roadmap.md) (the LBM-LES work is parked as of 2026-11-26).
 
+## Finite-volume flow
+
+The cases of `crates/fv/tests` (the CPU solver) and `crates/fv-gpu/tests` (the device against the CPU).
+A test marked heavy or nightly is `#[ignore]`d; its gate representative runs in the trunk gate. The
+method and the GPU step are on the [finite-volume page](manual/fluid/finite-volume.md).
+
+| Case | Reference | Check | Test |
+|---|---|---|---|
+| Uniform stream on distorted hex and wedge cells | Free stream | Preserved to rounding | `flows::uniform_stream_is_preserved_on_distorted_cells` |
+| Plane Couette flow | Closed form | Linear profile exact | `flows::couette_profile_is_exact` |
+| Plane Poiseuille flow | Closed form | Second order in the spacing | `flows::poiseuille_profile_is_second_order` |
+| Taylor–Green vortex, viscous decay | Closed form, e^(−2νt) | Second order, 16 to 32 cells (heavy: to 64) | `flows::taylor_green_decays_at_second_order_coarse` |
+| Taylor–Green vortex, inviscid | Energy drift | Order above 0.9 in Δt and above 3.6 in h | `flows::inviscid_taylor_green_energy_drift_and_its_order` |
+| Plane sound wave, speed | Scheme's own symbol | Within 0.2 % at 25, 50, 100 points per wavelength; order at least 1.8 | `acoustics::plane_wave_speed_matches_the_symbol` |
+| Plane sound wave, inviscid loss | Scheme's own symbol | Within 1 % at 10 and 20 points per wavelength | `acoustics::plane_wave_loss_matches_the_symbol` |
+| Plane sound wave, viscous decay | ν k² | Within 2 % at 20 and 40 points per wavelength | `acoustics::plane_wave_decays_at_nu_k_squared` |
+| Gaussian pulse (Suss et al. 2023) | Hankel transform, closed form | L² error second order (heavy: 50 and 100 cells per L) | `acoustics::gaussian_pulse_is_second_order` |
+| Viscous limit | Scheme's bound | A step past 3/4 of the AB2 limit is refused; one at it runs stable for 200 steps | `stability::time_step_past_the_viscous_limit_is_refused`, `stability::time_step_at_the_viscous_limit_is_stable` |
+| Density ripple on a stream | No growth | Sound speeds 5, 20, 80 | `stability::ripple_on_a_stream_does_not_grow` |
+| Skewed cells at rest | No growth | Acoustic CFL 2.5 (heavy: 0.25, 2.5, 25; 13° and 42°) | `stability::skewed_cells_at_rest_are_stable` |
+| Two-pass stability region | Scalar model | 3/4 inside the region at convective number ½; 0.9 outside | `stability::the_viscous_number_limit_is_inside_the_pair_region` |
+| Checkerboard pressure | Filter | Passes the filtered flux on a periodic box | `stability::checkerboard_pressure_passes_the_filter` |
+| Walled wedge corners | Closed form, linear pressure | Corner gradients recovered; only wall faces extend a corner | `walled_wedge::corner_cells_recover_a_linear_pressure_gradient`, `walled_wedge::only_wall_faces_extend_a_corner` |
+| Annular Couette | Closed form, Couette torque | No pressure moment at 4 radial cells; torque and profile orders on 4, 8, 16 (heavy) | `annulus::annular_couette_pressure_has_no_moment`, `annulus::annular_couette_torque_and_profile_three_grids` |
+| Convected vortex, periodic | Exact translation | Second order over one flow-through: heavy, 25 and 50 cells per L, and heavy, 50 and 100; nightly, five flow-throughs with order at least 1.8 from 100 to 200 cells per L | `vortex::convected_vortex_periodic_is_second_order`, `vortex::convected_vortex_one_flow_through_finer`, `vortex::nightly_convected_vortex_five_flow_throughs` |
+| Convected vortex through a receiver port | Exact translation | No further from the exact solution than on the periodic box at 25 cells per L; heavy: second order | `vortex::vortex_through_a_receiver_port_reflects_nothing`, `vortex::vortex_through_a_receiver_port_is_second_order` |
+| Lid-driven cavity, Re 100 | Ghia, Ghia & Shin 1982, Table I | Coarse run to t = 30 with mass conserved; heavy: 32 nearer Ghia than 16; nightly: 64 within 2 % of u_min and 0.02 of its height | `cavity::cavity_re100_coarse_runs`, `cavity::cavity_re100_approaches_ghia`, `cavity::nightly_cavity_re100_centreline_minimum` |
+| Schäfer–Turek 2D-1 (steady, Re 20) | Schäfer & Turek 1996 | Nightly, 32 cells: c_D 5.57–5.59 holds; c_L and Δp miss their bands (floors below) | `cylinder::nightly_schaefer_turek_2d1` |
+| Schäfer–Turek 2D-2 (periodic, Re 100) | Schäfer & Turek 1996 | Nightly, 32 cells: c_L,max 0.99–1.01 and St 0.295–0.305 hold; c_D,max misses (ceiling below) | `cylinder::nightly_schaefer_turek_2d2` |
+| Cylinder channel mesh | Watertight and tagged | Gate; coarse run stable (heavy) | `cylinder::cylinder_mesh_is_watertight_and_tagged`, `cylinder::cylinder_channel_coarse_run_is_stable` |
+| Cost per cell-step | Report | Prints µs per cell-step on 32³ and 48³ boxes and a shell (no assertion) | `cost::measured_cost` (heavy) |
+
+Known misses, recorded in the tests so a regression fails:
+
+- Plane sound wave loss at 10 points per wavelength: 0.94 % of the symbol's value, against the 0.1 % bar.
+  The test keeps the loss within 1 % of the symbol's value there, so a larger loss fails.
+- 2D-1 at 32 cells: c_L and Δp below their bands. The floors are c_L 0.0101 and Δp 0.1165.
+- 2D-2 at 32 cells: c_D,max above its band. The ceiling is 3.2461.
+
+The GPU crate's tests (`crates/fv-gpu/tests`) run on the device the adapter policy picks:
+
+| Test file | Check |
+|---|---|
+| `device.rs` | Fields read back the bits written; `check_state` flags NaN, infinities and non-positive densities; the calibration copy; no device is its own error |
+| `kernels.rs` | Each dispatch within u·e of its Rust twin on both parities and both Adams–Bashforth weights; sweeps 0, 1 and the last; each kernel twice bit-identical |
+| `solve.rs` | The device's pressure solve within its residual bound; the solution within the CPU reference's bound; more sweeps change it within the bound; two solves bit-identical |
+| `step.rs` | The step follows the CPU step on every case; chunking does not change the bits; two runs bit-identical; inflow and receiver ports refused "not supported yet"; a non-finite value, the step limit and a cancel stop the run; values past single precision refused at upload |
+| `twin.rs` | The twin is the CPU step; its sweeps are the CPU line solve; the tracked f64 values carry a finite error bound |
+| `throughput.rs` | Heavy: the full step on a million-cell wall shell under 1 µs per cell-step on a hardware adapter; cells per second; where the time goes. Gate: a small zone's cost report |
+
 ## Long studies
 
-Some studies take hours and run in no CI job; the heavy job (`cargo xtask test --heavy`, 60
+Some studies take hours and run in no CI job; the monthly heavy run (`cargo xtask test --heavy`, 60
 minutes) runs a bounded regression of each instead, and each study is run by hand when the
 physics under it changes. The study's test stays `#[ignore]`d and returns at once unless its
 environment variable is set, so `--heavy` passes over it.
@@ -306,6 +356,46 @@ constant), so the more rows lie in the log layer, the closer the offset comes to
   since the law's own error grows with y₁/δ. (The finite-difference readings (ν + ν_t) dU/dy of 0.73 to 1.22 are the
   difference quotient's error at one to three cells, not the stress.)
 - Setup warns that τ⁺ 0.5001 to 0.5006 is below 0.508 (the regularized collision's stability note); the bars hold.
+
+**ν̃ held at the wall-resolved solution** (`the_wall_law_column_with_nu_tilde_held_at_the_wall_resolved_solution`,
+heavy; 350 s). The same column at Re_τ 1000.512 with ν̃ held after every step at the wall-resolved 1-D solution's
+(`Flow::hold_sa_nu_tilde`, a test mode), so the momentum equations see the model's own eddy viscosity and the error
+left is the wall layer's: the law at the first node and the link identity on every link. Asserted: the identities
+above, and every node on the profile the identities give without a flow solve, within the run's bars (Δ ≈ 6e-8 u_τ).
+The trunk test holds ν̃ at Prandtl's mixing length κ u_τ y, a field the model did not make, at Re_τ 182.088, N 4.
+
+| N per δ | y₁⁺ | C_f against wall-resolved (predicted) | link 1 → 2 | link 2 → 3 | link 3 → 4 |
+|---|---|---|---|---|---|
+| 16 | 62.5 | −0.760 % (−0.760 %) | +7.96 % | +2.41 % | +1.15 % |
+| 32 | 31.3 | −1.976 % (−1.976 %) | +11.67 % | +2.78 % | +1.28 % |
+| 64 | 15.6 | −5.707 % (−5.707 %) | +23.57 % | +4.39 % | +1.63 % |
+
+The link columns are each link's step against the solution's own over the same rows. The excess falls with the row
+index, not with Δx (8.2, 2.8, 1.4 % for 1/y on links 1, 2, 3), so refining makes it worse while the first node lies
+outside the viscous sublayer: the error of the trapezoid rule on a log profile, most of it on the first link.
+
+**The first link** (`Flow::set_sa_first_link`, `crates/lbm/src/sa_layer.rs`: the first node relaxes with the viscosity
+that makes the link identity step by the law's own layer). Asserted, with ν̃ held as above
+(`the_first_link_with_nu_tilde_held_at_the_wall_resolved_solution`, heavy, 319 s): the identities with that viscosity
+at the first nodes, and every node on the predicted profile within the run's bars. With the model's own ν̃
+(`the_wall_law_channel_with_the_first_link`, heavy, 78 s): the identities; the rest reported. Trunk: refused with the
+hybrid collision and in a checkpoint, off bit for bit the flow without it, and the mixing-length column.
+
+| Re_τ | N per δ | C_f against wall-resolved, ν̃ held: off → on | the model's ν̃: off → on | lattice − law (as run), L∞ (u_τ): off → on |
+|---|---|---|---|---|
+| 182.088 | 6 | — | +9.85 % → +10.13 % | 6.7e-2 → 9.1e-2 |
+| 1000.512 | 10 | — | +2.50 % → +3.18 % | 3.2e-2 → 1.06e-1 |
+| 1000.512 | 16 | −0.760 % → +1.410 % | +1.15 % → +1.98 % | 4.7e-2 → 8.0e-2 |
+| 1000.512 | 32 | −1.976 % → +0.351 % | −0.38 % → +0.91 % | 1.26e-1 → 3.2e-2 |
+| 1000.512 | 64 | −5.707 % → −0.541 % | not run | — |
+
+(The "off" column of the model's own ν̃ is develop's run of the tests above, 2026-12-01.) With ν̃ held, the first link's
+step is the layer's to the quadrature's round-off. What is left against the wall-resolved solution is then the law's
+own error: its first-link step is 5.6, 2.4 and 0.7 % below the solution's at N 16, 32 and 64 (ν̃ in the resolved
+solution falls below κ u_τ y faster than the stress). On the coarser grids the trapezoid error had cancelled part of
+that, so C_f moves away from the wall-resolved value there. With the model's own ν̃, C_f moves up by 0.3 to 1.3
+points at every grid run. The first link removes a lattice error and leaves the law's own; it does not bring these
+grids closer to the wall-resolved model.
 
 ### Wall-modelled LES: Malaspinas & Sagaut at Re_τ 950 (void)
 
@@ -500,6 +590,41 @@ effect was separated: a run of the old setup on the new force would be needed.
 > L_r/D 0.60; with the seed, C_d 1.113 ± 0.012 (recorded 1.113 ± 0.012), St 0.220, L_r/D 2.1
 > (recorded bubble 2.0–2.2 D). The Vreman, no-ramp run without the perturbation gives 1.422. No develop commit moved the
 > number: the difference is the start, and the 1.113 record stands as a start-sensitive result.
+
+### Bluff-body LES noise, 2 × 2 (#1110): all four runs diverge
+
+> Runs of 2026-11-25 on the NVIDIA GB10 (aarch64, GPU, f32), `crates/lbm-gpu/tests/bluff_noise.rs`
+> (`cargo test --release -p fieldcraft-lbm-gpu --test bluff_noise -- --ignored --nocapture`). Cylinder at Re 3900,
+> Hrr collision with Smagorinsky C 0.1, halfway walls, box 24 D × 12 D, one cell of span, convective outlet. **Start:**
+> at rest on the body (the divergence-free stream function of #1106), with the inlet raised from rest over 2.5 T₀
+> (T₀ = 4 L / c_s, the manual's `inlet_ramp`; 20.8 D/U at lattice speed 0.05, 41.6 D/U at 0.10). The ramp is outside
+> the statistics. τ⁺ = ½ + 3 U_lat · cells per D / Re.
+
+| cells per D | U_lat (Mach) | τ⁺ | outcome | divergence (step; D/U) | lattice speed at divergence | |ρ − 1| before it (peak; wake rms) |
+|---|---|---|---|---|---|---|
+| 16 | 0.05 (0.087) | 0.50062 | unstable | 23 232; 72.6 | 0.54 | 5 to 23 %; 0.7 to 10 % (72 D/U) |
+| 16 | 0.10 (0.173) | 0.50123 | unstable | 10 624; 66.4 | 0.54 | 10 to 100 %; 0.07 to 21 % (66 D/U) |
+| 32 | 0.05 (0.087) | 0.50123 | unstable | 25 728; 40.2 | 15 503 | 6 to 16 %; 0.6 to 10 % (40 D/U) |
+| 32 | 0.10 (0.173) | 0.50246 | unstable | 3 841; 12.0 | 0.504 (during the ramp) | 16 to 78 %; 0.07 to 28 % (12 D/U) |
+
+No design point gives a noise statistic: the window from 60 D/U was reached only at 16 cells per D and 0.05, and it
+closed at 72 D/U. The
+impulsive start of the earlier attempt diverged the same way (not kept as a row: the start is the one the product does
+not use for bluff bodies).
+
+Against the expert's linear rates (`lbm-dd/notes/expert-regularized-bound.md`, section 2, Hrr, the largest over the 14
+directions): at 16 cells per D and 0.05 the map has no growing wave at τ⁺ 0.5005 and 0.501; at 0.10 the rate is about
+4 × 10⁻⁵ per step; at 32 cells per D and 0.05 it is below 6 × 10⁻⁷; at 32 and 0.10 about 3 × 10⁻⁵ or less. Taking
+ln(100) e-folds from a 10⁻² departure gives about 1.5 × 10⁵ steps at 3 × 10⁻⁵ per step. The runs diverged in 3 800 to
+25 700 steps. **Inferred, not tested:** the blow-ups are nonlinear and start-up driven (the stream-function start has
+lattice speeds above the inlet's near the body; the 32-cell, 0.10 run failed during its ramp), not the linear
+regularised or hybrid mode. So the expert's rates cannot account for these divergences, and these runs do not measure
+the noise the issue asks about.
+
+What this leaves for #785 step 6 (warn or refuse): the evidence is that the present Hrr/Smagorinsky set-up does not run
+the bluff-body LES cases at these τ⁺ and lattice speeds with this start; it neither confirms nor refutes the noise
+being the linear mode's. A run that separates the two needs the start or the outlet changed first, which is the
+owner's call.
 
 ### Wall-modelled channel at Re_τ 1000 on the regularised collision (#785)
 

@@ -91,11 +91,15 @@ pub const DEVICE_OUTLET_WORDS: usize = 20;
 
 /// Words in a GPU fan/porous header, appended to its flags buffer (lbm-gpu/zones.rs).
 pub const DEVICE_ZONE_WORDS: usize = 20;
+/// Lanes per parallel GPU workgroup. The device's tree reductions require a power of two.
+pub const DEVICE_WORKGROUP_SIZE: u32 = 256;
+const _: () = assert!(DEVICE_WORKGROUP_SIZE.is_power_of_two());
+
 /// Per cell with fans or porous zones, in the GPU flags buffer: its zone, and at most one entry
 /// in a fan's cell list (lbm-gpu/zones.rs).
 const DEVICE_ZONE_CELL: u64 = 2 * F32;
-/// The most padding words of one fan's cell list (a workgroup, less one).
-const DEVICE_FAN_PADDING: u64 = 256;
+/// Bound the padding of one fan's cell list by one workgroup.
+const DEVICE_FAN_PADDING: u64 = DEVICE_WORKGROUP_SIZE as u64;
 
 /// The fewest bytes a cell takes on the host (a GPU run of a flow without heat while it is
 /// prepared): what bounds the cells a machine's memory can hold.
@@ -145,6 +149,7 @@ struct Shape {
     spalart_allmaras: bool,
     wall_model: bool,
     zones: bool,
+    actuator_disks: bool,
     zone_data: u64,
     zone_count: u64,
     conducting: bool,
@@ -194,11 +199,12 @@ impl Shape {
             wall_model,
             gradients,
             spalart_allmaras,
-            zones: !domain.fans.is_empty() || !domain.porous.is_empty(),
-            zone_count: (domain.fans.len() + domain.porous.len()) as u64,
+            zones: !domain.fans.is_empty() || !domain.porous.is_empty() || !domain.actuator_disks.is_empty(),
+            actuator_disks: !domain.actuator_disks.is_empty(),
+            zone_count: (domain.fans.len() + domain.porous.len() + domain.actuator_disks.len()) as u64,
             // Headers, curves, and per fan its table entry, its list's padding and its slots of
             // the partial sums.
-            zone_data: ((domain.fans.len() + domain.porous.len()) as u64 * DEVICE_ZONE_WORDS as u64
+            zone_data: ((domain.fans.len() + domain.porous.len() + domain.actuator_disks.len()) as u64 * DEVICE_ZONE_WORDS as u64
                 + domain.fans.iter().map(|f| 2 * f.curve.len() as u64 + 2 + DEVICE_FAN_PADDING).sum::<u64>())
                 * F32,
             conducting: thermal.is_some_and(|t| !t.solids.is_empty()),
@@ -318,6 +324,10 @@ impl Memory {
         if s.zones {
             // Both ownership per cell and the zones' lists of owned fluid cells.
             flow += 2 * INDEX;
+        }
+        if s.actuator_disks {
+            // Per-cell body force density vector `[f64; 3]` (`zone_push`).
+            flow += 3 * F64;
         }
         // The CPU's gradient velocities are allocated with the flow (none on the host for the GPU).
         let gradients = if s.gradients { GRADIENT_VELOCITY } else { 0 };

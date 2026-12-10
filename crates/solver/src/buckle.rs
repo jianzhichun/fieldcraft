@@ -36,7 +36,7 @@ use crate::analysis::{
 };
 use crate::eigen::{Operator, Wanted, lanczos};
 use crate::ldlt::{Kind, Symmetric};
-use crate::sparse::{Csr, add_block};
+use crate::sparse::{Csr, ElementMatrix, Scatter};
 use crate::system::Mesh;
 use crate::{Error, Limits, Result};
 
@@ -137,6 +137,11 @@ pub fn solve_buckle(model: &Model, step: Option<&str>, limits: &Limits) -> Resul
     let resolved = model.resolve()?;
     crate::system::refuse_contact(model, "buckling")?;
     let mesh = Mesh::new(model, &resolved, limits.max_dofs)?;
+    if !mesh.generalized.is_empty() {
+        return Err(Error::NotSupported(
+            "generalized plane strain sections in buckling steps: their initial-stress stiffness is not implemented".into(),
+        ));
+    }
     if mesh.twist {
         return Err(Error::NotSupported(
             "axisymmetric elements with twist in buckling steps: their initial-stress stiffness is not implemented".into(),
@@ -168,15 +173,20 @@ pub fn solve_buckle(model: &Model, step: Option<&str>, limits: &Limits) -> Resul
     }
     let k = assemble(&mesh, &graph, None)?.k;
     let mut kg = graph.zero_matrix(&mesh.layout);
-    let matrices = fieldcraft_parallel::map_grained(mesh.elements.len(), crate::analysis::GRAIN, |i| -> Result<_> {
-        let e = mesh.elements.get(i).ok_or_else(|| Error::Internal("element index".into()))?;
-        let kernel = e.kernel()?;
-        let stress = stresses.get(&e.label).ok_or_else(|| Error::Internal(format!("element {} has no preload stress", e.label)))?;
-        Ok((kernel.dofs().node, kernel.geometric_stiffness(stress).map_err(|err| Error::element(e.label, err))?.data))
-    });
-    for (e, m) in mesh.elements.iter().zip(matrices) {
-        let (kinds, data) = m?;
-        add_block(&mut kg, &mesh.layout, &e.nodes, kinds, &data)?;
+    let mut scatter = Scatter::new(mesh.layout.slots());
+    for round in fieldcraft_parallel::blocks(mesh.elements.len(), crate::analysis::ROUND) {
+        let elements = mesh.elements.get(round).unwrap_or_default();
+        let computed: Vec<_> = fieldcraft_parallel::map_grained(elements.len(), crate::analysis::GRAIN, |i| -> Result<_> {
+            let e = elements.get(i).ok_or_else(|| Error::Internal("element index".into()))?;
+            let kernel = e.kernel()?;
+            let stress = stresses.get(&e.label).ok_or_else(|| Error::Internal(format!("element {} has no preload stress", e.label)))?;
+            Ok((kernel.dofs().node, kernel.geometric_stiffness(stress).map_err(|err| Error::element(e.label, err))?.data))
+        })
+        .into_iter()
+        .collect::<Result<_>>()?;
+        let entries: Vec<ElementMatrix<'_>> =
+            elements.iter().zip(&computed).map(|(e, (kinds, data))| ElementMatrix::Block { nodes: &e.nodes, kinds: *kinds, data }).collect();
+        scatter.add(&mut kg, &mesh.layout, &entries)?;
     }
     let [kff, gff] = red.reduce([&k, &kg])?;
     drop((k, kg));
@@ -219,7 +229,17 @@ pub fn solve_buckle(model: &Model, step: Option<&str>, limits: &Limits) -> Resul
         let big = phi.iter().fold(0.0f64, |m, v| m.max(v.abs()));
         let scaled: Vec<f64> = phi.iter().map(|v| if big > 0.0 { v / big } else { *v }).collect();
         let (shape, rotation, point_shape) = split(&red.expand(&scaled, false), &mesh);
-        out.push(Mode { eigenvalue: *lambda, frequency: 0.0, shape, rotation, participation: [0.0; 3], effective_mass: [0.0; 3], point_shape });
+        out.push(Mode {
+            eigenvalue: *lambda,
+            frequency: 0.0,
+            shape,
+            rotation,
+            participation: [0.0; 3],
+            effective_mass: [0.0; 3],
+            point_shape,
+            rotation_participation: [0.0; 3],
+            rotation_effective_mass: [0.0; 3],
+        });
     }
     if out.len() < count {
         warnings.push(format!("found {} of the {modes} buckling modes asked for", out.len()));

@@ -23,6 +23,9 @@ const FIELD_MIN: f32 = 48.0;
 /// Indentation of a group's fields.
 const INDENT: f32 = 10.0;
 
+/// The `ui` data key of the ids a `field` choice is limited to (a contour's fields, set by the form's card).
+pub const FIELD_CHOICES: &str = "fc_form_field_choices";
+
 /// What the form reads beside the parameters.
 pub struct Context<'a> {
     /// The display system: the numbers' units.
@@ -45,6 +48,11 @@ pub struct Context<'a> {
     pub picked: Picked,
     /// The view's selection, for a topology name's Pick ([`crate::selection::topology_name`]).
     pub selection: Option<&'a crate::selection::Selection>,
+    /// Whether a [`Kind::Path`] field shows a `Browse…` button beside its text box: `None` keeps
+    /// a plain text box, `Some(true)` enables the button, `Some(false)` shows it disabled.
+    pub browse_path: Option<bool>,
+    /// Whether reference fields with an empty collection may show a "Create …" button.
+    pub allow_create: bool,
 }
 
 /// The mesh labels picked in the viewport.
@@ -64,6 +72,8 @@ pub struct Outcome {
     pub invalid: usize,
     /// A reference field's "Create …" was clicked: the collection to add to and the field's path.
     pub create: Option<(Collection, String)>,
+    /// A path field's `Browse…` button was clicked: the field's path (for example `"path"`).
+    pub browse: Option<String>,
     /// The paths of the fields edited this frame.
     pub touched: Vec<String>,
     /// The body whose row in a list of bodies is under the pointer (the viewport highlights it).
@@ -386,14 +396,36 @@ impl Form<'_> {
             Kind::Integer { .. } => self.number(ui, id, value, f.hint, true, fill(ui, &s)),
             Kind::Text | Kind::Path { .. } | Kind::Topology { .. } => {
                 let mut text = value.and_then(Value::as_str).unwrap_or_default().to_string();
-                let changed = fields::text(ui, id, &mut text, f.hint, fill(ui, &s));
+                let clear = f.clearable && kit::button(ui, "Clear", kit::Button::Small).clicked();
+                let hint = if f.clearable && value.and_then(Value::as_str) == Some("") { "None" } else { f.hint };
+                let browse_enabled = matches!(f.kind, Kind::Path { .. }).then_some(self.cx.browse_path).flatten();
+                let width = match browse_enabled {
+                    Some(_) => {
+                        let stroke = ui.style().visuals.widgets.inactive.bg_stroke.width.max(1.0);
+                        let button = kit::ContentWidth::button(ui, "Browse…") + 2.0 * stroke + ui.spacing().item_spacing.x;
+                        (fill(ui, &s) - button).max(FIELD_MIN)
+                    }
+                    None => fill(ui, &s),
+                };
+                let changed = fields::text(ui, id, &mut text, hint, width);
+                if let Some(enabled) = browse_enabled
+                    && kit::button(ui, "Browse…", kit::Button::Enabled(enabled))
+                        .backing_on_hover_text("Choose a file")
+                        .backing_on_disabled_hover_text("File chooser is not available")
+                        .clicked()
+                {
+                    self.out.browse = Some(path.to_string());
+                }
+                if clear {
+                    return Some(json!(""));
+                }
                 // Definition names go into solver decks, which take no spaces: a typed space
                 // becomes `_`, and the field says so.
                 if changed && is_name(f) && text.contains(' ') {
                     text = text.replace(' ', "_");
                     ui.data_mut(|d| d.insert_temp(id.with("spaced"), true));
                 }
-                changed.then(|| if text.is_empty() && !f.required { Value::Null } else { json!(text) })
+                changed.then(|| if text.is_empty() && !f.required && !f.clearable { Value::Null } else { json!(text) })
             }
             Kind::Bool => {
                 // An unset key runs with the field's default, so the box shows that.
@@ -406,6 +438,15 @@ impl Form<'_> {
             }
             Kind::Choice(options) => {
                 let current = value.and_then(Value::as_str);
+                let limited: Vec<(&str, &str)>;
+                let offered: Option<Vec<String>> = ui.data(|d| d.get_temp(Id::unique(FIELD_CHOICES)));
+                let options = match offered.filter(|_| f.key == "field") {
+                    Some(ids) => {
+                        limited = options.iter().filter(|(v, _)| ids.iter().any(|i| i == v)).copied().collect();
+                        limited.as_slice()
+                    }
+                    None => options,
+                };
                 let selected = options
                     .iter()
                     .find(|(v, _)| Some(*v) == current)
@@ -996,6 +1037,9 @@ impl Form<'_> {
 
     /// "Create material…": opens the command that makes an item of `c`, then returns here.
     fn create_button(&mut self, ui: &mut Ui, c: Collection, path: &str) {
+        if !self.cx.allow_create {
+            return;
+        }
         let r = c.requirement();
         let text = match r.provider().ends_with(".create") {
             true => crate::words::wfmt!("Create {}…", c.label()),
@@ -1540,6 +1584,8 @@ pub(crate) mod tests {
                         problems: &messages(form, &params),
                         picked: Picked::default(),
                         selection: None,
+                        browse_path: None,
+                        allow_create: true,
                     };
                     ui.vertical(|ui| {
                         ui.set_max_width(width);
@@ -1819,6 +1865,8 @@ pub(crate) mod tests {
                         problems: &[],
                         picked: Picked::default(),
                         selection: None,
+                        browse_path: None,
+                        allow_create: true,
                     };
                     ui.vertical(|ui| {
                         ui.set_max_width(crate::context::inner_width());
@@ -1916,6 +1964,8 @@ pub(crate) mod tests {
                         problems: &[],
                         picked: Picked::default(),
                         selection: None,
+                        browse_path: None,
+                        allow_create: true,
                     };
                     ui.vertical(|ui| {
                         ui.set_max_width(width);
@@ -2023,6 +2073,8 @@ pub(crate) mod tests {
                     problems: &messages(form, &params),
                     picked: Picked::default(),
                     selection: None,
+                    browse_path: None,
+                    allow_create: true,
                 };
                 show(ui, &Tokens::get(false), &cx, form, &mut params);
             });
@@ -2069,6 +2121,8 @@ pub(crate) mod tests {
                 problems: &[],
                 picked: Picked::default(),
                 selection: None,
+                browse_path: None,
+                allow_create: true,
             };
             show(ui, &Tokens::get(false), &cx, FORM, &mut params);
         });
@@ -2077,6 +2131,52 @@ pub(crate) mod tests {
             out.shapes.iter().filter_map(|c| if let egui::Shape::Text(t) = &c.shape { Some(t.galley.text().to_string()) } else { None }).collect();
         assert!(texts.iter().any(|t| t == "7"), "the block given is shown: {texts:?}");
         assert!(!params.contains_key("from"), "no half list in the parameters: {params:?}");
+    }
+
+    #[test]
+    fn external_view_form_omits_untouched_names_and_submits_intentional_clears() {
+        let form = fieldcraft_engine::find_command("results.external.view").unwrap().form.unwrap();
+        let ctx = egui::Context::default();
+        let units = DisplaySystem::default();
+        let cx = Context {
+            units: &units,
+            names: &|_| Vec::new(),
+            salt: Id::unique("external-clear"),
+            touched: &BTreeSet::new(),
+            attempted: false,
+            refused: None,
+            problems: &[],
+            picked: Picked::default(),
+            selection: None,
+            browse_path: None,
+            allow_create: true,
+        };
+        let draw = |params: &mut Map<String, Value>, events| {
+            let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                ui.set_width(400.);
+                show(ui, &Tokens::get(false), &cx, form, params);
+            });
+            out.textures_delta.clear();
+            out.shapes
+                .iter()
+                .filter(|p| matches!(&p.shape, egui::Shape::Text(t) if t.galley.text() == "Clear"))
+                .map(|p| p.shape.visual_bounding_rect().center())
+                .collect::<Vec<_>>()
+        };
+        let mut params = Map::new();
+        let buttons = draw(&mut params, vec![]);
+        assert!(params.is_empty());
+        assert_eq!(buttons.len(), 2);
+        for (key, pos) in ["field", "displacement"].into_iter().zip(buttons) {
+            draw(&mut params, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                draw(
+                    &mut params,
+                    vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::default() }],
+                );
+            }
+            assert_eq!(params.get(key), Some(&json!("")));
+        }
     }
 
     /// The text a form draws, with `units`.
@@ -2097,6 +2197,8 @@ pub(crate) mod tests {
                 problems: &[],
                 picked: Picked { nodes: vec![4, 5], ..Picked::default() },
                 selection: None,
+                browse_path: None,
+                allow_create: true,
             };
             show(ui, &Tokens::get(false), &cx, form, &mut params);
         });
@@ -2150,6 +2252,8 @@ pub(crate) mod tests {
                     problems: &[],
                     picked: Picked::default(),
                     selection: None,
+                    browse_path: None,
+                    allow_create: true,
                 };
                 ui.vertical(|ui| {
                     ui.set_max_width(crate::context::inner_width());
@@ -2185,6 +2289,8 @@ pub(crate) mod tests {
                 problems: &[],
                 picked: Picked::default(),
                 selection: None,
+                browse_path: None,
+                allow_create: true,
             };
             ui.vertical(|ui| {
                 ui.set_max_width(crate::context::inner_width());
@@ -2300,6 +2406,8 @@ pub(crate) mod tests {
                     problems: &[],
                     picked: Picked::default(),
                     selection,
+                    browse_path: None,
+                    allow_create: true,
                 };
                 ui.vertical(|ui| {
                     ui.set_max_width(crate::context::inner_width());
@@ -2442,5 +2550,98 @@ pub(crate) mod tests {
         assert!(step.contains("Reaction force") && step.contains("Heat flux"), "{step}");
         let deformed = drawn("results.deformed", &mm(), json!({"scale": "auto"}));
         assert!(deformed.contains("Auto"), "{deformed}");
+    }
+
+    #[test]
+    fn path_browse_button_fits_width_and_reports_field() {
+        let form = fieldcraft_engine::find_command("deck.read").and_then(|c| c.form).unwrap();
+        let ctx = egui::Context::default();
+        let mut params = schema::prefill(form, &json!({})).as_object().cloned().unwrap_or_default();
+        let names = |_: Collection| Vec::new();
+        let touched = BTreeSet::new();
+        let width = crate::context::inner_width();
+        let mut used = 0.0;
+        let mut browse_pos = None;
+        let mut clicked = None;
+        for frame in 0..4 {
+            let events = match (frame, browse_pos) {
+                (1, Some(p)) => vec![
+                    egui::Event::PointerMoved(p),
+                    egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+                ],
+                (2, Some(p)) => {
+                    vec![egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }]
+                }
+                _ => Vec::new(),
+            };
+            let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                let cx = Context {
+                    units: &mm(),
+                    names: &names,
+                    salt: Id::unique("deck-browse"),
+                    touched: &touched,
+                    attempted: false,
+                    refused: None,
+                    problems: &[],
+                    picked: Picked::default(),
+                    selection: None,
+                    browse_path: Some(true),
+                    allow_create: true,
+                };
+                ui.vertical(|ui| {
+                    ui.set_max_width(width);
+                    let outcome = show(ui, &Tokens::get(false), &cx, form, &mut params);
+                    used = ui.min_rect().width();
+                    if outcome.browse.is_some() {
+                        clicked = outcome.browse;
+                    }
+                });
+            });
+            out.textures_delta.clear();
+            if frame == 0 {
+                browse_pos = out.shapes.iter().find_map(|c| match &c.shape {
+                    egui::Shape::Text(t) if t.galley.text() == "Browse…" => Some(t.galley.rect.translate(t.pos.to_vec2()).center()),
+                    _ => None,
+                });
+            }
+        }
+        assert!(used <= width + 0.5, "deck.read with Browse… fits inner width: {used} <= {width}");
+        assert!(browse_pos.is_some(), "Browse… button text is drawn");
+        assert_eq!(clicked.as_deref(), Some("path"));
+    }
+
+    #[test]
+    fn create_button_is_hidden_when_allow_create_is_false() {
+        let form = fieldcraft_engine::find_command("model.section.create").and_then(|c| c.form).unwrap();
+        let ctx = egui::Context::default();
+        let draw = |allow_create: bool| {
+            let mut params = Map::new();
+            let names = |_: Collection| Vec::new();
+            let touched = BTreeSet::new();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let cx = Context {
+                    units: &mm(),
+                    names: &names,
+                    salt: Id::unique(("create-btn", allow_create)),
+                    touched: &touched,
+                    attempted: false,
+                    refused: None,
+                    problems: &[],
+                    picked: Picked::default(),
+                    selection: None,
+                    browse_path: None,
+                    allow_create,
+                };
+                show(ui, &Tokens::get(false), &cx, form, &mut params);
+            });
+            out.textures_delta.clear();
+            out.shapes
+                .iter()
+                .filter_map(|c| if let egui::Shape::Text(t) = &c.shape { Some(t.galley.text().to_string()) } else { None })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(draw(true).contains("Create set"));
+        assert!(!draw(false).contains("Create set"));
     }
 }

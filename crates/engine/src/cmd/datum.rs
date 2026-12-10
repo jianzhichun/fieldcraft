@@ -488,6 +488,25 @@ pub(crate) fn partitioned(design: &Design, model: &Model) -> Result<Design> {
     let defeatures: Vec<fieldcraft_geometry::defeature::Defeature> =
         model.defeatures().iter().map(|d| fieldcraft_geometry::defeature::Defeature { name: d.name.clone(), features: d.features.clone() }).collect();
     let (design, mut merges) = design.defeatured(&defeatures)?;
+    // Healing runs on the rebuilt bodies, before partitions cut them: a partition would rename
+    // the faces it cuts and break the pairing the heal's face names follow.
+    let heals: Vec<fieldcraft_geometry::Heal> = model
+        .heals()
+        .iter()
+        .map(|h| fieldcraft_geometry::Heal {
+            name: h.name.clone(),
+            bodies: h.bodies.clone(),
+            sew: h.sew,
+            tolerance_defects: h.tolerance_defects,
+            merge: h.merge,
+            keep: h
+                .keep
+                .iter()
+                .map(|k| fieldcraft_geometry::KeepEdge { body: k.body.clone(), at: k.at, tolerance: k.tolerance })
+                .collect(),
+        })
+        .collect();
+    let (design, _reports) = design.healed(&heals)?;
     merges.extend(model.face_merges().iter().map(|m| Merge {
         name: m.name.clone(),
         body: m.body.clone(),
@@ -513,6 +532,7 @@ pub(super) fn recut(s: &mut Session) -> Result<super::replace::Cleared> {
     let Some(d) = &s.design else { return Ok(super::replace::Cleared::default()) };
     let cut = partitioned(d, &s.model)?;
     let gone: Vec<String> = d.bodies.iter().filter(|b| cut.body(&b.name).is_none()).map(|b| b.name.clone()).collect();
+    super::instances::sync_model_instances(&mut s.model, &cut, true)?;
     s.design = Some(Arc::new(cut));
     Ok(super::replace::clear(&mut s.model, gone.iter().map(String::as_str)))
 }

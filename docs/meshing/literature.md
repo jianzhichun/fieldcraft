@@ -932,6 +932,23 @@ That ordering and the budget are also our own; no paper prescribes them.
 - **Knupp 2001.** *Algebraic mesh quality metrics.* SIAM J. Sci. Comput. 23(1):193–218. Corner-Jacobian scaled Jacobian and
   shape metrics for hexes, wedges and quads.
 
+**B6.7 Structured hex quality optimisation (implemented in `fieldcraft-mesh::hex`).**
+
+- The quality-guarded Laplacian and local max–min searches described in B7a apply to the finished
+  structured mesh. The 0.5 scaled-Jacobian screening floor follows
+  [Stimpson et al., *The Verdict Geometric Quality Library*, SAND2007-1751, §7.11](https://doi.org/10.2172/901967).
+- For a straight planar prism, the corner scaled Jacobian is the section's scaled Jacobian:
+  the third Jacobian column is orthogonal to the section and its length cancels in the scaling.
+  The sweep relaxes the assembled section across artificial cuts before copying it to the layers.
+  Boundary points on straight segments stay ordered along those segments, and section corners
+  stay fixed.
+- The volume search starts from a certified mesh. It holds cell interfaces, vertices and seeded
+  boundaries, and uses the original tagged surfaces and trim curves for boundary moves. To raise
+  the minimum, it moves corners of the elements at that minimum, including ties within roundoff,
+  and checks all their incident elements. The final mesh must improve the minimum scaled Jacobian
+  and pass the certified validity, tiling and volume checks again. General source-to-target sweeps
+  keep their least-squares placement because the loft corpus case gains less than 0.001 from
+  volume relaxation at roughly three times the structured meshing cost.
 
 ### B7. Planar quadrilateral meshing
 
@@ -1009,6 +1026,37 @@ input points), Steiner points kept half the local spacing from the boundary.
   parameters*, Eng. Comput. 4(2):113–118, 1987, for aspect ratio and skew from the principal axes. Planar validity
   is exact: a planar bilinear quad's Jacobian is affine in each reference coordinate, so four exact `orient2d` corner
   tests decide it.
+
+**B7.6 Curved faces: meshing in a conformal flattening** (`quad::curved`, #1267). **Verdict: BUILD ON.**
+- B. Lévy, S. Petitjean, N. Ray, J. Maillot. *Least squares conformal maps for automatic texture atlas
+  generation.* ACM Transactions on Graphics 21(3):362–371 (SIGGRAPH 2002). DOI
+  [10.1145/566654.566590](https://doi.org/10.1145/566654.566590). The face's tessellation is mapped to the plane
+  by minimising the conformal energy, two triangle rows of the Cauchy–Riemann condition (its eq. (6)), with two
+  boundary vertices pinned; a conformal map keeps angles, so a good planar quad is a good quad on the face and
+  only the scale varies (the size field is scaled by it). This is the discrete chart of the survey's P3.1
+  ([shell-quad-literature.md](shell-quad-literature.md)), used for every face, with mapped faces first (P2 step
+  4) and the existing free mesher for the rest; the cross-field point placement (P3.4) and cleanup (P3.6) are
+  later steps on the same chart.
+- M. R. Hestenes, E. Stiefel. *Methods of conjugate gradients for solving linear systems.* J. Res. Nat. Bur.
+  Standards 49(6):409–436, 1952. DOI [10.6028/jres.049.044](https://doi.org/10.6028/jres.049.044); Å. Björck,
+  *Numerical Methods for Least Squares Problems*, SIAM 1996, §7.4 (CGLS). The least squares problem is solved by
+  conjugate gradients on the normal equations with unit-length columns, iteration-capped and in a fixed order.
+- C. C. Paige, M. A. Saunders. *LSQR: an algorithm for sparse linear equations and sparse least squares.* ACM
+  TOMS 8(1):43–71, 1982, §6 (the stopping tests); N. J. Higham, *Accuracy and Stability of Numerical Algorithms*,
+  2nd ed., SIAM 2002, Lemma 3.1 (`γ_k ≈ kε`, the rounding of a `k`-term dot product). The CGLS iteration stops by
+  Paige and Saunders' two backward-error tests with the data's relative error set to that rounding for the matrix's
+  densest column.
+- B. T. Smith. *Eigenvalues of a symmetric 3×3 matrix.* Communications of the ACM 4(4):168, 1961. The start of the
+  iteration projects the face onto its best plane, whose normal is the smallest eigenvector of the points'
+  covariance, from the closed trigonometric solution of the characteristic cubic.
+- C. Ericson. *Real-Time Collision Detection.* Morgan Kaufmann 2005, §7.1 (uniform grids). Point location between
+  the tessellation and its flattening, and boundary nodes on the tessellation's edges, use a uniform grid of buckets.
+- Used by the one-to-one sweep for a curved source face (`hex::sweep`, B8): the source is meshed in its
+  flattening, and interior nodes follow straight paths to the target with Knupp's boundary-residual correction
+  in place of Roca and Sarrate's affine map, which a curved ring does not admit.
+- Checks: every flat triangle counterclockwise and no two flat boundary edges crossing (exact `orient2d`), so a
+  face that wraps round (a whole tube) is refused rather than meshed folded; every quad corner turning left about
+  the face normal (exact sign of a tetrahedron's volume).
 
 ### B7a. Node relaxation of a finished mesh (implemented in `fieldcraft-mesh::relax`, `mesh.node.relax`)
 
@@ -1147,7 +1195,9 @@ of 2.5D bodies).**
 **B8.7 Gordon and Thiel 1982, trivariate transfinite interpolation.** **Verdict: BUILD ON (mapped blocks).**
 - **Citation.** W. J. Gordon, L. C. Thiel. *Transfinite mappings and their application to grid generation.*
   Applied Mathematics and Computation 10–11:171–233, 1982.
-- **Use.** Interior nodes of a logical cube from its six face grids (`hex::mapped`).
+- **Use.** Interior nodes of a logical cube from its six face grids (`hex::mapped`). A body
+  bounded by one spherical face uses the seven-block sphere template (B9), with its inner
+  cube and six radially projected outer blocks.
 
 **B8.8 Multi-block meshing of partitioned parts.** **Verdict: BUILD ON (conforming cells).**
 - **Citations.** J. F. Thompson, B. K. Soni, N. P. Weatherill (eds.). *Handbook of Grid Generation.* CRC Press,
@@ -1175,6 +1225,11 @@ onto points, then smoothed). No code, manual or text of any commercial mesher wa
   W. J. Gordon, C. A. Hall, *Construction of curvilinear co-ordinate systems and applications to
   mesh generation*, IJNME 7(4):461–477, 1973; W. J. Gordon, L. C. Thiel, *Transfinite mappings and
   their application to grid generation*, Appl. Math. Comput. 10–11:171–233, 1982.
+- **Cubed sphere**: C. Ronchi, R. Iacono, P. S. Paolucci, *The “cubed sphere”: a new method
+  for the solution of partial differential equations in spherical geometry*, J. Comput. Phys.
+  124:93–114, 1996. [DOI 10.1006/jcph.1996.0047](https://doi.org/10.1006/jcph.1996.0047).
+  Each outer block maps a cube face onto one spherical panel by central projection. An
+  inner cube fills the centre, with shared face grids joining it to the six panels.
 - **Elliptic smoothing**: A. M. Winslow, *Numerical solution of the quasilinear Poisson equation
   in a nonuniform triangle mesh*, J. Comput. Phys. 2:149–172, 1967; J. F. Thompson, Z. U. A. Warsi,
   C. W. Mastin, *Numerical Grid Generation: Foundations and Applications*, North-Holland 1985
@@ -1219,13 +1274,51 @@ faces, so a region need not be sweepable between two parallel faces.
   conformability*, AMD Vol. 220, Trends in Unstructured Mesh Generation, ASME 1997, 123–129. The
   tet mesher keeps the pyramids' sides as frozen boundary faces (A3's refinement and improvement
   refuse to change them).
-- **Pyramid element**: L. Bedrosian, *Shape functions and integration formulas for
+- **Linear pyramid element**: L. Bedrosian, *Shape functions and integration formulas for
   three-dimensional finite element analysis*, IJNME 35(1):95–108, 1992 (rational functions, a
   collapsed Gauss rule).
+- **Quadratic pyramid element**: M. Bergot, G. Cohen, M. Duruflé, *Higher-order finite elements
+  for hybrid meshes using new nodal pyramidal elements*, Journal of Scientific Computing 42:345–381,
+  2010 ([DOI](https://doi.org/10.1007/s10915-009-9334-9)). The 13-node serendipity subspace has a
+  serendipity quadrilateral trace on the base and complete quadratic triangle traces on the sides.
 - **Decomposition into sweepable cells**: cutting a part so most of it sweeps and a remainder goes
   to a free mesher, as in T. D. Blacker, *The Cooper Tool*, Proc. 5th International Meshing
   Roundtable, 13–29, 1996 (B4, B8); here the remainder is the box round the features the
   provenance plan does not map.
+
+### B12. Shell meshing of surfaces (implemented in `fieldcraft-mesh::shell`, `mesh.shell`)
+
+Triangles of a target size on the faces of surface bodies (midsurface models), conforming where
+faces and bodies share an edge.
+
+- **Incremental isotropic remeshing**: split edges longer than 4/3 of the target, collapse those
+  shorter than 4/5 (unless the collapse makes an edge longer than 4/3), flip towards valence 6
+  (4 on a boundary), tangential relaxation, projection back onto the surface: M. Botsch,
+  L. Kobbelt, *A remeshing approach to multiresolution modeling*, Proc. Eurographics Symposium on
+  Geometry Processing 2004, 185–192.
+- **Features and safeguards**: feature edges that are only split along themselves, feature
+  vertices that slide along their curves, corners that stay, the link condition for collapses and
+  the normal-flip test: M. Botsch, L. Kobbelt, M. Pauly, P. Alliez, B. Lévy, *Polygon Mesh
+  Processing*, A K Peters 2010, §6.5.3 (incremental remeshing) and §9.3 (the link condition of
+  T. K. Dey, H. Edelsbrunner, S. Guha, D. V. Nekhayev, *Topology preserving edge contraction*,
+  Publ. Inst. Math. (Beograd) 66(80):23–45, 1999).
+- **Projection**: onto each face's exact surface where the kernel gives it, else onto its
+  tessellation (A3's trimmed projection); curve vertices onto the curve's input polyline.
+- **Closing Delaunay flips**: an edge inside a face is flipped while the two angles facing it add
+  up to more than 180°: C. L. Lawson, *Software for C¹ surface interpolation*, in J. R. Rice (ed.),
+  *Mathematical Software III*, Academic Press 1977, 161–194. On a plane face the test is the exact
+  `incircle` in the plane's coordinates; every flip, collapse, move and split is kept only where
+  its triangles face as before, by the exact `orient3d` (A0: Shewchuk 1997).
+- **Imprinting free edges** (`shell::imprint`): a free edge that lies on another face is put into
+  its triangulation by a straight walk from one end through the triangles it crosses
+  (O. Devillers, S. Pion, M. Teillaud, *Walking in a triangulation*, Int. J. Found. Comput. Sci.
+  13(2):181–199, 2002, DOI [10.1142/S0129054102001047](https://doi.org/10.1142/S0129054102001047)),
+  the edge it leaves each triangle through decided by exact orientations, and each crossing
+  inserted as a Steiner point on the edge crossed, as a conforming triangulation inserts a segment
+  (H. Edelsbrunner, T. S. Tan, *An upper bound for conforming Delaunay triangulations*, DCG
+  10:197–213, 1993).
+- **Poor elements**: the reply counts triangles with an angle below 20°, under the
+  arcsin(1/(2√2)) ≈ 20.7° that Delaunay refinement guarantees (Ruppert 1995, B7.3).
 
 ## Part C: Datasets and benchmarks
 

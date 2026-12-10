@@ -72,11 +72,35 @@ the relevant rotations; it is not a fixed face. Scale total forces to the retain
 but retain pressure/traction intensity. Symmetric modal constraints omit antisymmetric modes;
 symmetry can also suppress a physical buckling or flow instability.
 
+A part resting on, turning in or driven by something left out is held by a support, not a fixed
+face: `type: "frictionless"` holds only the motion normal to its faces (flat or curved);
+`type: "cylindrical"` holds any of the radial, axial and tangential motions about an axis (a pin
+in a bore: radial and tangential held, axial free); `model.boundary_condition.remote` prescribes
+a remote point's motion that a face follows rigidly or deformably. Check that what is left free
+cannot move as a rigid body.
+
 Shared conforming nodes represent continuity. `interaction.tie` represents a permanent bond
 between nonmatching surfaces; it cannot open or slip. Use supported nonlinear/explicit
 `interaction.contact.*` for unilateral closure/friction, checking gap, penetration, normal
 direction and contact status. A mechanical tie/contact is not a measured thermal contact
 resistance. Fluid conducting-solid interfaces have their own thermal definitions.
+
+### Jointed assemblies: furniture and frames
+
+- Idealise before meshing. Work on a copy of the design (`file.save_as`) with non-structural
+  detail suppressed — carved tenon shoulders, pin holes, trim. Never edit the delivered model.
+- Slender rails and legs: beams/shells where the idealisation fits, or swept hex; a solid
+  model needs quadratic tets with at least three elements through any panel's thickness. Linear
+  tets are over-stiff in bending and under-predict the deflection such a structure lives by.
+- Glued joints are permanent bonds: ties or bonded contact. Read the tie warnings — how many
+  secondary nodes stayed free, and whether a tie matched nothing — and record the joint count.
+  A frame bonded rigidly at every joint behaves as one rigid body: its stresses fall several
+  times below a hand check, and joint compliance (shoulder crushing, pin bearing) disappears.
+- Dry or moving joints are contact, not tie. Strength at a joint usually needs a local model
+  with contact; a global stiffness model may bond the same joint.
+- Before trusting contours, check the primary members by hand (a seat rail as a simply
+  supported beam, a panel as a plate) and run one coarser and one finer mesh: the deflection
+  should move toward the hand value, not away from it.
 
 ## Choose the step, then check its activity
 

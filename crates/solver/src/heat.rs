@@ -14,6 +14,11 @@
 //!   for θ ≥ ½, θ = 1 backward Euler, θ = ½ Crank–Nicolson):
 //!   (C + θΔt K) Tₙ₊₁ = (C − (1 − θ)Δt K) Tₙ + Δt f, from a uniform initial temperature, with
 //!   the prescribed temperatures held from the first increment on. The matrix is factored once.
+//!   A surface flux or heat source that follows an amplitude a(t) ([`fieldcraft_model::amplitudes`])
+//!   supplies a(t) times its heat, weighted as the method weights the two ends of an increment,
+//!   θ a(tₙ₊₁) + (1 − θ) a(tₙ); a prescribed temperature that follows one is a(tₙ₊₁) times its
+//!   value at the end of each increment (only the prescribed part of the right-hand side changes,
+//!   so the factor is kept). A steady step has no time and refuses amplitudes.
 //!
 //! - **Radiation** to an ambient, a heat loss r(T) = ∫ N ε σ (T⁴ − T_amb⁴) dA from each node of
 //!   the faces, is nonlinear: each solve (the steady one, or each increment, with r weighted by
@@ -52,7 +57,7 @@ use std::borrow::Cow;
 use fieldcraft_fem::element::{Extrapolation, extrapolation};
 use fieldcraft_fem::frame::norm;
 use fieldcraft_fem::heat::{Conduction, PointFlux, face_film, face_radiation, face_weights};
-use fieldcraft_fem::mortar::area_vector;
+use fieldcraft_fem::mortar::face_area_vector;
 use fieldcraft_fem::{DofKind, DofLayout, DofSet};
 use fieldcraft_model::{
     ElementKind, Load, Model, Procedure, Resolved, STEFAN_BOLTZMANN, SectionKind, Step, TEMPERATURE_DOF, TableRange, TemperatureDependent,
@@ -63,7 +68,7 @@ use crate::cholesky::{Factor, FactorError, UpperColumns};
 use crate::constraints::{Budget, Reduction, Row};
 use crate::contact::thickness;
 use crate::ordering::fill_reducing_order;
-use crate::sparse::{Csr, NodeGraph, add_block};
+use crate::sparse::{Csr, ElementMatrix, NodeGraph, Scatter, add_block};
 use crate::system::hold;
 use crate::tie::{TieFace, TieNodes, rows_of};
 use crate::{Error, Limits, Result, Stats};
@@ -359,6 +364,9 @@ struct HeatSystem {
     c: Option<Csr>,
     f: Vec<f64>,
     radiation: Vec<RadiatingFace>,
+    /// The heat supplied by the loads following each amplitude (by amplitude name), apart from
+    /// `f`: it acts times a(t).
+    scaled: std::collections::BTreeMap<String, Vec<f64>>,
 }
 
 /// A face radiating to an ambient: its element, node indices and coordinates, ε σ, the
@@ -413,16 +421,45 @@ fn assemble(model: &Model, resolved: &Resolved, mesh: &HeatMesh, graph: &NodeGra
     let layout = &mesh.layout;
     let mut k = graph.zero_matrix(layout);
     let mut c = transient.then(|| graph.zero_matrix(layout));
-    for e in &mesh.elements {
-        let kernel = e.kernel()?;
-        let at = |err| Error::element(e.label, err);
-        add_block(&mut k, layout, &e.nodes, DofSet::TEMPERATURE, &kernel.conductivity(e.conductivity).map_err(at)?.data)?;
+    let mut scatter = Scatter::new(layout.slots());
+    for round in fieldcraft_parallel::blocks(mesh.elements.len(), crate::analysis::ROUND) {
+        let elements = mesh.elements.get(round).unwrap_or_default();
+        let computed: Vec<_> = fieldcraft_parallel::map_grained(elements.len(), crate::analysis::GRAIN, |i| -> Result<_> {
+            let e = elements.get(i).ok_or_else(|| Error::Internal("element index".into()))?;
+            let kernel = e.kernel()?;
+            let at = |err| Error::element(e.label, err);
+            let cond = kernel.conductivity(e.conductivity).map_err(at)?.data;
+            let cap = if transient {
+                let rho_c =
+                    e.capacity.ok_or_else(|| Error::Invalid(format!("element {}: its material needs a density and a specific heat", e.label)))?;
+                Some(kernel.capacity(rho_c).map_err(at)?.data)
+            } else {
+                None
+            };
+            Ok((cond, cap))
+        })
+        .into_iter()
+        .collect::<Result<_>>()?;
+        let k_entries: Vec<ElementMatrix<'_>> = elements
+            .iter()
+            .zip(&computed)
+            .map(|(e, (cond, _))| ElementMatrix::Block { nodes: &e.nodes, kinds: DofSet::TEMPERATURE, data: cond })
+            .collect();
+        scatter.add(&mut k, layout, &k_entries)?;
         if let Some(c) = c.as_mut() {
-            let rho_c = e.capacity.ok_or_else(|| Error::Invalid(format!("element {}: its material needs a density and a specific heat", e.label)))?;
-            add_block(c, layout, &e.nodes, DofSet::TEMPERATURE, &kernel.capacity(rho_c).map_err(at)?.data)?;
+            let c_entries: Vec<ElementMatrix<'_>> = elements
+                .iter()
+                .zip(&computed)
+                .filter_map(|(e, (_, cap))| {
+                    let data = cap.as_deref()?;
+                    Some(ElementMatrix::Block { nodes: &e.nodes, kinds: DofSet::TEMPERATURE, data })
+                })
+                .collect();
+            scatter.add(c, layout, &c_entries)?;
         }
     }
     let mut f = vec![0.0; layout.dofs()];
+    let mut scaled: std::collections::BTreeMap<String, Vec<f64>> = std::collections::BTreeMap::new();
     let mut radiation = Vec::new();
     let add = |f: &mut [f64], nodes: &[usize], v: &[f64]| {
         for (n, x) in nodes.iter().zip(v) {
@@ -434,11 +471,16 @@ fn assemble(model: &Model, resolved: &Resolved, mesh: &HeatMesh, graph: &NodeGra
     for name in &step.loads {
         let load = model.load(name).ok_or_else(|| Error::Invalid(format!("load `{name}` is missing")))?;
         let faces = || load_faces(model, resolved, mesh, name, load);
+        // Where the load's heat goes: `f`, or its amplitude's own vector.
+        let supplied: &mut Vec<f64> = match model.load_amplitude(name) {
+            Some(a) if load.is_thermal() => scaled.entry(a.to_string()).or_insert_with(|| vec![0.0; layout.dofs()]),
+            _ => &mut f,
+        };
         match load {
             Load::SurfaceFlux { flux, .. } => {
                 for (label, idx, xyz) in faces()? {
                     let w = face_weights(&xyz).map_err(|e| Error::element(label, e))?;
-                    add(&mut f, &idx, &w.iter().map(|w| w * flux).collect::<Vec<_>>());
+                    add(supplied.as_mut_slice(), &idx, &w.iter().map(|w| w * flux).collect::<Vec<_>>());
                 }
             }
             Load::Convection { film, sink, .. } => {
@@ -446,7 +488,7 @@ fn assemble(model: &Model, resolved: &Resolved, mesh: &HeatMesh, graph: &NodeGra
                     let at = |e| Error::element(label, e);
                     add_block(&mut k, layout, &idx, DofSet::TEMPERATURE, &face_film(&xyz, *film).map_err(at)?.data)?;
                     let w = face_weights(&xyz).map_err(at)?;
-                    add(&mut f, &idx, &w.iter().map(|w| w * film * sink).collect::<Vec<_>>());
+                    add(supplied.as_mut_slice(), &idx, &w.iter().map(|w| w * film * sink).collect::<Vec<_>>());
                 }
             }
             Load::Radiation { .. } => radiation.extend(radiating_faces(model, resolved, mesh, name, load)?),
@@ -454,14 +496,14 @@ fn assemble(model: &Model, resolved: &Resolved, mesh: &HeatMesh, graph: &NodeGra
                 for label in resolved.sets.get(set).map(|s| s.elements.as_slice()).unwrap_or_default() {
                     let e = mesh.element(*label).ok_or_else(|| Error::Invalid(format!("load `{name}`: element {label} is not a solid element")))?;
                     let q = e.kernel()?.source(*power).map_err(|err| Error::element(e.label, err))?;
-                    add(&mut f, &e.nodes, &q);
+                    add(supplied.as_mut_slice(), &e.nodes, &q);
                 }
             }
             // Mechanical loads and temperature fields do not act on heat conduction.
             _ => {}
         }
     }
-    Ok(HeatSystem { k, c, f, radiation })
+    Ok(HeatSystem { k, c, f, radiation, scaled })
 }
 
 /// The element faces of heat load `name`'s set: each face's element, node indices and
@@ -538,6 +580,37 @@ fn prescribed(model: &Model, resolved: &Resolved, mesh: &HeatMesh, step: &Step) 
     Ok(out)
 }
 
+/// The prescribed temperatures that follow an amplitude: (node index, amplitude, value). A node
+/// one of them holds is held by that condition alone.
+fn prescribed_amplitudes<'m>(
+    model: &'m Model,
+    resolved: &Resolved,
+    mesh: &HeatMesh,
+    step: &Step,
+) -> Result<Vec<(usize, &'m fieldcraft_model::Amplitude, f64)>> {
+    let mut out = Vec::new();
+    let mut holders = vec![0u8; mesh.layout.dofs()];
+    for name in &step.boundary_conditions {
+        let Some(bc) = model.boundary_condition(name) else { continue };
+        let Some(v) = bc.value(TEMPERATURE_DOF) else { continue };
+        let amplitude = model.amplitude_of_boundary_condition(name);
+        for &label in resolved.target_nodes(bc.target()) {
+            let Some(n) = mesh.layout.node(label) else { continue };
+            if let Some(h) = holders.get_mut(n) {
+                *h = h.saturating_add(1);
+            }
+            if let Some(a) = amplitude {
+                out.push((n, a, v));
+            }
+        }
+    }
+    if let Some((n, ..)) = out.iter().find(|(n, ..)| holders.get(*n).is_some_and(|h| *h > 1)) {
+        let label = mesh.labels.get(*n).copied().unwrap_or_default();
+        return Err(Error::Invalid(format!("node {label} is held by two temperature boundary conditions, one of them following an amplitude")));
+    }
+    Ok(out)
+}
+
 fn factor(a: &Csr, limits: &Limits, mesh: &HeatMesh, eqs: &Reduction) -> Result<Factor> {
     Factor::new(&UpperColumns::from_symmetric(a), limits.max_factor_entries).map_err(|e| match e {
         FactorError::TooLarge { entries, limit } => Error::factor_limit(entries, limit),
@@ -585,8 +658,8 @@ impl Solution {
     }
 }
 
-/// The faces of set `set` for tie `owner`, refused unless they are linear faces of conducting
-/// solid elements.
+/// The faces of set `set` for tie `owner`, refused unless they are faces of conducting solid
+/// elements (linear or quadratic: tri3, quad4, tri6, quad8).
 fn tie_faces(model: &Model, resolved: &Resolved, mesh: &HeatMesh, owner: &str, set: &str) -> Result<Vec<TieFace>> {
     let list = resolved.sets.get(set).map(|s| s.faces.as_slice()).unwrap_or_default();
     list.iter()
@@ -594,16 +667,16 @@ fn tie_faces(model: &Model, resolved: &Resolved, mesh: &HeatMesh, owner: &str, s
             let at = |what: String| Error::Invalid(format!("{owner}: element {} face {}: {what}", fc.element, fc.face));
             let labels = model.face_nodes(*fc).ok_or_else(|| at("no such face".into()))?;
             let el = mesh.element(fc.element).ok_or_else(|| at("the element is not a solid element of the analysis".into()))?;
-            if !(matches!(labels.len(), 3 | 4) && el.kind.dimension() == 3) {
+            if !(matches!(labels.len(), 3 | 4 | 6 | 8) && el.kind.dimension() == 3) {
                 return Err(Error::NotSupported(format!(
-                    "{owner} on the faces of {} elements (element {}) in heat transfer; it takes the linear faces of tet4, wedge6 and hex8 elements",
+                    "{owner} on the faces of {} elements (element {}) in heat transfer; it takes the faces of tet4, tet10, wedge6, hex8 and hex20 elements",
                     el.kind.name(),
                     fc.element
                 )));
             }
             let nodes: Vec<usize> = labels.iter().map(|l| mesh.node_of(owner, *l)).collect::<Result<_>>()?;
             let x: Vec<[f64; 3]> = nodes.iter().filter_map(|n| mesh.xyz.get(*n).copied()).collect();
-            let thickness = thickness(el.kind, &el.xyz, &x, area_vector(&x).map_or(0.0, norm));
+            let thickness = thickness(el.kind, &el.xyz, &x, face_area_vector(&x).map_or(0.0, norm));
             if !(thickness > 0.0 && thickness.is_finite()) {
                 return Err(at("the face has no size".into()));
             }
@@ -638,6 +711,9 @@ fn run(model: &Model, resolved: &Resolved, step: &Step, limits: &Limits) -> Resu
     let mut warnings = Vec::new();
     let rows = tie_rows(model, resolved, &mesh, &mut warnings)?;
     let fixed = prescribed(model, resolved, &mesh, step)?;
+    let followed = prescribed_amplitudes(model, resolved, &mesh, step)?;
+    // The prescribed values, rescaled at every increment when some follow an amplitude.
+    let mut values: Vec<f64> = if followed.is_empty() { Vec::new() } else { fixed.iter().map(|v| v.unwrap_or(0.0)).collect() };
     let held = fixed.iter().flatten().fold(0.0_f64, |m, v| m.max(*v));
     let order = fill_reducing_order(&mesh.xyz, &graph.adjacency);
     let budget = Budget { max_bytes: limits.max_factor_entries.saturating_mul(8), pattern_entries: graph.entries(&mesh.layout), matrices: 1 };
@@ -651,7 +727,15 @@ fn run(model: &Model, resolved: &Resolved, step: &Step, limits: &Limits) -> Resu
     if let Some(t) = &taken {
         mesh.update(t);
     }
-    let HeatSystem { k, c, f, radiation } = assemble(model, resolved, &mesh, &graph, step, transient.is_some())?;
+    let HeatSystem { k, c, f, radiation, scaled: supplied } = assemble(model, resolved, &mesh, &graph, step, transient.is_some())?;
+    if (transient.is_none() || c.is_none()) && !(supplied.is_empty() && followed.is_empty()) {
+        return Err(Error::Invalid(
+            "heat loads or temperatures that follow an amplitude need a transient heat transfer step: a steady one has no time".into(),
+        ));
+    }
+    // The heat each amplitude scales, with the amplitude.
+    let supplied: Vec<(&fieldcraft_model::Amplitude, Vec<f64>)> =
+        supplied.into_iter().filter_map(|(a, g)| model.amplitude(&a).map(|a| (a, g))).collect();
     let n = mesh.labels.len();
     let mut p = Problem { model, resolved, step, limits, graph, mesh, eqs, radiation, k, c, f, taken, factored: None, entries: 0 };
     let (times, frames, rate, radiated) = match transient.filter(|_| p.c.is_some()) {
@@ -674,6 +758,21 @@ fn run(model: &Model, resolved: &Resolved, step: &Step, limits: &Limits) -> Resu
             fieldcraft_model::progress::stage("Time increment", Some(steps as f64), "");
             for i in 1..=steps {
                 fieldcraft_model::progress::count((i - 1) as f64);
+                // The amplitudes over the increment: the prescribed values at its end, the heat
+                // supplied weighted θ a(tₙ₊₁) + (1 − θ) a(tₙ).
+                let (t_start, t_end) = ((i - 1) as f64 * dt, if i == steps { tr.end_time } else { i as f64 * dt });
+                if !followed.is_empty() {
+                    for &(d, a, v) in &followed {
+                        if let Some(x) = values.get_mut(d) {
+                            *x = v * a.value(t_end);
+                        }
+                    }
+                    p.eqs.set_values(&values).map_err(|e| match e {
+                        Error::Invalid(what) => Error::Invalid(format!("increment {i}, time {t_end}: {what}")),
+                        e => e,
+                    })?;
+                }
+                let weights: Vec<f64> = supplied.iter().map(|(a, _)| tr.theta * a.value(t_end) + (1.0 - tr.theta) * a.value(t_start)).collect();
                 // (C + θΔt K) Tₙ₊₁ = (C − (1 − θ)Δt K) Tₙ + Δt f, the prescribed values held from the
                 // first increment on (their part moves to the right-hand side), the radiation
                 // weighted alike, θ r(Tₙ₊₁) + (1 − θ) r(Tₙ). C and K are those of the properties
@@ -688,6 +787,11 @@ fn run(model: &Model, resolved: &Resolved, step: &Step, limits: &Limits) -> Resu
                     };
                     for ((r, fj), lost) in rhs.iter_mut().zip(&p.f).zip(&radiated) {
                         *r += dt * fj - (1.0 - tr.theta) * dt * lost;
+                    }
+                    for ((_, g), w) in supplied.iter().zip(&weights) {
+                        for (r, x) in rhs.iter_mut().zip(g) {
+                            *r += dt * w * x;
+                        }
                     }
                     Ok::<_, Error>((a, rhs))
                 };
@@ -704,6 +808,13 @@ fn run(model: &Model, resolved: &Resolved, step: &Step, limits: &Limits) -> Resu
             }
             if let Some(i) = stopped {
                 warnings.push(unsettled(&format!("first in increment {i}"), p.cap()));
+            }
+            // The heat supplied at the end, which the reactions balance.
+            for (a, g) in &supplied {
+                let w = a.value(tr.end_time);
+                for (x, y) in p.f.iter_mut().zip(g) {
+                    *x += w * y;
+                }
             }
             let rate = t.iter().zip(&previous).map(|(a, b)| (a - b) / dt).collect();
             (times, frames, rate, radiated)

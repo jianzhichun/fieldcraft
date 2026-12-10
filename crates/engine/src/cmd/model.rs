@@ -1,5 +1,7 @@
-use fieldcraft_model::Severity;
+use std::collections::BTreeSet;
+
 use fieldcraft_model::units::{DisplaySystem, Preset, Quantity};
+use fieldcraft_model::{Diagnostic, Entity, Severity};
 use serde_json::{Value, json};
 
 use super::{listed, name};
@@ -100,8 +102,27 @@ fn units(s: &mut Session, p: &Value) -> Result<Value> {
 fn check(s: &mut Session, _: &Value) -> Result<Value> {
     let mut diagnostics = s.model.check();
     if let Some(design) = s.design.as_deref() {
+        let surfaces: BTreeSet<_> = s.surfaces.iter().map(|surface| surface.name.as_str()).collect();
+        for (set, definition) in s.model.sets() {
+            let bodies: BTreeSet<_> = definition
+                .geometry
+                .iter()
+                // An imported surface can supply a body or face, but has no persistent CAD edges or vertices.
+                .filter(|reference| matches!(reference.entity, Entity::Edge(_) | Entity::Vertex(_)) || !surfaces.contains(reference.body.as_str()))
+                .map(|reference| reference.body.as_str())
+                .collect();
+            for body in bodies {
+                if super::names::missing_partition_cell(design, body) {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        subject: format!("set `{set}`"),
+                        message: format!("the open CAD design no longer has partition cell `{body}`. Update the set"),
+                    });
+                }
+            }
+        }
         for (body, n) in super::replace::stale(&s.model, design) {
-            diagnostics.push(fieldcraft_model::Diagnostic {
+            diagnostics.push(Diagnostic {
                 severity: Severity::Warning,
                 subject: format!("body `{body}`"),
                 message: format!(
@@ -111,8 +132,9 @@ fn check(s: &mut Session, _: &Value) -> Result<Value> {
         }
     }
     if let Some(why) = s.mesh_outdated() {
-        diagnostics.push(fieldcraft_model::Diagnostic { severity: Severity::Warning, subject: "mesh".into(), message: why });
+        diagnostics.push(Diagnostic { severity: Severity::Warning, subject: "mesh".into(), message: why });
     }
+    diagnostics.sort_by_key(|d| d.severity);
     let errors = diagnostics.iter().filter(|d| d.severity == Severity::Error).count();
     let first_error = diagnostics.iter().find(|d| d.severity == Severity::Error).map(ToString::to_string);
     let progress = crate::progress::to_json(&s.progress_given(first_error));

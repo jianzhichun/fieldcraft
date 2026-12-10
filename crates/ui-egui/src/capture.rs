@@ -73,6 +73,17 @@ impl CaptureSize {
 }
 
 impl ModelApp {
+    /// The viewport alone (the model and the results legend), with no cards, bars or toasts: a sample's thumbnail.
+    pub fn capture_clean(&mut self, size: CaptureSize) -> Result<ColorImage, String> {
+        // The picture frames the model over the whole image; the window's own view is kept.
+        let (cam, clean, reframe) = (self.cam, self.clean, self.reframe);
+        self.clean = true;
+        self.reframe = Some(crate::framing::Reframe::Fit);
+        let image = self.capture(size);
+        (self.cam, self.clean, self.reframe) = (cam, clean, reframe);
+        image
+    }
+
     /// The whole window as it would be drawn at `size`, rendered offscreen.
     pub fn capture(&mut self, size: CaptureSize) -> Result<ColorImage, String> {
         let [w, h] = size.pixels()?;
@@ -87,7 +98,14 @@ impl ModelApp {
         let layout = std::mem::take(&mut self.layout);
         let panels = std::mem::take(&mut self.panel_rects);
         self.capturing = true;
-        crate::theme::apply(&off.ctx, self.ui.dark);
+        // The window's theme; the capture draws at its own scale (`scale`), not the interface's.
+        // Apply once and keep `self.ui.dark` on the resolved tone for the whole offscreen pass,
+        // then restore the live tone and thread-local palette for the live window.
+        let live_dark = self.ui.dark;
+        let live_theme = crate::theme::snapshot_live();
+        let appearance = solidcraft_ui_kit::prefs_appearance::AppearanceSettings { ui_scale: 1.0, ..self.appearance.clone() };
+        let applied = crate::theme::apply_appearance(&off.ctx, &appearance, self.system_dark);
+        self.ui.dark = applied.dark;
         #[cfg(not(target_arch = "wasm32"))]
         if self.services.system_fonts {
             crate::fonts::install(&off.ctx);
@@ -127,6 +145,9 @@ impl ModelApp {
             }
             (shapes, ppp, free)
         }));
+        let panel_bg = Tokens::get(applied.dark).panel;
+        self.ui.dark = live_dark;
+        crate::theme::restore_live(live_theme);
         std::mem::swap(&mut self.viewport, &mut off.viewport);
         std::mem::swap(&mut self.panels, &mut capture_panels);
         self.capturing = false;
@@ -142,7 +163,7 @@ impl ModelApp {
             }
         };
         let primitives = off.ctx.tessellate(shapes, ppp);
-        let mut canvas = Canvas::new(w, h, Tokens::get(self.ui.dark).panel)?;
+        let mut canvas = Canvas::new(w, h, panel_bg)?;
         for p in &primitives {
             if let egui::epaint::Primitive::Mesh(mesh) = &p.primitive {
                 canvas.mesh(mesh, p.clip_rect, ppp, off.textures.get(&mesh.texture_id));
@@ -328,6 +349,16 @@ mod tests {
         image.pixels[y * image.size[0] + x]
     }
 
+    /// A clean capture fits the model for its picture and leaves the window's camera, framing and mode as they were.
+    #[test]
+    fn a_clean_capture_keeps_the_window_camera() {
+        let mut app = ModelApp::new(Session::default());
+        app.run_script(&fieldcraft_engine::sample::script()).unwrap();
+        let before = (app.cam, app.reframe, app.clean);
+        app.capture_clean(size(640.0, 400.0)).unwrap();
+        assert_eq!((app.cam, app.reframe, app.clean), before);
+    }
+
     #[test]
     fn a_textured_mesh_is_clipped_and_blended() {
         let mut c = Canvas::new(8, 8, Color32::BLACK).unwrap();
@@ -373,6 +404,79 @@ mod tests {
         // A second capture reuses the offscreen context; at scale 2 it doubles the pixels.
         let twice = app.capture(CaptureSize { width: 450.0, height: 300.0, scale: 2.0 }).unwrap();
         assert_eq!(twice.size, [900, 600]);
+    }
+
+    /// A capture after the theme changed draws in the new theme: the reused offscreen context is
+    /// styled again though the window's frame, not the capture, changed the theme.
+    #[test]
+    fn a_capture_after_a_theme_change_draws_in_the_new_theme() {
+        let mut app = ModelApp::new(Session::default());
+        let window = egui::Context::default();
+        let frame = |app: &mut ModelApp| {
+            let mut out = window.run_ui(egui::RawInput::default(), |ui| app.logic(ui.ctx()));
+            out.textures_delta.clear();
+        };
+        let panel = |app: &ModelApp| app.offscreen.as_ref().map(|o| o.ctx.global_style().visuals.panel_fill);
+        frame(&mut app);
+        app.capture(size(300.0, 200.0)).unwrap();
+        assert_eq!(panel(&app), Some(Tokens::dark().panel));
+        // `ui.set {dark: false}`, then the window's frame.
+        app.ui.dark = false;
+        frame(&mut app);
+        assert_eq!((app.ui.dark, app.appearance.theme.as_str()), (false, "light"));
+        app.capture(size(300.0, 200.0)).unwrap();
+        assert_eq!(panel(&app), Some(Tokens::light().panel), "the offscreen context takes the window's theme");
+    }
+
+    /// A capture after `ui.settings` selects Light with no intervening `logic` call draws the
+    /// whole frame in Light and restores the live window's tone and thread-local palette.
+    #[test]
+    fn a_capture_after_settings_without_logic_uses_one_theme_and_restores_live() {
+        let mut app = ModelApp::new(Session::default());
+        let window = egui::Context::default();
+        let run_logic = |app: &mut ModelApp| {
+            let mut out = window.run_ui(egui::RawInput::default(), |ui| app.logic(ui.ctx()));
+            out.textures_delta.clear();
+        };
+        run_logic(&mut app);
+        assert!(app.ui.dark);
+        assert_eq!(solidcraft_theme::Tokens::get(), crate::theme::kit(true));
+
+        crate::settings::from_control(&mut app, &serde_json::json!({"page": "appearance", "set": {"theme": "light"}, "press": "ok"})).unwrap();
+        assert_eq!(app.appearance.theme, "light");
+        assert!(app.ui.dark, "live frame has not run logic yet");
+
+        let image = app.capture(size(900.0, 600.0)).unwrap();
+        let light = Tokens::light();
+        assert!((520..600).any(|y| pixel(&image, 450, y) == light.toolbar), "timeline draws light");
+        let mid = pixel(&image, 450, 300);
+        assert!(mid.r() > 180 && mid.g() > 180 && mid.b() > 180, "viewport draws light: {mid:?}");
+        assert_eq!(app.offscreen.as_ref().map(|o| o.ctx.global_style().visuals.panel_fill), Some(light.panel));
+
+        // Live tone and thread-local palette remain Dark until the next live logic frame.
+        assert!(app.ui.dark);
+        assert_eq!(solidcraft_theme::Tokens::get(), crate::theme::kit(true));
+        assert_eq!(Tokens::get(app.ui.dark), Tokens::dark());
+
+        run_logic(&mut app);
+        assert!(!app.ui.dark);
+        assert_eq!(solidcraft_theme::Tokens::get(), crate::theme::kit(false));
+    }
+
+    /// A clean capture draws the viewport alone: the title bar's colour is gone, the image differs from the full one and
+    /// the app leaves clean mode afterwards.
+    #[test]
+    fn a_clean_capture_draws_no_cards_or_bars() {
+        let mut app = ModelApp::new(Session::default());
+        app.run_script(&fieldcraft_engine::sample::script()).unwrap();
+        let full = app.capture(size(640.0, 400.0)).unwrap();
+        let clean = app.capture_clean(size(640.0, 400.0)).unwrap();
+        assert_eq!(clean.size, full.size);
+        assert_ne!(clean.pixels, full.pixels);
+        let t = Tokens::dark();
+        assert_eq!(pixel(&full, 639, 1), t.app_bar, "the full capture has the title bar");
+        assert_ne!(pixel(&clean, 639, 1), t.app_bar, "the clean one has none");
+        assert!(!app.clean);
     }
 
     #[test]

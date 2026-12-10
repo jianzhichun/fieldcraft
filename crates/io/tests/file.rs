@@ -93,6 +93,26 @@ fn with_manifest(bytes: &[u8], edit: impl FnOnce(&mut Value)) -> Vec<u8> {
     package(&ps)
 }
 
+/// A format 4 archive retains its model and geometry units on migration. The reader checks
+/// external parts and display settings against the version declared on disk.
+#[test]
+fn format_four_migrates_without_external_results() {
+    let mut model = sample();
+    model.geometry.meshes.push(SourceFile::of("plate.stl", b"mesh").unwrap().with_unit(Some("in".into())).unwrap());
+    let current = bytes_of(&model);
+    let older = with_manifest(&current, |m| m["format"] = json!("fieldcraft/4"));
+    let (restored, original_format) = fieldcraft_io::read_versioned(&older).unwrap();
+    assert_eq!(original_format, 4);
+    assert_eq!(restored, model);
+    assert_eq!(bytes_of(&restored), current);
+    assert_eq!(fieldcraft_io::format_of(Cursor::new(&current)), Some(fieldcraft_io::FORMAT_VERSION));
+
+    let with_display = with_manifest(&older, |m| m["external_view"] = json!({"frame": 0}));
+    assert!(read(&with_display).unwrap_err().to_string().contains("cannot carry external_view"));
+    let with_frames = with_manifest(&older, |m| m["parts"]["external.bin"] = json!({"bytes": 0, "sha256": fieldcraft_io::sha256_hex(&[])}));
+    assert!(read(&with_frames).unwrap_err().to_string().contains("unexpected part `external.bin`"));
+}
+
 /// Format 4: a mesh read in a unit of its own keeps it; millimetres write nothing; a unit symbol
 /// that cannot be one is refused.
 #[test]
@@ -138,6 +158,26 @@ fn round_trip_keeps_everything_and_bytes_are_stable() {
     // An empty model too.
     let empty = ModelFile::default();
     assert_eq!(read(&bytes_of(&empty)).unwrap(), empty);
+}
+
+/// Hydrostatic, bearing and remote loads are saved and read back unchanged.
+#[test]
+fn assembly_loads_round_trip() {
+    use fieldcraft_model::Load;
+    let mut f = sample();
+    let set = || "all".to_string();
+    let loads = [
+        ("water", Load::HydrostaticPressure { set: set(), density: 1000.0, level: 0.25, gravity: None, up: Some([0.0, 0.0, 1.0]) }),
+        ("pin", Load::BearingLoad { set: set(), origin: [0.0, 0.5, 0.5], axis: [1.0, 0.0, 0.0], force: [0.0, 0.0, -10.0] }),
+        ("far", Load::RemoteLoad { set: set(), point: [2.0, 0.5, 0.5], force: [0.0, 1.0, 0.0], moment: [0.0, 0.0, 3.0] }),
+    ];
+    for (name, load) in loads {
+        f.model.add_load(name, load).unwrap();
+    }
+    let bytes = bytes_of(&f);
+    let back = read(&bytes).unwrap();
+    assert_eq!(back, f);
+    assert_eq!(bytes_of(&back), bytes, "the same model gives the same bytes");
 }
 
 #[test]
@@ -298,6 +338,45 @@ fn hostile_files_are_refused_cleanly() {
     assert!(e.contains("naming the units") && e.contains("bare list"), "{e}");
     let ok = with_part(&good, "journal.json", br#"{"units": "mm-t-s-N-MPa", "commands": [{"command": "model.check"}]}"#.to_vec());
     assert_eq!(read(&ok).unwrap().journal, vec![("model.check".to_string(), Value::Null)]);
+}
+
+#[test]
+fn mesh_pyramid13_round_trips_without_changing_existing_kind_codes() {
+    let prior_codes = [
+        (ElementKind::Rod2, 1),
+        (ElementKind::Beam2, 2),
+        (ElementKind::Tri3, 3),
+        (ElementKind::Tri6, 4),
+        (ElementKind::Quad4, 5),
+        (ElementKind::Quad8, 6),
+        (ElementKind::Tet4, 7),
+        (ElementKind::Tet10, 8),
+        (ElementKind::Wedge6, 9),
+        (ElementKind::Hex8, 10),
+        (ElementKind::Hex20, 11),
+        (ElementKind::Rod3, 12),
+        (ElementKind::Pyramid5, 13),
+        (ElementKind::Beam3, 14),
+        (ElementKind::Pyramid13, 15),
+    ];
+    assert_eq!(mesh::KIND_CODES, prior_codes);
+    let mut model = Model::default();
+    for i in 1..=13 {
+        model.set_node(i, [i as f64, 0.0, 0.0]).unwrap();
+    }
+    model.set_element(1, ElementKind::Pyramid5, (1..=5).collect()).unwrap();
+    model.set_element(2, ElementKind::Pyramid13, (1..=13).collect()).unwrap();
+    let bytes = mesh::encode(&model).unwrap();
+    let mut decoded = Model::default();
+    mesh::decode_into(&mut decoded, &bytes).unwrap();
+    assert_eq!(decoded, model);
+}
+
+#[test]
+fn prior_results_version_is_detected_without_decoding_it() {
+    use fieldcraft_io::results::{self, Decoded};
+    assert_eq!(results::MAGIC, b"MCRSLT15");
+    assert!(matches!(results::decode(b"MCRSLT09").unwrap(), Decoded::OtherVersion(version) if version == "MCRSLT09"));
 }
 
 #[test]
@@ -507,8 +586,53 @@ fn results_round_trip_and_hostile_results_are_refused() {
         nonlinear: None,
         contacts: Vec::new(),
     };
-    let static_step = fieldcraft_solver::StepResult::Static(static_result);
+    let static_step = fieldcraft_solver::StepResult::Static(static_result.clone());
     assert_encode_refused("Static", SolvedRef::Implicit(&static_step), "the displacement has 0 values for 1");
+
+    let valid_end_state = fieldcraft_solver::nonlinear::EndState {
+        u: vec![0.0; 3],
+        external: vec![0.0; 3],
+        dead_external: vec![0.0; 3],
+        internal: vec![0.0; 3],
+        ..Default::default()
+    };
+    let base_nonlinear = fieldcraft_solver::StaticResult {
+        displacement: vec![[0.0; 3]],
+        stats: fieldcraft_solver::Stats { dofs: 3, ..Default::default() },
+        nonlinear: Some(fieldcraft_solver::nonlinear::History { end_state: valid_end_state, ..Default::default() }),
+        ..static_result
+    };
+    for (mutate, want) in [
+        (
+            (|es: &mut fieldcraft_solver::nonlinear::EndState| {
+                es.dead_external.pop().unwrap();
+            }) as fn(&mut fieldcraft_solver::nonlinear::EndState),
+            "the end state's dead external forces has 2 values for 3",
+        ),
+        (
+            |es| {
+                es.external.pop().unwrap();
+            },
+            "the end state's external forces has 2 values for 3",
+        ),
+        (
+            |es| {
+                es.internal.pop().unwrap();
+            },
+            "the end state's internal forces has 2 values for 3",
+        ),
+        (
+            |es| {
+                es.temperatures = Some((vec![1.0], Vec::new()));
+            },
+            "the end state's temperature offsets has 0 values for 1",
+        ),
+    ] {
+        let mut bad = base_nonlinear.clone();
+        mutate(&mut bad.nonlinear.as_mut().unwrap().end_state);
+        let bad_step = fieldcraft_solver::StepResult::Static(bad);
+        assert_encode_refused("Static", SolvedRef::Implicit(&bad_step), want);
+    }
 
     let frequency_result = fieldcraft_solver::FrequencyResult {
         step: "Frequency".into(),
@@ -522,10 +646,15 @@ fn results_round_trip_and_hostile_results_are_refused() {
             participation: [0.0; 3],
             effective_mass: [0.0; 3],
             point_shape: Vec::new(),
+            rotation_participation: [0.0; 3],
+            rotation_effective_mass: [0.0; 3],
         }],
         total_mass: 1.0,
         stats: Default::default(),
         warnings: Vec::new(),
+        total_mass_axis: [1.0; 3],
+        center_of_mass: [0.0; 3],
+        total_inertia: [0.0; 3],
     };
     let frequency_step = fieldcraft_solver::StepResult::Frequency(frequency_result);
     assert_encode_refused("Frequency", SolvedRef::Implicit(&frequency_step), "a mode's shape has 0 values for 1");
@@ -563,6 +692,8 @@ fn buckling_mode(lambda: f64) -> fieldcraft_solver::Mode {
         participation: [0.0; 3],
         effective_mass: [0.0; 3],
         point_shape: vec![[0.0; 6]],
+        rotation_participation: [0.0; 3],
+        rotation_effective_mass: [0.0; 3],
     }
 }
 
@@ -579,8 +710,8 @@ fn buckling_result() -> fieldcraft_solver::BucklingResult {
     }
 }
 
-/// Kind 1 as the results encoding wrote it before buckling results had a type of their own: a
-/// frequency result whose last field says what a buckling step found.
+/// Kind 1 as the results encoding writes it: a frequency result with its 6-DOF
+/// inertia fields and an optional `buckling` field (`Some` for a buckling step).
 #[derive(serde::Serialize)]
 struct LegacyFrequency {
     step: String,
@@ -590,10 +721,13 @@ struct LegacyFrequency {
     total_mass: f64,
     stats: fieldcraft_solver::Stats,
     warnings: Vec<String>,
+    total_mass_axis: [f64; 3],
+    center_of_mass: [f64; 3],
+    total_inertia: [f64; 3],
     buckling: Option<fieldcraft_solver::Buckling>,
 }
 
-/// The legacy kind 1 payload of `r`'s fields, with the given last field and total mass.
+/// The kind 1 payload of `r`'s fields, with the given last field and total mass.
 fn legacy_payload(r: &fieldcraft_solver::BucklingResult, buckling: Option<fieldcraft_solver::Buckling>, total_mass: f64) -> Vec<u8> {
     let legacy = LegacyFrequency {
         step: r.step.clone(),
@@ -603,6 +737,9 @@ fn legacy_payload(r: &fieldcraft_solver::BucklingResult, buckling: Option<fieldc
         total_mass,
         stats: r.stats.clone(),
         warnings: r.warnings.clone(),
+        total_mass_axis: [0.0; 3],
+        center_of_mass: [0.0; 3],
+        total_inertia: [0.0; 3],
         buckling,
     };
     fieldcraft_io::codec::encode(&legacy).unwrap()
@@ -662,6 +799,9 @@ fn buckling_results_round_trip_and_old_files_open_as_buckling_results() {
         total_mass: 7.5,
         stats: want.stats.clone(),
         warnings: want.warnings.clone(),
+        total_mass_axis: [0.0; 3],
+        center_of_mass: [0.0; 3],
+        total_inertia: [0.0; 3],
     };
     let old = results_part("Buckle", 1, &legacy_payload(&want, None, 7.5));
     let Decoded::Results(opened) = results::decode(&old).unwrap() else { panic!("results") };
@@ -717,6 +857,7 @@ fn saved_views_round_trip_and_are_checked() {
         name: "Cutaway".into(),
         units: DisplaySystem::default(),
         camera,
+        external_camera: false,
         results: Some(ResultsSetup { step: "Flow".into(), contour, slice, frame: Some(10), ..ResultsSetup::default() }),
     }];
     f.view.current = Some("Cutaway".into());
@@ -848,4 +989,173 @@ fn run_settings_round_trip_and_are_checked() {
         ..Default::default()
     };
     assert!(fieldcraft_io::write_with(&f.model, &f.geometry, &f.journal, &f.journal_header, &f.view, &bad).is_err());
+}
+
+/// Frictionless and cylindrical supports and a remote displacement (a reference point, its
+/// coupling and a displacement on it) round trip; a cylindrical component left free is not
+/// written, and the boundary conditions a file held before them are written as they were, so
+/// such files still read.
+#[test]
+fn supports_and_remote_displacements_round_trip() {
+    use fieldcraft_model::{BoundaryCondition, Coupling, CouplingKind, Dofs, ReferencePoint, Target};
+    let mut f = sample();
+    let m = &mut f.model;
+    m.add_boundary_condition("hold", BoundaryCondition::Fixed { target: Target::Set("all".into()) }).unwrap();
+    let before = String::from_utf8(parts(&bytes_of(&f))[1].1.clone()).unwrap();
+    assert!(before.contains(r#""type": "fixed""#) && !before.contains("frictionless"), "{before}");
+    assert_eq!(read(&bytes_of(&f)).unwrap(), f, "a file without the new supports reads as before");
+
+    let m = &mut f.model;
+    m.add_boundary_condition("slide", BoundaryCondition::Frictionless { target: Target::Set("all".into()) }).unwrap();
+    let pin = BoundaryCondition::Cylindrical {
+        target: Target::Set("all".into()),
+        origin: [0.5, 0.5, 0.0],
+        axis: [0.0, 0.0, 1.0],
+        radial: Some(1e-4),
+        axial: None,
+        tangential: Some(0.0),
+    };
+    m.add_boundary_condition("pin", pin).unwrap();
+    m.add_reference_point("Remote", ReferencePoint { xyz: [2.0, 0.5, 0.5], label: 0 }).unwrap();
+    m.add_coupling("Remote", Coupling { reference_point: "Remote".into(), set: "all".into(), kind: CouplingKind::Distributing, dofs: Dofs::all(), reference_node: None, component: None })
+        .unwrap();
+    let values = [Some(1e-3), None, None, None, None, Some(0.01)];
+    m.add_boundary_condition("Remote", BoundaryCondition::Displacement { target: Target::ReferencePoint("Remote".into()), values }).unwrap();
+    let bytes = bytes_of(&f);
+    let back = read(&bytes).unwrap();
+    assert_eq!(back, f);
+    assert_eq!(bytes_of(&back), bytes, "the same model gives the same bytes");
+    let text = String::from_utf8(parts(&bytes)[1].1.clone()).unwrap();
+    assert!(text.contains("frictionless") && text.contains("cylindrical") && text.contains("radial"), "{text}");
+    assert!(!text.contains("axial"), "a free component is left out: {text}");
+}
+
+/// A harmonic step's result: two frequencies at two nodes and a reference point.
+fn harmonic_result() -> fieldcraft_solver::HarmonicResult {
+    let frame = |frequency: f64| fieldcraft_solver::HarmonicFrame {
+        frequency,
+        displacement: vec![[1.0, 2.0, 3.0], [0.5, f64::NAN, -0.0]],
+        displacement_imag: vec![[-1.0, 0.0, 0.25], [0.0, 1e-300, 0.0]],
+        rotation: Vec::new(),
+        rotation_imag: Vec::new(),
+        point_motion: vec![[1.0, 0.0, 0.0, 0.0, 0.0, 0.1]],
+        point_motion_imag: vec![[0.0, 0.0, 0.0, 0.0, 0.0, -0.1]],
+    };
+    fieldcraft_solver::HarmonicResult {
+        step: "Shake".into(),
+        nodes: vec![1, 4],
+        reference_points: vec![("RP".into(), 9)],
+        frames: vec![frame(10.0), frame(20.0)],
+        stats: Default::default(),
+        warnings: vec!["a note".into()],
+    }
+}
+
+/// #881: a harmonic step's result is kind 6, kept bit for bit; an older encoding opens without its
+/// results and says so; a newer encoding opens without them and says it is newer; an unknown kind is refused, naming a newer encoding; what
+/// reading relies on is checked when writing.
+#[test]
+fn harmonic_results_round_trip_and_other_encodings_open_without_results() {
+    use fieldcraft_io::results::{self, Decoded, Solved, SolvedRef, StoredRef};
+    use fieldcraft_solver::StepResult;
+    let want = harmonic_result();
+    let result = StepResult::Harmonic(want.clone());
+    let f = sample();
+    let bytes = with_results(&f, &[("Shake", StoredRef { definition: [5; 32], result: SolvedRef::Implicit(&result) })]);
+    let back = read(&bytes).unwrap();
+    assert_eq!(back.results.len(), 1);
+    let Solved::Implicit(StepResult::Harmonic(h)) = &back.results[0].result else { panic!("a harmonic result") };
+    let bits = |r: &fieldcraft_solver::HarmonicResult| -> Vec<u64> {
+        r.frames.iter().flat_map(|f| f.displacement.iter().chain(&f.displacement_imag).flatten().map(|x| x.to_bits()).collect::<Vec<_>>()).collect()
+    };
+    assert_eq!(bits(h), bits(&want), "every bit kept, NaN and −0 included");
+    assert_eq!((h.frames[1].frequency, &h.reference_points, &h.warnings), (20.0, &want.reference_points, &want.warnings));
+    let again: Vec<(&str, StoredRef<'_>)> =
+        back.results.iter().map(|s| (s.result.step(), StoredRef { definition: s.definition, result: s.result.as_ref() })).collect();
+    assert_eq!(with_results(&back, &again), bytes);
+    let part = parts(&bytes)[4].1.clone();
+    assert_eq!(&part[..8], b"MCRSLT15");
+    assert_eq!(results::MAGIC, b"MCRSLT15");
+    let kind_at = 12 + 8 + "Shake".len() + 32;
+    assert_eq!(part[kind_at], 6, "a harmonic result is kind 6");
+
+    // A newer encoding opens without its results and says it is newer; an older one only that it
+    // is another.
+    for (magic, newer) in [(b"MCRSLT16", true), (b"MCRSLT13", false)] {
+        let mut other = part.clone();
+        other[..8].copy_from_slice(magic);
+        assert_eq!(results::decode(&other).unwrap(), Decoded::OtherVersion(String::from_utf8_lossy(magic).into_owned()));
+        let file = read(&with_part(&bytes, "results.bin", other)).unwrap();
+        let note = file.results_note.unwrap_or_default();
+        assert!(file.results.is_empty() && note.contains("solve again"), "{note}");
+        assert_eq!(note.contains("a newer encoding"), newer, "{note}");
+        assert_eq!(results::is_newer(&String::from_utf8_lossy(magic)), newer);
+    }
+    // A kind this encoding does not know is refused, naming a newer encoding.
+    let payload = part[kind_at + 9..].to_vec();
+    let e = results::decode(&results_part("Shake", 9, &payload)).unwrap_err().to_string();
+    assert!(e.contains("unknown kind 9") && e.contains("newer encoding"), "{e}");
+    // Hostile: a part cut anywhere is an error, damaged bytes an error or a result, never a panic.
+    let whole = results_part("Shake", 6, &payload);
+    for cut in 0..whole.len() {
+        assert!(results::decode(&whole[..cut]).is_err(), "cut at {cut}");
+    }
+    for at in 0..payload.len() {
+        let mut damaged = payload.clone();
+        damaged[at] ^= 0xFF;
+        let _ = results::decode(&results_part("Shake", 6, &damaged));
+    }
+
+    // What reading relies on is refused when written: per-node arrays of the nodes' length, real
+    // and imaginary rotations alike, a point motion per reference point, positive frequencies.
+    let mut short = want.clone();
+    short.frames[1].displacement_imag.pop();
+    assert_encode_refused("Shake", SolvedRef::Implicit(&StepResult::Harmonic(short)), "imaginary displacement has 1 values for 2");
+    let mut uneven = want.clone();
+    uneven.frames[0].rotation = vec![[0.0; 3]; 2];
+    assert_encode_refused("Shake", SolvedRef::Implicit(&StepResult::Harmonic(uneven)), "real and imaginary rotations differ");
+    let mut pointless = want.clone();
+    pointless.frames[0].point_motion_imag.clear();
+    assert_encode_refused("Shake", SolvedRef::Implicit(&StepResult::Harmonic(pointless)), "imaginary point motion has 0 values for 1");
+    let mut zero = want.clone();
+    zero.frames[0].frequency = 0.0;
+    assert_encode_refused("Shake", SolvedRef::Implicit(&StepResult::Harmonic(zero)), "is not a positive number");
+    let mut unsorted = want;
+    unsorted.nodes = vec![4, 1];
+    assert_encode_refused("Shake", SolvedRef::Implicit(&StepResult::Harmonic(unsorted)), "do not ascend");
+}
+
+/// 6-DOF modal participation factors, rotational effective mass, centre of mass, and inertia
+/// survive `results.bin` encode/decode bit for bit.
+#[test]
+fn frequency_6dof_participation_round_trips() {
+    use fieldcraft_io::results::{self, Decoded, Solved, SolvedRef, StoredRef};
+    use fieldcraft_solver::{FrequencyResult, Mode, Stats, StepResult};
+    let freq = FrequencyResult {
+        step: "Modes".into(),
+        nodes: vec![1, 2],
+        reference_points: Vec::new(),
+        modes: vec![Mode {
+            eigenvalue: 400.0,
+            frequency: 20.0 / (2.0 * std::f64::consts::PI),
+            shape: vec![[0.0, 0.0, 0.0], [0.5, 0.0, 0.0]],
+            rotation: vec![[0.0; 3]; 2],
+            participation: [1.5, 0.25, -0.5],
+            effective_mass: [2.25, 0.0625, 0.25],
+            point_shape: Vec::new(),
+            rotation_participation: [0.1, -0.3, 0.7],
+            rotation_effective_mass: [0.01, 0.09, 0.49],
+        }],
+        total_mass: 3.0,
+        stats: Stats { dofs: 6, equations: 3, factor_entries: 6, lanczos_vectors: 3 },
+        warnings: Vec::new(),
+        total_mass_axis: [3.0, 3.0, 3.0],
+        center_of_mass: [0.5, 0.0, 0.0],
+        total_inertia: [0.25, 1.0, 1.25],
+    };
+    let step_res = StepResult::Frequency(freq.clone());
+    let encoded = results::encode(&[("Modes", StoredRef { definition: [7u8; 32], result: SolvedRef::Implicit(&step_res) })]).unwrap();
+    let Decoded::Results(items) = results::decode(&encoded).unwrap() else { panic!("expected Results") };
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].result, Solved::Implicit(StepResult::Frequency(freq)));
 }

@@ -4,8 +4,10 @@
 //! command these run in the geometry's millimetres (crate::units::frame), so the profile's
 //! lengths are put in them.
 
-use fieldcraft_mesh::quality::{QualityProfile, ShellElement, hm_report};
-use fieldcraft_model::ElementKind;
+use std::collections::BTreeMap;
+
+use fieldcraft_mesh::quality::{PartElement, QualityProfile, ShellElement, hm_report, structured, structured_report};
+use fieldcraft_model::{ElementKind, SectionKind};
 use serde_json::{Value, json};
 
 use crate::{EngineError, Result, Session};
@@ -17,9 +19,10 @@ const SAMPLE: usize = 20;
 pub(super) fn profile(name: &str) -> Result<QualityProfile> {
     match name {
         "hm-4.9" => Ok(QualityProfile::hm_4_9()),
-        other => {
-            Err(EngineError::invalid("profile", format!("`{}` is not a quality profile; known: hm-4.9", other.chars().take(32).collect::<String>())))
-        }
+        other => Err(EngineError::invalid(
+            "profile",
+            format!("`{}` is not a quality profile; known: hm-4.9, mesh-6.8 (mesh.quality only)", other.chars().take(32).collect::<String>()),
+        )),
     }
 }
 
@@ -48,7 +51,129 @@ fn shells(s: &Session, selection: Option<&[u32]>) -> Result<(Vec<ShellElement>, 
     Ok((out, skipped))
 }
 
+/// The tri3 and quad4 elements of the selection with their part, and the part names (0: in no
+/// shell section). A part is a shell section, as a Nastran property (PID) is; a property whose
+/// elements carry several ZOFFS is read as one section per offset, and its offset groups count as
+/// parts of their own (a change of offset is a step in the mid-surface).
+fn parts(s: &Session, selection: Option<&[u32]>) -> Result<(Vec<PartElement>, Vec<String>, usize)> {
+    let m = &s.model;
+    let mut part: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut names = vec![String::new()];
+    for (name, section) in m.sections() {
+        if !matches!(section.kind, SectionKind::Shell { .. } | SectionKind::Composite { .. }) {
+            continue;
+        }
+        let Some(set) = m.set(&section.set) else { continue };
+        names.push(name.clone());
+        let id = (names.len() - 1) as u32;
+        for e in &set.elements {
+            part.entry(*e).or_insert(id);
+        }
+    }
+    let (shells, skipped) = shells(s, selection)?;
+    let elements = shells
+        .into_iter()
+        .map(|e| PartElement { label: e.label, pid: part.get(&e.label).copied().unwrap_or(0), nodes: e.nodes, xyz: e.xyz })
+        .collect();
+    Ok((elements, names, skipped))
+}
+
+/// `mesh.quality` with `"profile": "mesh-6.8"`: the structured-shell checks of the training
+/// manual's §6.8 (fieldcraft_mesh::quality::structured).
+fn structured(s: &Session, selection: Option<&[u32]>) -> Result<Value> {
+    let (elements, names, skipped) = parts(s, selection)?;
+    let metre = crate::units::to_geometry_length(1.0);
+    let r = structured_report(&elements, metre);
+    let mm = metre * 1e-3; // unit-factors: a millimetre in the geometry's length
+    let t = &r.totals;
+    let ratio = |x: Option<f64>| x.map_or(Value::Null, |v| json!(v));
+    let failing: Vec<&structured::Unit> = r.units.iter().filter(|u| !u.passes()).collect();
+    let unit_json = |u: &structured::Unit| {
+        json!({
+            "part": names.get(u.pid as usize).cloned().unwrap_or_default(),
+            "first_element": u.first,
+            "elements": u.elements,
+            "holes": u.holes,
+            "interior": u.interior,
+            "irregular": u.irregular,
+            "ring": [u.ring_irregular, u.ring_interior],
+            "transition": [u.transition_irregular, u.transition_interior],
+            "counted": [u.gated_irregular(), u.gated_interior()],
+            "ratio": ratio(u.ratio()),
+            "judged": if u.gated_interior() >= 100 { "ratio" } else { "count" },
+            "pass": u.passes(),
+        })
+    };
+    let hole_json = |h: &structured::Hole| {
+        json!({
+            "part": names.get(h.pid as usize).cloned().unwrap_or_default(),
+            "diameter": h.diameter / mm,
+            "nodes": h.nodes,
+            "tier": h.tier,
+            "rings": h.rings,
+            "even": h.even,
+            "segment_ratio": if h.segment_ratio.is_finite() { json!(h.segment_ratio) } else { Value::Null },
+            "washer": h.washer.as_ref().map(|w| json!({"rings": w.rings, "outer_diameter": w.outer_diameter / mm, "pass": w.passes(h.diameter)})),
+        })
+    };
+    let bad_holes: Vec<&structured::Hole> = r
+        .holes
+        .iter()
+        .filter(|h| !h.even || !(h.segment_ratio <= structured::SEGMENT_RATIO_LIMIT) || h.washer.as_ref().is_some_and(|w| !w.passes(h.diameter)))
+        .collect();
+    Ok(json!({
+        "profile": structured::PROFILE,
+        "summary": format!(
+            "{} quads, {} trias in {} part regions with interior nodes ({} fail; {} regions in all): irregular interior nodes {}/{} counted ({}), {} on hole rings, {} in transitions; {} back-to-back tria pairs, {} trias on a plate edge, {} irregular nodes on curved transitions; {} holes ({} odd rims, {} rims with segments beyond {}, {}/{} washers in place): {}",
+            r.quads, r.trias, r.units.iter().filter(|u| u.interior > 0).count(), failing.len(), r.units.len(),
+            t.gated_irregular(), t.gated_interior(),
+            t.ratio().map_or("n/a".to_string(), |v| format!("{:.2} %", 100.0 * v)),
+            t.ring_irregular, t.transition_irregular,
+            r.tria_pairs.len(), r.trias_on_edge.len(), r.curved_irregular.len(),
+            r.holes.len(), r.holes_odd, r.holes_segment_ratio, structured::SEGMENT_RATIO_LIMIT, r.washers_ok, r.washers_checked,
+            if r.passes() { "pass" } else { "fail" }
+        ),
+        "quads": r.quads,
+        "trias": r.trias,
+        "skipped": skipped,
+        "tria_adjacent_pairs": {"count": r.tria_pairs.len(), "sample": r.tria_pairs.iter().take(SAMPLE).map(|p| [p.0, p.1]).collect::<Vec<_>>()},
+        "tria_on_plate_edge": {"count": r.trias_on_edge.len(), "sample": r.trias_on_edge.iter().take(SAMPLE).collect::<Vec<_>>()},
+        "curved_transition_nodes": {"count": r.curved_irregular.len(), "sample": r.curved_irregular.iter().take(SAMPLE).collect::<Vec<_>>()},
+        "irregular_interior_node_ratio": {
+            "all": [t.irregular, t.interior],
+            "ring": [t.ring_irregular, t.ring_interior],
+            "transition": [t.transition_irregular, t.transition_interior],
+            "counted": [t.gated_irregular(), t.gated_interior()],
+            "ratio": ratio(t.ratio()),
+            "ratio_all": ratio((t.interior > 0).then(|| t.irregular as f64 / t.interior as f64)),
+            "limit": 0.02,
+            // a region with no interior node has no ratio to judge: units count those with one
+            "units": r.units.iter().filter(|u| u.interior > 0).count(),
+            "regions": r.units.len(),
+            "units_failing": failing.len(),
+            "worst": r.units.iter().take(SAMPLE).map(unit_json).collect::<Vec<_>>(),
+        },
+        "holes": {
+            "count": r.holes.len(),
+            "small": r.holes.iter().filter(|h| h.tier == "small").count(),
+            "washer": r.holes.iter().filter(|h| h.tier == "washer").count(),
+            "opening": r.holes.iter().filter(|h| h.tier == "opening").count(),
+            "odd": r.holes_odd,
+            "not_multiple_of_4": r.holes_not_mult4,
+            "segment_ratio_over": r.holes_segment_ratio,
+            "segment_ratio_limit": structured::SEGMENT_RATIO_LIMIT,
+            "with_tria_on_rim": r.holes_with_tria,
+            "washers": {"checked": r.washers_checked, "pass": r.washers_ok},
+            "failing": bad_holes.iter().take(SAMPLE).map(|h| hole_json(h)).collect::<Vec<_>>(),
+        },
+        "pass": r.passes(),
+    }))
+}
+
 pub(super) fn report(s: &Session, name: &str, selection: Option<&[u32]>) -> Result<Value> {
+    if name == structured::PROFILE {
+        return structured(s, selection);
+    }
     let profile = profile(name)?;
     let (elements, skipped) = shells(s, selection)?;
     let r = hm_report(&profile, &elements, crate::units::to_geometry_length(1.0));

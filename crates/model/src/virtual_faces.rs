@@ -86,6 +86,122 @@ impl Model {
     }
 }
 
+/// Most heals a model holds.
+pub const MAX_HEALS: usize = 64;
+/// Most bodies one heal names.
+pub const MAX_HEAL_BODIES: usize = 1024;
+/// Most keep edges one heal names.
+pub const MAX_HEAL_KEEP: usize = 4096;
+/// The widest gap a heal sews, mm (the kernel repair cap).
+pub const MAX_SEW: f64 = 1.0;
+
+fn yes() -> bool {
+    true
+}
+
+/// A body healing (`geometry.heal`): sew its own gaps, collapse tolerance-scale defects and
+/// merge faces on one surface. Kept as a recipe and replayed whenever the design is rebuilt.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Heal {
+    pub name: String,
+    /// The bodies to clean; empty: every body of the open design.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bodies: Vec<String>,
+    /// The widest gap sewn (mm); `None`: no sewing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sew: Option<f64>,
+    /// Collapse edges shorter than their own tolerance and remove sliver faces between
+    /// coincident edges.
+    #[serde(default = "yes")]
+    pub tolerance_defects: bool,
+    /// Merge faces on one surface across the edges between them.
+    #[serde(default = "yes")]
+    pub merge: bool,
+    /// Edges not merged across, picked by a point near each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keep: Vec<HealKeep>,
+}
+
+/// An edge a heal keeps apart: the edge nearest `at` on `body`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HealKeep {
+    pub body: String,
+    /// mm.
+    pub at: [f64; 3],
+    /// How far the point may be from its edge; `None`: a thousandth of the body's diagonal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tolerance: Option<f64>,
+}
+
+impl Model {
+    /// The heals, in the order they apply.
+    pub fn heals(&self) -> &[Heal] {
+        &self.heals
+    }
+
+    /// The heal of this name, if the model holds one.
+    pub fn heal(&self, name: &str) -> Option<&Heal> {
+        self.heals.iter().find(|h| h.name == name)
+    }
+
+    /// Add a heal, or replace the one of that name (in its place).
+    pub fn set_heal(&mut self, heal: Heal) -> Result<()> {
+        let name = heal.name.clone();
+        check_name("heal", &name)?;
+        let invalid = |m: String| context("heal", &name, Error::Invalid(m));
+        let named = |s: &str| !s.trim().is_empty() && s.len() <= MAX_GEOMETRY_NAME_LEN;
+        if heal.bodies.len() > MAX_HEAL_BODIES {
+            return Err(invalid(format!("at most {MAX_HEAL_BODIES} bodies")));
+        }
+        if let Some(b) = heal.bodies.iter().find(|b| !named(b)) {
+            return Err(invalid(format!("body name `{}` is not a body name", b.chars().take(64).collect::<String>())));
+        }
+        if let Some(sew) = heal.sew
+            && !(sew.is_finite() && sew > 0.0 && sew <= MAX_SEW)
+        {
+            return Err(invalid(format!("sew must be above 0 and at most {MAX_SEW} mm")));
+        }
+        if heal.sew.is_none() && !heal.tolerance_defects && !heal.merge {
+            return Err(invalid("choose sew, tolerance_defects or merge".into()));
+        }
+        if heal.keep.len() > MAX_HEAL_KEEP {
+            return Err(invalid(format!("at most {MAX_HEAL_KEEP} keep edges")));
+        }
+        for k in &heal.keep {
+            if !named(&k.body) {
+                return Err(invalid("keep edge body names must be body names".into()));
+            }
+            if !k.at.iter().all(|v| v.is_finite()) {
+                return Err(invalid("keep edge points must be finite".into()));
+            }
+            if let Some(t) = k.tolerance
+                && !(t.is_finite() && t > 0.0 && t < 1e6)
+            {
+                return Err(invalid("keep edge tolerances must be above 0 and below 1e6 mm".into()));
+            }
+        }
+        match self.heals.iter().position(|h| h.name == name) {
+            Some(i) => {
+                if let Some(h) = self.heals.get_mut(i) {
+                    *h = heal;
+                }
+            }
+            None if self.heals.len() >= MAX_HEALS => {
+                return Err(Error::Limit(format!("a model holds at most {MAX_HEALS} heals")));
+            }
+            None => self.heals.push(heal),
+        }
+        Ok(())
+    }
+
+    pub fn remove_heal(&mut self, name: &str) -> Result<Heal> {
+        let i = self.heals.iter().position(|h| h.name == name).ok_or_else(|| Error::NotFound(format!("heal `{name}`")))?;
+        Ok(self.heals.remove(i))
+    }
+}
+
 /// Most stitches a model holds.
 pub const MAX_STITCHES: usize = 1024;
 
@@ -214,6 +330,37 @@ mod tests {
         assert_eq!(back.stitches(), m.stitches());
         m.remove_stitch("Gaps").unwrap();
         assert!(m.stitches().is_empty());
+    }
+
+    #[test]
+    fn heals_round_trip_and_need_a_name_and_something_to_do() {
+        let mut m = Model::default();
+        let heal = |n: &str| Heal {
+            name: n.into(),
+            bodies: vec!["Base".into()],
+            sew: Some(0.05),
+            tolerance_defects: true,
+            merge: false,
+            keep: vec![HealKeep { body: "Base".into(), at: [1.0, 2.0, 3.0], tolerance: None }],
+        };
+        m.set_heal(heal("Clean")).unwrap();
+        m.set_heal(heal("Clean")).unwrap();
+        assert_eq!(m.heals().len(), 1, "a second set replaces it");
+        for bad in [
+            Heal { name: "9bad".into(), ..heal("A") },
+            Heal { sew: Some(0.0), ..heal("B") },
+            Heal { sew: Some(1.1), ..heal("C") },
+            Heal { sew: Some(f64::NAN), ..heal("D") },
+            Heal { sew: None, tolerance_defects: false, merge: false, ..heal("E") },
+            Heal { bodies: vec![" ".into()], ..heal("F") },
+            Heal { keep: vec![HealKeep { body: "Base".into(), at: [0.0, 0.0, 0.0], tolerance: Some(-1.0) }], ..heal("G") },
+        ] {
+            assert!(m.set_heal(bad).is_err());
+        }
+        let back: Model = serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
+        assert_eq!(back.heals(), m.heals());
+        m.remove_heal("Clean").unwrap();
+        assert!(m.heals().is_empty());
     }
 
     /// Merges keep their order, are saved and read back, and bad ones are refused.

@@ -20,20 +20,28 @@
 pub mod check;
 pub mod defeature;
 mod design;
+mod edge_sample;
 mod edges;
 pub mod face_split;
 pub mod features;
 pub mod formats;
+pub mod heal;
+pub mod instances;
 pub mod partition;
 pub mod sample;
 #[cfg(feature = "scripts")]
 mod script;
+mod step_export;
+pub use step_export::{StepBody, export_named_step};
 pub mod stitch;
 pub mod virtual_faces;
 
 pub use design::{DESIGN_FORMAT, Design, FeatureError, MAX_DESIGN_BYTES, design_file_limit, is_exchange_file, open_design, open_geometry};
+pub use edge_sample::EdgeSamples;
 pub use edges::{EDGE_TOLERANCE, Edge, Vertex};
 pub use features::{BodyFeatures, Curve, FeatureNode, ProfileGeometry, SketchGeometry};
+pub use fieldcraft_model::PartInstance;
+pub use heal::{Heal, HealReport, KeepEdge, StepReport};
 pub use partition::{Cut, CutReport};
 pub use virtual_faces::Merge;
 pub mod tagged_mesh;
@@ -59,11 +67,24 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// What to try when the kernel refuses to tessellate a face: the sweep's rational B-spline
+/// surface may be the obstacle, and a STEP export or an analysis copy without that feature is
+/// the way round it.
+fn failed_hint(message: String) -> String {
+    if message.contains("triangulation does not follow the boundary") || message.contains("tessellation") {
+        format!(
+            "{message} — export the design to STEP (file.export {{format: \"step\"}}) and open the STEP instead, or suppress the swept/spline feature in an analysis copy and mesh that"
+        )
+    } else {
+        message
+    }
+}
+
 impl From<KernelError> for Error {
     fn from(e: KernelError) -> Self {
         match e {
             KernelError::Invalid(m) => Error::Invalid(m),
-            other => Error::Failed(other.to_string()),
+            other => Error::Failed(failed_hint(other.to_string())),
         }
     }
 }
@@ -178,6 +199,99 @@ pub struct SurfaceMesh {
     pub edges: Vec<Vec<[f64; 3]>>,
     /// Per edge: the B-rep faces it bounds (one or two), by face index.
     pub edge_faces: Vec<Vec<u32>>,
+    /// Undirected edges the analysis tessellation found used by more than two triangles (a face
+    /// the B-rep lists twice, coincident boundaries): named with their faces so a caller can say
+    /// where a surface is not edge-manifold. Empty for a manifold surface.
+    pub non_manifold_edges: Vec<SharedEdge>,
+    /// How many non-manifold edges there are (the list stops at the kernel's report limit).
+    pub non_manifold_total: usize,
+}
+
+/// One undirected edge of a welded surface used by more than two triangles (see
+/// [`SurfaceMesh::non_manifold_edges`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SharedEdge {
+    /// Its two endpoints.
+    pub at: [[f64; 3]; 2],
+    pub uses: u32,
+    /// Uses one way less the other: 0 for oppositely run copies.
+    pub net: i32,
+    /// The triangles using it, ascending (at most eight).
+    pub triangles: Vec<u32>,
+    /// Distinct B-rep faces of those triangles, ascending (at most eight); `faces_total` counts
+    /// all of them.
+    pub faces: Vec<u32>,
+    pub faces_total: u32,
+}
+
+/// A point on face `face` of the record, for a message that has to locate the face in CAD: the
+/// first vertex of its first loop (a boundary vertex, in the record's millimetres). None for a
+/// face index the record does not have or a face with no loop.
+fn face_point(record: &solidcore_record::brep::Brep, face: usize) -> Option<[f64; 3]> {
+    let vertex = match record.faces.get(face)?.loops.first()? {
+        solidcore_record::brep::Loop::Edges { edges } => {
+            let e = edges.first()?;
+            let edge = record.edges.get(e.edge as usize)?;
+            edge.vertices[if e.forward { 0 } else { 1 }]
+        }
+        solidcore_record::brep::Loop::Vertex { vertex } => *vertex,
+    };
+    record.vertices.get(vertex as usize).map(|v| v.point)
+}
+
+/// Most triangles and faces one [`SharedEdge`] lists, and most edges listed (all are counted).
+const MAX_LISTED_TRIANGLES: usize = 8;
+const MAX_LISTED_FACES: usize = 8;
+const MAX_REPORTED_EDGES: usize = 1024;
+
+/// The undirected edges of a welded mesh used by more than two triangles, ascending by vertex
+/// pair, at most [`MAX_REPORTED_EDGES`], and how many there are in all: a face the record lists
+/// twice, two faces whose boundaries coincide exactly, or sheets meeting along one curve. A
+/// report only; the mesh is not changed.
+fn edge_census(triangles: &[[u32; 3]], tri_face: &[u32], positions: &[[f64; 3]]) -> (Vec<SharedEdge>, usize) {
+    use std::collections::{BTreeMap, BTreeSet};
+    // (uses, net): net counts a use from the lower vertex to the higher +1 and the other way −1
+    let mut tally: std::collections::HashMap<(u32, u32), (u32, i32)> = std::collections::HashMap::with_capacity(triangles.len() * 3 / 2);
+    for t in triangles {
+        for k in 0..3 {
+            let (a, b) = (t[k], t[(k + 1) % 3]);
+            let e = tally.entry((a.min(b), a.max(b))).or_insert((0, 0));
+            e.0 = e.0.saturating_add(1);
+            e.1 += if a < b { 1 } else { -1 };
+        }
+    }
+    let mut keys: Vec<(u32, u32)> = tally.iter().filter(|(_, v)| v.0 > 2).map(|(k, _)| *k).collect();
+    let total = keys.len();
+    if keys.is_empty() {
+        return (Vec::new(), 0);
+    }
+    keys.sort_unstable();
+    keys.truncate(MAX_REPORTED_EDGES);
+    let index: BTreeMap<(u32, u32), usize> = keys.iter().enumerate().map(|(i, k)| (*k, i)).collect();
+    let mut found: Vec<(Vec<u32>, BTreeSet<u32>)> = vec![(Vec::new(), BTreeSet::new()); keys.len()];
+    for (ti, t) in triangles.iter().enumerate() {
+        for k in 0..3 {
+            let (a, b) = (t[k], t[(k + 1) % 3]);
+            if let Some(&i) = index.get(&(a.min(b), a.max(b))) {
+                let (ids, faces) = &mut found[i];
+                if ids.len() < MAX_LISTED_TRIANGLES {
+                    ids.push(u32::try_from(ti).unwrap_or(u32::MAX));
+                }
+                faces.insert(tri_face.get(ti).copied().unwrap_or(u32::MAX));
+            }
+        }
+    }
+    let at = |v: u32| positions.get(v as usize).copied().unwrap_or([0.0; 3]);
+    let edges = keys
+        .iter()
+        .zip(found)
+        .map(|(&(lo, hi), (triangles, faces))| {
+            let (uses, net) = tally.get(&(lo, hi)).copied().unwrap_or((0, 0));
+            let faces_total = u32::try_from(faces.len()).unwrap_or(u32::MAX);
+            SharedEdge { at: [at(lo), at(hi)], uses, net, triangles, faces: faces.into_iter().take(MAX_LISTED_FACES).collect(), faces_total }
+        })
+        .collect();
+    (edges, total)
 }
 
 fn xyz(v: solidcore_record::Vec3) -> [f64; 3] {
@@ -199,6 +313,17 @@ impl Shape {
 
     /// The index of the face with this persistent name: the [`SurfaceMesh::tri_face`] tag its
     /// triangles carry.
+    /// The face whose exact B-rep surface is nearest `point` within `tolerance` (no
+    /// tessellation: it works on a body whose faces cannot be triangulated), as this shape names
+    /// it — its merged or split view — with the point's exact distance.
+    pub fn face_nearest(&self, point: [f64; 3], tolerance: f64) -> Option<(String, f64)> {
+        let p = solidcore_record::Vec3 { x: point[0], y: point[1], z: point[2] };
+        let (d, f) = self.body.face_and_dist_at(p, tolerance)?;
+        let idx = if self.face_map.is_empty() { f } else { *self.face_map.get(f)? as usize };
+        let name = self.faces.get(idx)?.name.clone();
+        Some((name, d))
+    }
+
     pub fn face_index(&self, name: &str) -> Option<u32> {
         self.faces.iter().position(|f| f.name == name).and_then(|i| u32::try_from(i).ok())
     }
@@ -340,7 +465,10 @@ impl Shape {
         let record = self.body.record();
         let spec = solidcore_tess::MeshSpec { chord: tolerance, size: None, min_angle: TESS_MIN_ANGLE };
         let size = self.body.size();
-        let (plan, stats) = guard("tessellate", || solidcore_tess::mesh(record, &spec, size, None).map_err(KernelError::from))?;
+        // The kernel's refusal names the face by its index inside the body; the body's name goes on
+        // the error so a multi-body design says which part, not only a face number.
+        let (plan, stats) = guard("tessellate", || solidcore_tess::mesh(record, &spec, size, None).map_err(KernelError::from))
+            .map_err(|e| Error::Failed(format!("body `{}`: {e}", self.name)))?;
         let name = |face: usize| {
             let v = if self.face_map.is_empty() { Some(face) } else { self.face_map.get(face).map(|&v| v as usize) };
             v.and_then(|v| self.faces.get(v)).map_or_else(|| format!("#{face}"), |f| format!("`{}`", f.name))
@@ -372,13 +500,21 @@ impl Shape {
         }
         let (m, refused) = guard("tessellate", || plan.welded().map_err(KernelError::from))?;
         if let Some(f) = refused.first() {
+            // The kernel names a point on the face (one of its boundary vertices in the record's
+            // millimetres) when it had one; a design with thousands of faces needs it to locate
+            // the face in CAD.
+            let at = face_point(record, f.face).map(|p| format!(", at [{:.4}, {:.4}, {:.4}]", p[0], p[1], p[2])).unwrap_or_default();
             return Err(Error::Failed(format!(
-                "SolidCraft could not triangulate {} of the faces of body `{}` (face {} first: {})",
+                "SolidCraft could not triangulate {} of the faces of body `{}` (face {} first: {}{at})",
                 refused.len(),
                 self.name,
                 name(f.face),
                 f.reason
             )));
+        }
+        for f in &stats.lenient {
+            let at = face_point(record, f.face).map(|p| format!(" at [{:.4}, {:.4}, {:.4}]", p[0], p[1], p[2])).unwrap_or_default();
+            log::warn!("body `{}`: face {} filled leniently ({}): its boundary does not follow its edges{at}", self.name, name(f.face), f.reason);
         }
         let positions: Vec<[f64; 3]> = m.positions.into_iter().map(xyz).collect();
         // A closed edge (its start vertex its end) repeats its first point at the end, as the
@@ -397,7 +533,17 @@ impl Shape {
         }
         // The faces each edge separates, once each, in the order of the edge's uses.
         let edge_faces = plan.edge_faces.clone();
-        Ok(SurfaceMesh { positions, triangles: m.triangles, tri_face: m.tri_face, weld_distance: 2.0 * LINEAR_TOLERANCE, edges, edge_faces })
+        let (non_manifold_edges, non_manifold_total) = edge_census(&m.triangles, &m.tri_face, &positions);
+        Ok(SurfaceMesh {
+            positions,
+            triangles: m.triangles,
+            tri_face: m.tri_face,
+            weld_distance: 2.0 * LINEAR_TOLERANCE,
+            edges,
+            edge_faces,
+            non_manifold_edges,
+            non_manifold_total,
+        })
     }
 
     /// The body as SolidCraft draws it: each face triangulated in its own (u, v) at the display
@@ -429,6 +575,8 @@ impl Shape {
             weld_distance: 2.0 * LINEAR_TOLERANCE,
             edges,
             edge_faces: m.edge_faces,
+            non_manifold_edges: Vec::new(),
+            non_manifold_total: 0,
         };
         let normals = if normals.len() == mesh.positions.len() { normals } else { Vec::new() };
         Ok((self.virtual_mesh(mesh), normals))
@@ -444,6 +592,8 @@ impl Shape {
             weld_distance: 2.0 * LINEAR_TOLERANCE,
             edges: m.edges.into_iter().map(|e| e.into_iter().map(xyz).collect()).collect(),
             edge_faces: m.edge_faces,
+            non_manifold_edges: Vec::new(),
+            non_manifold_total: 0,
         })
     }
 

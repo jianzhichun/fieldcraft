@@ -22,19 +22,22 @@ neg_cmp_op_on_partial_ord = "allow"
 [dependencies]
 fieldcraft-engine = { workspace = true }
 fieldcraft-lbm-gpu = { workspace = true }
+fieldcraft-fv-gpu = { workspace = true }
 fieldcraft-mesh-gpu = { workspace = true }
 fieldcraft-ui-egui = { workspace = true }
 fieldcraft-io = { workspace = true }
 fieldcraft-update = { workspace = true }
 rfd = { workspace = true }
-eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit", "wayland", "x11"] }
+eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit", "clipboard", "wayland", "x11"] }
 egui = { workspace = true }
 serde_json = { workspace = true }
 log = { workspace = true }
 # Usage analytics (docs/privacy.md): an HTTPS POST with rustls on ring, checked against the
 # operating system's certificates (no bundled root list), and a random install id.
+# rustls stays below 0.23.48: that release deprecates the ring provider with no ring
+# replacement (post-quantum key exchange only with aws-lc-rs); the provider is its own decision.
 ureq = { version = "3.4", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls = { version = ">=0.23, <0.23.48", default-features = false, features = ["ring", "std"] }
 getrandom = "0.4"
 
 # A termination signal (SIGTERM, SIGINT) closes the window the normal way (terminate.rs).
@@ -49,7 +52,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 
 # The exception filter and minidump of a native crash (src/native_crash.rs).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Storage_FileSystem",

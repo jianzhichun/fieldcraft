@@ -94,9 +94,9 @@
 //! | tri3, quad4 | | S3 / S3R, S4 / S4R | | |
 //! | quad8 | | S8R (reduced only) | | |
 //! | beam2, rod2 | | | B31, B33 (Euler–Bernoulli) | T3D2 |
-//! | rod3 | | | | T3D3 |
+//! | beam3, rod3 | | | B32 | T3D3 |
 //!
-//! Trusses in a 2D model are T2D2 and T2D3, and beams B21: the planar beam, with degrees of
+//! Trusses in a 2D model are T2D2 and T2D3, and beams B21 and B22: the planar beams, with degrees of
 //! freedom 1, 2 and 6, whose first section axis Abaqus fixes at (0, 0, −1), out of the plane.
 //! The model's planar beams have their orientation along Z, so the profile is written as it is
 //! and the axis as (0, 0, −1) (the library profiles are doubly symmetric: either way is the same).
@@ -130,17 +130,35 @@
 //! differs by direction and a spring along a skew fixed vector are reported (they need a local
 //! orientation, not written yet).
 //!
-//! | FieldCraft | Plane stress | Plane strain | Axisymmetric | Axisymmetric with twist |
-//! |---|---|---|---|---|
-//! | tri3 | CPS3 | CPE3 | CAX3 | CGAX3 |
-//! | tri6 | CPS6 | CPE6 | CAX6 | CGAX6 |
-//! | quad4 | CPS4, CPS4R, CPS4I | CPE4, CPE4R, CPE4I | CAX4, CAX4R, CAX4I | CGAX4, CGAX4R |
-//! | quad8 | CPS8, CPS8R | CPE8, CPE8R | CAX8, CAX8R | CGAX8, CGAX8R |
+//! | FieldCraft | Plane stress | Plane strain | Generalized plane strain | Axisymmetric | Axisymmetric with twist |
+//! |---|---|---|---|---|---|
+//! | tri3 | CPS3 | CPE3 | CPEG3 | CAX3 | CGAX3 |
+//! | tri6 | CPS6 | CPE6 | CPEG6 | CAX6 | CGAX6 |
+//! | quad4 | CPS4, CPS4R, CPS4I | CPE4, CPE4R, CPE4I | CPEG4, CPEG4R, CPEG4I | CAX4, CAX4R, CAX4I | CGAX4, CGAX4R |
+//! | quad8 | CPS8, CPS8R | CPE8, CPE8R | CPEG8, CPEG8R | CAX8, CAX8R | CGAX8, CGAX8R |
+//!
+//! A generalized plane strain section names its reference point's node (`REF NODE=`); the data
+//! line gives the initial length between the bounding planes. Abaqus's fibre length between them
+//! is t₀ + Δu_z + Δφ_x (y − Y₀) − Δφ_y (x − X₀), with Δu_z, Δφ_x, Δφ_y degrees of freedom 3, 4
+//! and 5 of that node (Abaqus Theory Guide 2016, §3.2.7): FieldCraft's w, θx, θy with the same
+//! signs, so the point's force and moments go to CLOAD on 3, 4 and 5 as they are.
+//! In a nonlinear step with NLGEOM both measure the fibre at the point's current position and report the
+//! logarithmic strain ln(t/t₀), so the mapping holds at finite strain (the same section of the Theory Guide).
 //!
 //! 2D models: Abaqus's axisymmetric elements, like the model, take r = x and the axis along Y,
 //! and their concentrated loads are totals over the circumference; a 2D section's thickness is
 //! the `*SOLID SECTION` data line. Surfaces of 2D elements are their edges, `S1`… in the edge
 //! order of the model; body forces of axisymmetric elements are `BR`, `BZ`.
+//!
+//! An axisymmetric shell (a beam2 meridian) is `SAX1`, with `*SHELL SECTION` data of the thickness
+//! alone. Abaqus Analysis User's Guide 2016, §29.6.9 (axisymmetric shell element library): SAX1's
+//! active degrees of freedom are 1, 2, 6, "degree of freedom 6 is rotation in the r–z plane", the
+//! model's Rz. Its pressure is element-based: "*DLOAD P … The pressure is positive in the direction
+//! of the positive element normal" (§29.6.9), and "For axisymmetric shell elements the positive
+//! normal direction is defined by a 90° counterclockwise rotation from the direction going from
+//! node 1 to node 2" (Getting Started with Abaqus, §5.1). That normal is the model's turned around
+//! (the model's is clockwise), and a model pressure pushes against the model's normal, so both push
+//! the same way: `*DLOAD` P with the same sign, one line per element; the edges are no surface.
 //!
 //! Twist sections (`twist: true`) are written with the twist elements. Their third unknown is
 //! the twist angle, on degree of freedom 5, where the model has the hoop displacement on 3, so
@@ -189,15 +207,18 @@
 //! `*INELASTIC HEAT FRACTION`. Damage and erosion are failure models of Abaqus/Explicit, and this
 //! writer writes Abaqus/Standard procedures: they are reported, not written.
 //!
-//! Node order: the model stores elements in Abaqus order, so connectivity passes through; the
-//! model's face numbers are Abaqus's S1–S6 for solids, and SPOS/SNEG for shell faces 1/2.
+//! Node order: the model stores elements in Abaqus order, so connectivity passes through, except
+//! for three-node lines, which Abaqus lists end, middle, end and the model end, end, middle
+//! ([`node_order`]); the model's face numbers are Abaqus's S1–S6 for solids, and SPOS/SNEG for
+//! shell faces 1/2.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use fieldcraft_model::{
-    BeamProfile, BeamTheory, BoundaryCondition, ContactSurfaces, CouplingKind, Elastic, Element, ElementKind, Hardening, Hyperelastic,
-    InitialPenetration, Integration, Load, Material, Model, OutputVariable, Plastic, Procedure, Resolved, Section, SectionKind, Step, Target,
+    BeamProfile, BeamTheory, BoundaryCondition, ConnectorKind, ContactSurfaces, CouplingKind, Elastic, Element, ElementEdge, ElementKind, Hardening,
+    Hyperelastic, InitialPenetration, Integration, Load, Material, Model, OutputVariable, Plastic, Procedure, Resolved, Section, SectionKind, Step,
+    Target,
     sections::{MaterialAxis, OrientationRule},
 };
 
@@ -267,6 +288,7 @@ pub fn element_type(kind: ElementKind, section: &Section) -> std::result::Result
     if let Some(prefix) = match section.kind {
         S::PlaneStress { .. } => Some("CPS"),
         S::PlaneStrain { .. } => Some("CPE"),
+        S::GeneralizedPlaneStrain { .. } => Some("CPEG"),
         S::Axisymmetric { twist: false } => Some("CAX"),
         S::Axisymmetric { twist: true } => Some("CGAX"),
         _ => None,
@@ -298,6 +320,7 @@ pub fn element_type(kind: ElementKind, section: &Section) -> std::result::Result
         (S::Solid {}, K::Tet10, ..) => "C3D10",
         (S::Solid {}, K::Wedge6, ..) => "C3D6",
         (S::Solid {}, K::Pyramid5, ..) => "C3D5",
+        (S::Solid {}, K::Pyramid13, ..) => return Err("pyramid13 elements (Abaqus has no 13-node pyramid)".into()),
         (S::Solid {}, K::Hex8, r, _) => ["C3D8", "C3D8R"][usize::from(r)],
         (S::Solid {}, K::Hex20, r, _) => ["C3D20", "C3D20R"][usize::from(r)],
         (S::Shell { .. } | S::Composite { .. }, K::Tri3, r, _) => ["S3", "S3R"][usize::from(r)],
@@ -313,6 +336,11 @@ pub fn element_type(kind: ElementKind, section: &Section) -> std::result::Result
             BeamTheory::Timoshenko => "B31",
             BeamTheory::EulerBernoulli => "B33",
         },
+        (S::AxisymmetricShell { .. }, K::Beam2, ..) => "SAX1",
+        (S::Beam { .. }, K::Beam3, ..) => match f.beam_theory {
+            BeamTheory::Timoshenko => "B32",
+            BeamTheory::EulerBernoulli => return Err("Euler-Bernoulli beam3 elements (the three-node beam is a Timoshenko beam)".into()),
+        },
         (S::Rod { .. }, K::Rod2, ..) => "T3D2",
         (S::Rod { .. }, K::Rod3, ..) => "T3D3",
         (s, ..) => return Err(format!("{} elements in a {} section", kind.name(), s.name())),
@@ -320,10 +348,30 @@ pub fn element_type(kind: ElementKind, section: &Section) -> std::result::Result
     Ok(if f.hybrid { format!("{plain}H") } else { plain.to_string() })
 }
 
-/// The element type of a truss or beam in a 2D model: the planar counterpart (T2D2, T2D3, B21)
-/// of the type [`element_type`] gives.
+/// Positions in the model's node list in Abaqus's order: a three-node line is end, middle, end
+/// in Abaqus (Abaqus Analysis User's Guide, "Truss elements" and "Beam elements", node ordering)
+/// and end, end, middle in the model. The permutation is its own inverse, so the reader uses it
+/// too.
+pub(crate) fn node_order(kind: ElementKind) -> &'static [usize] {
+    const IDENTITY: [usize; 20] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19];
+    if kind.dimension() == 1 && kind.is_quadratic() { &[0, 2, 1] } else { IDENTITY.get(..kind.node_count()).unwrap_or(&IDENTITY) }
+}
+
+/// The element type of a truss or beam in a 2D model: the planar counterpart (T2D2, T2D3, B21,
+/// B22) of the type [`element_type`] gives.
 pub(crate) fn planar_line_type(t: String) -> String {
-    t.replacen("T3D", "T2D", 1).replacen("B31", "B21", 1)
+    t.replacen("T3D", "T2D", 1).replacen("B31", "B21", 1).replacen("B32", "B22", 1)
+}
+
+/// Whether a 2D model's element edge is an axisymmetric shell's meridian (SAX1): a line element,
+/// the edge being the element itself, which has no surface id.
+fn is_meridian(model: &Model, g: &ElementEdge) -> bool {
+    model.element(g.element).is_some_and(|e| e.kind.dimension() == 1)
+}
+
+/// The edges of a set that bound 2D continua: those a `*SURFACE` holds.
+fn surface_edges(model: &Model, r: &Resolved, set: &str) -> Vec<ElementEdge> {
+    r.planar_edges(set).into_iter().filter(|g| !is_meridian(model, g)).collect()
 }
 
 /// Whether the model has a nonlinear static step: hyperelastic materials are then written as
@@ -519,14 +567,43 @@ fn check_expressible(model: &Model) -> Result<()> {
             }
         }
     }
-    let general = model.steps().iter().filter(|s| matches!(s.procedure, Procedure::Static {} | Procedure::NonlinearStatic(_))).count();
+    let general_steps: Vec<&Step> =
+        model.steps().iter().filter(|s| matches!(s.procedure, Procedure::Static {} | Procedure::NonlinearStatic(_))).collect();
+    for (idx, step) in general_steps.iter().enumerate() {
+        if let Procedure::NonlinearStatic(n) = &step.procedure
+            && let Some(target) = &n.continues_from
+            && (idx == 0 || general_steps.get(idx - 1).map(|p| p.name.as_str()) != Some(target.as_str()))
+        {
+            bad.insert(format!(
+                "step `{}`: continues from step `{target}`, which is not the immediately preceding general step (Abaqus carries state only from the general step directly before each step)",
+                step.name
+            ));
+        }
+    }
+    // Abaqus/Standard allows no general step after a Riks step in the same analysis (it needs a
+    // restart, which the writer does not write).
+    for pair in general_steps.windows(2) {
+        if let Procedure::NonlinearStatic(n) = &pair[0].procedure
+            && n.arc_length.is_some()
+        {
+            bad.insert(format!(
+                "step `{}`: an arc-length (Riks) step followed by step `{}` (Abaqus allows no general step after a Riks step without a restart; make the arc-length step the last)",
+                pair[0].name, pair[1].name
+            ));
+        }
+    }
+    let general = general_steps.len();
+    let unchained = general_steps
+        .windows(2)
+        .any(|w| !matches!(&w[1].procedure, Procedure::NonlinearStatic(n) if n.continues_from.as_deref() == Some(w[0].name.as_str())));
     let plastic_in_use = model.sections().values().find(|s| model.material(&s.material).is_some_and(|m| m.plastic.is_some()));
     if has_nonlinear_step(model)
         && general > 1
+        && unchained
         && let Some(section) = plastic_in_use
     {
         bad.insert(format!(
-            "plastic material `{}` in a deck of {general} general steps (Abaqus carries the plastic state from one general step to the next, while every model step starts from the undeformed state; write each step to its own deck)",
+            "plastic material `{}` in a deck of {general} general steps (Abaqus carries the plastic state from one general step to the next, while independent steps start from the undeformed state; chain them with `continues_from` or write each step to its own deck)",
             section.material
         ));
     }
@@ -538,6 +615,7 @@ fn check_expressible(model: &Model) -> Result<()> {
         }
     }
     bad.extend(crate::thermal_items(model));
+    bad.extend(crate::amplitude_items(model));
     for (name, c) in model.couplings() {
         if c.kind == CouplingKind::Distributing && !(1..=3).all(|d| c.dofs.contains(d)) {
             bad.insert(format!("coupling `{name}`: an Abaqus distributing coupling always couples translations 1-3"));
@@ -584,6 +662,16 @@ enum DiscreteProperty {
         dofs: String,
         value: f64,
     },
+    /// Mechanical connector (`CONN3D2` / `CONN2D2`): `*CONNECTOR SECTION` + optional
+    /// `*ORIENTATION` and `*CONNECTOR BEHAVIOR`.
+    Connector {
+        kind: ConnectorKind,
+        frame: [[f64; 3]; 3],
+        orientation: Option<String>,
+        behavior: Option<String>,
+        stiffness: [f64; 6],
+        damping: [f64; 6],
+    },
 }
 
 /// The discrete elements of one definition: element type, element set, members and property.
@@ -613,7 +701,12 @@ fn discrete_groups<'r>(model: &Model, r: &'r Resolved) -> Result<Vec<DiscreteGro
     let mut groups: Vec<DiscreteGroup> = Vec::new();
     // The (definition, element type) the last group holds.
     let mut current: Option<(&str, &'static str)> = None;
-    let mut push = |name: &'r str, suffix: &str, element_type: &'static str, property: DiscreteProperty, member: (u32, Vec<u32>)| {
+    let mut push = |taken: &mut BTreeSet<String>,
+                    name: &'r str,
+                    suffix: &str,
+                    element_type: &'static str,
+                    property: DiscreteProperty,
+                    member: (u32, Vec<u32>)| {
         let key = (name, element_type);
         if current.as_ref() == Some(&key)
             && let Some(g) = groups.last_mut()
@@ -621,7 +714,7 @@ fn discrete_groups<'r>(model: &Model, r: &'r Resolved) -> Result<Vec<DiscreteGro
             g.members.push(member);
             return;
         }
-        let elset = crate::unique_name(&format!("{name}-{suffix}"), &mut taken);
+        let elset = crate::unique_name(&format!("{name}-{suffix}"), taken);
         groups.push(DiscreteGroup { element_type, elset, members: vec![member], property });
         current = Some(key);
     };
@@ -631,12 +724,12 @@ fn discrete_groups<'r>(model: &Model, r: &'r Resolved) -> Result<Vec<DiscreteGro
             if m.mass[0] != m.mass[1] || m.mass[0] != m.mass[2] {
                 bad.insert(format!("point mass `{}`: a mass that differs by direction (needs a local orientation, not written yet)", m.name));
             }
-            push(&m.name, "mass", "MASS", DiscreteProperty::Mass(m.mass[0]), (label()?, vec![m.node]));
+            push(&mut taken, &m.name, "mass", "MASS", DiscreteProperty::Mass(m.mass[0]), (label()?, vec![m.node]));
         }
     }
     for m in &r.masses {
         if m.inertia.iter().any(|c| *c != 0.0) {
-            push(&m.name, "inertia", "ROTARYI", DiscreteProperty::Inertia(m.inertia), (label()?, vec![m.node]));
+            push(&mut taken, &m.name, "inertia", "ROTARYI", DiscreteProperty::Inertia(m.inertia), (label()?, vec![m.node]));
         }
     }
     for s in &r.springs {
@@ -651,7 +744,264 @@ fn discrete_groups<'r>(model: &Model, r: &'r Resolved) -> Result<Vec<DiscreteGro
                 continue;
             }
         };
-        push(&s.name, what, element_type, DiscreteProperty::Spring { dashpot: s.dashpot, dofs, value: s.value }, (label()?, nodes));
+        push(&mut taken, &s.name, what, element_type, DiscreteProperty::Spring { dashpot: s.dashpot, dofs, value: s.value }, (label()?, nodes));
+    }
+    let rotational = model.rotational_nodes(|l| r.planar.contains_key(&l));
+    let rp_nodes: BTreeSet<u32> = r.reference_point_nodes.values().copied().collect();
+    let has_rot = |n: u32| rotational.contains(&n) || rp_nodes.contains(&n);
+    let scale = model.coordinate_scale();
+    let apart =
+        |a: u32, b: u32| -> Option<bool> { Some(!fieldcraft_model::connector::endpoints_coincide(model.label_xyz(a)?, model.label_xyz(b)?, scale)) };
+    // Nodes that carry rotational stiffness or restraints: shell/beam nodes, nodes whose active
+    // BCs across every step (optionally combined with grounded bushing rotational stiffness) span
+    // all 3 rotations, RPs whose emitted Abaqus coupling restrains all 3 rotations, nodes locked
+    // by a grounded rigid/slider connector, and nodes reached via chains of eligible connectors.
+    let mut rot_supported: BTreeSet<u32> = rotational.iter().copied().collect();
+    let bc_rot_mask = |bc: &BoundaryCondition| -> [bool; 3] {
+        match bc {
+            BoundaryCondition::Fixed { .. } => [true, true, true],
+            BoundaryCondition::Displacement { values, .. } => [3, 4, 5].map(|i| values.get(i).is_some_and(Option::is_some)),
+            BoundaryCondition::Symmetry { plane, .. } if !r.twist => match plane.axis() {
+                Some(0) => [false, true, true],
+                Some(1) => [true, false, true],
+                Some(2) => [true, true, false],
+                _ => [false, false, false],
+            },
+            _ => [false, false, false],
+        }
+    };
+    let steps = model.steps();
+    let mut bc_rot: BTreeMap<u32, [bool; 3]> = BTreeMap::new();
+    if steps.is_empty() {
+        for bc in model.boundary_conditions().values() {
+            let mask = bc_rot_mask(bc);
+            if mask.iter().any(|&h| h) {
+                for &node in r.target_nodes(bc.target()) {
+                    let entry = bc_rot.entry(node).or_insert([false; 3]);
+                    for (e, m) in entry.iter_mut().zip(mask) {
+                        *e |= m;
+                    }
+                }
+            }
+        }
+    } else {
+        for (i, step) in steps.iter().enumerate() {
+            let mut step_masks: BTreeMap<u32, [bool; 3]> = BTreeMap::new();
+            for name in &step.boundary_conditions {
+                let Some(bc) = model.boundary_condition(name) else { continue };
+                let mask = bc_rot_mask(bc);
+                if mask.iter().any(|&h| h) {
+                    for &node in r.target_nodes(bc.target()) {
+                        let entry = step_masks.entry(node).or_insert([false; 3]);
+                        for (e, m) in entry.iter_mut().zip(mask) {
+                            *e |= m;
+                        }
+                    }
+                }
+            }
+            if i == 0 {
+                bc_rot = step_masks;
+            } else {
+                bc_rot.retain(|node, held| {
+                    let Some(m) = step_masks.get(node) else { return false };
+                    for (h, s) in held.iter_mut().zip(m) {
+                        *h &= *s;
+                    }
+                    held.iter().any(|&h| h)
+                });
+            }
+        }
+    }
+    for (&node, &mask) in &bc_rot {
+        if mask.iter().all(|&h| h) {
+            rot_supported.insert(node);
+        }
+    }
+    for c in model.couplings().values() {
+        if let (Some(rp), Some(set)) = (c.reference_label(&r.reference_point_nodes), r.sets.get(&c.set)) {
+            let restrains_all_rot = match c.kind {
+                CouplingKind::Kinematic => {
+                    ((1..=3).all(|d| c.dofs.contains(d)) && set.nodes.len() >= 3)
+                        || ((4..=6).all(|d| c.dofs.contains(d)) && set.nodes.iter().any(|n| rotational.contains(n)))
+                }
+                // `*DISTRIBUTING` on DOFs 1–3 leaves rotations 4–6 free unless DOFs 4–6 are also emitted.
+                CouplingKind::Distributing => (4..=6).all(|d| c.dofs.contains(d)) && set.nodes.len() >= 3,
+            };
+            if restrains_all_rot {
+                rot_supported.insert(rp);
+            }
+        }
+    }
+    let rot_axes_span_3d = |bc_mask: [bool; 3], extra_axes: &[[f64; 3]]| -> bool {
+        let mut g = [[0.0_f64; 3]; 3];
+        let mut axes = 0usize;
+        let mut add = |v: [f64; 3]| {
+            axes += 1;
+            for r in 0..3 {
+                for c in 0..3 {
+                    g[r][c] += v[r] * v[c];
+                }
+            }
+        };
+        for (k, &held) in bc_mask.iter().enumerate() {
+            if held {
+                let mut v = [0.0; 3];
+                v[k] = 1.0;
+                add(v);
+            }
+        }
+        for &v in extra_axes {
+            add(v);
+        }
+        let det = g[0][0] * (g[1][1] * g[2][2] - g[1][2] * g[2][1]) - g[0][1] * (g[1][0] * g[2][2] - g[1][2] * g[2][0])
+            + g[0][2] * (g[1][0] * g[2][1] - g[1][1] * g[2][0]);
+        // The axes span R^3 when det(g) exceeds the rounding of its evaluation. An entry sums `axes`
+        // products (two roundings each) and so carries (axes + 2) epsilon of trace(g); det is six
+        // products of three entries (two roundings each) summed by five additions.
+        let trace = g[0][0] + g[1][1] + g[2][2];
+        let rounding = 6.0 * (3.0 * (axes as f64 + 2.0) + 7.0) * f64::EPSILON * trace.powi(3);
+        det > rounding
+    };
+    let mut grounded_bush_axes: BTreeMap<u32, Vec<[f64; 3]>> = BTreeMap::new();
+    for c in &r.connectors {
+        if c.second.is_none() {
+            if matches!(c.kind, ConnectorKind::Rigid | ConnectorKind::Slider) {
+                rot_supported.insert(c.first);
+            } else if c.kind == ConnectorKind::Bushing && !r.is_planar() && has_rot(c.first) {
+                let entry = grounded_bush_axes.entry(c.first).or_default();
+                for (i, &k) in c.stiffness[3..].iter().enumerate() {
+                    if k > 0.0 {
+                        entry.push(c.frame[i]);
+                    }
+                }
+            }
+        }
+    }
+    for (node, axes) in &grounded_bush_axes {
+        if rot_axes_span_3d(bc_rot.get(node).copied().unwrap_or([false; 3]), axes) {
+            rot_supported.insert(*node);
+        }
+    }
+    let is_eligible_bushing = |c: &fieldcraft_model::ResolvedConnector| -> bool {
+        !r.is_planar() && c.kind == ConnectorKind::Bushing && has_rot(c.first) && c.second.is_some_and(has_rot)
+    };
+    loop {
+        let mut changed = false;
+        for c in &r.connectors {
+            let Some(b) = c.second else { continue };
+            let propagates_full =
+                (matches!(c.kind, ConnectorKind::Rigid | ConnectorKind::Slider) && !r.is_planar() && has_rot(c.first) && has_rot(b))
+                    || (is_eligible_bushing(c) && c.stiffness[3..].iter().all(|&k| k > 0.0));
+            if propagates_full {
+                if rot_supported.contains(&c.first) {
+                    changed |= rot_supported.insert(b);
+                } else if rot_supported.contains(&b) {
+                    changed |= rot_supported.insert(c.first);
+                }
+            } else if is_eligible_bushing(c) {
+                let axes: Vec<[f64; 3]> = (0..3).filter(|&i| c.stiffness[3 + i] > 0.0).map(|i| c.frame[i]).collect();
+                if rot_supported.contains(&c.first)
+                    && !rot_supported.contains(&b)
+                    && rot_axes_span_3d(bc_rot.get(&b).copied().unwrap_or([false; 3]), &axes)
+                {
+                    changed |= rot_supported.insert(b);
+                } else if rot_supported.contains(&b)
+                    && !rot_supported.contains(&c.first)
+                    && rot_axes_span_3d(bc_rot.get(&c.first).copied().unwrap_or([false; 3]), &axes)
+                {
+                    changed |= rot_supported.insert(c.first);
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut connector_names: BTreeMap<(&str, &str), (Option<String>, Option<String>)> = BTreeMap::new();
+    for c in &r.connectors {
+        let has_beh = c.stiffness.iter().any(|&v| v > 0.0) || c.damping.iter().any(|&v| v > 0.0);
+        let (element_type, frame) = if r.is_planar() {
+            match c.kind {
+                ConnectorKind::Rigid => ("CONN2D2", c.frame),
+                ConnectorKind::Slider => {
+                    // `CONN2D2` requires local axis 3 along global Z, so keep e1 and e2 in XY.
+                    let e1 = [c.frame[0][0], c.frame[0][1], 0.0];
+                    let e2 = [-e1[1], e1[0], 0.0];
+                    ("CONN2D2", [e1, e2, [0.0, 0.0, 1.0]])
+                }
+                _ => {
+                    bad.insert(format!(
+                        "connector `{}`: {} connectors are not supported on Abaqus 2D `CONN2D2` elements (`CONN2D2` supports rigid and slider connectors)",
+                        c.name,
+                        c.kind.label()
+                    ));
+                    continue;
+                }
+            }
+        } else {
+            ("CONN3D2", c.frame)
+        };
+        if c.kind == ConnectorKind::Bushing {
+            if !has_rot(c.first) || c.second.is_some_and(|b| !has_rot(b)) {
+                bad.insert(format!(
+                    "connector `{}`: Abaqus `BUSHING` activates rotational DOFs 4–6 on nodes without rotational stiffness, causing singularities on solid-only nodes (use a reference point or shell/beam node, or use axial `SPRING` elements)",
+                    c.name
+                ));
+                continue;
+            }
+            let has_full_rot_k = c.stiffness[3..].iter().all(|&k| k > 0.0);
+            let rot_ok = match c.second {
+                None => rot_supported.contains(&c.first) || has_full_rot_k,
+                Some(b) => {
+                    (rot_supported.contains(&c.first) && rot_supported.contains(&b))
+                        || (has_full_rot_k && (rot_supported.contains(&c.first) || rot_supported.contains(&b)))
+                }
+            };
+            if !rot_ok {
+                bad.insert(format!(
+                    "connector `{}`: Abaqus `BUSHING` activates rotational DOFs 4–6, leaving unconstrained rotational modes on reference point(s) without rotational stiffness or restraints (give all 3 rotational components positive stiffness, restrain/couple the reference point's rotations, or use `SPRING` elements)",
+                    c.name
+                ));
+                continue;
+            }
+        }
+        if c.kind == ConnectorKind::Spherical
+            && !has_beh
+            && let Some(b) = c.second
+            && !has_rot(c.first)
+            && apart(c.first, b) == Some(true)
+        {
+            bad.insert(format!(
+                "connector `{}`: a non-coincident Abaqus `JOIN` connector pivots at `second` using rotational DOFs on `first`, which node {} lacks (connect a reference point or shell/beam node as `first`)",
+                c.name, c.first
+            ));
+            continue;
+        }
+        let needs_ori = match c.kind {
+            ConnectorKind::Rigid => false,
+            ConnectorKind::Spherical => has_beh,
+            ConnectorKind::Hinge | ConnectorKind::Slider | ConnectorKind::Cylindrical | ConnectorKind::Planar | ConnectorKind::Bushing => true,
+        };
+        let (orientation, behavior) = connector_names
+            .entry((c.name.as_str(), element_type))
+            .or_insert_with(|| {
+                let ori = needs_ori.then(|| crate::unique_name(&format!("{}-ori", c.name), &mut taken));
+                let beh = has_beh.then(|| crate::unique_name(&format!("{}-beh", c.name), &mut taken));
+                (ori, beh)
+            })
+            .clone();
+        let nodes = match c.second {
+            Some(b) => vec![c.first, b],
+            None => vec![c.first],
+        };
+        push(
+            &mut taken,
+            &c.name,
+            "conn",
+            element_type,
+            DiscreteProperty::Connector { kind: c.kind, frame, orientation, behavior, stiffness: c.stiffness, damping: c.damping },
+            (label()?, nodes),
+        );
     }
     unsupported(FORMAT, bad)?;
     Ok(groups)
@@ -750,7 +1100,7 @@ pub fn edge_id(kind: ElementKind, edge: u8) -> Option<&'static str> {
 /// clashes with no set (sets with faces own surfaces of their name) and no other coupling surface.
 fn coupling_surfaces(model: &Model, r: &Resolved) -> BTreeMap<String, String> {
     let mut taken: BTreeSet<String> =
-        r.sets.iter().filter(|(n, s)| !s.faces.is_empty() || !r.planar_edges(n).is_empty()).map(|(n, _)| n.to_ascii_uppercase()).collect();
+        r.sets.iter().filter(|(n, s)| !s.faces.is_empty() || !surface_edges(model, r, n).is_empty()).map(|(n, _)| n.to_ascii_uppercase()).collect();
     let mut out = BTreeMap::new();
     for name in model.couplings().keys() {
         out.insert(name.clone(), crate::unique_name(&format!("{name}-nodes"), &mut taken));
@@ -875,6 +1225,8 @@ struct StepLoads<'a> {
     centrifugal: Vec<Centrifugal<'a>>,
     /// Pipe element → its summed pipe pressures.
     pipe: BTreeMap<u32, PipeLoad>,
+    /// Axisymmetric shell element → its summed pressure (`*DLOAD` P, positive along its normal).
+    shell: BTreeMap<u32, f64>,
     /// Body forces of axisymmetric elements are radial and axial (`BR`, `BZ`).
     axisymmetric: bool,
 }
@@ -905,7 +1257,16 @@ impl<'a> StepLoads<'a> {
         let (mut gravity, mut body) = (Vec::new(), Vec::new());
         for name in &step.loads {
             match model.load(name) {
-                Some(Load::Pressure { set, magnitude }) => *s.pressure.entry(set.as_str()).or_default() += magnitude,
+                Some(Load::Pressure { set, magnitude }) => {
+                    let (meridians, continuum) = r.planar_edges(set).into_iter().partition::<Vec<_>, _>(|g| is_meridian(model, g));
+                    for g in &meridians {
+                        *s.shell.entry(g.element).or_default() += magnitude;
+                    }
+                    // A set of meridians alone has no surface.
+                    if meridians.is_empty() || !continuum.is_empty() || r.sets.get(set).is_some_and(|x| !x.faces.is_empty()) {
+                        *s.pressure.entry(set.as_str()).or_default() += magnitude;
+                    }
+                }
                 Some(Load::PressureField { faces }) => {
                     for f in faces {
                         let Some(kind) = model.element(f.face.element).map(|e| e.kind) else { continue };
@@ -939,17 +1300,19 @@ impl<'a> StepLoads<'a> {
         }
         s.pressure.retain(|_, p| *p != 0.0);
         s.faces.retain(|_, p| *p != 0.0);
+        s.shell.retain(|_, p| *p != 0.0);
         element_loads(&gravity, BodyKind::Gravity, &mut s.element);
         element_loads(&body, BodyKind::Force, &mut s.element);
         s
     }
 
     fn written(&self) -> Written {
-        Written {
-            concentrated: !self.concentrated.is_empty(),
-            pressure: !self.pressure.is_empty(),
-            element: !self.element.is_empty() || !self.centrifugal.is_empty() || !self.faces.is_empty() || !self.pipe.is_empty(),
-        }
+        Written { concentrated: !self.concentrated.is_empty(), pressure: !self.pressure.is_empty(), element: self.has_element_loads() }
+    }
+
+    /// Whether the step writes `*DLOAD` entries.
+    fn has_element_loads(&self) -> bool {
+        !self.element.is_empty() || !self.centrifugal.is_empty() || !self.faces.is_empty() || !self.pipe.is_empty() || !self.shell.is_empty()
     }
 }
 
@@ -1023,7 +1386,8 @@ impl Deck {
             self.line(&format!("*ELEMENT, TYPE={t}"));
             for (e, element) in elements {
                 let _ = write!(self.out, "{e}");
-                for (i, n) in element.nodes.iter().enumerate() {
+                let nodes = node_order(element.kind).iter().filter_map(|&i| element.nodes.get(i));
+                for (i, n) in nodes.enumerate() {
                     // A trailing comma continues the data line.
                     let continues = i >= FIRST_LINE_NODES && (i - FIRST_LINE_NODES).is_multiple_of(CONTINUATION_NODES);
                     let _ = write!(self.out, "{}{n}", if continues { ",\n" } else { ", " });
@@ -1063,6 +1427,51 @@ impl Deck {
                     self.line(if dofs.is_empty() { "," } else { dofs });
                     self.numbers_line("", &[*value])?;
                 }
+                DiscreteProperty::Connector { kind, frame, orientation, behavior, stiffness, damping } => {
+                    let abaqus_type = match kind {
+                        ConnectorKind::Rigid => "BEAM",
+                        ConnectorKind::Hinge => "HINGE",
+                        ConnectorKind::Slider => "TRANSLATOR",
+                        ConnectorKind::Cylindrical => "CYLINDRICAL",
+                        ConnectorKind::Spherical => {
+                            if behavior.is_some() {
+                                "JOIN, CARDAN"
+                            } else {
+                                "JOIN"
+                            }
+                        }
+                        ConnectorKind::Planar => "PLANAR",
+                        ConnectorKind::Bushing => "BUSHING",
+                    };
+                    if let Some(ori) = orientation {
+                        self.line(&format!("*ORIENTATION, NAME={ori}, SYSTEM=RECTANGULAR"));
+                        self.numbers_line("", &[frame[0][0], frame[0][1], frame[0][2], frame[1][0], frame[1][1], frame[1][2]])?;
+                        self.line("1, 0.0");
+                    }
+                    match behavior {
+                        Some(beh) => self.line(&format!("*CONNECTOR SECTION, ELSET={}, BEHAVIOR={beh}", g.elset)),
+                        None => self.line(&format!("*CONNECTOR SECTION, ELSET={}", g.elset)),
+                    }
+                    self.line(abaqus_type);
+                    if let Some(ori) = orientation {
+                        self.line(&format!("{ori},"));
+                    }
+                    if let Some(beh) = behavior {
+                        self.line(&format!("*CONNECTOR BEHAVIOR, NAME={beh}"));
+                        for (i, &k) in stiffness.iter().enumerate() {
+                            if k > 0.0 {
+                                self.line(&format!("*CONNECTOR ELASTICITY, COMPONENT={}", i + 1));
+                                self.numbers_line("", &[k])?;
+                            }
+                        }
+                        for (i, &c) in damping.iter().enumerate() {
+                            if c > 0.0 {
+                                self.line(&format!("*CONNECTOR DAMPING, COMPONENT={}", i + 1));
+                                self.numbers_line("", &[c])?;
+                            }
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -1086,7 +1495,7 @@ impl Deck {
                 self.line(&format!("*ELSET, ELSET={name}"));
                 self.labels(&s.elements);
             }
-            let edges = r.planar_edges(name);
+            let edges = surface_edges(model, r, name);
             if !s.faces.is_empty() || !edges.is_empty() {
                 self.line(&format!("*SURFACE, TYPE=ELEMENT, NAME={name}"));
                 for f in &s.faces {
@@ -1237,9 +1646,23 @@ impl Deck {
                     self.line(&format!("*SOLID SECTION, ELSET={set}, MATERIAL={material}"));
                     self.numbers_line("", &[thickness])?;
                 }
+                SectionKind::GeneralizedPlaneStrain { thickness } => {
+                    // REF NODE carries the bounding planes' motion; the data line's first value is
+                    // the initial length between them (the rotations start at zero).
+                    let node = s.reference_point.as_ref().and_then(|p| r.reference_point_nodes.get(p)).ok_or_else(|| Error::Unsupported {
+                        format: FORMAT,
+                        what: format!("section `{name}`: a generalized plane strain section without its reference point"),
+                    })?;
+                    self.line(&format!("*SOLID SECTION, ELSET={set}, MATERIAL={material}, REF NODE={node}"));
+                    self.numbers_line("", &[thickness])?;
+                }
                 SectionKind::Rod { area } => {
                     self.line(&format!("*SOLID SECTION, ELSET={set}, MATERIAL={material}"));
                     self.numbers_line("", &[area])?;
+                }
+                SectionKind::AxisymmetricShell { thickness } => {
+                    self.line(&format!("*SHELL SECTION, ELSET={set}, MATERIAL={material}"));
+                    self.numbers_line("", &[thickness])?;
                 }
                 SectionKind::Shell { thickness, offset, points } => {
                     let offset = if offset == 0.0 { String::new() } else { format!(", OFFSET={}", number(offset)?) };
@@ -1505,7 +1928,7 @@ impl Deck {
         match bc {
             BoundaryCondition::Fixed { .. } => self.line(&format!("{target}, ENCASTRE")),
             // Refused up front (check_expressible).
-            BoundaryCondition::Temperature { .. } => {}
+            BoundaryCondition::Temperature { .. } | BoundaryCondition::MagneticPotential { .. } => {}
             BoundaryCondition::Symmetry { plane, .. } if plane.axis().is_none() => {
                 return Err(no("an inclined symmetry plane in an axisymmetric model with twist"));
             }
@@ -1553,9 +1976,14 @@ impl Deck {
                 }
                 // Refused up front (check_expressible).
                 BoundaryCondition::Temperature { .. }
+                | BoundaryCondition::MagneticPotential { .. }
                 | BoundaryCondition::PerfectConductor { .. }
                 | BoundaryCondition::Conductor { .. }
-                | BoundaryCondition::WaveguidePort { .. } => {}
+                | BoundaryCondition::WaveguidePort { .. }
+                | BoundaryCondition::Frictionless { .. }
+                | BoundaryCondition::Cylindrical { .. }
+                | BoundaryCondition::Absorbing { .. }
+                | BoundaryCondition::MatchedLayer { .. } => {}
                 BoundaryCondition::Displacement { values, .. } => {
                     for (dof, v) in (1u8..).zip(values) {
                         if let Some(v) = v {
@@ -1693,11 +2121,7 @@ impl Deck {
                 self.numbers_line(&format!("{surface}, P"), &[*p])?;
             }
         }
-        if self.op_new(
-            "*DLOAD",
-            !loads.element.is_empty() || !loads.centrifugal.is_empty() || !loads.faces.is_empty() || !loads.pipe.is_empty(),
-            before.element,
-        ) {
+        if self.op_new("*DLOAD", loads.has_element_loads(), before.element) {
             for ((element, label), p) in &loads.faces {
                 self.numbers_line(&format!("{element}, {label}"), &[*p])?;
             }
@@ -1734,6 +2158,9 @@ impl Deck {
                 if p.external != 0.0 {
                     self.numbers_line(&format!("{element}, PE"), &[p.external, 2.0 * p.outer])?;
                 }
+            }
+            for (element, p) in &loads.shell {
+                self.numbers_line(&format!("{element}, P"), &[*p])?;
             }
         }
         Ok(())
@@ -1817,7 +2244,7 @@ impl Deck {
         for step in steps {
             self.comment(&format!("Step {}", step.name));
             match step.procedure {
-                Procedure::Fluid { .. } => return Err(crate::fluid_step(FORMAT, &step.name)),
+                Procedure::Fluid { .. } | Procedure::FluidFv(_) => return Err(crate::fluid_step(FORMAT, &step.name)),
                 Procedure::Static {} | Procedure::NonlinearStatic(_) => {
                     if let Procedure::NonlinearStatic(n) = &step.procedure {
                         if n.imperfection.is_some() {
@@ -1920,10 +2347,13 @@ impl Deck {
                     }
                 }
                 Procedure::ExplicitDynamic(_)
+                | Procedure::ImplicitDynamic(_)
                 | Procedure::HeatTransfer { .. }
                 | Procedure::CoupledTemperatureDisplacement {}
                 | Procedure::Cavity { .. }
-                | Procedure::Driven { .. } => {
+                | Procedure::Driven { .. }
+                | Procedure::Harmonic(_)
+                | Procedure::Magnetostatic {} => {
                     return Err(Error::Unsupported { format: FORMAT, what: format!("step `{}`: {} steps", step.name, step.procedure.name()) });
                 }
             }

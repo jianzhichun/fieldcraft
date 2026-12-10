@@ -250,7 +250,14 @@ impl Defects {
 
 impl fmt::Display for Defects {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.render(&crate::message::Bare))
+        f.write_str(&self.render(&crate::message::Bare))?;
+        // Intersecting triangles almost always mean solids overlapping each other (tenon pieces
+        // inside one another), which an analysis copy without those features, or a STEP export,
+        // goes round.
+        if self.listed.iter().any(|d| matches!(d, Defect::SelfIntersection { .. })) {
+            f.write_str(" — overlapping solids (tenon pieces inside one another) usually cause intersecting triangles: suppress those features in an analysis copy (timeline.suppress) or export STEP and mesh that")?;
+        }
+        Ok(())
     }
 }
 

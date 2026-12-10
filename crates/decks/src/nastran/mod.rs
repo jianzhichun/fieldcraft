@@ -6,7 +6,7 @@
 //! data (the entries). What the model holds becomes:
 //!
 //! - nodes and reference points: `GRID`;
-//! - solids: `CTETRA` (tet4, tet10), `CPENTA` (wedge6), `CPYRAM` (pyramid5), `CHEXA` (hex8, hex20) with `PSOLID`;
+//! - solids: `CTETRA` (tet4, tet10), `CPENTA` (wedge6), `CPYRAM` (pyramid5 with five grids, pyramid13 with thirteen), `CHEXA` (hex8, hex20) with `PSOLID`;
 //!   shells: `CTRIA3`, `CQUAD4`, `CTRIA6`, `CQUAD8` with `PSHELL`; beams: `CBEAM` with `PBEAML`
 //!   (Euler–Bernoulli sections: `CBAR` with a `PBAR` of the profile's area, second moments and
 //!   torsion constant, whose blank K1 and K2 mean no transverse shear flexibility; a general
@@ -31,7 +31,9 @@
 //!   grids), its dependent component one no `SPC` or rigid element constrains;
 //! - forces, moments and tractions: `FORCE` and `MOMENT` at the nodal values the model resolves,
 //!   so every writer and the solver share one distribution; pressure: `PLOAD4` per element face;
-//!   gravity: `GRAV`; a step with several loads combines them with `LOAD`;
+//!   gravity: `GRAV`; a step with several loads combines them with `LOAD`; more gravity loads
+//!   than a run selects (nine): three unit `GRAV` along X, Y and Z (`GRAV_X/Y/Z`, as the engineer
+//!   decks write them) and each step's gravity as its components in its `LOAD`;
 //! - kinematic coupling: `RBE2` (the reference point independent); distributing coupling: `RBE3`
 //!   (each node weighted by ∫ N dA over the set's faces; a set of nodes only: equal weights; the
 //!   reference point dependent);
@@ -43,7 +45,14 @@
 //!   model's edge
 //!   integration gives. Plane strain and axisymmetric elements are not written: their cards
 //!   (`PPLANE`/`PLPLANE` with `CPLSTN*`/`CQUADX`, `CTRIAX6`, `PAXI`) differ between Nastran
-//!   dialects, so a deck could not be read the same everywhere;
+//!   dialects, so a deck could not be read the same everywhere. Generalized plane strain has no
+//!   card in the solutions written here: MSC Nastran has no 2D solid with a reference grid, and
+//!   Simcenter Nastran's PGPLSN (CPLSTNi with a control grid) is read by its SOL 401 only
+//!   (Simcenter Nastran Quick Reference Guide, PGPLSN; Multi-Step Nonlinear User's Guide,
+//!   "Generalized plane strain (SOL 401)"); the conical shell lives in the AXIC model, which takes no GRID and no other element; both
+//!   are reported by name with the element kinds (MSC Nastran 2022.2 Quick Reference Guide: AXIC
+//!   Remark 1, CCONEAX Remarks 1 and 2, PSHLN2 Remark 7; MSC Nastran 2022.2 Reference Guide §5.3.3,
+//!   the conical shell element);
 //! - centrifugal loads: `RFORCE` about an axis through the origin of the basic system (speed in
 //!   revolutions per time unit);
 //! - point masses: `CONM1`, the node's 6 × 6 mass matrix (the masses per direction on the
@@ -60,12 +69,14 @@
 mod card;
 pub mod read;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use fieldcraft_model::{
-    BeamProfile, BeamProperties, BeamTheory, Coupling, CouplingKind, Dofs, Elastic, ElementKind, Formulation, Hardening, Integration, Load,
-    MAX_LABEL, MaterialAxis, Model, OrientationRule, OutputVariable, Plastic, Procedure, Resolved, SectionKind, Step,
+    BeamProfile, BeamProperties, BeamTheory, ConnectorKind, Coupling, CouplingKind, Dofs, Elastic, ElementKind, Formulation, Hardening, Integration,
+    Load, MAX_LABEL, MAX_NAME_LEN, MaterialAxis, Model, OrientationRule, OutputVariable, Plastic, Procedure, Resolved, SectionKind, Step,
+    suggest_name,
 };
 
 use fieldcraft_model::units::Preset;
@@ -76,7 +87,7 @@ use card::Card;
 /// The format's name in errors.
 pub const FORMAT: &str = "Nastran";
 
-/// Most `GRAV` entries one run may select.
+/// Most `GRAV` entries one run may select; past it gravity is written along the axes.
 const MAX_GRAV: usize = 9;
 
 /// Grids per `SPC1` entry; longer lists are split over entries of the same set.
@@ -95,6 +106,126 @@ pub fn write_resolved(model: &Model, r: &Resolved, units: Preset) -> Result<Stri
     let mut deck = Deck::new(model, r, model.steps().iter().collect());
     deck.plan()?;
     deck.emit(units)
+}
+
+/// The body → component name map the deck reports.
+pub fn component_map(model: &Model, r: &Resolved) -> Vec<(String, String)> {
+    components(model, r).map
+}
+
+/// One warning per pair of component sets that share elements: a deck writes an element under
+/// one component only, the first in [`components`]' order (by first element), so the later set
+/// loses those elements.
+pub fn component_overlaps(model: &Model, r: &Resolved) -> Vec<fieldcraft_model::Diagnostic> {
+    let mut sets: Vec<(&str, &[u32])> = model
+        .sets()
+        .iter()
+        .filter(|(_, s)| s.component)
+        .map(|(n, _)| (n.as_str(), r.sets.get(n).map(|s| s.elements.as_slice()).unwrap_or_default()))
+        .collect();
+    sets.sort_by_key(|(_, e)| e.first().copied());
+    let mut owner: BTreeMap<u32, &str> = BTreeMap::new();
+    let mut lost: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+    for (name, elements) in sets {
+        for &e in elements {
+            match owner.get(&e) {
+                Some(&first) => *lost.entry((first, name)).or_default() += 1,
+                None => {
+                    owner.insert(e, name);
+                }
+            }
+        }
+    }
+    lost.into_iter()
+        .map(|((first, later), n)| fieldcraft_model::Diagnostic {
+            severity: fieldcraft_model::Severity::Warning,
+            subject: format!("set `{later}`"),
+            message: format!("{n} of its elements are also in component `{first}`; a deck writes them under `{first}` only"),
+        })
+        .collect()
+}
+
+/// The components a deck writes: its component sets first, then the elements they leave grouped
+/// by the geometry body they fill, in first-element order.
+pub(crate) struct Components<'m> {
+    /// (id, name, elements), in write order.
+    pub groups: Vec<(u32, Cow<'m, str>, Vec<u32>)>,
+    /// Elements no component heads (an imported mesh carrying no geometry tags).
+    pub rest: Vec<u32>,
+    /// Geometry body → the ASCII name generated for its component.
+    pub map: Vec<(String, String)>,
+}
+
+/// The components of `model`; see [`Components`]. A body's name becomes an ASCII-safe component
+/// name (N5: uppercase, letters/digits/underscores; a body with no ASCII of its own gets
+/// `BODY_<n>`), and a body of line elements alone gets `_BEAM`. Names stay unique across the
+/// deck's components.
+pub(crate) fn components<'m>(model: &'m Model, r: &Resolved) -> Components<'m> {
+    let mut groups: Vec<(u32, Cow<'m, str>, Vec<u32>)> = Vec::new();
+    let mut placed: BTreeSet<u32> = BTreeSet::new();
+    let mut sets: Vec<(&'m str, &[u32])> = model
+        .sets()
+        .iter()
+        .filter(|(_, s)| s.component)
+        .map(|(n, _)| (n.as_str(), r.sets.get(n).map(|s| s.elements.as_slice()).unwrap_or_default()))
+        .collect();
+    sets.sort_by_key(|(_, e)| e.first().copied());
+    let mut taken: BTreeSet<String> = sets.iter().map(|(n, _)| (*n).to_string()).collect();
+    for (name, elements) in sets {
+        let own: Vec<u32> = elements.iter().copied().filter(|e| placed.insert(*e)).collect();
+        if !own.is_empty() {
+            groups.push((next_component_id(groups.len()), Cow::Borrowed(name), own));
+        }
+    }
+    // The elements the sets leave, by the body they fill: (body, line) → elements.
+    let mut by_body: BTreeMap<(&'m str, bool), (u32, Vec<u32>)> = BTreeMap::new();
+    for (&label, tags) in model.classification().elements() {
+        if placed.contains(&label) || model.element(label).is_none() {
+            continue;
+        }
+        let Some(body) = tags.region.and_then(|t| model.classification().entity(t)).map(|g| g.body.as_str()) else { continue };
+        let line = model.element(label).is_some_and(|e| e.kind.dimension() == 1);
+        let entry = by_body.entry((body, line)).or_insert((label, Vec::new()));
+        entry.0 = entry.0.min(label);
+        entry.1.push(label);
+    }
+    let mut bodies: Vec<((&str, bool), (u32, Vec<u32>))> = by_body.into_iter().collect();
+    bodies.sort_by_key(|(_, (first, _))| *first);
+    let mut map = Vec::new();
+    let mut ordinal = 0usize;
+    for ((body, line), (_, mut elements)) in bodies {
+        elements.sort_unstable();
+        if elements.is_empty() {
+            continue;
+        }
+        let base = if body.chars().any(|c| c.is_ascii_alphanumeric()) { suggest_name(body) } else { None };
+        let base = base.map(|n| n.to_ascii_uppercase());
+        ordinal += 1;
+        let mut name = base.unwrap_or_else(|| format!("BODY_{ordinal}"));
+        if line && !name.ends_with("_BEAM") {
+            name.truncate(MAX_NAME_LEN.saturating_sub("_BEAM".len()));
+            name.push_str("_BEAM");
+        }
+        let unique = unique_name(name, &taken);
+        taken.insert(unique.clone());
+        map.push((body.to_string(), unique.clone()));
+        groups.push((next_component_id(groups.len()), Cow::Owned(unique), elements));
+    }
+    let grouped: BTreeSet<u32> = groups.iter().flat_map(|(_, _, els)| els.iter().copied()).collect();
+    let rest = model.elements().keys().copied().filter(|e| !placed.contains(e) && !grouped.contains(e)).collect();
+    Components { groups, rest, map }
+}
+
+fn next_component_id(index: usize) -> u32 {
+    u32::try_from(index + 1).unwrap_or(u32::MAX)
+}
+
+/// `name`, or `name_2`, `name_3`, … until it is not in `taken`.
+fn unique_name(name: String, taken: &BTreeSet<String>) -> String {
+    if !taken.contains(&name) {
+        return name;
+    }
+    (2..).map(|k| format!("{name}_{k}")).find(|n| !taken.contains(n)).unwrap_or(name)
 }
 
 /// The Nastran grid order of an element's nodes (model order in, Nastran order out).
@@ -117,14 +248,16 @@ pub fn order(kind: ElementKind) -> &'static [usize] {
 pub fn element_card(kind: ElementKind) -> &'static str {
     match kind {
         ElementKind::Rod2 | ElementKind::Rod3 => "CROD",
-        ElementKind::Beam2 => "CBEAM",
+        ElementKind::Beam2 | ElementKind::Beam3 => "CBEAM",
         ElementKind::Tri3 => "CTRIA3",
         ElementKind::Tri6 => "CTRIA6",
         ElementKind::Quad4 => "CQUAD4",
         ElementKind::Quad8 => "CQUAD8",
         ElementKind::Tet4 | ElementKind::Tet10 => "CTETRA",
         ElementKind::Wedge6 => "CPENTA",
-        ElementKind::Pyramid5 => "CPYRAM",
+        // CPYRAM takes five to thirteen grids: G6–G9 on the base edges G1–G2 … G4–G1, G10–G13 on
+        // the edges G1–G5 … G4–G5, the model's order.
+        ElementKind::Pyramid5 | ElementKind::Pyramid13 => "CPYRAM",
         ElementKind::Hex8 | ElementKind::Hex20 => "CHEXA",
     }
 }
@@ -256,6 +389,11 @@ enum Property {
         thickness: f64,
         mcid: Option<u32>,
     },
+    /// Mechanical bushing connector: `PBUSH` stiffness and optional damping.
+    Bush {
+        stiffness: [f64; 6],
+        damping: [f64; 6],
+    },
 }
 
 /// A constraint set: per node, the prescribed value of each degree of freedom.
@@ -283,6 +421,8 @@ struct Deck<'m> {
     materials: BTreeMap<&'m str, MaterialIds>,
     /// The coordinate system tying shell material axes to the basic axes, when one is needed.
     material_csys: Option<u32>,
+    /// Extra rectangular coordinate systems (`CORD2R`) for rotated connectors.
+    extra_csys: Vec<(u32, [[f64; 3]; 3])>,
     /// Properties in id order (id = position + 1), with their section's name.
     properties: Vec<(&'m str, Property)>,
     /// Element → property id.
@@ -309,8 +449,11 @@ struct Deck<'m> {
     beam_orientation: BTreeMap<u32, [f64; 3]>,
     /// Load name → load set id.
     load_sids: BTreeMap<&'m str, u32>,
-    /// Combinations: (id, load set ids).
-    combinations: Vec<(u32, Vec<u32>)>,
+    /// Combinations: (id, (scale, load set id) terms).
+    combinations: Vec<(u32, Vec<(f64, u32)>)>,
+    /// Gravity written along the axes (more gravity loads than a run selects): the unit `GRAV`
+    /// set ids along X, Y and Z that some step uses.
+    gravity_axes: Option<[Option<u32>; 3]>,
 }
 
 /// The solution sequence of a list of steps, or why there is none.
@@ -318,11 +461,20 @@ fn solution(steps: &[&Step]) -> std::result::Result<u32, String> {
     if let Some(s) = steps.iter().find(|s| matches!(s.procedure, Procedure::ExplicitDynamic(_))) {
         return Err(format!("step `{}`: explicit dynamic steps (Nastran's linear solutions have none)", s.name));
     }
+    if let Some(s) = steps.iter().find(|s| matches!(s.procedure, Procedure::ImplicitDynamic(_))) {
+        return Err(format!("step `{}`: implicit dynamic steps (Nastran's SOL 109; this writer writes SOL 101 and 103 so far)", s.name));
+    }
     if let Some(s) = steps.iter().find(|s| matches!(s.procedure, Procedure::Buckle { .. })) {
         return Err(format!("step `{}`: buckling steps (Nastran's SOL 105; this writer writes SOL 101 and 103 so far)", s.name));
     }
     if let Some(s) = steps.iter().find(|s| matches!(s.procedure, Procedure::NonlinearStatic(_))) {
         return Err(format!("step `{}`: nonlinear static steps (Nastran's SOL 400; this writer writes SOL 101 and 103 so far)", s.name));
+    }
+    if let Some(s) = steps.iter().find(|s| matches!(s.procedure, Procedure::Harmonic(_))) {
+        return Err(format!("step `{}`: harmonic steps (Nastran's SOL 108; this writer writes SOL 101 and 103 so far)", s.name));
+    }
+    if let Some(s) = steps.iter().find(|s| s.procedure.is_electromagnetic() || s.procedure.is_thermal()) {
+        return Err(format!("step `{}`: {} steps (not written to Nastran decks yet)", s.name, s.procedure.name()));
     }
     let statics = steps.iter().find(|s| matches!(s.procedure, Procedure::Static {}));
     let modes = steps.iter().find(|s| matches!(s.procedure, Procedure::Frequency { .. }));
@@ -353,6 +505,7 @@ impl<'m> Deck<'m> {
             next_sid: 1,
             materials: BTreeMap::new(),
             material_csys: None,
+            extra_csys: Vec::new(),
             properties: Vec::new(),
             element_pid: BTreeMap::new(),
             rigid: Vec::new(),
@@ -366,6 +519,7 @@ impl<'m> Deck<'m> {
             beam_orientation: BTreeMap::new(),
             load_sids: BTreeMap::new(),
             combinations: Vec::new(),
+            gravity_axes: None,
         }
     }
 
@@ -378,6 +532,7 @@ impl<'m> Deck<'m> {
         self.plan_equations()?;
         self.plan_loads()?;
         self.problems.extend(crate::thermal_items(self.model));
+        self.problems.extend(crate::amplitude_items(self.model));
         for name in self.model.contacts().keys() {
             self.problems.insert(format!("contact `{name}` (Nastran's linear solutions SOL 101 and 103 have no contact)"));
         }
@@ -400,9 +555,12 @@ impl<'m> Deck<'m> {
             let u = uses.entry(s.material.as_str()).or_default();
             match s.kind {
                 SectionKind::Solid {} => u.solid = true,
-                SectionKind::Shell { .. } | SectionKind::PlaneStress { .. } | SectionKind::PlaneStrain { .. } | SectionKind::Axisymmetric { .. } => {
-                    u.shell = true
-                }
+                SectionKind::Shell { .. }
+                | SectionKind::PlaneStress { .. }
+                | SectionKind::PlaneStrain { .. }
+                | SectionKind::GeneralizedPlaneStrain { .. }
+                | SectionKind::Axisymmetric { .. }
+                | SectionKind::AxisymmetricShell { .. } => u.shell = true,
                 SectionKind::Beam { .. } | SectionKind::Rod { .. } => u.line = true,
                 SectionKind::Composite { .. } => {}
             }
@@ -469,6 +627,10 @@ impl<'m> Deck<'m> {
             let ids = self.materials.get(sec.material.as_str()).copied().unwrap_or_default();
             let elements = r.sets.get(&sec.set).map(|s| s.elements.as_slice()).unwrap_or_default();
             let kind_of = |e: u32| model.element(e).map(|el| el.kind);
+            // The section's element kinds, for messages: "tri3, quad4".
+            let kinds = || {
+                elements.iter().filter_map(|e| kind_of(*e)).map(ElementKind::name).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(", ")
+            };
             match sec.kind {
                 SectionKind::Composite { ref plies, offset, ref orientation } => {
                     if sec.formulation.integration == Integration::Reduced {
@@ -545,6 +707,9 @@ impl<'m> Deck<'m> {
                     self.add_property(sname, Property::Shell { mid, thickness, offset, mcid }, elements.iter().copied())?;
                 }
                 SectionKind::Beam { profile, orientation } => {
+                    if elements.iter().any(|e| kind_of(*e) == Some(ElementKind::Beam3)) {
+                        self.problems.insert(format!("section `{sname}`: three-node beams (beam3; the CBEAM written here has two grids)"));
+                    }
                     let Some(mid) = ids.isotropic else { continue };
                     let shear_rigid = match sec.formulation.beam_theory {
                         BeamTheory::Timoshenko => None,
@@ -596,6 +761,18 @@ impl<'m> Deck<'m> {
                     self.problems.insert(format!(
                         "section `{sname}`: {} elements (Nastran's plane strain and axisymmetric cards differ between dialects; not written)",
                         sec.kind.name()
+                    ));
+                }
+                SectionKind::GeneralizedPlaneStrain { .. } => {
+                    self.problems.insert(format!(
+                        "section `{sname}`: generalized plane strain {} elements (MSC Nastran has no 2D solid with a reference grid; Simcenter Nastran's PGPLSN is read only by its SOL 401, which is not written; not written)",
+                        kinds()
+                    ));
+                }
+                SectionKind::AxisymmetricShell { .. } => {
+                    self.problems.insert(format!(
+                        "section `{sname}`: axisymmetric shell {} elements (Nastran's conical shell CCONEAX belongs to its AXIC model of rings and harmonics, which takes no GRID and no other element; not written)",
+                        kinds()
                     ));
                 }
             }
@@ -766,6 +943,133 @@ impl<'m> Deck<'m> {
             };
             self.discrete.push((format!("{what} {}", s.name), card));
         }
+        let is_global = |f: &[[f64; 3]; 3]| {
+            (0..3).all(|i| (0..3).all(|j| (f[i][j] - if i == j { 1.0 } else { 0.0 }).abs() <= fieldcraft_model::connector::UNIT_ROUNDING))
+        };
+        let mut bush_pids: BTreeMap<&str, u32> = BTreeMap::new();
+        let mut rigid_edges: BTreeMap<u32, Vec<(u32, &'m str)>> = BTreeMap::new();
+        for &(_, name, coupling) in &self.rigid {
+            let Some(rp) = coupling.reference_label(&r.reference_point_nodes) else { continue };
+            let Some(set) = r.sets.get(&coupling.set) else { continue };
+            match coupling.kind {
+                CouplingKind::Kinematic => {
+                    for &node in &set.nodes {
+                        rigid_edges.entry(node).or_default().push((rp, name));
+                    }
+                }
+                CouplingKind::Distributing => {
+                    for &node in &set.nodes {
+                        rigid_edges.entry(rp).or_default().push((node, name));
+                    }
+                }
+            }
+        }
+        for c in &r.connectors {
+            match (c.kind, c.second) {
+                (ConnectorKind::Rigid, Some(b)) if c.stiffness == [0.0; 6] && c.damping == [0.0; 6] => {
+                    let (cm, dep_dofs) = if self.r.is_planar() { (126, Dofs::from_bits(0b100_011)) } else { (123456, Dofs::all()) };
+                    if let Some((had, other)) = self.dependent.get(&b).copied()
+                        && had.bits() & dep_dofs.bits() != 0
+                    {
+                        self.problems.insert(format!(
+                            "connector `{}` and `{other}` both make node {b} follow another node (Nastran makes a degree of freedom dependent once)",
+                            c.name
+                        ));
+                        continue;
+                    }
+                    rigid_edges.entry(b).or_default().push((c.first, c.name.as_str()));
+                    let merged = match self.dependent.get(&b).copied() {
+                        Some((had, other)) => (Dofs::from_bits(had.bits() | dep_dofs.bits()), other),
+                        None => (dep_dofs, c.name.as_str()),
+                    };
+                    self.dependent.insert(b, merged);
+                    let card = Card::new("RBE2").int(id()?).int(c.first).int(cm).int(b);
+                    self.discrete.push((format!("rigid connector {}", c.name), card));
+                }
+                (ConnectorKind::Bushing, _) => {
+                    let cid = if is_global(&c.frame) {
+                        0
+                    } else if let Some((existing, _)) = self.extra_csys.iter().find(|(_, f)| *f == c.frame) {
+                        *existing
+                    } else {
+                        let base = self.material_csys.map_or(1, |id| id + 1);
+                        let used =
+                            u32::try_from(self.extra_csys.len()).map_err(|_| Error::Limit("too many coordinate systems for connectors".into()))?;
+                        let new_cid = base
+                            .checked_add(used)
+                            .filter(|n| *n <= MAX_LABEL)
+                            .ok_or_else(|| Error::Limit("no coordinate system id left for connectors".into()))?;
+                        self.extra_csys.push((new_cid, c.frame));
+                        new_cid
+                    };
+                    let pid = match bush_pids.get(c.name.as_str()).copied() {
+                        Some(p) => p,
+                        None => {
+                            self.properties.push((c.name.as_str(), Property::Bush { stiffness: c.stiffness, damping: c.damping }));
+                            let p = u32::try_from(self.properties.len())
+                                .ok()
+                                .filter(|n| *n <= MAX_LABEL)
+                                .ok_or_else(|| Error::Limit("too many properties for connectors".into()))?;
+                            bush_pids.insert(c.name.as_str(), p);
+                            p
+                        }
+                    };
+                    let card = Card::new("CBUSH").int(id()?).int(pid).int(c.first);
+                    let card = match c.second {
+                        Some(b) => card.int(b),
+                        None => card.blank(),
+                    };
+                    let card = card.blank().blank().blank().int(cid);
+                    self.discrete.push((format!("bushing connector {}", c.name), card));
+                }
+                _ => {
+                    self.problems.insert(format!(
+                        "connector `{}`: {} connectors are not written to Nastran decks (this writer expresses bushings via CBUSH/PBUSH and two-point rigid links via RBE2)",
+                        c.name,
+                        c.kind.label()
+                    ));
+                }
+            }
+        }
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Mark {
+            Visiting,
+            Visited,
+        }
+        let mut state: BTreeMap<u32, Mark> = BTreeMap::new();
+        let mut path_edge: BTreeMap<u32, &str> = BTreeMap::new();
+        for &start in rigid_edges.keys() {
+            if state.contains_key(&start) {
+                continue;
+            }
+            state.insert(start, Mark::Visiting);
+            let mut stack = vec![(start, 0usize)];
+            while let Some((cur, idx)) = stack.last_mut() {
+                let cur = *cur;
+                let edges = rigid_edges.get(&cur).map(Vec::as_slice).unwrap_or_default();
+                if let Some(&(next_node, link_name)) = edges.get(*idx) {
+                    *idx += 1;
+                    path_edge.insert(cur, link_name);
+                    match state.get(&next_node).copied() {
+                        Some(Mark::Visiting) => {
+                            let other = path_edge.get(&next_node).copied().unwrap_or(link_name);
+                            self.problems.insert(format!(
+                                "`{link_name}` and `{other}` form a rigid-link cycle through nodes {cur} and {next_node} (Nastran RBE2/RBE3 cannot form a closed loop)"
+                            ));
+                        }
+                        Some(Mark::Visited) => {}
+                        None => {
+                            state.insert(next_node, Mark::Visiting);
+                            stack.push((next_node, 0));
+                        }
+                    }
+                } else {
+                    path_edge.remove(&cur);
+                    state.insert(cur, Mark::Visited);
+                    stack.pop();
+                }
+            }
+        }
         Ok(())
     }
 
@@ -847,15 +1151,33 @@ impl<'m> Deck<'m> {
     /// Load set ids for the static steps' loads, and their combinations.
     fn plan_loads(&mut self) -> Result<()> {
         let (model, r) = (self.model, self.r);
-        let mut gravity = 0usize;
+        let whole = |set: &Option<String>| set.as_ref().is_none_or(|s| r.sets.get(s).map(|s| s.elements.len()) == Some(model.elements().len()));
+        // More gravity loads than a run selects: each becomes its components on three unit GRAV
+        // sets, so any number of gravity steps fits one deck.
+        let gravity: BTreeSet<&str> = (self.subcases.iter())
+            .filter(|s| matches!(s.step.procedure, Procedure::Static {}))
+            .flat_map(|s| s.step.loads.iter())
+            .filter(|n| matches!(model.load(n), Some(Load::Gravity { set, .. }) if whole(set)))
+            .map(String::as_str)
+            .collect();
+        if gravity.len() > MAX_GRAV {
+            self.gravity_axes = Some([None; 3]);
+        }
         for sub in &mut self.subcases {
+            // Electromagnetic sources, in whatever subcase names them.
+            for name in &sub.step.loads {
+                if let Some(Load::Dipole { .. } | Load::PlaneWave { .. }) = model.load(name) {
+                    self.problems.insert(format!("load `{name}`: an electromagnetic source (Nastran decks carry no electromagnetic steps)"));
+                }
+            }
             if !matches!(sub.step.procedure, Procedure::Static {}) {
                 continue;
             }
-            let mut sids = Vec::new();
+            let mut terms = Vec::new();
+            let mut along = [0.0f64; 3];
             for name in &sub.step.loads {
                 if let Some(sid) = self.load_sids.get(name.as_str()) {
-                    sids.push(*sid);
+                    terms.push((1.0, *sid));
                     continue;
                 }
                 let Some(load) = model.load(name) else { continue };
@@ -863,6 +1185,8 @@ impl<'m> Deck<'m> {
                     Load::BodyForce { .. } => {
                         self.problems.insert(format!("load `{name}`: a body force (Nastran has no force-per-volume load for these elements)"));
                     }
+                    // Reported above.
+                    Load::Dipole { .. } | Load::PlaneWave { .. } => {}
                     Load::PipePressure { .. } => {
                         self.problems
                             .insert(format!("load `{name}`: a pipe pressure (the CBEAM this writer writes takes no pressure inside or around it)"));
@@ -870,7 +1194,6 @@ impl<'m> Deck<'m> {
                     Load::Gravity { set: Some(s), .. } if r.sets.get(s).map(|s| s.elements.len()) != Some(model.elements().len()) => {
                         self.problems.insert(format!("load `{name}`: gravity on part of the model (set `{s}`); Nastran's gravity acts on all of it"));
                     }
-                    Load::Gravity { .. } => gravity += 1,
                     Load::Centrifugal { set: Some(s), .. } if r.sets.get(s).map(|s| s.elements.len()) != Some(model.elements().len()) => {
                         self.problems
                             .insert(format!("load `{name}`: a rotation of part of the model (set `{s}`); Nastran's RFORCE acts on all of it"));
@@ -889,18 +1212,34 @@ impl<'m> Deck<'m> {
                     }
                     _ => {}
                 }
+                if let (Some(_), Load::Gravity { acceleration, set }) = (self.gravity_axes, load)
+                    && whole(set)
+                {
+                    for (a, g) in along.iter_mut().zip(acceleration) {
+                        *a += g;
+                    }
+                    continue;
+                }
                 let sid = next_id(&mut self.next_sid)?;
                 self.load_sids.insert(name.as_str(), sid);
-                sids.push(sid);
+                terms.push((1.0, sid));
             }
-            sub.load = match sids.as_slice() {
+            if let Some(axes) = self.gravity_axes.as_mut() {
+                for (axis, a) in axes.iter_mut().zip(along) {
+                    if a != 0.0 {
+                        let sid = match axis {
+                            Some(sid) => *sid,
+                            None => *axis.insert(next_id(&mut self.next_sid)?),
+                        };
+                        terms.push((a, sid));
+                    }
+                }
+            }
+            sub.load = match terms.as_slice() {
                 [] => None,
-                [one] => Some(*one),
-                _ => Some(intern(&mut self.combinations, &mut self.next_sid, sids)?),
+                [(s, one)] if *s == 1.0 => Some(*one),
+                _ => Some(intern(&mut self.combinations, &mut self.next_sid, terms)?),
             };
-        }
-        if gravity > MAX_GRAV {
-            self.problems.insert(format!("{gravity} gravity loads (a run selects at most {MAX_GRAV})"));
         }
         Ok(())
     }
@@ -960,7 +1299,11 @@ impl<'m> Deck<'m> {
                     OutputVariable::Stress => "STRESS",
                     OutputVariable::Strain => "STRAIN",
                     // Heat transfer and electromagnetic steps are refused (thermal_items).
-                    OutputVariable::Temperature | OutputVariable::HeatFlux | OutputVariable::ElectricField => continue,
+                    OutputVariable::Temperature
+                    | OutputVariable::HeatFlux
+                    | OutputVariable::ElectricField
+                    | OutputVariable::MagneticPotential
+                    | OutputVariable::MagneticField => continue,
                 };
                 let _ = writeln!(out, "  {request} = ALL");
             }
@@ -1010,7 +1353,13 @@ impl<'m> Deck<'m> {
         }
         if let Some(cid) = self.material_csys {
             comment(out, "material axes of orthotropic shells: the basic axes");
+            hm_name(out, "SYSTCOL", cid, "MAT_AXIS", "");
             Card::new("CORD2R").int(cid).blank().reals([0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0]).write(out)?;
+        }
+        for &(cid, frame) in &self.extra_csys {
+            comment(out, &format!("connector coordinate system {cid}"));
+            let [e1, _, e3] = frame;
+            Card::new("CORD2R").int(cid).blank().reals([0.0, 0.0, 0.0, e3[0], e3[1], e3[2], e1[0], e1[1], e1[2]]).write(out)?;
         }
 
         comment(out, "materials");
@@ -1066,33 +1415,22 @@ impl<'m> Deck<'m> {
                     .fold(Card::new("PCOMP").int(pid).real(*z0).blank().blank().blank().blank().blank().blank(), |card, (mid, t, angle)| {
                         card.int(*mid).real(*t).real(*angle).blank()
                     }),
+                Property::Bush { stiffness, damping } => {
+                    let card = Card::new("PBUSH").int(pid).text("K").reals(*stiffness);
+                    if damping.iter().any(|&v| v > 0.0) { card.blank().text("B").reals(*damping) } else { card }
+                }
             };
             hm_name(out, "PROP", pid, section, &hm_type(p).map(|t| format!(" {t}")).unwrap_or_default());
-            write_named(out, &format!("section {section}"), pid, card)?;
+            let label = if matches!(p, Property::Bush { .. }) { format!("connector {section}") } else { format!("section {section}") };
+            write_named(out, &label, pid, card)?;
         }
 
         comment(out, "elements");
         // Component sets (HyperMesh components) head their elements, in the order of their
-        // first element; elements of no component follow.
-        let mut groups: Vec<(u32, &str, Vec<u32>)> = Vec::new();
-        let mut placed: BTreeSet<u32> = BTreeSet::new();
-        let mut components: Vec<(&str, &[u32])> = self
-            .model
-            .sets()
-            .iter()
-            .filter(|(_, s)| s.component)
-            .map(|(n, _)| (n.as_str(), self.r.sets.get(n).map(|s| s.elements.as_slice()).unwrap_or_default()))
-            .collect();
-        components.sort_by_key(|(_, e)| e.first().copied());
-        for (name, elements) in components {
-            let own: Vec<u32> = elements.iter().copied().filter(|e| placed.insert(*e)).collect();
-            if !own.is_empty() {
-                groups.push((u32::try_from(groups.len() + 1).unwrap_or(u32::MAX), name, own));
-            }
-        }
-        let rest: Vec<u32> = self.model.elements().keys().copied().filter(|e| !placed.contains(e)).collect();
+        // first element; then one component per geometry body; elements of neither follow.
+        let Components { groups, rest, .. } = components(self.model, self.r);
         let mut order: Vec<(Option<(u32, &str)>, u32)> =
-            groups.iter().flat_map(|(id, name, els)| els.iter().map(move |e| (Some((*id, *name)), *e))).collect();
+            groups.iter().flat_map(|(id, name, els)| els.iter().map(move |e| (Some((*id, name.as_ref())), *e))).collect();
         order.extend(rest.into_iter().map(|e| (None, e)));
         let mut heading = None;
         for (group, label) in &order {
@@ -1134,7 +1472,7 @@ impl<'m> Deck<'m> {
                     let theta = self.element_theta.get(label).copied().unwrap_or(0.0);
                     if el.kind == ElementKind::Quad8 { card.blank().blank().blank().blank().real(theta) } else { card.real(theta) }
                 }
-                Property::Solid { .. } | Property::Rod { .. } => card,
+                Property::Solid { .. } | Property::Rod { .. } | Property::Bush { .. } => card,
             };
             card.write(out)?;
         }
@@ -1144,7 +1482,7 @@ impl<'m> Deck<'m> {
         }
         // Rigid elements of a component together under it (an element component's id when the
         // names agree), then the rest.
-        let mut component_ids: BTreeMap<&str, u32> = groups.iter().map(|(id, name, _)| (*name, *id)).collect();
+        let mut component_ids: BTreeMap<&str, u32> = groups.iter().map(|(id, name, _)| (name.as_ref(), *id)).collect();
         let mut next_component = u32::try_from(groups.len()).unwrap_or(u32::MAX - 1) + 1;
         let mut rigid: Vec<&(u32, &str, &Coupling)> = self.rigid.iter().collect();
         rigid.sort_by_key(|(eid, _, c)| (c.component.is_none(), c.component.clone(), *eid));
@@ -1199,6 +1537,10 @@ impl<'m> Deck<'m> {
             comment(out, "boundary conditions");
         }
         for (sid, set) in &self.spc_sets {
+            // The boundary conditions are one collector (SPC_ALL in the engineer decks) unless a
+            // model keeps several.
+            let spc = if self.spc_sets.len() == 1 { "SPC_ALL".to_string() } else { format!("SPC_{sid}") };
+            hm_name(out, "SPC", *sid, &spc, "");
             for sub in self.subcases.iter().filter(|s| s.spc == Some(*sid)) {
                 comment(out, &format!("step {}: SPC {sid}", sub.step.name));
             }
@@ -1276,11 +1618,15 @@ impl<'m> Deck<'m> {
 
     /// Load sets and their combinations.
     fn emit_loads(&self, out: &mut String) -> Result<()> {
-        if !self.load_sids.is_empty() {
+        if !self.load_sids.is_empty() || self.gravity_axes.is_some() {
             comment(out, "loads");
         }
         for (name, sid) in &self.load_sids {
             let Some(load) = self.model.load(name) else { continue };
+            // A load collector's name as HyperMesh shows it (the engineer decks name each set:
+            // GRAV_X/Y/Z, LC1_FWD_9g_...); the model's own load name is that name when the deck
+            // it came from had one.
+            hm_name(out, "LOADCOL", *sid, name, "");
             let entry = |card: Card, out: &mut String, first: &mut bool| -> Result<()> {
                 if std::mem::take(first) {
                     comment(out, &format!("load {name}: {} {sid}", card.name()));
@@ -1289,7 +1635,14 @@ impl<'m> Deck<'m> {
             };
             let mut first = true;
             match load {
-                Load::Force { .. } | Load::Traction { .. } | Load::Moment { .. } => {
+                // Hydrostatic, bearing and remote loads are written as their resolved nodal forces,
+                // as tractions are.
+                Load::Force { .. }
+                | Load::Traction { .. }
+                | Load::Moment { .. }
+                | Load::HydrostaticPressure { .. }
+                | Load::BearingLoad { .. }
+                | Load::RemoteLoad { .. } => {
                     let card = if matches!(load, Load::Moment { .. }) { "MOMENT" } else { "FORCE" };
                     let values = self.r.nodal_loads.get(*name).map(Vec::as_slice).unwrap_or_default();
                     for (node, v) in values.iter().filter(|(_, v)| v.iter().any(|c| *c != 0.0)) {
@@ -1335,13 +1688,24 @@ impl<'m> Deck<'m> {
                 | Load::Convection { .. }
                 | Load::Radiation { .. }
                 | Load::HeatSource { .. }
-                | Load::Temperature { .. } => {}
+                | Load::CurrentDensity { .. }
+                | Load::Temperature { .. }
+                | Load::Dipole { .. }
+                | Load::PlaneWave { .. } => {}
             }
         }
-        for (sid, loads) in &self.combinations {
+        for (k, sid) in self.gravity_axes.iter().flatten().enumerate().filter_map(|(k, s)| s.map(|s| (k, s))) {
+            let name = ["GRAV_X", "GRAV_Y", "GRAV_Z"][k];
+            hm_name(out, "LOADCOL", sid, name, "");
+            comment(out, &format!("load {name}: GRAV {sid}, a unit acceleration along {}; each step's LOAD scales it", ["x", "y", "z"][k]));
+            let mut n = [0.0; 3];
+            n[k] = 1.0;
+            Card::new("GRAV").int(sid).blank().real(1.0).reals(n).write(out)?;
+        }
+        for (sid, terms) in &self.combinations {
             let mut card = Card::new("LOAD").int(*sid).real(1.0);
-            for l in loads {
-                card = card.real(1.0).int(*l);
+            for (s, l) in terms {
+                card = card.real(*s).int(*l);
             }
             card.write(out)?;
         }
@@ -1483,7 +1847,7 @@ fn hm_type(p: &Property) -> Option<u32> {
     match p {
         Property::Shell { .. } | Property::Membrane { .. } | Property::Composite { .. } => Some(4),
         Property::Beam { .. } => Some(3),
-        Property::Solid { .. } | Property::Rod { .. } => None,
+        Property::Solid { .. } | Property::Rod { .. } | Property::Bush { .. } => None,
     }
 }
 

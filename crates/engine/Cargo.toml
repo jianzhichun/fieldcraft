@@ -16,11 +16,17 @@ fieldcraft-mesh = { workspace = true }
 fieldcraft-io = { workspace = true }
 fieldcraft-decks = { workspace = true }
 fieldcraft-solver = { workspace = true }
+fieldcraft-fcm = { workspace = true }
+fieldcraft-fcm-step = { workspace = true }
 fieldcraft-explicit = { workspace = true }
 fieldcraft-fem = { workspace = true }
+fieldcraft-fv = { workspace = true }
+web-time = { workspace = true }
 fieldcraft-lbm = { workspace = true }
 fieldcraft-parallel = { workspace = true }
 fieldcraft-render = { workspace = true }
+# The 3D mouse settings (view.spacemouse.*): their type, defaults and validation.
+fieldcraft-spacemouse = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

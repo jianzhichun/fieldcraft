@@ -1,12 +1,12 @@
 //! `results.*`: what the results display shows (deformed shape, contours, mode shapes,
 //! animation; a fluid step's slice, coloured obstacles and streamlines) and reaction sums. The display is session state ([`ResultsView`]): these
-//! commands are not edits, so they are not journalled or undone.
+//! commands are not edits, so they are not journalled or undone; `results.view.save` is the one that writes into the model (its step's saved range).
 
 use crate::schema::ProblemKind;
 use serde_json::{Value, json};
 
-use super::{opt, xyz};
-use crate::flow::{Axis, FlowView, MAX_STREAMLINE_STEPS, MAX_STREAMLINES, SliceView, symmetry_position};
+use super::{fluid_forces, opt, xyz};
+use crate::flow::{Axis, FlowView, MAX_STREAMLINE_STEPS, MAX_STREAMLINES, SliceView, StreamlineView, symmetry_position};
 use crate::requirement::Requirement;
 use crate::results::{Field, Kind, MAX_BANDS, MIN_BANDS, ResultsView};
 use crate::{CommandKind, CommandSpec, EngineError, Result, Session};
@@ -24,7 +24,7 @@ pub const DEFORMED: CommandSpec = CommandSpec {
 pub const CONTOUR: CommandSpec = CommandSpec {
     id: "results.contour",
     label: "Contours",
-    params: r#"{"step": "Load", "field": "von_mises", "bands": 12, "range"?: {"min"?: 0, "max"?: 80} | "auto"} — contours of a nodal field: displacement, displacement_x/y/z, velocity (explicit and fluid steps), pressure (fluid steps), temperature (thermal frames), wall_heat_flux (signed face average on thermal fluid obstacles), von_mises, max/mid/min_principal, stress_xx/yy/zz/xy/xz/yz (stresses for static steps), contact_pressure, contact_gap, contact_status (0 open, 1 closed or stick, 2 slip), contact_shear, contact_slip (friction; nonlinear static steps with contact, at the contacts' secondary surfaces); "none" turns them off; 2 to 24 bands; `range` clamps the legend (a bound left out, null or "auto" follows the field; values above `max` are drawn in the over colour), kept until the field changes"#,
+    params: r#"{"step": "Load", "field": "von_mises", "bands": 12, "range"?: {"min"?: 0, "max"?: 80} | "auto"} — contours of a nodal field: displacement, displacement_x/y/z, velocity (explicit and fluid steps), pressure (fluid steps), temperature (thermal frames), wall_heat_flux (signed face average on thermal fluid obstacles), von_mises, max/mid/min_principal, stress_xx/yy/zz/xy/xz/yz (stresses for static steps), contact_pressure, contact_gap, contact_status (0 open, 1 closed or stick, 2 slip), contact_shear, contact_slip (friction; nonlinear static steps with contact, at the contacts' secondary surfaces), amplitude, amplitude_x/y/z, phase_x/y/z (radians), displacement_imag_x/y/z (harmonic steps, at the frequency shown; their displacement fields are the real part, the response at phase 0); "none" turns them off; 2 to 24 bands; `range` clamps the legend (a bound left out, null or "auto" follows the field; values above `max` are drawn in the over colour), kept until the field changes"#,
     form: Some(super::forms::CONTOUR),
     kind: CommandKind::Session,
     requires: &[Requirement::Result],
@@ -44,17 +44,17 @@ pub const MODES: CommandSpec = CommandSpec {
 pub const ANIMATE: CommandSpec = CommandSpec {
     id: "results.animate",
     label: "Animate",
-    params: r#"{"on": true} — animates shape and contours: a mode swings through positive and negative amplitudes, a linear static result interpolates a proportional load from zero to full and back with a fixed legend; absolute temperatures are unchanged. Nonlinear steps play their converged increments, each with its own stress and contact fields; explicit or fluid steps play their recorded fields in order"#,
+    params: r#"{"on": true} — plays a visible imported PVD by its recorded times, or animates native shape and contours: a mode swings through positive and negative amplitudes, a linear static result interpolates a proportional load from zero to full and back with a fixed legend; absolute temperatures are unchanged. Nonlinear steps play their converged increments, each with its own stress and contact fields; explicit or fluid steps play their recorded fields in order"#,
     form: Some(super::forms::ANIMATE),
     kind: CommandKind::Session,
-    requires: &[Requirement::Result],
+    requires: &[Requirement::AnimationSource],
     run: animate,
 };
 
 pub const FRAME: CommandSpec = CommandSpec {
     id: "results.frame",
     label: "Field Frame",
-    params: r#"{"step": "Impact", "frame": 3, "time": 0.002} — shows a field frame of a solved explicit or fluid step, by index from 0 or the frame nearest a time (neither: the last), or of a nonlinear static step (one per converged increment, `time` its load factor). The shape and recorded contours follow the frame: a nonlinear frame's stresses and contact pressure, gap, status, shear and slip are those of its own converged increment (a frame keeps its stress only when the step's `output` requests stress, and frames past the step's field cap, 30 million values, keep displacements only, showing no stress or contact contours; the complete final frame always has the final fields)"#,
+    params: r#"{"step": "Impact", "frame": 3, "time": 0.002} — shows a field frame of a solved explicit or fluid step, by index from 0 or the frame nearest a time (neither: the last), or of a nonlinear static step (one per converged increment, `time` its load factor), or a harmonic step's frequency (one frame per frequency of its sweep, by `frame`; the reply's `frames` lists them). The shape and recorded contours follow the frame: a nonlinear frame's stresses and contact pressure, gap, status, shear and slip are those of its own converged increment (a frame keeps its stress only when the step's `output` requests stress, and frames past the step's field cap, 30 million values, keep displacements only, showing no stress or contact contours; the complete final frame always has the final fields)"#,
     form: Some(super::forms::FRAME),
     kind: CommandKind::Session,
     requires: &[Requirement::Result],
@@ -64,17 +64,110 @@ pub const FRAME: CommandSpec = CommandSpec {
 pub const REACTIONS: CommandSpec = CommandSpec {
     id: "results.reactions",
     label: "Reaction Sums",
-    params: r#"{"step": "Load", "sets": ["root"], "about": [0, 0, 0], "frame": 3} — reaction force and moment (about the point) summed over each node set, and over the whole model; the moments include the reaction moments of shell and beam nodes, and the total includes the reference points' reactions (each listed under `reference_points`) — a frame keeps the nodes' reaction forces only; `sets` (none or empty) defaults to the sets the step's boundary conditions hold; `frame` (nonlinear static steps, from 0 as in results.frame; default the final state) reads the reactions of that converged increment and adds its `load_factor` (solve.history gives every frame's sums at once)"#,
+    params: r#"{"step": "Load", "sets": ["root"], "about": [0, 0, 0], "frame": 3} — reaction force and moment (about the point) summed over each node set, and over the whole model; the moments include the reaction moments of shell and beam nodes, and the total includes the reference points' reactions (each listed under `reference_points`) — a frame keeps the nodes' reaction forces only; `sets` (none or empty) defaults to the sets the step's boundary conditions hold; `frame` (nonlinear static steps, from 0 as in results.frame; default the final state) reads the reactions of that converged increment and adds its `load_factor` (solve.history gives every frame's sums at once). A step solved on a grid (solve.static.grid) keeps the force of each supported face: each set (of faces of the solved body) sums its faces' forces with their count as `faces`, with no moment, and `about` and `frame` are refused"#,
     form: Some(super::forms::REACTIONS),
     kind: CommandKind::Session,
     requires: &[Requirement::Result, Requirement::StressResult],
     run: reactions,
 };
 
+pub const BANDS: CommandSpec = CommandSpec {
+    id: "results.bands",
+    label: "Result Bands",
+    params: r#"{"step": "Load", "axis"?: "x|y|z" (default "z"), "origin"?: 0, "size"?: 100, "field"?: "displacement" (magnitude) | "displacement_x" | "displacement_y" | "displacement_z", "set"?} — a solved static step's nodal displacement summarised by coordinate bands of `size` from `origin`: each band's node count, mean and largest value (a component's by magnitude, reported signed), and the node at the largest with its position; the largest over all bands is repeated as `max`. It lets one run's displacement by height be compared with another solver's, as model.step.resultant's bands do for loads. Nonlinear static steps summarise their final state; frequency, buckling, explicit, fluid and heat results are refused"#,
+    form: Some(super::forms::BANDS),
+    kind: CommandKind::Session,
+    requires: &[Requirement::Result, Requirement::DisplacementResult],
+    run: bands,
+};
+
+fn bands(s: &mut Session, p: &Value) -> Result<Value> {
+    let step = step_for(s, p, Want::Any)?;
+    let axis = match p.get("axis").and_then(Value::as_str) {
+        None => 2usize,
+        Some("x") => 0,
+        Some("y") => 1,
+        Some("z") => 2,
+        Some(other) => return Err(EngineError::Params(format!("axis must be \"x\", \"y\" or \"z\", not `{other}`"))),
+    };
+    let origin = p.get("origin").and_then(Value::as_f64).unwrap_or(0.0);
+    let size = p.get("size").and_then(Value::as_f64).unwrap_or(100.0);
+    if !(size.is_finite() && size > 0.0) {
+        return Err(EngineError::Params("size must be positive".into()));
+    }
+    let field = p.get("field").and_then(Value::as_str).unwrap_or("displacement");
+    let component = match field {
+        "displacement" => None,
+        "displacement_x" => Some(0usize),
+        "displacement_y" => Some(1),
+        "displacement_z" => Some(2),
+        other => return Err(EngineError::Params(format!("field must be displacement, displacement_x, displacement_y or displacement_z, not `{other}`"))),
+    };
+    let wanted: Option<std::collections::BTreeSet<u32>> = match opt::<String>(p, "set")? {
+        Some(name) => Some(s.model.resolve_set(&name)?.nodes.iter().copied().collect()),
+        None => None,
+    };
+    let Some((result, current)) = s.latest_result(&step) else { return Err(EngineError::Params(solved_list(s))) };
+    let Kind::Static(r) = result.kind() else {
+        return Err(EngineError::Params(format!("step `{step}` is not a static step: results.bands summarises a static step's displacement")));
+    };
+    struct Acc {
+        count: usize,
+        sum: f64,
+        max: Option<(u32, f64, [f64; 3])>,
+    }
+    let mut bands: std::collections::BTreeMap<i64, Acc> = std::collections::BTreeMap::new();
+    for (label, u) in r.nodes.iter().zip(&r.displacement) {
+        if wanted.as_ref().is_some_and(|w| !w.contains(label)) {
+            continue;
+        }
+        let Some(node) = s.model.node(*label) else { continue };
+        let x = node.xyz;
+        let k = ((x[axis] - origin) / size).floor();
+        if !k.is_finite() {
+            continue;
+        }
+        let v = match component {
+            Some(c) => u[c],
+            None => (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt(),
+        };
+        let acc = bands.entry(k as i64).or_insert(Acc { count: 0, sum: 0.0, max: None });
+        acc.count += 1;
+        acc.sum += v;
+        if acc.max.is_none_or(|(_, m, _)| v.abs() > m.abs()) {
+            acc.max = Some((*label, v, x));
+        }
+    }
+    let mut peak: Option<(u32, f64, [f64; 3])> = None;
+    let listed: Vec<Value> = bands
+        .into_iter()
+        .map(|(k, acc)| {
+            let (below, above) = (origin + k as f64 * size, origin + (k as f64 + 1.0) * size);
+            let max = acc.max;
+            if let Some((_, v, _)) = max
+                && peak.is_none_or(|(_, m, _)| v.abs() > m.abs())
+            {
+                peak = max;
+            }
+            let mut band = json!({"below": below, "above": above, "nodes": acc.count, "mean": acc.sum / acc.count as f64});
+            if let Some((node, value, xyz)) = max {
+                band["max"] = json!({"node": node, "value": value, "xyz": xyz});
+            }
+            band
+        })
+        .collect();
+    let axis_name = ["x", "y", "z"][axis];
+    let mut out = json!({"step": step, "stale": !current, "axis": axis_name, "origin": origin, "size": size, "field": field, "bands": listed});
+    if let Some((node, value, xyz)) = peak {
+        out["max"] = json!({"node": node, "value": value, "xyz": xyz});
+    }
+    Ok(out)
+}
+
 pub const EXPORT_VTU: CommandSpec = CommandSpec {
     id: "results.export.vtu",
     label: "Export VTU",
-    params: r#"{"step": "Load", "path": "out.vtu" | "out.pvd", "mode": 1, "frames": "all|last", "encoding": "ascii|binary"} — writes a solved step as VTK XML unstructured grids for ParaView: the mesh (points in node label order, cells in element label order, arrays `node_label` and `element_label`), the step's nodal fields as point data and per-element fields as cell data. Static: displacement, rotation (with shells or beams), reaction, stress (6 components in VTK order XX, YY, ZZ, XY, YZ, XZ), von_mises, temperature (coupled steps); nonlinear static: displacement per frame, with stress and von_mises when the step's `output` requests stress, the final fields on the last; frequency: mode_shape, with mode, frequency and eigenvalue as field data; explicit: displacement and velocity per frame, cell stress, plastic_strain, damage, eroded; heat: temperature per frame, heat_flux on the last. Point array `has_result` is 0 at nodes the step has no values for (written as 0, as are values that are not finite). A `.vtu` path writes one state (the last frame, or `mode`, default 1); a `.pvd` path writes every frame or mode (`frames: "last"` only the last) as `out_0000.vtu`, … beside it and the collection listing each with its time (load factor, mode number). `encoding` ascii (default) or binary (inline base64). Fluid steps are not supported yet. Replies {files, bytes, points, cells}"#,
+    params: r#"{"step": "Load", "path": "out.vtu" | "out.pvd", "mode": 1, "frames": "all|last", "encoding": "ascii|binary"} — writes a solved step as VTK XML unstructured grids for ParaView: the mesh (points in node label order, cells in element label order, arrays `node_label` and `element_label`), the step's nodal fields as point data and per-element fields as cell data. Static: displacement, rotation (with shells or beams), reaction, reaction_moment (with shells or beams), stress (6 components in VTK order XX, YY, ZZ, XY, YZ, XZ, averaged at the nodes), von_mises, temperature (coupled steps), and per element: shell_bottom_stress / shell_middle_stress / shell_top_stress (global, VTK order, the mean of the element's corners), ply_count and ply_1_stress, ply_2_stress, … (σ1, σ2, τ12 of each ply at its middle in its material axes, bottom ply first; zeros where an element has fewer plies), beam_end_forces and beam_end_moments (N, V2, V3 then T, M2, M3 at end A then end B, in the beam's axes); nonlinear static: displacement per frame, with stress and von_mises when the step's `output` requests stress, the final fields on the last; frequency: mode_shape, with mode, frequency and eigenvalue as field data; explicit: displacement and velocity per frame, cell stress, plastic_strain, damage, eroded; heat: temperature per frame, heat_flux on the last. Point array `has_result` is 0 at nodes the step has no values for (written as 0, as are values that are not finite). A `.vtu` path writes one state (the last frame, or `mode`, default 1); a `.pvd` path writes every frame or mode (`frames: "last"` only the last) as `out_0000.vtu`, … beside it and the collection listing each with its time (load factor, mode number). `encoding` ascii (default) or binary (inline base64). Finite-volume steps write their cells (velocity and pressure per frame; `.pvd` frames). Replies {files, bytes, points, cells}"#,
     form: Some(super::forms::EXPORT_VTU),
     kind: CommandKind::Session,
     requires: &[Requirement::Result],
@@ -117,8 +210,18 @@ pub const STREAMLINES: CommandSpec = CommandSpec {
     params: r#"{"step": "Flow", "show": true, "field"?: "velocity" | "pressure" | "temperature", "count": 64, "max_steps": 4000, "seeds": [[x, y, z], …], "line": {"from": [x, y, z], "to": [x, y, z]}, "frame": 10} — streamlines of a fluid step, traced downstream through its velocity field (trilinear between the cells, midpoint rule, half-cell steps) and coloured by speed or temperature when that field is selected (plain for pressure): from `seeds` (at most 2000 points), from `count` points evenly along `line`, or else from `count` seeds (1 to 2000, default 64) on the inlet face upstream of the obstacles; each at most `max_steps` steps (1 to 100000, default 4000), 2 000 000 points in all; `show: false` hides them; `frame` as for results.slice. Replies with the view and `traced`: the streamlines, their points, the seeds and how many started none (outside the fluid)"#,
     form: Some(super::forms::STREAMLINES),
     kind: CommandKind::Session,
-    requires: &[Requirement::Result, Requirement::FluidResult],
+    requires: &[Requirement::Result, Requirement::FlowResult],
     run: streamlines,
+};
+
+pub const VIEW_SAVE: CommandSpec = CommandSpec {
+    id: "results.view.save",
+    label: "Save Range to Step",
+    params: r#"{} — saves the shown finite-volume vorticity range into its step as `vorticity_range`, a multiple of U/D (the reference's speed over its length), so the range follows unit and size changes; the shown upper bound is taken (a lower bound left must be its negative). A model edit: undo restores the step's range"#,
+    form: Some(&[]),
+    kind: CommandKind::Model,
+    requires: &[Requirement::ResultsShown],
+    run: view_save,
 };
 
 pub const CLEAR: CommandSpec = CommandSpec {
@@ -147,18 +250,22 @@ pub(super) enum Want {
     Any,
     /// Steps with modes: frequency, buckling and cavity.
     Modes,
-    /// Steps with frames: explicit dynamics, fluid and nonlinear static (one per converged
-    /// increment).
+    /// Steps with frames: explicit dynamics, fluid, nonlinear static (one per converged
+    /// increment) and harmonic (one per frequency).
     Frames,
     Fluid,
+    /// Steps solved on the model's mesh, for the command named, which reads a result through
+    /// the mesh's nodes and elements: not a grid solve's ([`crate::StepResult::on_mesh`]).
+    Mesh(&'static str),
 }
 
 impl Want {
     fn fits(self, s: &Session, step: &str) -> bool {
         s.latest_result(step).is_some_and(|(r, _)| match (self, r.kind()) {
+            (Want::Mesh(_), _) => r.grid().is_none(),
             (Want::Any, _) | (Want::Frames | Want::Fluid, Kind::Fluid(_)) => true,
             (Want::Modes, Kind::Frequency(_) | Kind::Buckling(_) | Kind::Cavity(_)) => true,
-            (Want::Frames, Kind::Explicit(_)) => true,
+            (Want::Frames, Kind::Explicit(_) | Kind::Harmonic(_) | Kind::FluidFv(_)) => true,
             (Want::Frames, Kind::Static(r)) => r.nonlinear.is_some(),
             (Want::Modes | Want::Frames | Want::Fluid, _) => false,
         })
@@ -167,8 +274,9 @@ impl Want {
         match self {
             Want::Any => "solved",
             Want::Modes => "frequency, buckling or cavity",
-            Want::Frames => "explicit, fluid or nonlinear static",
+            Want::Frames => "explicit, fluid, nonlinear static or harmonic",
             Want::Fluid => "fluid",
+            Want::Mesh(_) => "mesh-solved",
         }
     }
 }
@@ -181,6 +289,9 @@ pub(super) fn step_for(s: &Session, p: &Value, want: Want) -> Result<String> {
             return Err(EngineError::Params(format!("step `{name}` has no result; {}", solved_list(s))));
         }
         if !want.fits(s, &name) {
+            if let (Want::Mesh(what), Some((r, _))) = (want, s.latest_result(&name)) {
+                r.on_mesh(what)?;
+            }
             return Err(EngineError::Params(format!("step `{name}` is not a {} step", want.name())));
         }
         return Ok(name);
@@ -205,6 +316,7 @@ fn view_of<'a>(s: &'a mut Session, step: &str) -> Result<&'a mut ResultsView> {
         let fresh = s.latest_result(step).map(|(r, _)| ResultsView::for_result(r, &s.model)).ok_or_else(|| EngineError::Params(solved_list(s)))?;
         s.results_view = Some(fresh);
     }
+    crate::external_view::hide(s);
     s.results_view.as_mut().ok_or_else(|| EngineError::Params("no results are shown".into()))
 }
 
@@ -269,7 +381,12 @@ fn contour(s: &mut Session, p: &Value) -> Result<Value> {
         if f == Field::WallHeatFlux {
             return Err(EngineError::Params(format!("wall heat flux is not available for step `{step}`: it requires thermal obstacle histories")));
         }
-        return Err(EngineError::Params(format!("{} is not available for step `{step}` (mode shapes have no stress scale)", f.label())));
+        let lacks = match r.kind() {
+            Kind::Fluid(_) | Kind::FluidFv(_) if f.is_stress() => format!("a flow result has no stress fields ({})", f.label()),
+            Kind::Frequency(_) | Kind::Buckling(_) if f.is_stress() => format!("{} is not available (mode shapes have no stress scale)", f.label()),
+            _ => format!("step `{step}` has no {}", f.label().to_lowercase()),
+        };
+        return Err(EngineError::Params(lacks));
     }
     // The legend's range is in the field's display unit; it is kept in SI.
     let range = match (p.get("range"), field, s.latest_result(&step)) {
@@ -354,6 +471,18 @@ fn modes(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn animate(s: &mut Session, p: &Value) -> Result<Value> {
     let on = opt::<bool>(p, "on")?.unwrap_or(true);
+    if let Some(mut view) = s.external_view.clone().filter(|v| v.show)
+        && let Some(series) = s.external_results()
+    {
+        view.animate = on;
+        if on && series.frames.len().checked_sub(1) == Some(view.frame) {
+            view.frame = 0;
+        }
+        view.validate(series).map_err(EngineError::Params)?;
+        let result = json!({"view":view});
+        s.external_view = Some(view);
+        return Ok(result);
+    }
     if !on {
         if let Some(v) = &mut s.results_view {
             v.animate = false;
@@ -361,7 +490,7 @@ fn animate(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(s.results_report());
     }
     let step = step_for(s, &json!({}), Want::Any)?;
-    let fluid = s.latest_result(&step).is_some_and(|(r, _)| matches!(r.kind(), Kind::Fluid(_)));
+    let fluid = s.latest_result(&step).is_some_and(|(r, _)| matches!(r.kind(), Kind::Fluid(_) | Kind::FluidFv(_)));
     let v = view_of(s, &step)?;
     v.animate = true;
     // A fluid step has nothing to deform; animating plays its frames (as results.frame does) in
@@ -376,6 +505,8 @@ fn frame(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Kind::Explicit(e)) => e.frames.iter().map(|f| f.time).collect(),
         Some(Kind::Static(r)) => r.nonlinear.as_ref().map(|h| h.load_factors()).unwrap_or_default(),
         Some(Kind::Fluid(f)) => f.frames.iter().map(|f| f.time).collect(),
+        Some(Kind::FluidFv(f)) => f.frames.iter().map(|f| f.time).collect(),
+        Some(Kind::Harmonic(h)) => h.frequencies(),
         _ => Vec::new(),
     };
     let last = times.len().checked_sub(1).ok_or_else(|| EngineError::Params(format!("step `{step}` has no field frames")))?;
@@ -383,6 +514,9 @@ fn frame(s: &mut Session, p: &Value) -> Result<Value> {
     let time_value = match (p.get("time"), s.latest_result(&step).map(|(r, _)| r.kind())) {
         (None, _) | (Some(Value::Null), _) => None,
         (Some(v), Some(Kind::Static(_))) => Some(v.as_f64().ok_or_else(|| EngineError::param("time", ProblemKind::NotANumber))?),
+        (Some(_), Some(Kind::Harmonic(_))) => {
+            return Err(EngineError::invalid("time", "a harmonic step's frames are its frequencies: pick one by `frame` (from 0)"));
+        }
         (Some(v), _) => Some(
             crate::units::read(v, crate::results::Quantity::Time, s.input_units())
                 .ok_or_else(|| EngineError::param("time", ProblemKind::NotANumber))?
@@ -538,10 +672,75 @@ fn surface(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn streamlines(s: &mut Session, p: &Value) -> Result<Value> {
-    let (step, r) = fluid_step(s, p)?;
+    let step = step_for(s, p, Want::Frames)?;
+    let r = s.latest_result(&step).map(|(r, _)| r.clone()).ok_or_else(|| EngineError::Params(solved_list(s)))?;
+    if let Kind::FluidFv(f) = r.kind() {
+        return fv_streamlines(s, p, &step, &r, f);
+    }
     let Kind::Fluid(f) = r.kind() else { return Err(EngineError::Params(format!("step `{step}` is not a fluid step"))) };
-    let show = opt::<bool>(p, "show")?.unwrap_or(true);
     let field = fluid_field(p, &r)?;
+    let args = streamline_args(p)?;
+    let frame = fluid_frame(f, p)?;
+    let v = view_of(s, &step)?;
+    set_fluid_field(v, field);
+    let mut flow = FlowView::of(v, f).into_owned();
+    flow.streamlines = streamline_settings(flow.streamlines.take(), args);
+    if frame.is_some() {
+        v.frame = frame;
+    }
+    let pick = v.pick();
+    let traced = flow.streamlines.clone();
+    v.flow = Some(flow);
+    let mut out = s.results_report();
+    if let Some(sl) = traced {
+        // Traced once: the plot drawn after this reply takes the same lines from the session.
+        let k = crate::flow::frame_index(f, pick)?;
+        let (seeds, lines) = s.traced.trace(&r, k, &sl)?;
+        out["traced"] = traced_report(&lines, seeds, sl.max_steps);
+    }
+    Ok(out)
+}
+
+/// [`streamlines`] for a finite-volume step: the same arguments, traced through its cells on the model.
+fn fv_streamlines(
+    s: &mut Session,
+    p: &Value,
+    step: &str,
+    r: &std::sync::Arc<crate::StepResult>,
+    f: &fieldcraft_fv::result::FvResult,
+) -> Result<Value> {
+    let args = streamline_args(p)?;
+    let last = f.frames.len().saturating_sub(1) as u64;
+    let frame = whole(p, "frame", 0..=last)?.and_then(|k| usize::try_from(k).ok());
+    let v = view_of(s, step)?;
+    let mut flow = v.flow.clone().unwrap_or(FlowView { slice: None, surface: false, streamlines: None });
+    flow.streamlines = streamline_settings(flow.streamlines.take(), args);
+    if frame.is_some() {
+        v.frame = frame;
+    }
+    let pick = v.pick();
+    let traced = flow.streamlines.clone();
+    v.flow = Some(flow);
+    let mut out = s.results_report();
+    if let Some(sl) = traced {
+        let (k, _) = crate::fv::fields::pick_frame(f, pick)?;
+        let (seeds, lines) = s.traced.trace_fv(&s.model, r, k, &sl)?;
+        out["traced"] = traced_report(&lines, seeds, sl.max_steps);
+    }
+    Ok(out)
+}
+
+/// The arguments of a streamlines command, checked.
+struct StreamlineArgs {
+    show: bool,
+    count: Option<u32>,
+    max_steps: Option<u32>,
+    seeds: Option<Vec<[f64; 3]>>,
+    line: Option<([f64; 3], [f64; 3])>,
+}
+
+fn streamline_args(p: &Value) -> Result<StreamlineArgs> {
+    let show = opt::<bool>(p, "show")?.unwrap_or(true);
     let count = count_param(p, "count", MAX_STREAMLINES)?;
     let max_steps = count_param(p, "max_steps", MAX_STREAMLINE_STEPS)?;
     let max = MAX_STREAMLINES as usize;
@@ -568,42 +767,46 @@ fn streamlines(s: &mut Session, p: &Value) -> Result<Value> {
     if seeds.is_some() && line.is_some() {
         return Err(EngineError::invalid("line", "give `seeds` or `line`, not both"));
     }
-    let frame = fluid_frame(f, p)?;
-    let v = view_of(s, &step)?;
-    set_fluid_field(v, field);
-    let mut flow = FlowView::of(v, f).into_owned();
-    flow.streamlines = if show {
-        let mut sl = flow.streamlines.take().unwrap_or_default();
-        sl.count = count.unwrap_or(sl.count);
-        sl.max_steps = max_steps.unwrap_or(sl.max_steps);
-        sl.seeds = match (seeds, line) {
-            (Some(points), _) => Some(points),
-            (None, Some((a, b))) => {
-                let n = sl.count.max(1);
-                let at = |i: u32| if n == 1 { 0.5 } else { f64::from(i) / f64::from(n - 1) };
-                Some((0..n).map(|i| std::array::from_fn(|k| a[k] + (b[k] - a[k]) * at(i))).collect())
-            }
-            (None, None) => None,
-        };
-        Some(sl)
-    } else {
-        None
+    Ok(StreamlineArgs { show, count, max_steps, seeds, line })
+}
+
+/// The streamline settings a command sets: `current` with the arguments applied, or none when they hide them.
+fn streamline_settings(current: Option<StreamlineView>, a: StreamlineArgs) -> Option<StreamlineView> {
+    if !a.show {
+        return None;
+    }
+    let mut sl = current.unwrap_or_default();
+    sl.count = a.count.unwrap_or(sl.count);
+    sl.max_steps = a.max_steps.unwrap_or(sl.max_steps);
+    sl.seeds = match (a.seeds, a.line) {
+        (Some(points), _) => Some(points),
+        (None, Some((from, to))) => {
+            let n = sl.count.max(1);
+            let at = |i: u32| if n == 1 { 0.5 } else { f64::from(i) / f64::from(n - 1) };
+            Some((0..n).map(|i| std::array::from_fn(|k| from[k] + (to[k] - from[k]) * at(i))).collect())
+        }
+        (None, None) => None,
     };
-    if frame.is_some() {
-        v.frame = frame;
+    Some(sl)
+}
+
+/// The `traced` part of a streamlines reply: the lines, their points, the seeds and how many started none.
+fn traced_report(lines: &[fieldcraft_render::flow::Streamline], seeds: usize, max_steps: u32) -> Value {
+    use fieldcraft_render::flow::{MAX_STREAMLINE_POINTS, StopReason};
+    let points: usize = lines.iter().map(|l| l.points.len()).sum();
+    let count = |why: StopReason| lines.iter().filter(|l| l.stop == why).count();
+    let (step_cap, budget) = (count(StopReason::StepCap), count(StopReason::Budget));
+    let mut warnings = Vec::new();
+    if step_cap > 0 {
+        warnings.push(format!("{step_cap} of {} lines reached the step cap of {max_steps} steps and were cut short", lines.len()));
     }
-    let pick = v.pick();
-    let traced = flow.streamlines.clone();
-    v.flow = Some(flow);
-    let mut out = s.results_report();
-    if let Some(sl) = traced {
-        // Traced once: the plot drawn after this reply takes the same lines from the session.
-        let k = crate::flow::frame_index(f, pick)?;
-        let (seeds, lines) = s.traced.trace(&r, k, &sl)?;
-        let points: usize = lines.iter().map(|l| l.points.len()).sum();
-        out["traced"] = json!({"streamlines": lines.len(), "points": points, "seeds": seeds, "no_start": seeds.saturating_sub(lines.len())});
+    if budget > 0 {
+        warnings.push(format!("{budget} of {} lines were cut short by the point budget of {MAX_STREAMLINE_POINTS} points", lines.len()));
     }
-    Ok(out)
+    json!({"streamlines": lines.len(), "points": points, "seeds": seeds, "no_start": seeds.saturating_sub(lines.len()),
+        "stopped": {"boundary": count(StopReason::Boundary), "solid": count(StopReason::Solid), "stagnant": count(StopReason::Stagnant),
+            "step_cap": step_cap, "budget": budget, "lost": count(StopReason::Lost)},
+        "warnings": warnings})
 }
 
 fn fluid_field(p: &Value, r: &crate::StepResult) -> Result<Option<Field>> {
@@ -632,7 +835,40 @@ fn set_fluid_field(view: &mut ResultsView, field: Option<Field>) {
     }
 }
 
+/// Saves the shown vorticity range of a finite-volume step into its model step, as the multiple of U/D its bound is.
+fn view_save(s: &mut Session, _: &Value) -> Result<Value> {
+    let view = s.results_view.clone().ok_or_else(|| EngineError::Params("no result is shown".into()))?;
+    let multiple = {
+        let Some((r, _)) = s.latest_result(&view.step) else { return Err(EngineError::Params(format!("step `{}` has no result", view.step))) };
+        let crate::StepResult::FluidFv(f) = r.as_ref() else {
+            return Err(EngineError::Params("the shown result is not a finite-volume step".into()));
+        };
+        if view.contour != Some(Field::Vorticity) {
+            return Err(EngineError::Params("the shown contour is not the vorticity".into()));
+        }
+        let reference =
+            f.reference.as_ref().ok_or_else(|| EngineError::Params("the step has no reference speed and length to scale a range by".into()))?;
+        let Some(bound) = view.range_max else {
+            return Err(EngineError::Params("the shown range follows the field: set a range with results.contour first".into()));
+        };
+        if view.range_min.is_some_and(|lo| lo != -bound) {
+            return Err(EngineError::Params("the shown vorticity range is not symmetric about zero".into()));
+        }
+        (bound / reference.rate(), bound)
+    };
+    let (multiple, bound) = multiple;
+    let mut step = s.model.step(&view.step).cloned().ok_or_else(|| EngineError::Params(format!("no step `{}`", view.step)))?;
+    let fieldcraft_model::Procedure::FluidFv(mut flow) = step.procedure.clone() else {
+        return Err(EngineError::Params(format!("step `{}` is not a finite-volume step", view.step)));
+    };
+    flow.vorticity_range = Some(multiple);
+    step.set_procedure(fieldcraft_model::Procedure::FluidFv(flow));
+    s.model.replace_step(step)?;
+    Ok(json!({"step": view.step, "vorticity_range": multiple, "bound": bound}))
+}
+
 fn clear(s: &mut Session, _: &Value) -> Result<Value> {
+    crate::external_view::hide(s);
     s.results_view = None;
     Ok(json!({"view": null}))
 }
@@ -645,6 +881,16 @@ fn reactions(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let frame_index: Option<usize> = opt(p, "frame")?;
     let Some((result, current)) = s.latest_result(&step) else { return Err(EngineError::Params(solved_list(s))) };
+    if let Some(grid) = result.grid() {
+        if frame_index.is_some() {
+            return Err(EngineError::invalid("frame", "is for nonlinear static steps"));
+        }
+        if p.get("about").is_some() {
+            return Err(EngineError::invalid("about", "is for results solved on a mesh: a grid solve keeps no moment"));
+        }
+        let sets = reaction_sets(s, &step, p)?;
+        return grid_reactions(s, &step, grid, &sets, current);
+    }
     let Kind::Static(r) = result.kind() else {
         return Err(EngineError::Params(format!(
             "step `{step}` is not a static step: reactions are kept for static steps (explicit steps keep the constraint force history, solve.history)"
@@ -700,6 +946,53 @@ fn reactions(s: &mut Session, p: &Value) -> Result<Value> {
         _ => out["applied"] = json!(r.applied_total),
     }
     Ok(out)
+}
+
+/// [`reactions`] of a grid solve, which keeps the force of every supported face and no
+/// moment: the force summed over the faces of each set, and over every supported face.
+fn grid_reactions(s: &Session, step: &str, grid: &crate::results::GridResult, sets: &[String], current: bool) -> Result<Value> {
+    let mut per_set = Vec::with_capacity(sets.len());
+    for name in sets {
+        let set = s.model.set(name).ok_or_else(|| EngineError::Params(format!("no set `{name}`")))?;
+        let mesh = !(set.nodes.is_empty() && set.elements.is_empty() && set.faces.is_empty() && set.edges.is_empty());
+        let other = set.geometry.iter().any(|g| g.body != grid.body || g.entity.dimension() < 2);
+        if mesh || other {
+            return Err(EngineError::Params(format!(
+                "step `{step}` was solved on a grid, which keeps the reactions of faces of body `{}`: set `{name}` has {}",
+                grid.body,
+                if mesh { "nodes or elements of a mesh" } else { "edges, vertices or another body" }
+            )));
+        }
+        // The body itself (the only one the set may name) has every face.
+        let named = |r: &&crate::results::FaceReaction| {
+            fieldcraft_model::GeometryRef::face(grid.body.as_str(), r.face.as_str())
+                .is_ok_and(|face| set.geometry.iter().any(|g| g.entity == fieldcraft_model::Entity::Body || g.selects(&face)))
+        };
+        let mut row = face_sum(grid.reactions.iter().filter(named));
+        row["set"] = json!(name);
+        per_set.push(row);
+    }
+    let total = face_sum(grid.reactions.iter());
+    Ok(json!({
+        "step": step,
+        "stale": !current,
+        "sets": per_set,
+        "total": total,
+        "applied": grid.result.applied_total,
+        "note": "solved on a grid: the force of each supported face is kept, not where on the face it acts, so no moment is summed",
+    }))
+}
+
+/// The force of the faces `picked` in all, how many they are, and no moment.
+fn face_sum<'a>(picked: impl Iterator<Item = &'a crate::results::FaceReaction>) -> Value {
+    let (mut force, mut faces) = ([0.0; 3], 0usize);
+    for reaction in picked {
+        for (total, f) in force.iter_mut().zip(reaction.force) {
+            *total += f;
+        }
+        faces += 1;
+    }
+    json!({"faces": faces, "force": force, "moment": Value::Null})
 }
 
 /// Frame `k` of a nonlinear static step.
@@ -789,7 +1082,7 @@ enum State {
 
 fn export_vtu(s: &mut Session, p: &Value) -> Result<Value> {
     use fieldcraft_io::vtk::{self, Encoding};
-    let step = step_for(s, p, Want::Any)?;
+    let step = step_for(s, p, Want::Mesh("results.export.vtu"))?;
     let mode: Option<usize> = opt(p, "mode")?;
     let last_only = match opt::<String>(p, "frames")?.as_deref() {
         None | Some("all") => false,
@@ -823,6 +1116,8 @@ fn export_vtu(s: &mut Session, p: &Value) -> Result<Value> {
     let states: Vec<State> = match r.kind() {
         Kind::Fluid(_) => return Err(EngineError::Params("fluid results are per cell; not supported yet".into())),
         Kind::Cavity(_) => return Err(EngineError::Params("cavity results are not written to VTU files yet".into())),
+        Kind::Harmonic(_) => return Err(EngineError::Params("harmonic results are not written to VTU files yet".into())),
+        Kind::Magnetostatic(_) => return Err(EngineError::Params("magnetostatic results are not written to VTU files yet".into())),
         Kind::Static(st) => match &st.nonlinear {
             Some(h) if !h.frames.is_empty() => frames(h.frames.len(), "frames")?,
             _ => vec![State::Final],
@@ -841,6 +1136,7 @@ fn export_vtu(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Kind::Explicit(e) => frames(e.frames.len(), "field frames")?,
         Kind::Heat(h) => frames(h.frames.len(), "temperatures")?,
+        Kind::FluidFv(f) => frames(f.frames.len(), "frames")?,
     };
     if states.len() > MAX_VTU_FILES {
         return Err(EngineError::Params(format!("step `{step}` has {} frames; at most {MAX_VTU_FILES} files are written", states.len())));
@@ -848,10 +1144,22 @@ fn export_vtu(s: &mut Session, p: &Value) -> Result<Value> {
 
     // Written in the display system, its units named in each file.
     let display = s.units().clone();
-    let model = &s.model.converted(&|q, v| display.express(q, v).ok())?;
+    // A finite-volume step is written as its cells, with their nodes.
+    let fv = match r.as_ref() {
+        crate::StepResult::FluidFv(f) => Some(f.as_ref()),
+        _ => None,
+    };
+    let converted = match fv {
+        Some(f) => fluid_forces::cell_model(&s.model, f)?.converted(&|q, v| display.express(q, v).ok())?,
+        None => s.model.converted(&|q, v| display.express(q, v).ok())?,
+    };
+    let model = &converted;
     let (nodes, elements) = vtk::points_and_cells(model);
     let build = |state: State| -> Result<(f64, String)> {
-        let (time, fields, data, units) = vtu_fields(&r, state, &nodes, &elements, &display);
+        let (time, fields, data, units) = match (fv, state) {
+            (Some(f), State::Frame(k)) => fluid_forces::frame_fields(f, k, &display)?,
+            _ => vtu_fields(&r, state, &nodes, &elements, &display),
+        };
         let data: Vec<(&str, f64)> = data.iter().map(|(n, v)| (*n, *v)).collect();
         Ok((time, vtk::write_vtu_in(model, &fields, &data, encoding, &units)?))
     };
@@ -961,7 +1269,10 @@ fn vtu_fields(
             "rotation" => Unit::Of(Q::Angle),
             "reaction" if heat => Unit::Of(Q::Power),
             "reaction" => Unit::Of(Q::Force),
-            "stress" | "von_mises" => Unit::Of(Q::Pressure),
+            "reaction_moment" | "beam_end_moments" => Unit::Of(Q::Moment),
+            "beam_end_forces" => Unit::Of(Q::Force),
+            "stress" | "von_mises" | "shell_bottom_stress" | "shell_middle_stress" | "shell_top_stress" => Unit::Of(Q::Pressure),
+            n if n.starts_with("ply_") && n.ends_with("_stress") => Unit::Of(Q::Pressure),
             "temperature" => Unit::Of(Q::Temperature),
             "velocity" => Unit::Of(Q::Velocity),
             "heat_flux" => Unit::Of(Q::HeatFlux),
@@ -1000,6 +1311,61 @@ fn vtu_fields(
                     add("rotation", point, 3, spread(nodes, &st.nodes, &st.rotation), false);
                 }
                 add("reaction", point, 3, spread(nodes, &st.nodes, &st.reaction), false);
+                if !st.shells.is_empty() || !st.beams.is_empty() {
+                    add("reaction_moment", point, 3, spread(nodes, &st.nodes, &st.reaction_moment), false);
+                }
+                // Per element (Nastran-comparable): a shell's stresses at the bottom, middle and top of
+                // its section, the mean of its corner values (the centroid of a bilinear element), and
+                // each ply's stress in its material axes; a beam's end forces and moments in its axes.
+                if !st.shells.is_empty() {
+                    let labels: Vec<u32> = st.shells.iter().map(|s| s.label).collect();
+                    let mean = |v: &[[f64; 6]]| -> [f64; 6] {
+                        let n = v.len().max(1) as f64;
+                        vtk_tensor(&std::array::from_fn(|c| v.iter().map(|x| x[c]).sum::<f64>() / n))
+                    };
+                    for (name, pick) in [
+                        ("shell_bottom_stress", 0usize),
+                        ("shell_middle_stress", 1),
+                        ("shell_top_stress", 2),
+                    ] {
+                        let values: Vec<[f64; 6]> = st
+                            .shells
+                            .iter()
+                            .map(|s| mean(match pick { 0 => &s.stress.bottom, 1 => &s.stress.middle, _ => &s.stress.top }))
+                            .collect();
+                        add(name, cell, 6, spread(elements, &labels, &values), false);
+                    }
+                    let most = st.shells.iter().map(|s| s.stress.plies.first().map_or(0, Vec::len)).max().unwrap_or(0);
+                    if most > 0 {
+                        // one array per ply (VTU arrays carry at most nine components), bottom ply first
+                        let mut values = vec![vec![0.0; elements.len() * 3]; most];
+                        let mut count = vec![0.0; elements.len()];
+                        for s in &st.shells {
+                            let Ok(i) = elements.binary_search(&s.label) else { continue };
+                            let corners = s.stress.plies.len().max(1) as f64;
+                            let plies = s.stress.plies.first().map_or(0, Vec::len);
+                            count[i] = plies as f64;
+                            for corner in &s.stress.plies {
+                                for (k, ply) in corner.iter().enumerate() {
+                                    for c in 0..3 {
+                                        values[k][i * 3 + c] += ply[c] / corners;
+                                    }
+                                }
+                            }
+                        }
+                        add("ply_count", cell, 1, count, true);
+                        for (k, v) in values.into_iter().enumerate() {
+                            add(&format!("ply_{}_stress", k + 1), cell, 3, v, false);
+                        }
+                    }
+                }
+                if !st.beams.is_empty() {
+                    let labels: Vec<u32> = st.beams.iter().map(|b| b.label).collect();
+                    let forces: Vec<[f64; 6]> = st.beams.iter().map(|b| { let e = &b.forces.ends; [e[0][0], e[0][1], e[0][2], e[1][0], e[1][1], e[1][2]] }).collect();
+                    let moments: Vec<[f64; 6]> = st.beams.iter().map(|b| { let e = &b.forces.ends; [e[0][3], e[0][4], e[0][5], e[1][3], e[1][4], e[1][5]] }).collect();
+                    add("beam_end_forces", cell, 6, spread(elements, &labels, &forces), false);
+                    add("beam_end_moments", cell, 6, spread(elements, &labels, &moments), false);
+                }
             }
             // The final stress on the last state, a nonlinear frame's own before it (#205).
             let (stress, von_mises) = if last {
@@ -1090,7 +1456,10 @@ fn export_csv(s: &mut Session, p: &Value) -> Result<Value> {
     let what: String = super::req(p, "what")?;
     let path = super::file_param(s, p, "path", fieldcraft_io::roots::Access::Write)?;
     let display = s.units().clone();
+    let fv = fluid_forces::is_fv_step(s, p)?;
     let (step, table) = match what.as_str() {
+        "forces" if fv => fluid_forces::forces_table(s, p, &display).map(|(step, t)| (json!(step), t))?,
+        "probe" if fv => fluid_forces::probe_table(s, p, &display).map(|(step, t)| (json!(step), t))?,
         "probe" => {
             let r = super::solve::probe(s, p)?;
             let position = |label: u32| s.model.node(label).map(|n| crate::results::shown_all(crate::results::Quantity::Length, n.xyz, &display));
@@ -1108,7 +1477,7 @@ fn export_csv(s: &mut Session, p: &Value) -> Result<Value> {
             crate::units::convert_reply("results.reactions", &mut r, crate::units::si(), &display)?;
             (r.get("step").cloned().unwrap_or(Value::Null), reactions_table(&r, &display))
         }
-        _ => return Err(EngineError::Params("`what` must be \"probe\" or \"reactions\"".into())),
+        _ => return Err(EngineError::Params("`what` must be \"probe\" or \"reactions\", or \"forces\" for a finite-volume step".into())),
     };
     let text = table.csv();
     fieldcraft_io::fs::write_output(std::path::Path::new(&path), text.as_bytes())?;
@@ -1226,7 +1595,11 @@ fn probe_table(r: &Value, position: &dyn Fn(u32) -> Option<[f64; 3]>, display: &
             if let Some(name) = e.get("reference_point").and_then(Value::as_str) {
                 row.push(("reference_point".into(), Cell::Text(name.to_string())));
             }
-            let xyz = label.and_then(position);
+            // A grid solve's point is on a face of the body, where the reply says, not a mesh node.
+            if let Some(face) = e.get("face").and_then(Value::as_str) {
+                row.push(("face".into(), Cell::Text(face.to_string())));
+            }
+            let xyz = label.and_then(position).or_else(|| e.get("xyz").and_then(super::xyz_value));
             for (k, axis) in ["x", "y", "z"].iter().enumerate() {
                 row.push((titled(axis, Some(&length)), xyz.and_then(|p| p.get(k).copied()).map_or(Cell::Empty, Cell::Number)));
             }
@@ -1249,6 +1622,8 @@ fn reactions_table(r: &Value, display: &fieldcraft_model::DisplaySystem) -> Tabl
     let row = |name: &str, e: &Value| {
         let mut row = vec![("set".to_string(), Cell::Text(name.to_string()))];
         row.push(("nodes".into(), e.get("nodes").and_then(Value::as_f64).map_or(Cell::Empty, Cell::Number)));
+        // A grid solve's reactions are per supported face.
+        row.push(("faces".into(), e.get("faces").and_then(Value::as_f64).map_or(Cell::Empty, Cell::Number)));
         for (key, names, unit) in [("force", ["fx", "fy", "fz"], &force), ("moment", ["mx", "my", "mz"], &moment)] {
             let v = e.get(key).and_then(Value::as_array);
             for (k, n) in names.iter().enumerate() {
@@ -1579,6 +1954,82 @@ mod tests {
         assert!(r["contour"].get("legend").is_none(), "{r}");
     }
 
+    /// On a solved finite-volume step every Results-tab command runs from its form, or is unavailable naming what the
+    /// result lacks, or refuses naming the result; none asks for a solve. The contour form offers the step's own fields.
+    #[test]
+    fn every_results_command_fits_a_finite_volume_result() {
+        let mut s = crate::fv::case::tests::channel([8, 4, 1]);
+        s.execute("solve.fluid", &json!({"step": "Flow", "backend": "cpu"})).unwrap();
+        let ids = [
+            "results.deformed",
+            "results.contour",
+            "results.modes",
+            "results.animate",
+            "solve.probe",
+            "results.reactions",
+            "results.fluid.measure",
+            "results.fluid.forces",
+            "results.linearize",
+            "results.xy",
+            "results.path",
+            "results.streamlines",
+            "results.export.vtu",
+            "results.openfoam",
+        ];
+        for id in ids {
+            let spec = crate::find_command(id).unwrap();
+            let message = match s.availability(spec) {
+                Err(u) => u.to_string(),
+                Ok(()) => {
+                    let params = spec.form.map_or(json!({}), |f| crate::schema::prefill(f, &json!({})));
+                    match s.execute(id, &params) {
+                        Ok(_) => continue,
+                        Err(e) => e.to_string(),
+                    }
+                }
+            };
+            assert!(!message.contains("Needs a solved") && !message.contains("Solve ›"), "{id}: {message}");
+        }
+        let (choices, start) = Field::form_choices(&s, Some("Flow")).unwrap();
+        let result = s.latest_result("Flow").unwrap().0.clone();
+        let mut available: Vec<&str> = Field::available(&result).map(Field::id).collect();
+        available.push("none");
+        assert_eq!(choices, available);
+        assert_eq!(Some(start), s.results_view.as_ref().and_then(|v| v.contour).map(Field::id));
+        let e = s.execute("results.contour", &json!({"step": "Flow", "field": "von_mises"})).unwrap_err().to_string();
+        assert!(e.contains("a flow result has no stress fields"), "{e}");
+    }
+
+    /// results.view.save writes the shown vorticity range into its step as a multiple of U/D, undoably; a range that is
+    /// not symmetric about zero is refused.
+    #[test]
+    fn results_view_save_writes_the_shown_vorticity_range_into_its_step() {
+        let mut s = crate::fv::case::tests::channel([8, 4, 1]);
+        s.execute("solve.fluid", &json!({"step": "Flow", "backend": "cpu"})).unwrap();
+        let scale = {
+            let r = s.latest_result("Flow").unwrap().0.clone();
+            let crate::StepResult::FluidFv(f) = r.as_ref() else { panic!("not a finite-volume result") };
+            let reference = f.reference.as_ref().expect("the channel has walls to set the reference length");
+            reference.speed / reference.length
+        };
+        let saved = |s: &crate::Session| match &s.model.step("Flow").unwrap().procedure {
+            fieldcraft_model::Procedure::FluidFv(f) => f.vorticity_range,
+            _ => None,
+        };
+        s.execute("results.contour", &json!({"field": "vorticity", "range": {"max": 3.0}})).unwrap();
+        let reply = s.execute("results.view.save", &json!({})).unwrap();
+        let written = saved(&s).expect("the range is saved");
+        let shown = s.units().express(fieldcraft_model::units::Quantity::StrainRate, written * scale).unwrap();
+        assert!((reply["bound"].as_f64().unwrap() - shown).abs() <= 1e-12 * shown.abs(), "{reply}");
+        assert_eq!(s.result_steps().collect::<Vec<_>>(), vec![("Flow", true)], "a display setting leaves the result current");
+        assert!((written - 3.0 / scale).abs() < 1e-12 * written.abs().max(1.0), "{written}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(saved(&s), None, "undo restores the automatic range");
+        s.execute("results.contour", &json!({"field": "vorticity", "range": {"min": -1.0, "max": 3.0}})).unwrap();
+        assert!(s.execute("results.view.save", &json!({})).is_err(), "an asymmetric range is refused");
+        assert_eq!(saved(&s), None);
+    }
+
     #[test]
     fn the_display_follows_the_commands_and_is_not_an_edit() {
         let mut s = solved();
@@ -1682,6 +2133,43 @@ mod tests {
         let mut s = Session { default_units: crate::units::si().clone(), ..Session::default() };
         s.store_result(crate::StepResult::Fluid(Box::new(crate::flow::tests::channel())));
         s
+    }
+
+    /// results.streamlines on a finite-volume step: the default seeds lie on the inflow face, every line runs to the
+    /// outflow, the plot carries them over the nodes' box, and hostile counts are refused.
+    #[test]
+    fn fv_streamlines_run_from_the_inflow_to_the_outflow() {
+        let mut s = crate::fv::case::tests::channel([8, 4, 1]);
+        s.execute("solve.fluid", &json!({"step": "Flow", "backend": "cpu"})).unwrap();
+        let r = s.latest_result("Flow").unwrap().0.clone();
+        let reply = s.execute("results.streamlines", &json!({"step": "Flow", "count": 4})).unwrap();
+        assert_eq!((reply["traced"]["seeds"].as_u64(), reply["traced"]["no_start"].as_u64()), (Some(4), Some(0)), "{reply}");
+        let crate::StepResult::FluidFv(f) = r.as_ref() else { panic!("not a finite-volume result") };
+        let bounds = crate::fv::flow::bounds(&s.model, f);
+        let sl = StreamlineView { count: 4, ..StreamlineView::default() };
+        let (_, lines) = s.traced.trace_fv(&s.model, &r, f.frames.len() - 1, &sl).unwrap();
+        assert!(!lines.is_empty(), "{reply}");
+        let length = bounds.max.x - bounds.min.x;
+        for l in lines.iter() {
+            let (first, last) = (l.points[0], *l.points.last().unwrap());
+            // A seed sits inside the inflow face's first cell, a quarter of a cell from the face.
+            assert!(first.x >= bounds.min.x && first.x - bounds.min.x < 0.1 * length, "{first:?}");
+            // A line stops at its last point in the mesh: the midpoint sample past the outflow face ends it a step short.
+            assert!(bounds.max.x - last.x >= 0.0 && bounds.max.x - last.x < 0.1 * length, "{last:?}");
+        }
+        let view = s.results_view.clone().unwrap();
+        let plot = crate::flow::plot_fv(&s.model, &view, &r, &s.traced).unwrap();
+        assert!(!plot.streamlines.is_empty());
+        assert_eq!(plot.bounds(), bounds);
+        // A cap of two steps cuts every line short: the reply counts them and warns.
+        let capped = s.execute("results.streamlines", &json!({"step": "Flow", "count": 4, "max_steps": 2})).unwrap();
+        assert_eq!(
+            (capped["traced"]["stopped"]["step_cap"].as_u64(), capped["traced"]["warnings"].as_array().map(Vec::len)),
+            (Some(4), Some(1)),
+            "{capped}"
+        );
+        assert!(s.execute("results.streamlines", &json!({"step": "Flow", "count": 5000})).is_err());
+        assert!(s.execute("results.streamlines", &json!({"step": "Flow", "count": 4, "max_steps": 0})).is_err());
     }
 
     /// A fluid step is shown with velocity on a slice across the flow, its obstacles coloured
@@ -1897,5 +2385,43 @@ mod tests {
             let e = empty.execute(id, &json!({"field": "displacement"})).unwrap_err().to_string();
             assert!(e.contains("solve"), "{id}: {e}");
         }
+    }
+
+    #[test]
+    fn bands_summarise_a_solved_step_by_height() {
+        let mut s = Session::default();
+        s.execute("file.sample", &json!({"name": "cantilever"})).unwrap();
+        s.execute("solve.static", &json!({"step": "Load"})).unwrap();
+        // One 10 m band holds every node (the cantilever is a metre or so across the display's mm).
+        let r = s.execute("results.bands", &json!({"step": "Load", "axis": "z", "origin": 0, "size": 10000})).unwrap();
+        let st = s.result("Load").unwrap().clone();
+        let nodes = st.nodes().len();
+        assert_eq!(r["bands"].as_array().unwrap().len(), 1);
+        assert_eq!(r["bands"][0]["nodes"].as_u64().unwrap() as usize, nodes);
+        // The peak is the exported displacement's peak, in the display's length.
+        let Kind::Static(st) = st.kind() else { panic!() };
+        let (k, u) = st
+            .displacement
+            .iter()
+            .enumerate()
+            .max_by(|a, b| {
+                let n = |v: &[f64; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                n(a.1).total_cmp(&n(b.1))
+            })
+            .map(|(k, u)| (k, *u))
+            .unwrap();
+        let peak_mm = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt() * 1000.0;
+        let node = st.nodes[k];
+        assert_eq!(r["max"]["node"].as_u64().unwrap(), u64::from(node));
+        let said = r["max"]["value"].as_f64().unwrap();
+        assert!((said - peak_mm).abs() <= 1e-6 * peak_mm.max(1.0), "max {said} against {peak_mm}");
+        // A component field peaks at the same node with that component's size.
+        let c = s.execute("results.bands", &json!({"step": "Load", "field": "displacement_z", "size": 10000})).unwrap();
+        assert_eq!(c["max"]["node"], r["max"]["node"], "a cantilever bends along z");
+        let cz = st.displacement[k][2].abs() * 1000.0;
+        let said = c["max"]["value"].as_f64().unwrap().abs();
+        assert!((said - cz).abs() <= 1e-6 * cz.max(1.0), "component max {said} against {cz}");
+        assert!(s.execute("results.bands", &json!({"step": "Load", "axis": "w"})).is_err());
+        assert!(s.execute("results.bands", &json!({"step": "Load", "size": 0})).is_err());
     }
 }

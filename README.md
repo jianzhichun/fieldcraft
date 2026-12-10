@@ -63,6 +63,7 @@ theory with shear 0.177 mm).
 - **macOS:** [fieldcraft-0.8.1-macos-aarch64.dmg][macos-dmg]: open it and drag FieldCraft into Applications (Apple silicon).
 - **Windows:** [fieldcraft-0.8.1-windows-x64.zip][windows-zip]: unzip and run `fieldcraft.exe`.
 - **Linux:** the [AppImage][linux-appimage] (allow it to run as a program), the [.tar.gz][linux-tar], the [.deb][linux-deb] or the [.rpm][linux-rpm].
+  With Flatpak: `flatpak install --user https://tangency-labs.github.io/fieldcraft/flatpak/fieldcraft.flatpakref`.
 - **Browser:** [try it at tangency-labs.github.io/fieldcraft/app](https://tangency-labs.github.io/fieldcraft/app/), no install.
 - **Nightly:** the [nightly pre-releases](https://github.com/tangency-labs/fieldcraft/releases?q=nightly&expanded=true) build `develop` each night it has moved and passed CI ([docs/updates.md](docs/updates.md#nightly-builds)).
 - **Command line:** `fieldcraft-cli` ships in every package; AI agents connect to it over MCP
@@ -112,6 +113,7 @@ The same part also meshes all-hex automatically with the octree mesher (`mesh.he
   erosion and rigid walls; D3Q19 lattice Boltzmann flow with forces on the part's faces. Results
   never depend on the thread count.
 - **Decks:** Abaqus, Nastran and LS-DYNA writers, each refusing by name what it cannot express.
+- **Mesh exchange:** [Netgen VOL export](docs/recipes/netgen-mesh-export.md) for linear 2D and 3D meshes with named materials and boundaries.
 - **Results:** contours of stress, strain and displacement with a legend, deformed shapes, mode
   shapes, explicit and nonlinear frames, probes and reaction sums; supports, loads, reference
   points and couplings drawn in the viewport.

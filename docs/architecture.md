@@ -20,22 +20,27 @@ crates in strictly lower layers.
 |---|---|---|---|
 | L0 | `fieldcraft-model` | Solver-neutral FE model: nodes and elements by label, their geometry tags, sets, materials, sections, couplings, BCs, loads and steps, the model check and the resolved view the writers read. Knows no file format and no geometry type. | started |
 | L0 | `fieldcraft-parallel` | Deterministic data parallelism for the solvers: fixed work partitions on a rayon pool, results in block order, the thread-count setting (`FIELDCRAFT_THREADS`, `threads`); sequential in the browser. No workspace dependencies. | started |
+| L0 | `fieldcraft-spacemouse` | 3D mouse motion processing, pure and without I/O: the 1€ filter, the radial dead zone, the response curve, locks and dominant axis, the axis mappings, the settings and their tolerant loading. | started |
 | L1 | `fieldcraft-geometry` | The only door to SolidCraft: opens `.solidcraft` designs (rebuilt from their timeline, bodies with persistent face names), B-rep bodies, measures, tessellation into a face-tagged `SurfaceMesh`; what FieldCraft opens follows SolidCraft's format table (`formats`); triangle files (STL, OBJ, PLY, glTF through SolidCraft's mesh readers, `triangles`) and face-tagged 3MF files read into the same type, as surfaces that are never volume-meshed (docs/formats/tagged-mesh.md). No SolidCraft type in its API. | started |
 | L1 | `fieldcraft-mesh` | Surface preparation (weld, watertightness, feature edges), robust predicates, Delaunay tetrahedralization and refinement, Voronoi-based optimization, hex meshing, quality metrics. | started |
 | L1 | `fieldcraft-fem` | Element kernels shared by every structural solver: the element table (tet4, tet10, wedge6, hex8 full and incompatible modes, hex20 full and reduced), shape functions, quadrature, element stiffness, consistent and lumped mass, body and pressure loads, stresses and their extrapolation, isotropic and orthotropic elasticity, the uniform-strain (one-point) hex8 and tet4 kinematics, hourglass shape vectors and element frequency bounds of the explicit solver, objective stress rates and J2/Johnson–Cook return mapping. Pure functions, no solver loop. | started |
 | L1 | `fieldcraft-decks` | Abaqus input, Nastran bulk data and LS-DYNA keyword readers and writers, to and from `model`. Text out, no file system; `deck.write` saves it. | started |
 | L1 | `fieldcraft-render` | Display data without a GPU dependency: the visible faces, element edges and nodes of a model, the orbit camera, a CPU rasterizer for headless snapshots, geometry surfaces with their face boundaries, deformed shapes and banded contour plots of nodal results, slices, surface values and streamlines of flow fields on grids of cells, picking. | started |
 | L2 | `fieldcraft-solver` | Implicit solver: assembly from the resolved model, boundary conditions, sparse direct solution, linear static and modal analysis, stresses and reactions. | started |
-| L2 | `fieldcraft-fcm` | Finite cell solver: a linear static step of one body on a Cartesian background grid, with no body-fitted mesh. Integrated Legendre shape functions of degree 1 to 8 on the cells that hold material, cut cells integrated exactly from the surface's triangles, supports imposed weakly by Nitsche's method, cut-or-not and inside-or-outside decided by exact predicates. Uses `mesh` for the boundary surface and the predicates and `solver` for the sparse matrix, the ordering and the Cholesky factorization. A library so far: no command reaches it yet. | started |
-| L2 | `fieldcraft-explicit` | Explicit dynamics: central-difference time integration with lumped mass, one-point hex8 with hourglass control, nodal-pressure tet4, bulk viscosity, rigid walls, large deformation with objective rates, plasticity, damage and erosion, energy account, histories and field frames. | started |
+| L2 | `fieldcraft-fcm` | Finite cell solver: a linear static step of one body on a Cartesian background grid, with no body-fitted mesh, or of several bodies, each on its own grid and bonded or sliding where faces of theirs touch. Integrated Legendre shape functions of degree 1 to 8 on the cells that hold material, cut cells integrated from the surface's triangles (exactly for the triangulated body, to rounding, where that decides the cell; by quadrature otherwise), supports imposed weakly by Nitsche's method, cut-or-not and inside-or-outside decided by exact predicates. Cells divided where the surface is curved and where the solution is least resolved, in one conforming basis over all levels; material a cell holds in separate pieces has unknowns of its own in each. Uses `mesh` for the boundary surface and the predicates and `solver` for the sparse matrix, the ordering and the Cholesky factorization; a system whose factor would not fit is solved by conjugate gradients with a two-level additive Schwarz preconditioner. `solve.static.grid` solves a static step of one body of the open design with it. | started |
+| L2 | `fieldcraft-fv` | Finite-volume flow solver, the wall zone of the zonal hybrid with the lattice: isothermal weakly compressible Navier–Stokes with p = c_s²ρ, cell-centred and collocated on hex8 and wedge6 meshes through a face list, least-squares gradients (a vertex stencil at walled corners), kinetic-energy-conserving convection, a second-order fractional step (Adams–Bashforth 2 predictor, trapezoidal convective corrector, Crank–Nicolson pressure–density coupling) whose pressure Helmholtz equation is solved by line-preconditioned Chebyshev iteration with a count fixed at set-up; walls in rigid motion, pressure outflow, periodic pairs, inflow and a two-layer receiver port. `solver` gives the Cholesky pivot tolerance and, in tests, the reference factorization. `solve.fluid` reaches it through a fluid region and a `fluid_fv` step (engine `fv`); its results, histories and the Strouhal estimate are the engine's results display. | started |
+| L2 | `fieldcraft-explicit` | Explicit dynamics: central-difference time integration with lumped mass, one-point hex8 and 2D quad4 (`plane_stress`, `plane_strain`) with hourglass control, 2D tri3, nodal-pressure tet4, bulk viscosity, rigid walls, large deformation with objective rates, plasticity, damage and erosion, energy account, histories and field frames. | started |
 | L2 | `fieldcraft-lbm` | Lattice Boltzmann flow solver on the CPU: D3Q19 two-relaxation-time or recursive regularized scheme, bounce-back and slip walls, Zou–He inlets and outlets, convective outlets, obstacles voxelised from the face-tagged surface with exact predicates, momentum-exchange forces per face; a D3Q7 temperature lattice carried by the flow (held temperatures, heat fluxes, adiabatic faces, Boussinesq buoyancy, the heat into every face) and conjugate heat transfer: conduction through the obstacles that conduct, coupled to it at their faces. Uses `mesh` for the predicates and the boundary surface. | started |
+| L3 | `fieldcraft-fcm-step` | The grid step without a session: one body given as its tagged surface and the model's one static step, solved by `fieldcraft-fcm` and sampled on the surface. What `solve.static.grid` and SolidCraft's stress check both run. | started |
 | L3 | `fieldcraft-fsi` | Fluid–structure coupling between the L2 solvers (later). | planned |
 | L4 | `fieldcraft-doc` | The document: geometry, mesh, model, results, history. | planned |
 | L5 | `fieldcraft-io` | `.fieldcraft` files (docs/formats/fieldcraft.md): text model definition, binary mesh, geometry references with content hashes, the journal; atomic saves; autosave storage for crash recovery; read and write roots that confine an automation client's file access (`roots`). Bytes in, bytes out; the file system only in `fs`, `recovery` and `roots` (in the browser, files kept in memory: `memory`). Result files later. | started |
 | L6 | `fieldcraft-engine` | Commands (`CommandSpec`), `Session::execute` with rollback and the panic guard, scripts; every file a command names checked against the session's roots (`Session::file_access`); headless pictures of the session (`view`: model, geometry, deformed shape and contours on the CPU rasterizer). | started |
-| L7 | `fieldcraft-gpu` | The viewport's GPU pipelines (lit faces, wide lines, MSAA, depth) without a window toolkit, the adapter policy (`FIELDCRAFT_GPU`: hardware GPU, software GPU, CPU rasterizer) and offscreen pictures (`fieldcraft-cli snapshot`). The window draws through the same pipelines. | started |
+| L7 | `fieldcraft-gpu` | The viewport's GPU pipelines (lit faces, wide lines, MSAA, depth) without a window toolkit, the adapter policy (`FIELDCRAFT_GPU`: hardware GPU, software GPU, CPU rasterizer) and offscreen pictures (`fieldcraft-cli snapshot`). The window draws through the same pipelines. The compute-device registry (`compute`): one device per adapter and feature set, shared by every solver that asks, opened with the most storage buffers per compute stage any solver has asked for (at least WebGPU's default; a larger request reopens it), each device keeping its compiled kernels. `fieldcraft-lbm-gpu`, `fieldcraft-mesh-gpu` and `fieldcraft-fv-gpu` open their devices through it. | started |
 | L7 | `fieldcraft-lbm-gpu` | The lattice Boltzmann solver's GPU backend: the CPU scheme's step (TRT or regularized collision with Guo forcing, the per-link wall rules, Zou–He boundaries and convective outlets, momentum exchange, and the temperature lattice with its wall conditions, buoyancy and heat exchange, and the conducting solids with their implicit interface links) as wgpu compute shaders, driven through `lbm`'s `Backend` trait from the flow the CPU prepared; single precision, one population buffer streamed in place (the AA pattern, `docs/manual/fluid/gpu.md`), deterministic per device, checked against the CPU within its tests' tolerances; opt-in per solve (`solve.fluid` with `backend: "gpu"`). Opens its device with `gpu`'s adapter policy. | started |
 | L7 | `fieldcraft-mesh-gpu` | Projection smoothing's GPU device: the coloured Winslow sweeps' interior nodes (Winslow's update or the neighbour mean, the guarded step on the scaled Jacobian and edge ratio around the node) as a wgpu compute shader, driven colour by colour through `mesh`'s sweep device while the host moves the boundary nodes on the geometry; single precision about the mesh's centre, deterministic per device, the same verdicts as the CPU's coloured sweeps with a smallest scaled Jacobian within 0.02 of theirs; opt-in per projection (`mesh.hex.project` with `backend: "gpu"`). Opens its device with `gpu`'s adapter policy. | started |
+| L7 | `fieldcraft-fv-gpu` | The finite-volume zone's GPU backend: the fv step as wgpu compute shaders in single precision. Each cell stores its momentum and its density deviation ρ − ρ_ref; cells are stored by lines, in chunks of 64 lines interleaved by row, and the lines and single cells follow a 3-D Hilbert order. Nine stencil dispatches and 2k pressure sweeps per step; periodic pairs, walls, pressure outflows and inflows (a receiver port is refused, not supported yet). Host tables are f64, rounded to f32 on upload. Its lines are the walks trimmed to the links the bound needs (`Lines::trimmed`). Deterministic per device and checked against the CPU f64 reference. Opens its device through `gpu`'s compute registry. The apps register it as the finite-volume stepper, so `solve.fluid` runs on it when a GPU takes the case. | started |
+| L7 | `fieldcraft-spacemouse-hid` | The 3D mouse's device layer (desktop only): finds HID multi-axis controllers, opens them read-only on a background thread with hot-plug, and decodes their reports through the device's report descriptor (SolidCraft's shared crate, reached through the UI kit, which is why it sits at L7) or, where the operating system gives no descriptor, 3Dconnexion's fixed report format (ADR 0002). | started |
 | L7 | `fieldcraft-ui-egui`, `fieldcraft-mcp` | Desktop UI in the Craft family's layout, drawn with SolidCraft's UI kit (title bar with quick actions, workspace ribbon from the catalogue, browser, viewport with navigation bar and orientation gizmo, context panel, command search, status messages as view toasts and an optional status bar, the History card; native file pickers as host services, background opening and solving; results display with legend and probe; offscreen capture of the whole window) and control channel requests (docs/control-protocol.md); MCP server over stdio (docs/mcp.md): tools over engine commands, a headless session or the running app through its control channel, read and write roots. | ui, mcp started |
 | testkit | `fieldcraft-testkit` | Test tooling, a dev-dependency only: the meshing test corpus (`tests/corpus/*/recipe.json`, analytic shapes) and its runner (`cargo xtask corpus`). | started |
 | apps | `fieldcraft`, `fieldcraft-cli`, `fieldcraft-web` | Desktop, command line, browser (docs/web.md). | started |
@@ -62,7 +67,7 @@ A native open runs on the same background job as opening a SolidCraft design.
 
 `solidcraft-*` come from https://github.com/tangency-labs/solidcraft (formerly
 bherbruck/solidcraft, which redirects there), pinned in the workspace `Cargo.toml` by
-`tag = "v0.53.0"` (SolidCraft's release, after the relicence 615a4adc1f; this fork repinned it ahead of upstream FieldCraft, whose v0.9.1 pins v0.51.0) on every SolidCraft git line: the `solidcraft-*` and `solidcore-*` crates
+`tag = "v0.57.0"` (SolidCraft's release, which contains the relicence 615a4adc1f) on every SolidCraft git line: the `solidcraft-*` and `solidcore-*` crates
 and the patches. They must all name the same commit, so they resolve to one; `Cargo.lock` records
 it. A bare commit needs an explicit owner exception, recorded beside the
 pin. The pin lines and the comments there name the tag, so a repin changes them together
@@ -74,9 +79,11 @@ on `solidcore-record` and `solidcore-tess`, from SolidCraft's repository at the 
 them together, or the build carries two copies of them whose types do not match. The desktop UI draws with SolidCraft's UI
 kit (`solidcraft-ui-kit`, and the `solidcraft-theme` tokens it draws from) at the same commit, so
 FieldCraft is on SolidCraft's egui line (0.37) and moves with it. SolidCraft's `[patch.crates-io]`
-does not reach dependents; the workspace repeats the patches its desktop app needs (`egui-wgpu`:
-MSAA clamped to what the device supports, 1x on OpenGL adapters, so the 4x never fails pipeline
-validation at start; `winit`) from the same commit. `solidcraft-engine` comes without its default
+does not reach dependents; the workspace repeats the patches its desktop app needs (egui and `egui-wgpu`, stock
+apart from SolidCraft's fixes, among them the drawable acquired before paint callbacks are
+prepared; `winit`) from the same commit. From v0.52 SolidCraft's `egui-wgpu` no longer clamps
+MSAA to what the device supports, so the desktop app picks its adapter itself: 4x on a hardware
+adapter that meets WebGPU's baseline, else 1x (`apps/fieldcraft/src/main.rs`, `msaa_adapter`). `solidcraft-engine` comes without its default
 `plugins` feature (from v0.42, a sandboxed WebAssembly plugin host on wasmtime): FieldCraft runs
 command scripts and loads no plugin.
 
@@ -86,8 +93,11 @@ than the pin reads (`fieldcraft_geometry::DESIGN_FORMAT`) fails with "this desig
 newer SolidCraft (format N); this FieldCraft reads up to M. Update FieldCraft to open it" (#605:
 FieldCraft 0.7.0 read up to format 21, SolidCraft 0.16.2 saves 27; #655: a FieldCraft on 0.16.2
 reads up to 27, SolidCraft 0.17 and 0.18 save 28; the pin after 0.40.1 reads up to 55, which
-SolidCraft 0.41.0 saves, and 0.42.0 saves 57; SolidCraft 0.50.0 saves 69, 0.53.0 saves 76, and the v0.53.0 pin
-reads up to 76 and dropped `.solvecraft` from `solidcraft_io::DESIGN_EXTS`).
+SolidCraft 0.41.0 saves, and 0.42.0 saves 57; SolidCraft 0.50.0 saves 69, and the post-0.50.0 pin
+reads up to 70 and dropped `.solvecraft` from `solidcraft_io::DESIGN_EXTS`; this fork's v0.53.0
+pin, ahead of upstream FieldCraft v0.9.1's v0.51.0, read up to 76, which SolidCraft 0.53.0 saves;
+the v0.54.0 pin read up to 77, which SolidCraft 0.54.0 saves, so it opened the designs of 0.51 and
+0.52 that #1198 found refused; the v0.57.0 pin reads up to 81, which SolidCraft 0.57.0 saves).
 
 A newer pin can also name the same geometry otherwise: SolidCraft 0.16 names the pieces of a
 split face from their history (`F9:face:4` became `F9:section`), so a model saved before names
@@ -199,7 +209,17 @@ Three checks keep the pin current:
    nodes coincide, face to face (mismatched divisions or kinds are refused), and their named
    faces, edges and vertices become geometry tags that sets select. It meshes the analytic
    shapes of the verification cases.
-6. **Quality.** Scaled Jacobian, aspect ratio, dihedral angles; every generated mesh is checked
+6. **Shell meshing** (`fieldcraft-mesh::shell`, `mesh.shell`). The faces of surface bodies (a
+   midsurface model) or a solid's skin become tri3 shell elements: the bodies' tessellations are
+   put together, stitched where two bodies' samplings of a shared edge differ, and the free edges
+   that lie on another body's face are imprinted on it (T-junctions); then incremental isotropic
+   remeshing (Botsch and Kobbelt 2004) splits, collapses, flips and relaxes to the target size
+   with face boundaries, free edges and junctions as curves that only split along themselves and
+   corners that stay, and Delaunay flips remove the needles left. Nodes go onto the exact faces
+   (or their tessellation) and curves, so the mesh conforms across faces and bodies. Every
+   operation keeps its triangles facing as before (exact predicates), and the finished mesh is
+   refused if a triangle is turned over against its face or has no area seen from it.
+7. **Quality.** Scaled Jacobian, aspect ratio, dihedral angles; every generated mesh is checked
    for valid Jacobians and conserved volume before it reaches the model. Validity is one
    criterion shared with both solvers (`fieldcraft_model::admissible_jacobian`: normalized
    Jacobian above 1e-12): the gate proves it on the whole element, the solvers check it at their
@@ -250,8 +270,10 @@ element names, cards and keywords):
 ## Implicit solver
 
 `fieldcraft-solver` solves a model's linear static and frequency steps (`solve.static`,
-`solve.frequency`; `solve.probe` reads the stored results). Methods and papers are cited in the
-module docs; ADR 0001 records why the linear algebra is our own.
+`solve.frequency`; `solve.probe` reads the stored results), and its linear implicit dynamic steps
+by Newmark's average acceleration and HHT-α (`solve.implicit_dynamic`, stored as an explicit
+step's frames and histories). Methods and papers are cited in the module docs; ADR 0001 records
+why the linear algebra is our own.
 
 1. **System.** `Model::resolve()`; each solid section's elements take their material's
    elasticity matrix and the section's formulation (`fieldcraft_fem::element::ELEMENT_TYPES`, one
@@ -333,41 +355,217 @@ source, separate from the analytic gate): the Scordelis–Lo roof and the pinche
 
 ## Finite cell solver
 
-`fieldcraft-fcm` solves a linear static step of one body on a Cartesian grid laid over it, with
+`fieldcraft-fcm` solves a linear static step of one body on a Cartesian grid laid over it, or
+of several bodies bonded where they touch, each on a grid of its own (item 9 below), with
 no volume mesh (the finite cell method of Parvizian, Düster and Rank; papers in the module docs
 and in docs/solvers/literature.md, Part T). It takes the welded, watertight, face-tagged
 boundary surface the meshers take, a material, supports and loads by face tag, a cell size and a
 degree, and gives displacement and stress at any point of the part, the reactions of the
-supported faces and the strain energy. It is a library so far: no command reaches it, and it
-keeps no unit, only a consistent set.
+supported faces and the strain energy. `solve.static.grid` solves a static step of one body of
+the open design with it, in SI, and keeps the result as the step's, sampled on the body's
+surface (docs/manual/structural/grid-static.md); the library keeps no unit, only a consistent
+set.
 
 1. **Grid** (`grid`, `reach`). Cubic cells over the bounding box. A cell a triangle reaches into
    is cut; a triangle in the plane between two cells belongs to the one on the material side.
    Both are signs of exact predicates (`fieldcraft_mesh::predicates`). Any other cell is inside
    or outside by its centre (`inside`: the winding number along a ray, with exact predicates
    and symbolic perturbation).
-2. **Basis** (`legendre`, `space`). Integrated Legendre polynomials of degree p, as the tensor
-   product or the trunk space; the modes on a shared vertex, edge or face of the grid are one
-   unknown. Cells outside the part carry none.
-3. **Cut cells** (`exact`, `moments`). The material in a cut cell is a polyhedron. Its Legendre
+2. **Refinement** (`refine`, `space`; `Options::refine`, off by default). A cut cell across which
+   the surface turns more than its degree resolves is divided into eight, with the cells across
+   its faces, level by level. The cells of all levels carry one conforming basis by the
+   multi-level hp method: a divided cell stays, its children are laid over it, and which
+   functions are unknowns follows two rules that need no constraint at a hanging face. The
+   degree is the same on every level. The limits, in cells a radius of curvature, are by degree
+   and basis the coarsest at which the stress on a spherical cavity in tension is within 2 %
+   of its closed form (`Options::TURN`, `Options::TURN_TRUNK`), asserted for the tensor
+   product at degrees 1 to 5 and the trunk space at degrees 2 to 6 (`tests/turning.rs`);
+   higher degrees take the limit of the highest of those.
+   The cut cells the levels ran out on are counted (`Stats::turning_cells`).
+3. **Basis** (`legendre`, `space`). Integrated Legendre polynomials of degree p, as the tensor
+   product or the trunk space; the modes on a shared vertex, edge or face of the cells of a
+   level are one unknown. Cells outside the part carry none.
+4. **Cut cells** (`exact`, `moments`). The material in a cut cell is a polyhedron. Its Legendre
    moments are integrated over the triangles in the cell by the divergence theorem, exact for
    the triangulated body to rounding, and every cell matrix follows from the moments by sum
-   factorisation. A cell whose highest corner lies on the surface is left to a quadrature that
-   splits the cell where the surface and its edges cross, with an octree where the surface is
-   curved (`grid`); `Stats::exact_cells` counts the others. The volume outside the part is
-   given a small fraction of the material's stiffness, raised and reported
-   (`Stats::fictitious`) when a nearly incompressible material needs more.
-4. **Supports and loads** (`cell`). A cell face is not a face of the part, so a prescribed
+   factorisation. A cell that this does not decide with certainty (its highest corner on the
+   surface, a volume that comes out below nothing or above the cell's, pieces of material that
+   cannot be told apart, or a triangle that owns no piece of the cell and adds to its sums) is
+   left to a quadrature that splits the cell where the surface and its edges cross, with an
+   octree where the surface is curved, of depth `Options::depth` less the cell's level
+   (`grid`); `Stats::exact_cells` counts the others, and `Stats::depth_limited_cells`
+   the cells whose octree stopped at its depth with the surface still curved. The volume
+   outside the part is given a small fraction of the material's stiffness, raised and
+   reported (`Stats::fictitious`) when a nearly incompressible material needs more.
+5. **Islands** (`islands`, `space`; `Options::separate`). A cell that holds material in separate
+   pieces (the two sides of a gap narrower than the cell) is laid over itself once per piece,
+   each with shape functions of its own, and two cells share the functions of the face between
+   them only where material goes on through it, so two neighbouring cells that hold the two
+   sides of a gap between them are told apart as well. Whether it does is decided exactly at a
+   point of the face: that the point is one of the face, lies on no triangle of the surface
+   and is inside the part. The point is looked for from the edges in which the surface meets
+   the face, in rounded arithmetic that decides nothing; that search has a cap on its work in
+   each face and refuses the solve when it is used up. A gap is as wide as the pieces of
+   surface of its two sides that face each other are apart, so a wall that goes on from one
+   cell into the next is none. Where a gap ends, the cells that still hold its two sides
+   together are divided (`Options::gaps`, `Stats::gap_cells`), no further than the finest
+   level the options allow; when a limit is reached with those cells, the step is solved
+   with a level less, and `Stats::dropped_gap_levels` counts the levels given up. A
+   piece connected to nothing leaves the system singular: the step is then solved with the
+   pieces joined, and `Stats::joined` says so. A piece of surface that bounds no material its
+   cell can tell goes with the cell's largest piece, or with its only one, and is counted
+   (`Stats::unplaced_pieces`), and a support or a load on it is refused; the search for the
+   widths of gaps has a cap on its work in each cell (`Stats::unmeasured_cells`), and a cell
+   with more sheets of surface than the sums of one cell are kept for is refused (a cap on
+   memory, by the degree), as is one in which the quadrature's lines between the sheets use up
+   the cap on their work.
+6. **Supports and loads** (`cell`). A cell face is not a face of the part, so a prescribed
    displacement is imposed weakly by Nitsche's method on the face's own triangles, with the
-   parameter of each cell from that cell's eigenvalue problem. Pressures, tractions and forces
-   are integrated over the face's triangles, gravity over the material.
-5. **Solution** (`solve`). Assembled cell by cell in a fixed order into `fieldcraft-solver`'s
-   sparse matrix, ordered by its nested dissection of the cells
-   (`ordering::element_dissection`) and factored by its Cholesky; the caps on cells, matrix
-   entries and factor entries refuse a model that would not fit.
+   parameter of each cell from that cell's eigenvalue problem, and checked by a factorization
+   to exceed the eigenvalue. Pressures, tractions and forces are integrated over the face's
+   triangles, gravity over the material.
+7. **Solution** (`solve`; `Options::solver`). Assembled cell by cell in a fixed order into
+   `fieldcraft-solver`'s sparse matrix, ordered by its nested dissection of the cells
+   (`ordering::element_dissection`) and factored by its Cholesky; the caps on cells and matrix
+   entries refuse a model that would not fit. A system whose factor would have more entries
+   than its cap is iterated on instead (`Solver::Auto`, the default; `Solver::Factor` refuses
+   it as before, `Solver::Iterate` iterates whatever the size; the parts of an assembly are
+   one system and are given the same choice):
+   - **The elements' own unknowns are taken out** (`condense`): a function that reaches one
+     element alone couples with that element's functions only, so its unknowns are eliminated
+     element by element, exactly (static condensation), in the matrix that is there.
+   - **Conjugate gradients on the rest** (`iterative`), preconditioned by an additive Schwarz
+     method of two levels (`schwarz`): the linear functions of every level of the grid,
+     factored sparsely, and one dense block for the elements around every vertex, with the
+     functions that reach nothing outside them. The blocks are read from what the functions
+     reach and not from the grid, so divided cells, cells laid over themselves at a gap and
+     the pairs of cells a joint couples have blocks by the same rule.
+   - **The stop.** From the tenth step on, the last ten terms γ (r, z) of the iteration are
+     summed after every step: their sum ν is the squared energy norm of the error ten steps
+     back, less that of the last iterate, and the sum ξ of all of them is the energy of what
+     the iteration has found so far, in the stiffness of the system the own unknowns are
+     taken out of (the whole system's energy, fictitious stiffness and the terms of supports
+     and joints included, less what the loads on the own unknowns store in their elements
+     alone). The iteration stops at
+     ν ≤ η² ξ (Arioli's criterion, with the sums of Strakoš and Tichý). In exact arithmetic ν
+     is a lower bound of the squared error ten steps back, and close to it where those steps
+     took most of it away; of the error that is left it is an estimate and no bound. In
+     floating point it is an estimate of both: the identity behind it then holds with two
+     rounding terms of unknown sign, which their theorems bound where the rounding unit times
+     the condition number of the system, and times that of the preconditioner, each with a
+     factor that grows with the unknowns, is small. ν is then a good estimate of the error
+     ten steps back where those steps took most of it away and while it is well above the
+     second of those terms (`iterative` states the conditions, and that they are not
+     checked).
+     η² is the fictitious stiffness of the step, the smallest of several bodies', and the
+     one a step has when none is asked for where that is larger: on cut cells that stiffness
+     adds an error of the order of its square root in the energy norm (Dauge, Düster and
+     Rank), and the iteration is taken that far.
+   - **The cap.** The iteration may take as many steps as cost the multiplications W of
+     factoring its own system, counted symbolically (`cholesky::work`); a step costs the
+     entries of the matrix that a product reads and twice those of the preconditioner's
+     factors. One that has not stopped by then gives way to that factorization
+     (`Stats::refactored`), or to a refusal where its factor does not fit. The worst case is
+     therefore the setup (condensation, and the block and coarse factors, whose entries count
+     against the cap) plus about 2 W plus the recovery of the own unknowns, not one
+     factorization's work. No constant is measured. A small system gives way readily: its
+     factorization is little work.
+   - **Singular systems** are refused as on the other path: by the elements' own unknowns, a
+     block or the coarse level failing the factorization's pivot tolerance (the rigid motions
+     of a part that nothing holds are linear, so the coarse level finds them), or by a
+     direction without stiffness in a step. The two paths do not test the same thing: each
+     takes an unknown against those it eliminated before it, in its own order, so either may
+     refuse a system the other solves.
 
-The grid is uniform, so a stressed feature needs cells of its own size everywhere, and the
-stress is the derivative of a cell's polynomial, least accurate on the boundary of the part.
+   Everything is summed in a fixed order, so the iterated solution is the same bit for bit on
+   any number of threads. `Stats::iterated`, `Stats::iterations` and `Stats::iteration_error` say
+   how it went.
+   For a scalar problem on fitted grids the preconditioned condition number, and with it the
+   steps, is bounded whatever the cells and the degree (Pavarino 1993; the constant is not
+   known). No such bound is claimed here for elasticity or on cut cells: what is said of
+   them is what the tests find. `Stats::iteration_condition` is the iteration's own estimate
+   of that number (from the Lanczos coefficients of its steps, at most the number itself) and
+   `step_bound` the steps Chebyshev's bound allows at a condition number. At the estimate
+   that count holds of the run the estimate came from whatever the preconditioner, so the
+   tests that hold the steps to it check the estimate; the small systems whose condition
+   number is computed densely are held to the count at that number, which is a bound. The
+   condition number grows where a wall is many times thinner than its cells, with a nearly
+   incompressible material and on divided cells (`tests/iteration.rs`). `Stats::load_work`
+   (uᵀf, the system energy the stop is about) and `Stats::factor_error` (the energy error
+   rounding left in a factored solution, by one step of refinement) let the two paths be
+   compared on what the stop controls. At degree 1 every function is linear, the coarse level
+   is the whole system and the iteration saves nothing; at any degree the coarse level's
+   factor grows as that of trilinear elements on the same cells does, and counts against the
+   same cap.
+8. **Rounds that follow the solution** (`solve`; `Options::adapt`, off by default). Each round
+   divides the cells that carry a share of the indicator's sum (the strain energy of what the
+   functions of the highest degree alone carry in a cell, or the cell's whole strain energy
+   where that is less, and at degree 1; Dörfler's marking with the share one half) and solves
+   again, taking the integrals of the cut cells it leaves from the round before. A round that
+   would be too large or could not be solved is left out and the solution before it stands
+   (`Stats::left_out`); the rounds also end when no cell is left to divide, and when one has
+   changed the strain energy U by so little that √|ΔU / U| is no more than `Options::settle`.
+   That is an indicator of how far the round moved the solution, from the energies alone: it
+   would be the change in the energy norm relative to the solution if both rounds were
+   Galerkin solutions of one form in nested spaces, and here the form changes with the cells
+   (a divided cut cell is integrated anew, and the parameter of a weak support is each
+   cell's own). `Stats::rounds` says how many were solved and `Stats::settled` is ΔU / U of
+   the last one.
+9. **Several bodies** (`bonds`; `solve_assembly`). Each body is put on a grid of its own, with
+   its own cell size and degree, and its cells are sorted, divided and integrated as one
+   body's are (items 1 to 6). A `Bond` names faces of two bodies. Where they touch, the two
+   displacements are made equal weakly by Nitsche's method for an interface, with the traction
+   taken from one body alone, the one with the smaller shear modulus: its cut cells get the
+   terms a support of every component would give them, with one parameter (twice the value
+   taken for the largest eigenvalue of the cell's own problem, as for a support) for all that
+   holds them, and the bond adds the blocks that couple the
+   two bodies' functions. Where the faces touch is found from the pieces of surface the cells
+   own. A piece of the one body and a piece of the other meet in the polygon of the first
+   that the second covers when it is seen along the first's normal, where it faces the first
+   and is within the bond's tolerance of its plane. A polygon lies in one cell of the first
+   body, and the piece it is under in one cell of the second, so both bodies' functions are
+   polynomials on it; it is integrated by a rule that is exact for their products. Where
+   the two faces lie on each other the bond therefore adds no error of its own to a constant
+   stress: it goes through to rounding where no cell holds anything fictitious, between any
+   two grids. Where they are apart within the tolerance they are bonded as one surface, which
+   is wrong by the distance between them (for the facets of one curved face, by what the
+   triangulations are). The unknowns of all
+   bodies are ordered together, the pairs of cells a bond couples counted as elements, and
+   factored as one matrix; a body that only bonds hold needs no support of its own, and one
+   that nothing holds is refused by name. Also refused: a bond whose faces do not touch, a
+   bond that finds a support or a load where they do (the traction is continuous there only
+   when nothing else acts), and a tolerance above the smallest cell of either body.
+   `Assembly::areas` has the area each bond joins. A bond may let the two slide on each other
+   without friction instead (`Grip::Sliding`): only the component across the faces is made
+   equal, with the traction along the normal, and the cells get the terms of a support of
+   that one component. Such a joint pulls as well as it pushes (the bodies do not part), and
+   bodies that supports and joints leave free to slide or to turn are refused before the
+   solve, with how many rigid motions are free, the bodies that can move, and how they do in
+   one of the motions: bodies that a bond holds together move as one, and the rigid motions
+   that no restraint resists are the null space of a matrix of six rows for each such group,
+   found by a Cholesky decomposition with complete pivoting. The normal is that of the
+   triangles of the body whose traction is taken, or, where either of the two faces is named
+   by `Part::curved` with the cylinder, sphere, cone or torus it lies on, that surface's at
+   every point: across its facets a pin could not turn in its hole. Such a face is integrated
+   point by point, in the cells and between the bodies by one rule; a surface whose numbers
+   cannot be is refused, and that the face lies on it is not checked. An assembly has neither
+   the rounds of item 8 nor what one body's solve falls back on (fewer levels where gaps end,
+   the pieces joined): it is refused with the limit, or as singular; the fictitious stiffness
+   is raised for every body as for one.
+
+The stress at a point is the derivative of the polynomial of the cell that holds it (a point
+on the plane between two cells is read in the first of them whose material reaches it, and in
+the first that holds it where the material of neither does), least
+accurate on the boundary of the part and in a cell that holds little material
+(`Solution::material_fraction` tells how full the cell at a point is, or the piece of material
+the point is in where the cell holds several). The statistics of every solution tell of a
+raised fictitious stiffness, pieces joined, a round left out, an iteration that gave way to
+the factorization, the cells that still hold a gap's
+sides together over more than twice the widths asked for, the levels where gaps end that were
+given up for size, the pieces of surface put with a piece of material on a guess, the cells
+whose gaps were not all measured, the cut cells the levels of `Options::refine` ran out on,
+and the cells whose octree stopped at its depth. They do not tell of split points merged in a
+cell left to the quadrature.
 
 Verification (`crates/fcm/tests`): patch tests, exact but for the fictitious stiffness
 (`patch.rs`, `hydrostatic.rs`);
@@ -376,7 +574,35 @@ the stress (`lame.rs`); NAFEMS LE1, MacNeal–Harder's cantilevers and thick cyl
 Kirsch's plate against their published targets, within the tolerances the oracle's cases of the
 same problems have (`benchmarks.rs`); the stress at a hole and at the fillet of the oracle's
 bracket over six positions of the grid (`hole.rs`, `bracket.rs`); every part of the meshing
-corpus under its own weight, for the volume and the reaction (`corpus.rs`).
+corpus under its own weight, for the volume and the reaction (`corpus.rs`). With divided cells:
+the cells a radius a degree needs, on a spherical cavity in tension against Goodier's closed
+form (the tensor product at degrees 1 to 5, the trunk space at 2 to 6) and, at degrees 3 and 4,
+on Lamé's tube and hollow sphere (`turning.rs`); the orders at which the levels at curved faces
+and the rounds that follow the solution converge, by their unknowns (`lame.rs`); Kirsch's plate, LE1 and the bracket's fillet within the oracle's
+tolerances on coarse grids divided at the curved faces; a fork pulled by one prong, whose
+other prong stays free (`gap.rs`); and a sheet metal tray with open corners, which has no
+reference and is checked for what must hold without one (`tray.rs`). Bonded bodies: the patch
+test through a bond between unlike grids, degrees, bases and materials, with divided cells at
+the bond as well, and the load a bond carries into the support behind it (`bonds.rs`); a
+compound cylinder of two tubes against its closed form, with the orders of convergence
+through the bond (`compound.rs`). Bodies that slide: a bar of unlike materials pulled through
+a joint, each block as narrow as its own Poisson's ratio makes it (`bonds.rs`); a block
+pressed along a joint that leaves the one beneath it alone, a uniform pressure through a
+joint inclined to both grids, a pin that slides along its hole and, held along the hole
+alone, is refused as free to turn in it, and a plate that turns on its pin as a lever, of
+which the pin takes none of the turning (`sliding.rs`); two tubes that slide across a
+cylinder against the compound cylinder's closed form, with the orders of convergence through
+the joint (`compound.rs`). Bodies left free: the rigid motions that supports and joints leave
+blocks, bonded and sliding, a body on a cylinder and one on a sphere (the unit tests of
+`bonds/free.rs`). The iteration: the patch test, on cut cells within the tolerance the
+factorization is held to and on grid planes within the square root of the fictitious
+stiffness, a system whose factor does not fit, the same bits on one, two and seven threads,
+and a block that nothing holds refused (`patch.rs`); Lamé's tube against the factorization
+of the same step (`lame.rs`); the patch test through a bond and a joint between unlike grids
+(`bonds.rs`); the steps over three sizes of a grid and degrees 2 to 5, the strain energies
+of both paths on one step, a step whose factor does not fit the limit FieldCraft ships with,
+and the steps of thin plates, a nearly incompressible material and divided cells, some of
+which give way to the factorization (`iteration.rs`).
 
 ## Explicit solver
 
@@ -386,14 +612,17 @@ cited in the module docs and in docs/solvers/literature.md (Parts H and J). Both
 number their degrees of freedom with `fieldcraft_fem::DofLayout` (docs/manual/structural/elements.md).
 
 1. **System.** `Model::resolve()`; hex8 sections with reduced integration become one-point
-   uniform-strain hexahedra with Flanagan–Belytschko hourglass control, tet4 sections Bonet–Burton
-   average nodal pressure tetrahedra (`fieldcraft_fem::uniform` holds their kinematics), rod2 and
-   rod3 trusses (`discrete`). Point masses add to the lumped mass; springs and dashpots (on the
-   previous half increment's velocity) add internal and viscous forces and their own stable
-   increment. Other element kinds and formulations, couplings, reference points, rotary inertia,
-   rotational springs and moments return "not supported yet". Masses are row-sum lumped. A zero-valued boundary condition holds a degree of freedom; a
-   displacement value is reached at constant velocity over the step. Loads act in full from the
-   start. The step lists initial velocities and fixed rigid planes (with friction) by set.
+   uniform-strain hexahedra with Flanagan–Belytschko hourglass control, plane-stress and plane-strain
+   quad4 sections (reduced integration) become one-point 2D quadrilaterals with 2D hourglass
+   control, plane-stress and plane-strain tri3 sections become constant-strain 2D triangles, tet4
+   sections Bonet–Burton average nodal pressure tetrahedra (`fieldcraft_fem::uniform` holds their
+   kinematics), rod2 and rod3 trusses (`discrete`). Point masses add to the lumped mass; springs and
+   dashpots (on the previous half increment's velocity) add internal and viscous forces and their own
+   stable increment. Other element kinds and formulations, couplings, reference points, rotary
+   inertia, rotational springs and moments return "not supported yet". Masses are row-sum lumped. A
+   zero-valued boundary condition holds a degree of freedom; a displacement value is reached at
+   constant velocity over the step. Loads act in full from the start. The step lists initial
+   velocities and fixed rigid planes (with friction) by set.
 2. **Time step.** Each element's highest frequency is bounded in closed form (exact for a cube);
    the increment is the step's scale (0.9 by default) times the smallest element increment with
    Wilkins' bulk-viscosity correction, recomputed every increment. The ten controlling elements
@@ -564,7 +793,7 @@ it freezes, and a run over the part's tessellated surfaces) and adding itself to
 `runner::stages()`. Each part's outcomes and measures are frozen in
 `tests/corpus/<name>/fixture.json` (`fieldcraft_testkit::fixture`, the oracle's format), and every
 tet mesh is checked against validity invariants on the test side (`fieldcraft_testkit::validity`);
-the heavy test `corpus_matches_its_fixtures` makes the corpus a regression gate in CI.
+the heavy test `corpus_matches_its_fixtures` makes the corpus a regression gate in the monthly heavy run.
 
 ## Verification oracle
 

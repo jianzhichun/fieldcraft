@@ -265,13 +265,14 @@ pub static CATALOGUE: &[Capability] = &[
         "Open a SolidCraft design or CAD file (STEP, IGES, FreeCAD, Rhino) with named faces and placed bodies",
     ),
     ready("geometry.import.mesh", "Triangle Mesh", Geometry, "Import", "Read a triangle surface (3MF, STL, OBJ, PLY, glTF)"),
+    ready("geometry.export.step", "Export Named STEP", Geometry, "Export", "Write placed CAD bodies and named geometry sets to a flat STEP file"),
     ready_more(
         "geometry.bodies",
         "Bodies",
         Geometry,
         "Inspect",
         "List the open design's bodies, volumes and named faces, edges and vertices",
-        &["geometry.centre", "geometry.features"],
+        &["geometry.centre", "geometry.features", "geometry.edge.sample"],
     ),
     ready("geometry.tessellate", "Tessellate", Geometry, "Inspect", "Tessellate a body into a face-tagged boundary surface"),
     ready(
@@ -321,6 +322,14 @@ pub static CATALOGUE: &[Capability] = &[
         "Cut bodies into cells by a datum plane; the two faces of each cut are paired by name",
         &["geometry.partition.delete", "geometry.partition.suppress"],
     ),
+    ready(
+        "geometry.bodies.suppress",
+        "Suppress Bodies",
+        Geometry,
+        "Prepare",
+        "Leave bodies out of meshing by default (lumped-mass equipment); geometry queries still see them",
+    ),
+    ready("geometry.bodies.include", "Include Bodies", Geometry, "Prepare", "Mesh suppressed bodies by default again"),
     covering(
         "geometry.faces.merge",
         "Merge Faces",
@@ -364,6 +373,14 @@ pub static CATALOGUE: &[Capability] = &[
         "Close an imported surface's gaps under a tolerance: open points welded, T-junctions split",
         &["geometry.stitch.delete"],
     ),
+    covering(
+        "geometry.heal",
+        "Heal Geometry",
+        Geometry,
+        "Prepare",
+        "Sew gaps, collapse short edges and slivers, and merge faces of an imported body (the B-rep is cleaned, not only meshed)",
+        &["geometry.heal.delete"],
+    ),
     soon("geometry.midsurface", "Midsurface", Geometry, "Prepare", "M8", "Extract midsurfaces of thin parts for shell meshes"),
     // ---- Mesh ----
     soon("mesh.size.global", "Global Size", Mesh, "Size", "M2", "One element size for the whole part"),
@@ -401,6 +418,13 @@ pub static CATALOGUE: &[Capability] = &[
         "Quad or triangle mesh of a planar face or polygon in the XY plane for plane stress, plane strain and axisymmetric models; edges tagged",
     ),
     ready(
+        "mesh.shell",
+        "Shell Mesh",
+        Mesh,
+        "2D",
+        "Triangle shell mesh of surface bodies (midsurfaces) or a solid's skin to a size: conforming where bodies share an edge, faces and edges tagged",
+    ),
+    ready(
         "mesh.shell.faces",
         "Shell Faces",
         Mesh,
@@ -429,7 +453,7 @@ pub static CATALOGUE: &[Capability] = &[
         "Extrude to Surface",
         Mesh,
         "Structured Hex",
-        "Hex layers from a meshed or planar section up to a curved target surface, following the side faces",
+        "Hex layers from a meshed, planar or curved section up to a curved target surface, following the side faces",
     ),
     ready_more(
         "mesh.plan",
@@ -504,8 +528,9 @@ pub static CATALOGUE: &[Capability] = &[
         "Mark the elements below quality limits as a set, located and drawn in the marker colour",
     ),
     ready("mesh.verify", "Verify Set", Mesh, "Verify", "Quality metrics and the certified validity check of one set's elements, the worst listed"),
-    ready("mesh.export.stl", "Export STL", Mesh, "Verify", "Write the mesh's outer surface (or a set's faces) as binary STL"),
     ready_more("mesh.tag", "Tag Geometry", Mesh, "Verify", "Tag elements, faces, edges and nodes with the geometry they mesh", &["mesh.tag.clear"]),
+    ready("mesh.export.stl", "Export STL", Mesh, "Export", "Write the mesh's outer surface (or a set's faces) as binary STL"),
+    ready("mesh.export.vol", "Export Netgen Mesh", Mesh, "Export", "Write a linear 2D or 3D mesh with named regions and boundaries as Netgen VOL"),
     // ---- Properties ----
     ready_more(
         "model.material.create",
@@ -548,7 +573,7 @@ pub static CATALOGUE: &[Capability] = &[
         "Electromagnetic",
         Properties,
         "Materials",
-        "A material's relative permittivity and permeability, for cavity steps",
+        "A material's relative permittivity, permeability and in-plane magnetization, for cavity and magnetostatic steps",
         "model.material.create",
         // No elastic constants: a cavity's materials need none.
         r#"{"elastic": null, "electromagnetic": {}}"#,
@@ -566,8 +591,15 @@ pub static CATALOGUE: &[Capability] = &[
         "Section",
         Properties,
         "Sections",
-        "Solid, shell, composite (layered shell), beam, rod or 2D (plane stress, plane strain, axisymmetric) section assigned to a set, with its element formulation",
+        "Solid, shell, composite (layered shell), beam, rod, 2D (plane stress, plane strain, axisymmetric) or axisymmetric shell section assigned to a set, with its element formulation",
         &["model.section.edit", "model.section.delete", "model.section.inspect"],
+    ),
+    ready(
+        "model.section.compute",
+        "Section Properties",
+        Properties,
+        "Sections",
+        "A beam section's area, second moments, principal axes, torsion constant, shear centre and warping constant, computed from its outline",
     ),
     ready("model.mass_properties", "Mass Properties", Properties, "Sections", "The model's mass, centre of mass and inertia from its mass matrix"),
     ready(
@@ -587,7 +619,14 @@ pub static CATALOGUE: &[Capability] = &[
     ),
     ready("model.units", "Units", Properties, "Model", "The units the model is shown and typed in"),
     // ---- Assembly ----
-    soon("assembly.instance", "Instances", Assembly, "Instances", "M7", "Part instances placed from SolidCraft occurrences"),
+    ready_more(
+        "assembly.instance",
+        "Instances",
+        Assembly,
+        "Instances",
+        "Part instances placed from SolidCraft occurrences",
+        &["assembly.instance.set"],
+    ),
     // ---- Steps ----
     ready_more(
         "model.step.create",
@@ -599,7 +638,20 @@ pub static CATALOGUE: &[Capability] = &[
     ),
     ready("model.step.activate", "Activate", Steps, "Steps", "Choose which loads and boundary conditions act in a step"),
     ready("model.activity", "Step Table", Steps, "Steps", "The step by load and boundary condition table"),
-    soon("model.amplitude", "Amplitude", Steps, "Procedures", "M7", "Time and frequency amplitudes"),
+    // An entry of its own (its icon's id) running the create command, its form opening on the
+    // tabular kind.
+    Capability {
+        more: &["model.amplitude.edit", "model.amplitude.delete"],
+        ..variant(
+            "model.amplitude",
+            "Amplitude",
+            Steps,
+            "Procedures",
+            "A named time history (tabular, smooth step or periodic) that scales loads and prescribed displacements or temperatures in explicit and transient heat steps",
+            "model.amplitude.create",
+            r#"{"type": "tabular"}"#,
+        )
+    },
     variant(
         "model.step.nonlinear",
         "Nonlinear",
@@ -619,6 +671,15 @@ pub static CATALOGUE: &[Capability] = &[
         r#"{"procedure": {"type": "explicit_dynamic"}}"#,
     ),
     variant(
+        "model.step.implicit_dynamic",
+        "Implicit Dynamic",
+        Steps,
+        "Procedures",
+        "A linear implicit dynamic step: the transient response to step loads by Newmark's average acceleration or HHT-α, with Rayleigh and dashpot damping",
+        "model.step.create",
+        r#"{"procedure": {"type": "implicit_dynamic"}}"#,
+    ),
+    variant(
         "model.step.cavity",
         "Cavity",
         Steps,
@@ -626,6 +687,15 @@ pub static CATALOGUE: &[Capability] = &[
         "The resonant modes of an electromagnetic cavity inside its conductors, with each mode's quality factor when a conductor has finite conductivity",
         "model.step.create",
         r#"{"procedure": {"type": "cavity"}}"#,
+    ),
+    variant(
+        "model.step.harmonic",
+        "Harmonic",
+        Steps,
+        "Procedures",
+        "A steady-state harmonic step: the response to loads varying as F cos(ωt + φ) over a frequency sweep, with Rayleigh, structural and dashpot damping",
+        "model.step.create",
+        r#"{"procedure": {"type": "harmonic"}}"#,
     ),
     variant(
         "model.step.heat",
@@ -636,21 +706,30 @@ pub static CATALOGUE: &[Capability] = &[
         "model.step.create",
         r#"{"procedure": {"type": "heat_transfer"}}"#,
     ),
+    variant(
+        "model.step.magnetostatic",
+        "Magnetostatic",
+        Steps,
+        "Procedures",
+        "Linear 2D magnetostatics: nodal A_z, coil current, magnetization, B and Maxwell-stress force",
+        "model.step.create",
+        r#"{"procedure": {"type": "magnetostatic"}}"#,
+    ),
     // ---- Loads & BCs ----
     ready_more(
         "model.boundary_condition.create",
         "Boundary Condition",
         Loads,
         "Boundary Conditions",
-        "Fixed, displacement or symmetry condition on a set or reference point",
-        &["model.boundary_condition.edit", "model.boundary_condition.delete", "model.boundary_condition.symmetry"],
+        "Fixed, displacement, symmetry, frictionless or cylindrical support on a set or reference point, or a remote displacement",
+        &["model.boundary_condition.edit", "model.boundary_condition.delete", "model.boundary_condition.symmetry", "model.boundary_condition.remote"],
     ),
     ready_more(
         "model.load.create",
         "Load",
         Loads,
         "Loads",
-        "Force, moment, pressure, traction, gravity or body force; initial temperature and residual stress mapped from another analysis",
+        "Force, moment, pressure, traction, gravity or body force; hydrostatic pressure, bearing and remote loads; initial temperature and residual stress mapped from another analysis",
         &["model.load.edit", "model.load.delete", "model.initial_field.map", "model.initial_field.delete"],
     ),
     ready(
@@ -667,7 +746,14 @@ pub static CATALOGUE: &[Capability] = &[
         Loads,
         "Flow",
         "The box of fluid cells, its fluid, and the obstacle bodies voxelised from their face-tagged surfaces",
-        &["model.fluid_domain.edit", "model.fluid_domain.delete"],
+        &[
+            "model.fluid_domain.edit",
+            "model.fluid_domain.delete",
+            "model.fluid_domain.refine",
+            "model.fluid_region.create",
+            "model.fluid_region.edit",
+            "model.fluid_region.delete",
+        ],
     ),
     ready_more(
         "model.fluid_domain.boundary",
@@ -675,7 +761,14 @@ pub static CATALOGUE: &[Capability] = &[
         Loads,
         "Flow",
         "Velocity inlets, pressure outlets, walls, moving and slip walls, symmetry planes, periodic faces; held temperatures, heat fluxes and adiabatic faces; conducting solids' temperature limits",
-        &["model.fluid_domain.thermal_boundary", "model.fluid_domain.limit", "model.fluid_domain.absorbing_layer"],
+        &[
+            "model.fluid_domain.thermal_boundary",
+            "model.fluid_domain.limit",
+            "model.fluid_domain.absorbing_layer",
+            "model.fluid_domain.actuator_disk",
+            "model.fluid_region.boundary",
+            "model.fluid_region.check",
+        ],
     ),
     // ---- Interactions ----
     ready_more(
@@ -758,7 +851,14 @@ pub static CATALOGUE: &[Capability] = &[
         "Point mass and rotary inertia at nodes or a reference point",
         &["model.mass.edit", "model.mass.delete"],
     ),
-    soon("interaction.connector", "Connector", Interactions, "Connectors", "M7", "Connector elements between points"),
+    ready_more(
+        "model.connector.create",
+        "Connector",
+        Interactions,
+        "Connectors",
+        "Mechanical joint, rigid link or 6-DOF bushing between points or to the ground",
+        &["model.connector.edit", "model.connector.delete"],
+    ),
     soon("interaction.fsi", "FSI Interface", Interactions, "Coupled", "M13", "The fluid–structure interface"),
     // ---- Solve ----
     ready("solve.run", "Solve", Solve, "Run", "Solve every step in order and show the results"),
@@ -785,11 +885,40 @@ pub static CATALOGUE: &[Capability] = &[
         "Static",
         Solve,
         "Implicit",
-        "Linear static (or coupled temperature–displacement) solve of a step with FieldCraft's own solver; nonlinear static, buckling and heat transfer in the drop-down",
-        &["solve.nonlinear", "solve.buckle", "solve.heat"],
+        "Linear static (or coupled temperature–displacement) solve of a step with FieldCraft's own solver; nonlinear static, buckling, heat transfer and the static solve of a body with no mesh in the drop-down",
+        &["solve.nonlinear", "solve.buckle", "solve.heat", "solve.static.grid"],
     ),
-    ready("solve.frequency", "Frequency", Solve, "Implicit", "Natural frequencies and mode shapes of a frequency step"),
+    ready_more(
+        "solve.frequency",
+        "Frequency",
+        Solve,
+        "Implicit",
+        "Natural frequencies, mode shapes, participation factors and effective masses of a frequency step; the steady-state response of a harmonic step in the drop-down",
+        &["solve.harmonic"],
+    ),
+    ready("solve.psd", "Random PSD", Solve, "Implicit", "Base-excited random vibration (PSD) 1σ/3σ RMS displacement and von Mises stress"),
     ready("solve.cavity", "Cavity", Solve, "Implicit", "Resonant modes of an electromagnetic cavity step on Nédélec edge elements"),
+    ready(
+        "solve.driven",
+        "Driven",
+        Solve,
+        "Implicit",
+        "S-parameters of an electromagnetic driven step's waveguide ports, or the far field of its sources in open space, over a frequency sweep",
+    ),
+    ready(
+        "solve.implicit_dynamic",
+        "Implicit Dynamic",
+        Solve,
+        "Implicit",
+        "Linear transient response of an implicit dynamic step by Newmark's average acceleration or HHT-α, on one factorization",
+    ),
+    ready(
+        "solve.magnetostatic",
+        "Magnetostatic",
+        Solve,
+        "Implicit",
+        "Linear 2D magnetostatics of a magnetostatic step: nodal A_z, B and Maxwell-stress force per unit depth",
+    ),
     ready(
         "solve.explicit",
         "Explicit",
@@ -809,7 +938,7 @@ pub static CATALOGUE: &[Capability] = &[
     soon("solve.fsi", "Fluid–Structure", Solve, "Fluids", "M13", "Coupled fluid and structure solve"),
     // ---- Results ----
     ready_more("results.deformed", "Deformed", Results, "Display", "The deformed shape of a solved step, to scale", &["results.clear"]),
-    ready("results.contour", "Contours", Results, "Display", "Contours of displacement and stress, with a legend"),
+    ready_more("results.contour", "Contours", Results, "Display", "Contours of displacement and stress, with a legend", &["results.view.save"]),
     ready("results.modes", "Mode Shapes", Results, "Display", "Mode shapes and frequencies of a frequency step"),
     ready_more(
         "results.animate",
@@ -828,7 +957,22 @@ pub static CATALOGUE: &[Capability] = &[
         &["solve.history"],
     ),
     ready_more("results.reactions", "Reactions", Results, "Query", "Reaction force and moment sums per set", &["results.export.csv"]),
-    ready("results.fluid.measure", "Fluid Measurements", Results, "Query", "Saved-frame face averages, flow, heat rates and pressure drop, with CSV"),
+    ready("results.bands", "Result Bands", Results, "Query", "A solved step's displacement summarised by coordinate bands"),
+    ready_more(
+        "results.fluid.measure",
+        "Fluid Measurements",
+        Results,
+        "Query",
+        "Saved-frame face averages, flow, heat rates and pressure drop, with CSV",
+        &[],
+    ),
+    ready(
+        "results.fluid.forces",
+        "Forces",
+        Results,
+        "Query",
+        "A finite-volume step's wall forces: C_d and C_l over an averaging window, and the Strouhal number",
+    ),
     ready(
         "results.linearize",
         "Linearize",
@@ -864,7 +1008,14 @@ pub static CATALOGUE: &[Capability] = &[
         "Files",
         "Read the results of an OpenFOAM case written from a fluid step, as the step's results for viewing",
     ),
-    soon("results.read", "Read Results", Results, "Files", "M9", "Read results in public formats"),
+    ready_more(
+        "results.import.vtu",
+        "Import VTU",
+        Results,
+        "Files",
+        "Open an external result grid or PVD time series and keep it with the model",
+        &["results.external.view"],
+    ),
     soon("results.convergence", "Convergence", Results, "Files", "M9", "Mesh convergence studies"),
     // ---- Tools ----
     // Renaming starts from a definition's item menu (Rename…); the search finds it here too.
@@ -883,9 +1034,20 @@ pub static CATALOGUE: &[Capability] = &[
         &["file.recovery.list", "file.recovery.discard"],
     ),
     // Hide, show and isolate act on the browser's items, from their eyes and item menus; saved
-    // views are also saved and shown from the Results panel's Views row.
+    // views are also saved and shown from the Results panel's Views row. The 3D mouse settings
+    // are Settings › 3D Mouse in the app; the search finds them here too.
     Capability {
-        more: &["view.save", "view.restore", "view.delete", "view.list", "view.image.save"],
+        more: &[
+            "view.save",
+            "view.restore",
+            "view.delete",
+            "view.list",
+            "view.image.save",
+            "view.spacemouse.settings",
+            "view.spacemouse.set",
+            "view.spacemouse.button.set",
+            "view.spacemouse.driver.status",
+        ],
         ..covering(
             "view.show_all",
             "Show All",
@@ -903,7 +1065,7 @@ pub static CATALOGUE: &[Capability] = &[
         "Cut the model by a plane and close the cut: the mesh sliced with its field on the plane, the design's bodies capped in their colours",
         &["view.style"],
     ),
-    ready("edit.undo", "Undo", Tools, "History", "Undo the last command that changed the model"),
+    covering("edit.undo", "Undo", Tools, "History", "Undo the last command that changed the model", &["edit.journal.step", "edit.roll"]),
     ready("edit.redo", "Redo", Tools, "History", "Redo the command undone last"),
     ready_more(
         "diagnostics.bug_report",
@@ -1129,6 +1291,9 @@ mod tests {
             // An explicit step's end time is typed.
             ("model.step.explicit", "model.step.create", "procedure", serde_json::json!({"procedure": {"end_time": 0.001}})),
             ("model.step.heat", "model.step.create", "procedure", serde_json::json!({})),
+            // A harmonic step's frequencies are typed.
+            ("model.step.harmonic", "model.step.create", "procedure", serde_json::json!({"procedure": {"start_hz": 10, "stop_hz": 10}})),
+            ("model.step.magnetostatic", "model.step.create", "procedure", serde_json::json!({})),
         ];
         for (id, command, key, typed) in cases {
             let c = find(id).unwrap_or_else(|| panic!("{id} is in the catalogue"));
@@ -1156,6 +1321,8 @@ mod tests {
         assert_eq!(tag("model.step.nonlinear"), Some(serde_json::json!("nonlinear_static")));
         assert_eq!(tag("model.step.explicit"), Some(serde_json::json!("explicit_dynamic")));
         assert_eq!(tag("model.step.heat"), Some(serde_json::json!("heat_transfer")));
+        assert_eq!(tag("model.step.harmonic"), Some(serde_json::json!("harmonic")));
+        assert_eq!(tag("model.step.magnetostatic"), Some(serde_json::json!("magnetostatic")));
         // Every preset is an object that parses (it is JSON text in the table).
         for c in CATALOGUE {
             if let Status::Variant { preset, .. } = c.status {

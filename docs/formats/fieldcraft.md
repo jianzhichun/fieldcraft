@@ -1,4 +1,4 @@
-# The `.fieldcraft` file (format `fieldcraft/4`)
+# The `.fieldcraft` file (format `fieldcraft/7`)
 
 A `.fieldcraft` file holds one model: its definition, its mesh, the geometry it is built on, the
 commands that built it and, unless a save leaves them out, its solved results. It is written and read by `fieldcraft-io` (`write`, `read`; bytes in,
@@ -12,11 +12,12 @@ uncompressed (so any unzip tool reads them: `unzip -p bracket.fieldcraft model.j
 
 | Part | Content |
 |---|---|
-| `fieldcraft.json` | Manifest: `format` (`"fieldcraft/4"`, [Versions](#versions-and-migration)), `generator` (`"FieldCraft 0.7.0"`), `geometry`, `view` (left out when empty), `run` (left out when empty), and `parts`: the byte size and SHA-256 of each other part. |
-| `model.json` | The model definition, every quantity in SI (docs/units.md): its display units (`display_units`, left out when the model has none of its own), sets, materials, sections, reference points, couplings, boundary conditions, loads, steps, datum planes, axes and points, and the partitions that cut the geometry (in order; applied again when the design is opened). Pretty-printed JSON with a fixed key order (maps sorted by name), so a change shows as a line diff. Its form is the model's own JSON form, which commands take as parameters. |
+| `fieldcraft.json` | Manifest: `format` (`"fieldcraft/7"`, [Versions](#versions-and-migration)), `generator` (`"FieldCraft 0.7.0"`), `geometry`, `view` (left out when empty), `run` (left out when empty), and `parts`: the byte size and SHA-256 of each other part. |
+| `model.json` | The model definition, every quantity in SI (docs/units.md): its display units (`display_units`, left out when the model has none of its own), sets, materials, sections, reference points, couplings, boundary conditions, loads, named time amplitudes (`amplitudes`, with the `load_amplitudes` and `boundary_condition_amplitudes` maps that attach them by name; all left out when empty, so a model without amplitudes is unchanged), steps, body healing recipes (`heals`, replayed when the design is rebuilt; left out when empty), datum planes, axes and points, and the partitions that cut the geometry (in order; applied again when the design is opened). Pretty-printed JSON with a fixed key order (maps sorted by name), so a change shows as a line diff. Its form is the model's own JSON form, which commands take as parameters. |
 | `mesh.bin` | Nodes, elements and geometry tags, binary (below). |
 | `journal.json` | The commands that built the model, `{"units": system, "commands": [{"command": id, "params": {...}}, ...]}`, one command per line, as they were typed: `units` names the display system their bare numbers are in (a number typed in another system carries its unit, `{"value", "unit"}`); a migrated journal also names `model_units`, the system its model-level numbers were in. It is a script `fieldcraft-cli run` replays (a plain list of commands is a script in the session's units). |
 | `geometry/<file>` | Optional: a copy of a geometry file the model is built on, when the file was saved with its geometry embedded (below). |
+| `external.bin` | Optional imported result frames with their sampling grids and point and cell arrays. Saving with `results: false` omits this part and its display settings. |
 | `results.bin` | Optional: every solved step's latest result, with the hash of the definition it was solved from (below). `file.save` writes it unless given `results: false`. |
 
 The same model gives the same bytes on every platform: entry times are fixed (1980-01-01),
@@ -140,7 +141,7 @@ tagged nodes × { u32 node, u32 tag }
 ```
 
 Element kind codes: 1 rod2, 2 beam2, 3 tri3, 4 tri6, 5 quad4, 6 quad8, 7 tet4, 8 tet10, 9 wedge6,
-10 hex8, 11 hex20, 12 rod3, 13 pyramid5. Node order is the model's (Abaqus/VTK). A tag indexes the entity list, which
+10 hex8, 11 hex20, 12 rod3, 13 pyramid5, 14 beam3, 15 pyramid13. Node order is the model's (Abaqus/VTK). A tag indexes the entity list, which
 lists each geometry entity once. Coordinates keep every bit (signed zero included).
 
 ## `results.bin`
@@ -150,12 +151,12 @@ results without solving again (`results.contour`, `results.frame`, `results.slic
 `results.streamlines`, `solve.probe` and the rest work at once). Little-endian:
 
 ```
-"MCRSLT06"                     magic (the results encoding's version is 06)
+"MCRSLT15"                     magic (the results encoding's version is 15)
 u32 steps
 steps × { u64 length, step name (UTF-8),
           32 bytes: SHA-256 of the definition it was solved from,
           u8 kind (0 static, 1 frequency or buckling, 2 heat transfer, 3 explicit dynamic, 4 fluid,
-                   5 cavity),
+                   5 cavity, 6 harmonic, 7 magnetostatic, 8 finite-volume fluid),
           u64 length, the result }                                     names ascending
 ```
 
@@ -163,17 +164,18 @@ Kind 1 holds a frequency step's result with a last field, `buckling`, that is em
 frequency step and holds what the eigenproblem found (negative load factors, shift) for a buckling
 step, whose modes' eigenvalues are load factors. In memory they are two result types, a frequency
 result and a buckling result: reading splits kind 1 by that field, so a file written before the
-buckling result had a type of its own opens its buckling steps as buckling results, and a file
-written now keeps the layout older versions read (the version in the magic did not change).
+buckling result had a type of its own opens its buckling steps as buckling results.
 
 The result is the solver's own, every number in SI and every bit kept: a static step's
 displacements, rotations, reactions, nodal, element and integration point stresses, shell and
 beam forces, reference points, contacts, and a nonlinear step's increments with a frame per
 converged increment (its displacements, reactions, nodal stresses and contact states); a
 frequency or buckling step's modes; a heat transfer step's temperature frames, fluxes and heat
-flows; an explicit step's field frames, histories, energies, contacts and
+flows; a harmonic step's node labels, reference points and a frame per frequency (its frequency,
+the real and imaginary parts of the displacements, of the rotations at nodes that have them and of
+the reference points' motions), with its statistics and warnings; a magnetostatic step's node labels, nodal magnetic potential and element flux density; an explicit step's field frames, histories, energies, contacts and
 eroded elements; a fluid step's lattice (origin, spacing and cells), its cell fields per frame
-(velocity, pressure, temperature, and a density where the result carries one), wall forces, heat and fan and porous zone histories, run
+(velocity, pressure, temperature, and a density where the result carries one), wall forces, heat and fan, porous zone and actuator disk histories, run
 statistics and steady-state monitors. It is written in a compact binary encoding
 (`fieldcraft_io::codec`): fixed-width numbers, a `u64` count before a list or text, one byte before
 an optional value and before each field of a structure, a `u32` before a variant. The encoding
@@ -184,8 +186,25 @@ Fluid results include their solve-time density and optional specific heat as reg
 Port mass and sensible-heat transport therefore use the properties of the saved run even if the
 model's material is edited later. Version 04 adds these fields; earlier results encodings open
 without results and keep the model definition. Version 06 adds a fluid frame's per-cell density
-(results read from a compressible solver; empty otherwise). A file with an earlier results encoding
+(results read from a compressible solver; empty otherwise). Version 07 adds the three-node beam
+(element kind beam3, after hex20) and gives a beam's section forces the axes at each of its two ends. Version 08 gives each nonlinear frame the reference points' motion and reaction (generalized
+plane strain sections). Version 09 marks a fluid zone history as an actuator disk (a flag after the fan's).
+A file with an earlier results encoding
 opens without its results: solve again.
+
+Version 15 adds kind 8, a finite-volume fluid step's frames (per-cell velocity and pressure in f32),
+force and probe histories, reference, statistics, monitors and stop reason. Kinds 0 to 7 are the same
+bytes as in version 14, so a version 14 part is read as it is, with no warning; earlier versions open
+without their results.
+
+Version 10 adds kind 6, a harmonic step's result, and version 11 kind 7, a magnetostatic step's
+result. Version 12 adds the pyramid13 element kind. Each of these three encodes the kinds before it
+as its predecessor does, so a version 11 part is read as a version 12 one: its results open,
+current or stale as usual, with no warning. Versions 10 and before open without their results. A
+version 11 reader opens a version 12 file's results part as it does any encoding it does not know,
+without its results, and a newer encoding's warning says it is newer; a model that holds a
+`harmonic` or `magnetostatic` step needs a reader that knows that step type, whatever its results
+encoding.
 
 The definition hash is the SHA-256 of what solving the step reads (the mesh, the definitions the
 step uses and the step itself, as their JSON) and of the hashes of the geometry files the model is
@@ -193,7 +212,32 @@ built on. On opening, a result whose hash is the model's is current; any other i
 as stale, with a warning (`file.open`'s `results` lists each step with `stale`), and an edit that
 brings the model back to its definition makes it current again. Editing the model marks results
 stale as it does in a session. A solve is an unsaved change, since the file keeps results;
-autosaves, crash reports and bug reports keep none.
+autosaves, crash reports and bug reports omit these native solver results.
+
+## `external.bin`
+
+Imported VTU results and PVD time series carry one sampling grid per frame. The project keeps
+the reference coordinates in meters, the original VTK cell type and connectivity, field names,
+point and cell associations, tuple widths, values and timestamps. Duplicate points retain their
+separate field values. Reopening the project restores the results even after the source files
+are moved. The manifest's optional `external_view` records the selected frame, field,
+association, component, visibility, displacement vector, and deformation scale. Display
+deformation leaves the stored grid coordinates and the analysis model untouched. A named view saved
+while the imported grid is visible sets `external_camera` to true. Reopening that grid
+restores the saved camera target and zoom.
+
+A series in meters starts with the eight ASCII bytes `FCEXT001`. A series with an explicit non-meter unit uses `FCEXT002` and prefixes each frame with a u16 byte length and that UTF-8 unit symbol (zero length means meters). Coordinates are stored in meters. Other sample values keep their source units, including vector components that the view can interpret as displacements. Both encodings continue with a 32-bit frame count. All
+numbers are little-endian. Each frame holds its 64-bit floating-point time, a 32-bit point
+count, coordinate triples of 64-bit floats, a 32-bit cell count, then cells. A cell stores its
+8-bit VTK type followed by that type's fixed number of zero-based 32-bit point indices.
+The point fields and cell fields follow in separate groups, each with a 16-bit count.
+A field stores its UTF-8 name (16-bit byte length then text), an 8-bit component count, and
+64-bit floating-point values in tuple-major order. The number of tuples is the point or
+cell count for its group. Fields are sorted by name within each group.
+
+The decoder charges collection and value storage against the remaining budget before allocating.
+The storage budget is 256 MiB per frame and 512 MiB for the whole series. The reader checks cell
+types and indices, array counts, names, finite numbers, and strictly increasing times.
 
 ## Reading a file safely
 
@@ -202,7 +246,7 @@ Every file is treated as hostile:
 - The file is at most 8 GiB; the manifest, definition and journal parts at most 256 MiB each. No
   allocation is larger than the input.
 - Only the parts the manifest lists, each once: the four, and `results.bin` and `geometry/<file>`
-  parts when they are listed (format 3 and later; older formats list exactly the four). The ZIP CRC and the manifest's size and
+  parts when they are listed (format 3 and later), and the optional `external.bin` in format 5 and later. Older formats list exactly the four. The ZIP CRC and the manifest's size and
   SHA-256 are checked for every part.
 - The `format` is read first, before anything else in the file: a later `fieldcraft/N` is refused
   as a version error naming the program that wrote it, any value that is not `fieldcraft/<N>` as
@@ -234,11 +278,12 @@ format.
 | `fieldcraft/2` | FieldCraft after 0.7.0 | versioning and migration; the parts hold the same as format 1 |
 | `fieldcraft/3` | FieldCraft after 0.7.0 | SI storage (#579): `model.json` in SI with `display_units` in place of `units`, `mesh.bin` `MCMESH02` (coordinates in metres), the journal with a header naming its units. Step 2 → 3 scales by the file's declared `units` (`unspecified` as mm-t-s-N-MPa) with its own frozen field map and MCMESH01 codec; the journal's numbers are kept as typed. Before its first release it also gained optional parts and fields, each absent in a file without it (so every format 3 file written before them reads as it did): `results.bin` (#644), saved views (#645) and renders (#646) in `view`, embedded geometry parts (#647), `run` in the manifest (#648), and shear-dependent fluid viscosity in a material's `fluid` (`power_law`, `carreau_yasuda`, `cross`, `cross_wlf`, #156). |
 | `fieldcraft/4` | FieldCraft after 0.8.1 | an imported mesh's optional `unit` (#1049): the length unit a unitless mesh file (STL, OBJ, PLY) was read in. A format 3 file has none, which means millimetres, so step 3 → 4 changes only the tag. Format 3 was released (0.8.0), so the field comes with a new format: FieldCraft 0.8 refuses a file that may carry it with its "update FieldCraft" message rather than an unknown-field error. |
+| `fieldcraft/5` | FieldCraft with VTU result import | Optional imported frames in `external.bin` and display settings in `external_view`. Format 4 projects open with no imported frames. Step 4 → 5 changes only the tag. Before its first release it also gained three `Load` variants in `model.json` (#981): `hydrostatic_pressure`, `bearing_load` and `remote_load`, each absent in a file without it (so every format 5 file written before them reads as it did). |
+| `fieldcraft/6` | FieldCraft with assembly instances | Optional assembly `instances` metadata on `model.json` (`PartInstance` placements, parent hierarchy, mapped body names, visibility and suppression). Format 5 projects open with empty `instances`. Step 5 → 6 changes only the tag. Older readers report the required format and ask the user to update. |
+| `fieldcraft/7` | FieldCraft after 0.10.1 (this fork) | body healing recipes (`geometry.heal`) kept in the model (`heals`), replayed when the design is rebuilt. A format 6 file has none; step 6 → 7 changes only the tag. All new saves use format 7. Development builds of this fork before upstream's formats 5 and 6 wrote `heals` under `fieldcraft/5`; such a file passes the tag-only steps 5 → 6 → 7 and keeps its recipes. |
 
-Format 3 was not yet written by a release when its optional parts were added, and every addition
-is optional (absent means what a file without it always meant), so they are part of format 3
-rather than a format 4 with a step that would only change the tag: no released FieldCraft reads
-format 3, and every format 3 file opens unchanged.
+The optional parts of format 3 were added before its first release. Earlier format 3
+projects open with the same content they had when saved.
 
 FieldCraft reads every format up to its own. A file of a later one is refused, before anything
 else in it is read, with a message naming what wrote it: "this model was made by FieldCraft
@@ -299,6 +344,12 @@ model's own file. After a crash, the next launch reports the entries; `file.reco
 lists them newest first, `file.recover` opens one as unsaved work under its original path, and
 `file.recovery.discard` deletes one or all of them (File › Recover… shows each with its name,
 age and counts, with Recover, Discard and Discard all).
+
+Autosaves embed imported VTU frames and the selected external result view. Importing another
+series or changing the frame, field, or displacement scale triggers the next autosave even
+when the analysis mesh is unchanged. After that autosave the project can be recovered without
+its source VTU files. Between autosaves, the local crash journal records imports and display
+commands for replay. Replaying an import from the journal requires its source files.
 
 Entries prune themselves: each launch deletes left-behind entries older than 14 days, and those
 whose model's own file was saved after the autosave (the file's modification time is later than

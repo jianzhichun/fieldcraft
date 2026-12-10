@@ -11,8 +11,8 @@
 
 mod common;
 
-use common::{X_HI, X_LO, Y_LO, Z_LO, block};
-use fieldcraft_fcm::{Basis, Error, Load, Material, Options, Solution, Support, solve};
+use common::{AT_X0, AT_Y0, AT_Z0, AT_Z1, INNER, X_HI, X_LO, Y_LO, Z_LO, block, quarter_tube};
+use fieldcraft_fcm::{Basis, Error, Load, Material, Options, Solution, Solver, Support, solve, step_bound};
 use fieldcraft_solver::Limits;
 
 const STEEL: Material = Material { young: 210e9, poisson: 0.3, density: 7850.0 };
@@ -28,8 +28,12 @@ fn sliding() -> [Support; 3] {
 }
 
 fn tension(options: &Options) -> Result<Solution, Error> {
+    tension_within(options, &Limits::default())
+}
+
+fn tension_within(options: &Options, limits: &Limits) -> Result<Solution, Error> {
     let loads = [Load::Traction { face: X_HI, traction: [STRESS, 0.0, 0.0] }];
-    solve(&block([0.0; 3], SIZE), &STEEL, &sliding(), &loads, options, &Limits::default())
+    solve(&block([0.0; 3], SIZE), &STEEL, &sliding(), &loads, options, limits)
 }
 
 /// The largest errors of the displacement (relative to the block's elongation) and of the
@@ -176,27 +180,52 @@ fn a_nearly_incompressible_block_keeps_its_constant_stress() {
 }
 
 /// The same bits on one thread and on several: cells are integrated in parallel and assembled in
-/// order.
+/// order. With refinement too: a quarter tube under pressure, whose curved faces divide the cells
+/// they cut twice, with supports on divided cut cells.
 #[test]
 fn the_result_does_not_depend_on_the_threads() {
+    let bits = |solution: &Solution, points: &[[f64; 3]]| {
+        let mut bits = vec![solution.strain_energy.to_bits(), solution.stats.volume.to_bits(), solution.stats.unknowns as u64];
+        for reaction in &solution.reactions {
+            bits.extend(reaction.force.map(f64::to_bits));
+        }
+        for x in points {
+            bits.extend(solution.displacement(*x).unwrap().map(f64::to_bits));
+            bits.extend(solution.stress(*x).unwrap().map(f64::to_bits));
+        }
+        bits
+    };
     let run = |threads: usize| {
         fieldcraft_parallel::with_threads(threads, || {
             let options = Options { degree: 3, basis: Basis::Trunk, offset: [0.31, 0.62, 0.13], ..Options::new(0.25) };
-            let solution = tension(&options).unwrap();
-            let mut bits = vec![solution.strain_energy.to_bits()];
-            for reaction in &solution.reactions {
-                bits.extend(reaction.force.map(f64::to_bits));
-            }
-            for x in [[0.0; 3], [0.3, 0.2, 0.1], SIZE] {
-                bits.extend(solution.displacement(x).unwrap().map(f64::to_bits));
-                bits.extend(solution.stress(x).unwrap().map(f64::to_bits));
-            }
-            bits
+            bits(&tension(&options).unwrap(), &[[0.0; 3], [0.3, 0.2, 0.1], SIZE])
         })
     };
     let one = run(1);
     assert_eq!(one, run(2));
     assert_eq!(one, run(7));
+
+    let tube = quarter_tube(0.1, 0.2, 0.05, 32);
+    let supports = [
+        Support { face: AT_X0, fixed: [true, false, false], value: [0.0; 3] },
+        Support { face: AT_Y0, fixed: [false, true, false], value: [0.0; 3] },
+        Support { face: AT_Z0, fixed: [false, false, true], value: [0.0; 3] },
+        Support { face: AT_Z1, fixed: [false, false, true], value: [0.0; 3] },
+    ];
+    let loads = [Load::Pressure { face: INNER, pressure: STRESS }];
+    let refined = |threads: usize| {
+        fieldcraft_parallel::with_threads(threads, || {
+            // A limit of a quarter of a radian a cell leaves cells of the first level between
+            // those divided twice at the bore and the grid's own.
+            let options = Options { degree: 2, refine: 2, turn: Some(0.25), offset: [0.37, 0.21, 0.43], ..Options::new(0.1) };
+            let solution = solve(&tube, &STEEL, &supports, &loads, &options, &Limits::default()).unwrap();
+            assert!(solution.stats.levels[1] > 0 && solution.stats.levels[2] > 0, "cells of every level: {:?}", solution.stats.levels);
+            bits(&solution, &[[0.1, 0.0, 0.0], [0.0, 0.2, 0.05], [0.11, 0.1, 0.02], [0.14, 0.03, 0.04]])
+        })
+    };
+    let one = refined(1);
+    assert_eq!(one, refined(2));
+    assert_eq!(one, refined(7));
 }
 
 #[test]
@@ -222,6 +251,19 @@ fn unusable_input_is_refused() {
         Options { degree: 0, ..options },
         Options { degree: 99, ..options },
         Options { depth: 99, ..options },
+        Options { refine: 99, ..options },
+        Options { gaps: 99, ..options },
+        Options { adapt: 99, ..options },
+        Options { share: 0.0, ..options },
+        Options { share: 1.0, ..options },
+        Options { share: f64::NAN, ..options },
+        Options { turn: Some(0.0), ..options },
+        Options { turn: Some(-0.25), ..options },
+        Options { turn: Some(f64::NAN), ..options },
+        Options { turn: Some(f64::INFINITY), ..options },
+        Options { settle: -1.0, ..options },
+        Options { settle: f64::NAN, ..options },
+        Options { settle: f64::INFINITY, ..options },
         Options { fictitious: 0.0, ..options },
     ] {
         assert!(matches!(run(&STEEL, &fixed, &loads, &bad), Err(Error::Invalid(_))), "{bad:?}");
@@ -232,6 +274,27 @@ fn unusable_input_is_refused() {
     assert!(matches!(run(&STEEL, &fixed, &loads, &Options { cell_size: 1e-4, ..options }), Err(Error::Limit(_))), "too many cells");
     let small = Limits { max_dofs: 10, ..Limits::default() };
     assert!(matches!(solve(&part, &STEEL, &fixed, &loads, &options, &small), Err(Error::Limit(_))));
+    // The value of a free component is not read; that of a fixed one must be a number.
+    let mut supports = sliding();
+    supports[0].value = [0.0, f64::NAN, f64::INFINITY];
+    let solution = run(&STEEL, &supports, &loads, &options).unwrap();
+    assert_eq!(solution.strain_energy, run(&STEEL, &sliding(), &loads, &options).unwrap().strain_energy);
+    supports[0].value = [f64::NAN, 0.0, 0.0];
+    assert!(matches!(run(&STEEL, &supports, &loads, &options), Err(Error::Invalid(_))));
+}
+
+/// A plate thinner than the grid tells apart (a tenth of the distance within which a vertex is
+/// moved onto a grid plane): both of its faces come to lie in the grid's lowest plane, and the
+/// upper one, which faces out of the grid there, has no cell behind it. A load on it is refused
+/// and not dropped.
+#[test]
+fn a_load_on_a_face_no_cell_holds_is_refused() {
+    let plate = block([0.0; 3], [1e-4, 0.5, 0.25]);
+    let options = Options { degree: 1, depth: 1, ..Options::new(1e6) };
+    let fixed = [Support { face: X_LO, fixed: [true; 3], value: [0.0; 3] }];
+    let loads = [Load::Force { face: X_HI, force: [1.0, 0.0, 0.0] }];
+    let result = solve(&plate, &STEEL, &fixed, &loads, &options, &Limits::default());
+    assert!(matches!(&result, Err(Error::Invalid(message)) if message.contains("is held by no cell")), "{:?}", result.map(|s| s.stats));
 }
 
 /// Supports that leave a rigid motion free give an error, not a panic or a wrong answer.
@@ -257,4 +320,182 @@ fn slivers_and_parts_smaller_than_a_cell() {
     let solution = tension(&coarse).unwrap();
     assert_eq!(solution.stats.cells, [1, 1, 1]);
     check("smaller than a cell", &solution, 5e-3);
+}
+
+/// The values a solution is compared by, bit for bit: its strain energy, its reactions and
+/// the displacement and stress at points through the block.
+fn bits_of(solution: &Solution) -> Vec<u64> {
+    let mut bits = vec![solution.strain_energy.to_bits()];
+    for reaction in &solution.reactions {
+        bits.extend(reaction.force.map(f64::to_bits));
+    }
+    for x in [[0.0; 3], [0.3, 0.2, 0.1], [0.41, 0.07, 0.22], SIZE] {
+        bits.extend(solution.displacement(x).unwrap().map(f64::to_bits));
+        bits.extend(solution.stress(x).unwrap().map(f64::to_bits));
+    }
+    bits
+}
+
+/// The patch solved by the iteration ([`Solver::Iterate`]): no more steps than [`step_bound`]
+/// gives at the condition number it measured, fewer entries in its factors than in the
+/// factor, and the result by `check` within `tolerance`.
+fn iterated(name: &str, options: &Options, tolerance: f64) -> Solution {
+    let solution = tension(&Options { solver: Solver::Iterate, ..*options }).unwrap();
+    let stats = &solution.stats;
+    println!(
+        "{name}: {} steps, condition {:.1}, estimate {:.1e}, {} entries in its factors",
+        stats.iterations, stats.iteration_condition, stats.iteration_error, stats.factor_entries
+    );
+    assert!(stats.iterated && stats.iterations > 0 && !stats.refactored, "{name}: {stats:?}");
+    assert!(stats.iteration_error <= Options::FICTITIOUS && stats.fictitious == options.fictitious, "{name}: {stats:?}");
+    let bound = step_bound(stats.iteration_condition, stats.fictitious.min(Options::FICTITIOUS));
+    assert!(stats.iterations <= bound, "{name}: {} steps, bound {bound} at condition {}", stats.iterations, stats.iteration_condition);
+    let factored = tension(&Options { solver: Solver::Factor, ..*options }).unwrap();
+    assert!(!factored.stats.iterated && factored.stats.iterations == 0 && !factored.stats.refactored && factored.stats.iteration_error == 0.0);
+    assert!(stats.factor_entries < factored.stats.factor_entries, "{name}: {} against {}", stats.factor_entries, factored.stats.factor_entries);
+    check(name, &solution, tolerance);
+    solution
+}
+
+/// Where the grid cuts the block the error is the fictitious stiffness's, as with the
+/// factorization and within the same tolerance: the iteration stops where its estimate of the
+/// error is of that order. Where every face is on a grid plane nothing is fictitious and the
+/// factorization is exact; the iteration is then exact to its tolerance η, the square root of
+/// the fictitious stiffness: of the one a step has when none is asked for, also where a larger
+/// one is asked for, which is no reason to stop sooner (a fictitious stiffness of one would
+/// otherwise end the iteration at its tenth step whatever it had found). Degree 2 here; the
+/// other degrees and the trunk space are in
+/// `the_iteration_finds_the_constant_stress_at_higher_degrees`.
+#[test]
+fn the_iteration_finds_the_constant_stress() {
+    let degree = 2;
+    iterated("iterated, cut cells, degree 2", &Options { degree, offset: [0.31, 0.62, 0.13], ..Options::new(0.125) }, 5e-3);
+    let solution = iterated("iterated, on grid planes, degree 2", &Options { degree, ..Options::new(0.125) }, Options::FICTITIOUS.sqrt());
+    assert!((solution.stats.smallest_fraction - 1.0).abs() < 1e-12);
+    iterated(
+        "iterated, on grid planes, degree 2, a fictitious stiffness of one",
+        &Options { degree, fictitious: 1.0, ..Options::new(0.125) },
+        Options::FICTITIOUS.sqrt(),
+    );
+}
+
+/// The same at degree 3 and in the trunk space.
+#[test]
+#[ignore = "heavy: cargo xtask test --heavy (CI heavy job)"]
+fn the_iteration_finds_the_constant_stress_at_higher_degrees() {
+    let degree = 3;
+    iterated("iterated, cut cells, degree 3", &Options { degree, offset: [0.31, 0.62, 0.13], ..Options::new(0.125) }, 5e-3);
+    let solution = iterated("iterated, on grid planes, degree 3", &Options { degree, ..Options::new(0.125) }, Options::FICTITIOUS.sqrt());
+    assert!((solution.stats.smallest_fraction - 1.0).abs() < 1e-12);
+    iterated(
+        "iterated, on grid planes, degree 3, a fictitious stiffness of one",
+        &Options { degree, fictitious: 1.0, ..Options::new(0.125) },
+        Options::FICTITIOUS.sqrt(),
+    );
+    iterated("iterated, trunk space", &Options { degree: 4, basis: Basis::Trunk, offset: [0.31, 0.62, 0.13], ..Options::new(0.125) }, 5e-3);
+}
+
+/// A system so small that factoring it takes less work than the iteration needs steps for:
+/// the iteration uses up the steps it may take and the system is factored after all, which is
+/// said. The answer is then the factorization's, exact on grid planes.
+#[test]
+fn a_system_too_small_to_iterate_on_is_factored_after_all() {
+    let options = Options { degree: 2, depth: 1, solver: Solver::Iterate, ..Options::new(0.25) };
+    let solution = tension(&options).unwrap();
+    let stats = &solution.stats;
+    assert!(stats.refactored && stats.iterations > 0 && stats.iteration_error > stats.fictitious.min(Options::FICTITIOUS), "{stats:?}");
+    assert!(!stats.iterated, "the solution is the factorization's: {stats:?}");
+    check("iterated and factored after all", &solution, 1e-10);
+    // Where the factor of that fallback does not fit either, the step is refused.
+    let limits = Limits { max_factor_entries: stats.factor_entries - 1, ..Limits::default() };
+    let refused = tension_within(&options, &limits);
+    assert!(matches!(&refused, Err(Error::Limit(message)) if message.contains("did not settle")), "{:?}", refused.err());
+}
+
+/// A block in one cell: every function is that cell's own, so the iteration has no unknown
+/// left to find and takes no step. The solution is still the iteration's, which is said, and
+/// its strain energy is the factorization's to rounding: both eliminate the same matrix, the
+/// one cell by cell and the other as a whole.
+#[test]
+fn an_iteration_with_nothing_to_find_is_still_the_iteration() {
+    let options = Options { degree: 2, ..Options::new(1.0) };
+    let iterated = tension(&Options { solver: Solver::Iterate, ..options }).unwrap();
+    let stats = &iterated.stats;
+    assert_eq!(stats.cells, [1, 1, 1], "{stats:?}");
+    assert!(stats.iterated && stats.iterations == 0 && !stats.refactored && stats.iteration_error == 0.0, "{stats:?}");
+    let factored = tension(&Options { solver: Solver::Factor, ..options }).unwrap();
+    assert!(!factored.stats.iterated && factored.stats.iterations == 0, "{:?}", factored.stats);
+    let energy = (iterated.strain_energy - factored.strain_energy).abs() / factored.strain_energy;
+    assert!(energy < 1e-12, "the strain energies are {energy:.1e} apart");
+}
+
+/// A system whose factor does not fit its limit is iterated on when the choice is left open
+/// ([`Solver::Auto`]), and refused when it must be factored; one whose factor fits is factored
+/// either way. The limit holds the iteration's factors as well.
+#[test]
+fn a_factor_that_does_not_fit_is_not_needed() {
+    let options = Options { degree: 2, offset: [0.31, 0.62, 0.13], ..Options::new(0.125) };
+    let within = |solver: Solver, max_factor_entries: usize| {
+        tension_within(&Options { solver, ..options }, &Limits { max_factor_entries, ..Limits::default() })
+    };
+    let most = Limits::default().max_factor_entries;
+    let factored = within(Solver::Factor, most).unwrap();
+    let iterated = within(Solver::Iterate, most).unwrap();
+    let (factor, factors) = (factored.stats.factor_entries, iterated.stats.factor_entries);
+    assert!(factors < factor && iterated.stats.iterations > 0 && !iterated.stats.refactored);
+    // Left open, and the factor fits: factored, the same to the bit.
+    let open = within(Solver::Auto, factor).unwrap();
+    assert!(open.stats.iterations == 0 && open.stats.factor_entries == factor && bits_of(&open) == bits_of(&factored));
+    // An entry short: refused when it must be factored, iterated on when it may be, with the
+    // result of the iteration that was asked for.
+    assert!(matches!(within(Solver::Factor, factor - 1), Err(Error::Limit(_))));
+    let open = within(Solver::Auto, factor - 1).unwrap();
+    assert!(open.stats == iterated.stats && bits_of(&open) == bits_of(&iterated), "{:?}", open.stats);
+    // The iteration's own factors: just room for them, and an entry short.
+    assert!(bits_of(&within(Solver::Auto, factors).unwrap()) == bits_of(&iterated));
+    for solver in [Solver::Auto, Solver::Iterate] {
+        assert!(matches!(within(solver, factors - 1), Err(Error::Limit(_))), "{solver:?}");
+    }
+}
+
+/// The iteration gives the same bits on any number of threads.
+fn the_same_on_any_threads(options: &Options) {
+    let run = |threads: usize| {
+        fieldcraft_parallel::with_threads(threads, || {
+            let solution = tension(&Options { solver: Solver::Iterate, ..*options }).unwrap();
+            assert!(solution.stats.iterations > 0 && !solution.stats.refactored);
+            (bits_of(&solution), solution.stats)
+        })
+    };
+    let one = run(1);
+    assert!(one == run(2) && one == run(7));
+}
+
+/// At degree 2 on cells of 0.25.
+#[test]
+fn the_iteration_does_not_depend_on_the_threads() {
+    the_same_on_any_threads(&Options { degree: 2, offset: [0.31, 0.62, 0.13], ..Options::new(0.25) });
+}
+
+/// At degree 3 on cells of 0.125.
+#[test]
+#[ignore = "heavy: cargo xtask test --heavy (CI heavy job)"]
+fn the_iteration_does_not_depend_on_the_threads_at_degree_3() {
+    the_same_on_any_threads(&Options { degree: 3, offset: [0.31, 0.62, 0.13], ..Options::new(0.125) });
+}
+
+/// A block that its supports leave free to move is singular for the iteration as it is for
+/// the factorization: the coarse level of the preconditioner holds the rigid motions.
+#[test]
+fn a_block_that_nothing_holds_is_singular_for_the_iteration() {
+    let loads = [Load::Traction { face: X_HI, traction: [STRESS, 0.0, 0.0] }];
+    // Held along x alone: free to slide along y and z and to turn about x.
+    let supports = [Support { face: X_LO, fixed: [true, false, false], value: [0.0; 3] }];
+    for solver in [Solver::Factor, Solver::Iterate] {
+        for offset in [[0.0; 3], [0.31, 0.62, 0.13]] {
+            let options = Options { degree: 2, offset, solver, ..Options::new(0.125) };
+            let refused = solve(&block([0.0; 3], SIZE), &STEEL, &supports, &loads, &options, &Limits::default());
+            assert!(matches!(refused, Err(Error::Singular(_))), "{solver:?}, offset {offset:?}: {:?}", refused.err());
+        }
+    }
 }

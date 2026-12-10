@@ -175,7 +175,13 @@ impl Blocks {
         self.model
             .add_section(
                 "solid",
-                Section { set: "all".into(), material: "Mat".into(), kind: SectionKind::Solid {}, formulation: Formulation::default() },
+                Section {
+                    set: "all".into(),
+                    material: "Mat".into(),
+                    kind: SectionKind::Solid {},
+                    formulation: Formulation::default(),
+                    reference_point: None,
+                },
             )
             .unwrap();
         self.model.add_step(Step::new("Step", Procedure::NonlinearStatic(settings)), None).unwrap();
@@ -386,8 +392,7 @@ fn quadratic_faces_pass_the_contact_patch_test_with_finite_sliding() {
     quadratic_patch(true);
 }
 
-/// What quadratic contact refuses by name: ties of quadratic faces (dual mortar takes linear
-/// faces), and a secondary face collapsed by a mid-side node moved onto its corner.
+/// A secondary face collapsed by a mid-side node moved onto its corner is refused by name.
 #[test]
 fn what_quadratic_contact_refuses() {
     let mut q = Blocks::default();
@@ -398,10 +403,6 @@ fn what_quadratic_contact_refuses() {
     q.face_set("upper_bottom", &up, |x| near(x[2], 1.0));
     q.bc("z0", [Some(0.0), Some(0.0), Some(0.0)], |x| near(x[2], 0.0));
     q.bc("push", [Some(0.0), Some(0.0), Some(-0.01)], |x| near(x[2], 2.0));
-    let mut tied = q.model.clone();
-    tied.add_tie("glue", Tie::new("lower_top", "upper_bottom")).unwrap();
-    let e = solve_nonlinear(&tied, Some("Step"), &Limits::default()).unwrap_err().to_string();
-    assert!(e.contains("hex20") && e.contains("linear faces"), "{e}");
     // A mid-side node of the secondary face moved onto a corner.
     q.pair("interface", "lower_top", "upper_bottom");
     let face = q.faces(&up, |x| near(x[2], 1.0))[0];
@@ -630,7 +631,12 @@ fn what_implicit_contact_refuses() {
     let linear = Step { boundary_conditions: held.boundary_conditions, loads: held.loads, ..Step::new("Linear", Procedure::Static {}) };
     b.model.add_step(linear, None).unwrap();
     let e = fieldcraft_solver::solve_static(&b.model, Some("Linear"), &Limits::default()).unwrap_err().to_string();
-    assert!(e.contains("interface") && e.contains("linear static"), "{e}");
+    assert!(
+        e.contains("interface")
+            && e.contains("linear static")
+            && e.contains("contact needs a nonlinear static step: change step `Linear`'s procedure (one increment is enough for small sliding)"),
+        "{e}"
+    );
     // Arc-length control.
     let mut b = stacked(0.0, InitialPenetration::Adjust);
     let arc = NonlinearStatic { arc_length: Some(ArcLength::default()), ..NonlinearStatic::default() };
@@ -799,7 +805,16 @@ fn tied(lower_kind: ElementKind, upper_kind: ElementKind, distorted: bool, proce
     b.model.add_set("all", Set { elements: all, ..Set::default() }).unwrap();
     b.model.add_material("Mat", Material { elastic: Some(Elastic::Isotropic { young: 1000.0, poisson: 0.3 }), ..Material::default() }).unwrap();
     b.model
-        .add_section("solid", Section { set: "all".into(), material: "Mat".into(), kind: SectionKind::Solid {}, formulation: Formulation::default() })
+        .add_section(
+            "solid",
+            Section {
+                set: "all".into(),
+                material: "Mat".into(),
+                kind: SectionKind::Solid {},
+                formulation: Formulation::default(),
+                reference_point: None,
+            },
+        )
         .unwrap();
     b.model.add_step(Step::new("Step", procedure), None).unwrap();
     b.face_set("lower_top", &low, |x| near(x[2], 1.0));
@@ -902,7 +917,16 @@ fn tied_conductor(lower: ElementKind, lower_n: [usize; 3], graded: bool, upper: 
         };
         b.model.add_material(name, material).unwrap();
         b.model
-            .add_section(name, Section { set: name.into(), material: name.into(), kind: SectionKind::Solid {}, formulation: Formulation::default() })
+            .add_section(
+                name,
+                Section {
+                    set: name.into(),
+                    material: name.into(),
+                    kind: SectionKind::Solid {},
+                    formulation: Formulation::default(),
+                    reference_point: None,
+                },
+            )
             .unwrap();
     }
     b.model.add_step(Step::new("Step", procedure), None).unwrap();
@@ -985,7 +1009,16 @@ fn transient_heat_through_a_tie_is_the_single_body_s() {
     single.model.add_material("Mat", Material { density: Some(1.0), thermal: Some(thermal), ..Material::default() }).unwrap();
     single
         .model
-        .add_section("solid", Section { set: "all".into(), material: "Mat".into(), kind: SectionKind::Solid {}, formulation: Formulation::default() })
+        .add_section(
+            "solid",
+            Section {
+                set: "all".into(),
+                material: "Mat".into(),
+                kind: SectionKind::Solid {},
+                formulation: Formulation::default(),
+                reference_point: None,
+            },
+        )
         .unwrap();
     single.model.add_step(Step::new("Step", tr.clone()), None).unwrap();
     hold_temperature(&mut single, "hot", 100.0, |x| near(x[2], 2.0));
@@ -1060,6 +1093,7 @@ fn c_ring(finite: bool, closing: f64) -> (Blocks, StaticResult) {
                 material: "Rubber".into(),
                 kind: SectionKind::Solid {},
                 formulation: Formulation { hybrid: true, ..Formulation::default() },
+                reference_point: None,
             },
         )
         .unwrap();
@@ -1158,6 +1192,7 @@ fn a_rubber_bellows_folds_onto_itself() {
                 material: "Rubber".into(),
                 kind: SectionKind::Solid {},
                 formulation: Formulation { hybrid: true, ..Formulation::default() },
+                reference_point: None,
             },
         )
         .unwrap();
@@ -1212,6 +1247,7 @@ fn planar_c_ring(closing: f64, threads: usize) -> (Blocks, StaticResult) {
         material: "Rubber".into(),
         kind: SectionKind::PlaneStrain { thickness: 0.2 },
         formulation: Formulation { hybrid: true, ..Formulation::default() },
+        reference_point: None,
     };
     b.model.add_section("ring", section).unwrap();
     let settings = NonlinearStatic { initial_increment: 0.1, max_increments: 200, ..NonlinearStatic::default() };
@@ -1279,7 +1315,13 @@ fn what_2d_contact_refuses() {
     m.add_material("Mat", Material { elastic: Some(Elastic::Isotropic { young: 1.0, poisson: 0.3 }), ..Material::default() }).unwrap();
     m.add_section(
         "s",
-        Section { set: "all".into(), material: "Mat".into(), kind: SectionKind::PlaneStrain { thickness: 1.0 }, formulation: Formulation::default() },
+        Section {
+            set: "all".into(),
+            material: "Mat".into(),
+            kind: SectionKind::PlaneStrain { thickness: 1.0 },
+            formulation: Formulation::default(),
+            reference_point: None,
+        },
     )
     .unwrap();
     m.add_step(Step::new("Step", Procedure::NonlinearStatic(NonlinearStatic::default())), None).unwrap();
@@ -1291,4 +1333,94 @@ fn what_2d_contact_refuses() {
     b.model.replace_step(Step { procedure: Procedure::NonlinearStatic(arc), ..b.model.step("Step").unwrap().clone() }).unwrap();
     let e = solve_nonlinear(&b.model, Some("Step"), &Limits::default()).unwrap_err().to_string();
     assert!(e.contains("arc-length"), "{e}");
+}
+
+/// Frictional contact across two continued steps: Step 1 presses the upper block down onto the
+/// lower block; Step 2 (`continues_from: Step`) holds the normal compression and shears the upper
+/// face tangentially, carrying the closed active set, contact pressure, and tangential traction.
+#[test]
+fn continued_contact_step_carries_frictional_preload_and_slips() {
+    let mut b = Blocks::default();
+    let lower = b.block(ElementKind::Hex8, [2, 1, 1], |p| [2.0 * p[0], p[1], p[2]]);
+    let upper = b.block(ElementKind::Hex8, [1, 1, 1], |p| [0.5 + p[0], p[1], 1.0 + p[2]]);
+    let settings = NonlinearStatic { initial_increment: 0.25, max_increment: 0.25, ..NonlinearStatic::default() };
+    b.define(1000.0, 0.3, settings.clone());
+    b.face_set("lower_top", &lower, |x| near(x[2], 1.0));
+    b.face_set("upper_bot", &upper, |x| near(x[2], 1.0));
+    b.model
+        .add_contact(
+            "pair",
+            Contact {
+                friction: Friction { static_coefficient: 0.3, kinetic: None, decay: 0.0 },
+                ..Contact::new(ContactSurfaces::Pair { main: "lower_top".into(), secondary: "upper_bot".into() })
+            },
+        )
+        .unwrap();
+    b.bc("hold_lower", [Some(0.0), Some(0.0), Some(0.0)], |x| near(x[2], 0.0));
+    b.bc("top_z", [None, Some(0.0), Some(-0.02)], |x| near(x[2], 2.0));
+    b.bc("top_x0", [Some(0.0), None, None], |x| near(x[2], 2.0));
+    b.model
+        .add_boundary_condition(
+            "top_shear",
+            BoundaryCondition::Displacement { target: Target::Set("top_x0".into()), values: [Some(0.05), Some(0.0), Some(-0.02), None, None, None] },
+        )
+        .unwrap();
+    let mut s2 = Step::new("Shear", Procedure::NonlinearStatic(NonlinearStatic { continues_from: Some("Step".into()), ..settings }));
+    for bc in ["hold_lower", "top_shear"] {
+        s2.boundary_conditions.insert(bc.into());
+    }
+    b.model.add_step(s2, None).unwrap();
+
+    let r1 = solve_nonlinear(&b.model, Some("Step"), &Limits::default()).unwrap();
+    let r2 = solve_nonlinear(&b.model, Some("Shear"), &Limits::default()).unwrap();
+    let c1 = &r1.contacts[0];
+    let c2 = &r2.contacts[0];
+    assert!(c1.closed() > 0 && c2.closed() > 0, "contact closed in both steps");
+    assert!(c2.normal_force > 0.0 && c2.force[0].abs() > 0.0, "frictional shear developed: {c2:?}");
+    let limit = 0.3 * c2.normal_force;
+    assert!(c2.status.contains(&Status::Slip), "expected tangential slip: {:?}", c2.status);
+    // Finite mortar penalty / augmented-Lagrangian tangential return at the sliding transition leaves ~1–2% discrete traction residual against μN.
+    assert!((c2.force[0].abs() - limit).abs() <= 0.03 * limit, "sliding shear force {} vs μN={limit}", c2.force[0].abs());
+    let f0 = &r2.nonlinear.as_ref().unwrap().frames[0];
+    assert_eq!(f0.displacement, r1.displacement, "frame 0 of Step 2 starts from end of Step 1");
+    assert_eq!(f0.contacts.len(), r1.contacts.len());
+    assert!((f0.contacts[0].normal_force - c1.normal_force).abs() < 1e-9);
+    assert!((f0.contacts[0].force[0] - c1.force[0]).abs() < 1e-9);
+    assert_eq!(f0.contacts[0].closed(), c1.closed());
+    assert_eq!(f0.contacts[0].gap, c1.gap);
+    assert_eq!(f0.contacts[0].pressure, c1.pressure);
+    let nonzero_r1: Vec<(usize, [f64; 3])> =
+        r1.reaction.iter().enumerate().filter(|(_, f)| f.iter().any(|v| *v != 0.0)).map(|(i, f)| (i, *f)).collect();
+    assert_eq!(f0.reaction.len(), nonzero_r1.len());
+    for ((ia, fa), (ib, fb)) in f0.reaction.iter().zip(&nonzero_r1) {
+        assert_eq!(ia, ib);
+        for k in 0..3 {
+            assert!((fa[k] - fb[k]).abs() < 1e-9);
+        }
+    }
+    let upper_top = b.nodes(|x| near(x[2], 2.0));
+    for l in upper_top {
+        let i = r2.nodes.binary_search(&l).unwrap();
+        assert!((r2.displacement[i][0] - 0.05).abs() < 1e-12 && (r2.displacement[i][2] + 0.02).abs() < 1e-12);
+    }
+    // A step that holds everything still starts, in its frame zero, with the contact states the
+    // sliding step ended in (the nodes that slipped still report slip).
+    let mut s3 = Step::new(
+        "Hold",
+        Procedure::NonlinearStatic(NonlinearStatic {
+            continues_from: Some("Shear".into()),
+            initial_increment: 0.25,
+            max_increment: 0.25,
+            ..NonlinearStatic::default()
+        }),
+    );
+    for bc in ["hold_lower", "top_shear"] {
+        s3.boundary_conditions.insert(bc.into());
+    }
+    b.model.add_step(s3, None).unwrap();
+    let r3 = fieldcraft_solver::solve_nonlinear_from(&b.model, Some("Hold"), &Limits::default(), Some(&r2)).unwrap();
+    let start = &r3.nonlinear.as_ref().unwrap().frames[0].contacts[0];
+    assert_eq!(start.status, c2.status);
+    assert!(start.status.contains(&Status::Slip));
+    assert_eq!((start.normal_force, start.force), (c2.normal_force, c2.force));
 }

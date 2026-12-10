@@ -10,8 +10,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::fluid_regions::MAX_FV_PROBES;
 use crate::fluid_zones::curve_value;
-use crate::{Error, Friction, Model, Result, check_name, context, finite, positive, require};
+use crate::{Error, Friction, Model, Result, check_name, context, finite, nonnegative, positive, require};
 
 /// Most steps in a model.
 pub const MAX_STEPS: usize = 1000;
@@ -57,6 +58,80 @@ fn default_frames() -> u32 {
     10
 }
 
+/// A finite-volume flow step (`Procedure::FluidFv`): the fluid region `domain` from rest (or its initial velocity)
+/// to `end_time` (s). Left out, the time step is the largest stable one, the start-up ramp nine acoustic periods of
+/// the region and the force-coefficient reference derived from the region.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FluidFv {
+    pub domain: String,
+    pub end_time: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_step: Option<f64>,
+    /// Fields kept, evenly from `frames_from` (default 0) to the end.
+    #[serde(default = "default_frames")]
+    pub frames: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frames_from: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ramp: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<ForceReference>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub probes: Vec<[f64; 3]>,
+    /// The saved vorticity contour range: its symmetric bound, ±this multiple of U/D (the reference's speed over its
+    /// length), so it follows unit and size changes. None is the automatic range.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vorticity_range: Option<f64>,
+}
+
+/// What force coefficients are taken against: C = F / (½ ρ U² L D).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForceReference {
+    pub speed: f64,
+    pub length: f64,
+    pub depth: f64,
+}
+
+impl FluidFv {
+    pub fn validate(&self) -> Result<()> {
+        positive("end time", self.end_time)?;
+        if let Some(dt) = self.time_step {
+            positive("time step", dt)?;
+        }
+        if let Some(r) = self.ramp {
+            positive("the start-up ramp", r)?;
+        }
+        if !(1..=MAX_FLUID_FRAMES).contains(&self.frames) {
+            return Err(Error::Invalid(format!("a finite-volume step writes 1 to {MAX_FLUID_FRAMES} frames, got {}", self.frames)));
+        }
+        if let Some(t) = self.frames_from {
+            let from = nonnegative("the first frame time", t)?;
+            if from >= self.end_time {
+                return Err(Error::Invalid(format!("the first frame time {from} must be before the end time {}", self.end_time)));
+            }
+        }
+        if let Some(r) = self.reference {
+            positive("the reference speed", r.speed)?;
+            positive("the reference length", r.length)?;
+            positive("the reference depth", r.depth)?;
+        }
+        if self.probes.len() > MAX_FV_PROBES {
+            return Err(Error::Limit(format!("a finite-volume step samples at most {MAX_FV_PROBES} probes, got {}", self.probes.len())));
+        }
+        for p in &self.probes {
+            for c in p {
+                finite("a probe coordinate", *c)?;
+            }
+        }
+        if let Some(v) = self.vorticity_range {
+            positive("the saved vorticity range", v)?;
+        }
+        Ok(())
+    }
+}
+
 /// What a step solves.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -82,6 +157,9 @@ pub enum Procedure {
     },
     /// Transient dynamics by explicit time integration up to `end_time`.
     ExplicitDynamic(ExplicitDynamic),
+    /// Linear transient dynamics by implicit time integration (Newmark's average acceleration,
+    /// or the HHT-α method) in constant increments up to `end_time` ([`ImplicitDynamic`]).
+    ImplicitDynamic(ImplicitDynamic),
     /// Time-dependent incompressible flow in a fluid domain, from rest (or the domain's initial
     /// velocity) to `end_time`, or for `steps` time steps of `time_step` (exactly one of the two
     /// lengths). The solver picks the time step when `time_step` is left out. `frames` velocity
@@ -148,11 +226,13 @@ pub enum Procedure {
         #[serde(default = "second_order")]
         order: u8,
     },
-    /// The electromagnetic response to the modes its waveguide ports send in: at `points`
-    /// frequencies spaced evenly from `start_hz` to `stop_hz`, the field with
-    /// curl (1/μᵣ) curl E − k₀² εᵣ E = 0 inside, each port driven in turn and the others matched,
-    /// and the S-matrix of the ports, on Nédélec edge elements of `order` 1 or 2
-    /// (docs/rfc/0001-phase3-driven.md). The elements are tetrahedra; every material in use has
+    /// The electromagnetic response to the modes its waveguide ports send in, or to its sources
+    /// (dipole and plane wave loads): at `points` frequencies spaced evenly from `start_hz` to
+    /// `stop_hz`, the field with curl (1/μᵣ) curl E − k₀² εᵣ E = −jωμ₀ J inside, on Nédélec edge
+    /// elements of `order` 1 or 2. With ports, each is driven in turn with the others matched,
+    /// and the step gives their S-matrix (docs/rfc/0001-phase3-driven.md); with sources, the
+    /// field radiates or scatters into open space through absorbing boundaries and matched layers
+    /// (docs/rfc/0001-phase4-open.md). The elements are tetrahedra; every material in use has
     /// electromagnetic properties.
     Driven {
         start_hz: f64,
@@ -170,6 +250,147 @@ pub enum Procedure {
     /// materials and follower pressure. Loads and prescribed displacements are the step's load
     /// factor times their values: a ramp from 0 to 1, or the step's load path.
     NonlinearStatic(NonlinearStatic),
+    /// The steady-state response to loads that vary harmonically in time, at each frequency of a
+    /// sweep ([`Harmonic`]), solved directly: (K(1 + iη) + iω(αM + βK + C) − ω²M) U = F.
+    Harmonic(Harmonic),
+    /// Linear 2D magnetostatics of a machine or actuator cross-section: nodal \(A_z\) on plane
+    /// elements, coil current density and piecewise-constant magnetization, \(\mathbf{B}=\nabla\times\mathbf{A}\),
+    /// force and torque by Maxwell stress (docs/rfc/0004-magnetostatics.md). Every material in use
+    /// has electromagnetic properties; the far field is a prescribed magnetic potential.
+    Magnetostatic {},
+    /// A finite-volume flow step of a fluid region ([`FluidFv`]): velocity, pressure and wall forces, always.
+    FluidFv(FluidFv),
+}
+
+/// Most frequencies a harmonic step's sweep takes: each is a factorization of the model.
+pub const MAX_HARMONIC_POINTS: u32 = 10_000;
+
+/// Most loads a harmonic step gives a phase of their own.
+pub const MAX_PHASES: usize = 1000;
+
+/// How the frequencies of a harmonic sweep are spaced from its start to its stop.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Spacing {
+    /// Evenly in frequency (the default).
+    #[default]
+    Linear,
+    /// Evenly in the logarithm of the frequency: a constant ratio from one to the next.
+    Log,
+}
+
+impl Spacing {
+    pub fn is_linear(&self) -> bool {
+        *self == Spacing::Linear
+    }
+}
+
+/// The phase of one load of a harmonic step: the load acts as F cos(ωt + φ), φ in radians (the
+/// model's angle unit); a load without one acts at phase 0.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoadPhase {
+    pub load: String,
+    pub phase: f64,
+}
+
+/// A steady-state harmonic step: every load of the step acts as F cos(ωt + φ) (φ its phase, 0
+/// unless `phases` gives one) at each of `points` frequencies from `start_hz` to `stop_hz`
+/// (cycles per time unit), spaced by `spacing`; the response u(t) = Re(U e^{iωt}) is found at
+/// each, with the step's damping and the model's dashpots. The boundary conditions hold their
+/// degrees of freedom at zero (a prescribed motion, base excitation, is not supported yet).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Harmonic {
+    pub start_hz: f64,
+    pub stop_hz: f64,
+    #[serde(default = "one_point")]
+    pub points: u32,
+    #[serde(default, skip_serializing_if = "Spacing::is_linear")]
+    pub spacing: Spacing,
+    #[serde(default, skip_serializing_if = "Damping::is_undamped")]
+    pub damping: Damping,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub phases: Vec<LoadPhase>,
+}
+
+impl Harmonic {
+    /// An undamped sweep of `points` frequencies, evenly spaced, with every load at phase 0.
+    pub fn new(start_hz: f64, stop_hz: f64, points: u32) -> Harmonic {
+        Harmonic { start_hz, stop_hz, points, spacing: Spacing::Linear, damping: Damping::default(), phases: Vec::new() }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        for f in [self.start_hz, self.stop_hz] {
+            if !(finite("frequency", f)? > 0.0 && f <= MAX_HZ) {
+                return Err(Error::Invalid(format!("a harmonic step's frequencies are above 0 and at most {MAX_HZ:e} Hz, got {f}")));
+            }
+        }
+        if !(1..=MAX_HARMONIC_POINTS).contains(&self.points) {
+            return Err(Error::Invalid(format!("a harmonic step takes 1 to {MAX_HARMONIC_POINTS} frequencies, got {}", self.points)));
+        }
+        let (start, stop, points) = (self.start_hz, self.stop_hz, self.points);
+        if start > stop {
+            return Err(Error::Invalid(format!("the frequency sweep {start}..{stop} is reversed: its start is above its stop")));
+        }
+        if points == 1 && start < stop {
+            return Err(Error::Invalid(format!("the frequency sweep {start}..{stop} needs at least 2 points, got 1")));
+        }
+        if points > 1 && start == stop {
+            return Err(Error::Invalid(format!("the frequency sweep {start}..{stop} is one frequency: give it 1 point, not {points}")));
+        }
+        self.damping.validate()?;
+        if self.phases.len() > MAX_PHASES {
+            return Err(Error::Limit(format!("a harmonic step gives at most {MAX_PHASES} loads a phase, got {}", self.phases.len())));
+        }
+        for (i, p) in self.phases.iter().enumerate() {
+            finite("phase", p.phase).map_err(|e| context("the phase of load", &p.load, e))?;
+            if self.phases.iter().take(i).any(|q| q.load == p.load) {
+                return Err(Error::Invalid(format!("load `{}` is given a phase twice", p.load)));
+            }
+        }
+        Ok(())
+    }
+
+    /// The sweep's frequencies (cycles per time unit), from the start to the stop (the stop
+    /// exactly), evenly spaced or, with [`Spacing::Log`], in a constant ratio.
+    pub fn frequencies(&self) -> Vec<f64> {
+        let n = self.points.max(1);
+        let last = f64::from(n - 1);
+        let linear = |k| self.start_hz + (self.stop_hz - self.start_hz) * (f64::from(k) / last);
+        match self.spacing {
+            Spacing::Linear => (0..n)
+                .map(|k| {
+                    if k == 0 {
+                        self.start_hz
+                    } else if k + 1 == n {
+                        self.stop_hz
+                    } else {
+                        linear(k)
+                    }
+                })
+                .collect(),
+            Spacing::Log => {
+                let (lo, hi) = (libm::log(self.start_hz), libm::log(self.stop_hz));
+                (0..n)
+                    .map(|k| {
+                        if k == 0 {
+                            self.start_hz
+                        } else if k + 1 == n {
+                            self.stop_hz
+                        } else {
+                            libm::exp(lo + (hi - lo) * (f64::from(k) / last))
+                        }
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    /// The phase of load `name` in radians (0 when the step gives it none).
+    pub fn phase(&self, name: &str) -> f64 {
+        self.phases.iter().find(|p| p.load == name).map_or(0.0, |p| p.phase)
+    }
 }
 
 /// The collision operator of a lattice Boltzmann fluid step.
@@ -670,6 +891,11 @@ pub struct NonlinearStatic {
     /// lengths in proportion. `None`: load control.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub arc_length: Option<ArcLength>,
+    /// An earlier nonlinear static step to continue from: starts from its final displacements,
+    /// stresses, material history and contact state instead of the undeformed, stress-free model.
+    /// `None` starts undeformed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub continues_from: Option<String>,
 }
 
 /// The constraint of an arc-length step.
@@ -767,6 +993,7 @@ impl Default for NonlinearStatic {
             load_paths: BTreeMap::new(),
             imperfection: None,
             arc_length: None,
+            continues_from: None,
         }
     }
 }
@@ -793,6 +1020,11 @@ impl NonlinearStatic {
             }
         }
         if let Some(imp) = &self.imperfection {
+            if self.continues_from.is_some() {
+                return Err(Error::Invalid(
+                    "a continued nonlinear static step keeps the geometry of the step it continues from; it cannot also apply an imperfection".into(),
+                ));
+            }
             if !(1..=MAX_MODES).contains(&imp.mode) {
                 return Err(Error::Invalid(format!("an imperfection takes mode 1 to {MAX_MODES}, got {}", imp.mode)));
             }
@@ -821,6 +1053,13 @@ impl NonlinearStatic {
         }
         if let Some(path) = &self.load_path {
             validate_load_path(path)?;
+            // What a continued step removes (loads, temperatures, supports) fades with the load
+            // factor, so a factor that falls or stops short would bring it back.
+            if self.continues_from.is_some() && !(path.windows(2).all(|w| w[1][1] >= w[0][1]) && path.last().map(|p| p[1]) == Some(1.0)) {
+                return Err(Error::Invalid(
+                    "a continued step's load path rises from 0 to 1: the loads, temperatures and supports it removes fade with the load factor, so a path that falls or stops short brings them back (give the loads that cycle their own `load_paths`)".into(),
+                ));
+            }
         }
         if self.load_paths.len() > MAX_LOAD_PATHS {
             return Err(Error::Limit(format!("a step gives at most {MAX_LOAD_PATHS} loads their own load path, got {}", self.load_paths.len())));
@@ -931,7 +1170,8 @@ impl Transient {
 ///
 /// Loads act in full from the start of the step; a displacement boundary condition with a value
 /// is reached at constant velocity over the step (value / `end_time`), a zero value holds the
-/// node. The step starts from the undeformed model at rest, apart from `initial_velocities`.
+/// node. A load or displacement that follows an amplitude ([`crate::amplitudes`]) is instead
+/// a(t) times its value at time t. The step starts from the undeformed model at rest, apart from `initial_velocities`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExplicitDynamic {
@@ -1103,6 +1343,205 @@ impl ExplicitDynamic {
     }
 }
 
+/// Most time increments an implicit dynamic step takes: each is a solve with the factored
+/// matrix and a product with the stiffness and the damping.
+pub const MAX_IMPLICIT_INCREMENTS: u64 = 1_000_000;
+
+/// The most numerically dissipative HHT-α parameter: α ∈ [−1/3, 0] keeps the method
+/// unconditionally stable and second-order accurate (Hilber, Hughes & Taylor 1977).
+pub const MIN_HHT_ALPHA: f64 = -1.0 / 3.0;
+
+/// Upper bound on Rayleigh and structural damping coefficients ([`Damping`]): keeps `C = αM + βK`
+/// and `ωC` (`ω ≤ 2π·10⁷⁶`) far below `√f64::MAX ≈ 1.3e154` across realistic matrix scales and unit
+/// changes, while remaining twenty orders of magnitude above any physical damping ratio.
+pub const MAX_DAMPING: f64 = 1e30;
+
+/// The damping of a step that has any, besides the model's dashpots (assembled by
+/// `Discrete::add_damping` in the solver): Rayleigh damping C = αM + βK (α per time unit, β a time)
+/// and structural (hysteretic) damping η, which makes the stiffness K(1 + iη). A mode of angular
+/// frequency ω_r is damped by ζ_r = α/(2ω_r) + βω_r/2, and by the loss factor η as by ζ_r = η/2 at
+/// its resonance (Craig & Kurdila, *Fundamentals of Structural Dynamics*, 2nd ed., Wiley 2006,
+/// §3.4 and §11.2). All zero by default: undamped. The harmonic step takes all three; a step in
+/// the time domain takes α and β alone ([`Damping::validate_viscous`], [`Damping::rayleigh`]):
+/// a loss factor has no meaning without a frequency.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Damping {
+    /// Mass-proportional Rayleigh coefficient α (per time unit).
+    pub alpha: f64,
+    /// Stiffness-proportional Rayleigh coefficient β (a time).
+    pub beta: f64,
+    /// Structural loss factor η.
+    pub structural: f64,
+}
+
+impl Damping {
+    /// Rayleigh damping C = αM + βK alone, no structural loss.
+    pub fn rayleigh(alpha: f64, beta: f64) -> Damping {
+        Damping { alpha, beta, structural: 0.0 }
+    }
+
+    pub fn is_undamped(&self) -> bool {
+        self.alpha == 0.0 && self.beta == 0.0 && self.structural == 0.0
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        for (what, v) in [("Rayleigh α", self.alpha), ("Rayleigh β", self.beta), ("structural loss factor", self.structural)] {
+            if !(0.0..=MAX_DAMPING).contains(&v) {
+                return Err(Error::Invalid(format!("the {what} is a number from 0 to {MAX_DAMPING:e}, got {v}")));
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Self::validate`] for a step in the time domain, which has no structural loss factor: a
+    /// nonzero `structural` is refused, naming the harmonic step as the one that takes it.
+    pub fn validate_viscous(&self) -> Result<()> {
+        self.validate()?;
+        if self.structural != 0.0 {
+            return Err(Error::Invalid(format!(
+                "the structural loss factor {} acts on a frequency response only (a harmonic step); a step in the time domain takes the Rayleigh α and β",
+                self.structural
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn no_hht(alpha: &f64) -> bool {
+    *alpha == 0.0
+}
+
+/// The settings of an implicit dynamic step: M ü + C u̇ + K u = F integrated from the undeformed
+/// model (at rest, apart from `initial_velocities`) to `end_time` in constant increments by the
+/// HHT-α method (Hilber, Hughes & Taylor 1977) with `hht_alpha` α ∈ [−1/3, 0], β = (1 − α)²/4 and
+/// γ = ½ − α; α = 0 is Newmark's average acceleration (β = ¼, γ = ½), which neither damps nor
+/// amplifies any mode. The step is linear: small displacements, elastic materials, C the step's
+/// Rayleigh `damping` plus the model's dashpots.
+///
+/// The step's loads act in full from the start (a step load, constant from t = 0⁺); the boundary
+/// conditions hold their degrees of freedom at zero (a prescribed motion is not supported yet).
+/// The increment taken is `end_time` / n with n = ⌈`end_time` / `increment`⌉, so the step ends
+/// exactly at `end_time`. Field frames are written every `output_interval` (a twentieth of the step
+/// by default) and history samples every `history_interval` (a thousandth by default), each
+/// rounded to a whole number of increments.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImplicitDynamic {
+    /// Duration of the step (time units of the unit system).
+    pub end_time: f64,
+    /// The time increment asked for (constant over the step).
+    pub increment: f64,
+    /// The HHT-α parameter, from −1/3 to 0 (0, Newmark's average acceleration, by default):
+    /// below 0 the method damps the modes the increment does not resolve.
+    #[serde(default, skip_serializing_if = "no_hht")]
+    pub hht_alpha: f64,
+    /// Rayleigh damping besides the model's dashpots; undamped by default (a structural loss
+    /// factor is refused in the time domain).
+    #[serde(default, skip_serializing_if = "Damping::is_undamped")]
+    pub damping: Damping,
+    /// Time between field frames (displacement, velocity, stress); by default a twentieth of the
+    /// step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_interval: Option<f64>,
+    /// Time between history samples (energies, momentum, constraint forces and the histories of
+    /// `history_nodes`); by default a thousandth of the step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_interval: Option<f64>,
+    /// A set whose nodes' displacement and velocity are recorded as histories.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_nodes: Option<String>,
+    /// Velocities of the nodes of sets at the start of the step (a node in several sets takes
+    /// the last one listed).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub initial_velocities: Vec<InitialVelocity>,
+}
+
+impl ImplicitDynamic {
+    /// A step of `end_time` in increments of `increment`, undamped, by the average acceleration
+    /// method, from rest.
+    pub fn new(end_time: f64, increment: f64) -> ImplicitDynamic {
+        ImplicitDynamic {
+            end_time,
+            increment,
+            hht_alpha: 0.0,
+            damping: Damping::default(),
+            output_interval: None,
+            history_interval: None,
+            history_nodes: None,
+            initial_velocities: Vec::new(),
+        }
+    }
+
+    /// The number of increments: ⌈`end_time` / `increment`⌉ (what is left of the division
+    /// within round-off is not one more).
+    pub fn increments(&self) -> u64 {
+        (self.end_time / self.increment - INCREMENT_ROUND_OFF).ceil().max(1.0) as u64
+    }
+
+    /// The increment taken: `end_time` over [`Self::increments`], at most `increment`.
+    pub fn time_increment(&self) -> f64 {
+        self.end_time / self.increments() as f64
+    }
+
+    /// Newmark's β and γ of the HHT-α method: β = (1 − α)²/4, γ = ½ − α.
+    pub fn newmark(&self) -> (f64, f64) {
+        let a = self.hht_alpha;
+        ((1.0 - a) * (1.0 - a) / 4.0, 0.5 - a)
+    }
+
+    /// The increments between field frames: the output interval in whole increments, at least 1.
+    pub fn output_stride(&self) -> u64 {
+        self.stride(self.output_interval.unwrap_or(self.end_time / 20.0))
+    }
+
+    /// The increments between history samples, at least 1.
+    pub fn history_stride(&self) -> u64 {
+        self.stride(self.history_interval.unwrap_or(self.end_time / DEFAULT_HISTORY_SAMPLES))
+    }
+
+    fn stride(&self, interval: f64) -> u64 {
+        let k = (interval / self.time_increment()).round();
+        if k.is_finite() && k >= 1.0 { (k as u64).min(self.increments()) } else { 1 }
+    }
+
+    /// The sets the step refers to.
+    pub fn sets(&self) -> impl Iterator<Item = &str> {
+        self.history_nodes.iter().map(String::as_str).chain(self.initial_velocities.iter().map(|v| v.set.as_str()))
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let end = positive("end time", self.end_time)?;
+        let dt = positive("time increment", self.increment)?;
+        if !(end / dt <= MAX_IMPLICIT_INCREMENTS as f64) {
+            return Err(Error::Invalid(format!("an implicit dynamic step takes at most {MAX_IMPLICIT_INCREMENTS} increments, got {}", end / dt)));
+        }
+        if !(MIN_HHT_ALPHA..=0.0).contains(&self.hht_alpha) {
+            return Err(Error::Invalid(format!("the HHT-α parameter is in [−1/3, 0] (unconditionally stable), got {}", self.hht_alpha)));
+        }
+        self.damping.validate_viscous()?;
+        for (what, interval, most) in
+            [("output interval", self.output_interval, MAX_FRAMES), ("history interval", self.history_interval, MAX_HISTORY_SAMPLES)]
+        {
+            if let Some(i) = interval {
+                positive(what, i)?;
+                if end / i > most {
+                    return Err(Error::Invalid(format!("the {what} {i} gives more than {most} samples over the step")));
+                }
+            }
+        }
+        if self.initial_velocities.len() > MAX_STEP_ITEMS {
+            return Err(Error::Limit(format!("a step lists at most {MAX_STEP_ITEMS} initial velocities")));
+        }
+        for v in &self.initial_velocities {
+            for c in v.velocity {
+                finite("initial velocity", c)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// A velocity given to the nodes of a set at the start of an explicit step.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1216,12 +1655,16 @@ impl Procedure {
             Procedure::Frequency { .. } => "frequency",
             Procedure::Buckle { .. } => "buckle",
             Procedure::ExplicitDynamic(_) => "explicit_dynamic",
+            Procedure::ImplicitDynamic(_) => "implicit_dynamic",
             Procedure::HeatTransfer { .. } => "heat_transfer",
             Procedure::CoupledTemperatureDisplacement {} => "coupled_temperature_displacement",
             Procedure::Fluid { .. } => "fluid",
             Procedure::NonlinearStatic(_) => "nonlinear_static",
             Procedure::Cavity { .. } => "cavity",
             Procedure::Driven { .. } => "driven",
+            Procedure::Harmonic(_) => "harmonic",
+            Procedure::Magnetostatic {} => "magnetostatic",
+            Procedure::FluidFv(_) => "fluid_fv",
         }
     }
 
@@ -1233,15 +1676,42 @@ impl Procedure {
         }
     }
 
+    /// The fluid region a finite-volume step solves in.
+    pub fn fluid_region(&self) -> Option<&str> {
+        match self {
+            Procedure::FluidFv(f) => Some(&f.domain),
+            _ => None,
+        }
+    }
+
+    /// Whether the procedure solves a fluid, on a lattice domain or a finite-volume region.
+    pub fn is_fluid(&self) -> bool {
+        self.fluid_domain().is_some() || self.fluid_region().is_some()
+    }
+
     /// Whether the procedure solves for the motion of the solids (not pure heat transfer or
     /// fluid flow).
     pub fn is_structural(&self) -> bool {
-        !matches!(self, Procedure::HeatTransfer { .. } | Procedure::Fluid { .. } | Procedure::Cavity { .. } | Procedure::Driven { .. })
+        !matches!(
+            self,
+            Procedure::HeatTransfer { .. }
+                | Procedure::Fluid { .. }
+                | Procedure::FluidFv(_)
+                | Procedure::Cavity { .. }
+                | Procedure::Driven { .. }
+                | Procedure::Magnetostatic {}
+        )
     }
 
-    /// Whether the procedure solves for the electric field.
+    /// Whether the procedure solves for the electric field (cavity, driven) or the magnetic
+    /// vector potential (magnetostatic).
     pub fn is_electromagnetic(&self) -> bool {
-        matches!(self, Procedure::Cavity { .. } | Procedure::Driven { .. })
+        matches!(self, Procedure::Cavity { .. } | Procedure::Driven { .. } | Procedure::Magnetostatic {})
+    }
+
+    /// Whether the procedure solves 2D magnetostatics (\(A_z\)).
+    pub fn is_magnetostatic(&self) -> bool {
+        matches!(self, Procedure::Magnetostatic {})
     }
 
     /// Whether the procedure solves for temperatures.
@@ -1251,7 +1721,7 @@ impl Procedure {
 
     /// Whether the procedure is transient dynamics (it needs mass; a free body is legitimate).
     pub fn is_dynamic(&self) -> bool {
-        matches!(self, Procedure::ExplicitDynamic(_))
+        matches!(self, Procedure::ExplicitDynamic(_) | Procedure::ImplicitDynamic(_))
     }
 
     /// The sets the procedure's own settings refer to.
@@ -1260,15 +1730,28 @@ impl Procedure {
             Procedure::ExplicitDynamic(e) => Some(e),
             _ => None,
         };
-        explicit.into_iter().flat_map(ExplicitDynamic::sets)
+        let implicit = match self {
+            Procedure::ImplicitDynamic(i) => Some(i),
+            _ => None,
+        };
+        explicit.into_iter().flat_map(ExplicitDynamic::sets).chain(implicit.into_iter().flat_map(ImplicitDynamic::sets))
     }
 
     pub fn validate(&self) -> Result<()> {
+        if let Procedure::ImplicitDynamic(i) = self {
+            return i.validate();
+        }
         if let Procedure::ExplicitDynamic(e) = self {
             return e.validate();
         }
         if let Procedure::NonlinearStatic(n) = self {
             return n.validate();
+        }
+        if let Procedure::Harmonic(h) = self {
+            return h.validate();
+        }
+        if let Procedure::FluidFv(f) = self {
+            return f.validate();
         }
         if let Procedure::Fluid { end_time, steps, time_step, frames, magic, sigma, ref steady, inlet_ramp, .. } = *self {
             if let Some(st) = steady {
@@ -1354,12 +1837,15 @@ impl Procedure {
     pub fn default_output(&self) -> BTreeSet<OutputVariable> {
         match self {
             Procedure::Static {} | Procedure::NonlinearStatic(_) => OutputVariable::ALL.into_iter().collect(),
-            Procedure::Frequency { .. } | Procedure::Buckle { .. } => [OutputVariable::Displacement].into_iter().collect(),
+            Procedure::Frequency { .. } | Procedure::Buckle { .. } | Procedure::Harmonic(_) => [OutputVariable::Displacement].into_iter().collect(),
             Procedure::ExplicitDynamic(_) => [OutputVariable::Displacement, OutputVariable::Stress].into_iter().collect(),
             // Velocity, pressure and wall forces, always.
-            Procedure::Fluid { .. } => BTreeSet::new(),
+            Procedure::Fluid { .. } | Procedure::FluidFv(_) => BTreeSet::new(),
             Procedure::HeatTransfer { .. } => [OutputVariable::Temperature, OutputVariable::HeatFlux].into_iter().collect(),
+            // As an explicit step's: the motion and the element stresses of each frame.
+            Procedure::ImplicitDynamic(_) => [OutputVariable::Displacement, OutputVariable::Stress].into_iter().collect(),
             Procedure::Cavity { .. } | Procedure::Driven { .. } => [OutputVariable::ElectricField].into_iter().collect(),
+            Procedure::Magnetostatic {} => [OutputVariable::MagneticPotential, OutputVariable::MagneticField].into_iter().collect(),
             Procedure::CoupledTemperatureDisplacement {} => {
                 OutputVariable::ALL.into_iter().chain([OutputVariable::Temperature, OutputVariable::HeatFlux]).collect()
             }
@@ -1383,6 +1869,10 @@ pub enum OutputVariable {
     HeatFlux,
     /// The electric field of each mode (electromagnetic steps).
     ElectricField,
+    /// Nodal magnetic vector potential \(A_z\) (magnetostatic steps).
+    MagneticPotential,
+    /// Magnetic field \(\mathbf{B}\) at the nodes and integration points (magnetostatic steps).
+    MagneticField,
 }
 
 impl OutputVariable {
@@ -1400,6 +1890,8 @@ impl OutputVariable {
             OutputVariable::Temperature => "temperature",
             OutputVariable::HeatFlux => "heat_flux",
             OutputVariable::ElectricField => "electric_field",
+            OutputVariable::MagneticPotential => "magnetic_potential",
+            OutputVariable::MagneticField => "magnetic_field",
         }
     }
 
@@ -1408,6 +1900,9 @@ impl OutputVariable {
         match self {
             OutputVariable::Temperature | OutputVariable::HeatFlux => procedure.is_thermal(),
             OutputVariable::ElectricField => procedure.is_electromagnetic(),
+            // A harmonic step keeps the complex displacements only.
+            OutputVariable::ReactionForce | OutputVariable::Stress | OutputVariable::Strain if matches!(procedure, Procedure::Harmonic(_)) => false,
+            OutputVariable::MagneticPotential | OutputVariable::MagneticField => procedure.is_magnetostatic(),
             _ => procedure.is_structural(),
         }
     }
@@ -1466,9 +1961,9 @@ impl Step {
     /// new procedure's default output and, for a fluid step, nothing active (a fluid step takes
     /// its conditions from its domain); between structural procedures the output and table stay.
     pub fn set_procedure(&mut self, procedure: Procedure) {
-        if procedure.fluid_domain().is_some() != self.procedure.fluid_domain().is_some() {
+        if procedure.is_fluid() != self.procedure.is_fluid() {
             self.output = procedure.default_output();
-            if procedure.fluid_domain().is_some() {
+            if procedure.is_fluid() {
                 self.boundary_conditions.clear();
                 self.loads.clear();
             }
@@ -1493,16 +1988,74 @@ pub struct StepInputs<'a> {
     ties: &'a BTreeMap<String, crate::Tie>,
     masses: &'a BTreeMap<String, crate::PointMass>,
     springs: &'a BTreeMap<String, crate::Spring>,
+    connectors: &'a BTreeMap<String, crate::Connector>,
     boundary_conditions: BTreeMap<&'a str, &'a crate::BoundaryCondition>,
     loads: BTreeMap<&'a str, &'a crate::Load>,
+    /// The amplitude each active load follows, by load name.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    load_amplitudes: BTreeMap<&'a str, &'a crate::Amplitude>,
+    /// The amplitude each active boundary condition follows, by condition name.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    boundary_condition_amplitudes: BTreeMap<&'a str, &'a crate::Amplitude>,
+    /// The gravity loads of the whole model, listed only when a hydrostatic pressure of the step
+    /// takes its gravity or up direction from them (`model_gravity`), whatever steps they are in.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    model_gravity: BTreeMap<&'a str, [f64; 3]>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     initial_fields: &'a BTreeMap<String, crate::InitialField>,
     fluid_domains: &'a BTreeMap<String, crate::FluidDomain>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    fluid_regions: &'a BTreeMap<String, crate::FluidRegion>,
+    /// The step as solved: without its display settings (a saved contour range), which change no result.
+    step: std::borrow::Cow<'a, Step>,
+    /// The buckling step whose mode perturbs the geometry, when `step` names one as its
+    /// `imperfection`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    imperfection: Option<Box<StepOwn<'a>>>,
+    /// What each earlier step of a `continues_from` chain reads of its own, nearest first. The
+    /// model-wide inputs above are written once, not per link.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    continues_from: Vec<StepOwn<'a>>,
+}
+
+/// What one step reads that is its own: the sets, boundary conditions and loads it uses.
+#[derive(Debug, Serialize)]
+struct StepOwn<'a> {
+    sets: BTreeMap<&'a str, &'a crate::Set>,
+    boundary_conditions: BTreeMap<&'a str, &'a crate::BoundaryCondition>,
+    loads: BTreeMap<&'a str, &'a crate::Load>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    load_amplitudes: BTreeMap<&'a str, &'a crate::Amplitude>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    boundary_condition_amplitudes: BTreeMap<&'a str, &'a crate::Amplitude>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    model_gravity: BTreeMap<&'a str, [f64; 3]>,
     step: &'a Step,
+    /// The buckling step whose mode perturbs the geometry, when `step` names one as its
+    /// `imperfection`: the step's result follows its inputs too.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    imperfection: Option<Box<StepOwn<'a>>>,
 }
 
 /// What a step that takes no initial fields reads of them.
 static NO_FIELDS: BTreeMap<String, crate::InitialField> = BTreeMap::new();
+
+impl Step {
+    /// The step as its solve reads it: display settings (a finite-volume step's saved vorticity range) cleared, so changing
+    /// them leaves its result current.
+    fn as_solved(&self) -> std::borrow::Cow<'_, Step> {
+        match &self.procedure {
+            Procedure::FluidFv(f) if f.vorticity_range.is_some() => {
+                let mut step = self.clone();
+                if let Procedure::FluidFv(f) = &mut step.procedure {
+                    f.vorticity_range = None;
+                }
+                std::borrow::Cow::Owned(step)
+            }
+            _ => std::borrow::Cow::Borrowed(self),
+        }
+    }
+}
 
 impl Model {
     /// What solving step `name` reads: the mesh, the materials, sections, interactions and every
@@ -1512,11 +2065,21 @@ impl Model {
     /// in). `None` when there is no such step.
     pub fn step_inputs(&self, name: &str) -> Option<StepInputs<'_>> {
         let step = self.step(name)?;
+        let own = self.step_own(step);
+        let mut continues_from = Vec::new();
+        let mut cursor = step;
+        while let Procedure::NonlinearStatic(n) = &cursor.procedure
+            && let Some(pred) = &n.continues_from
+            && continues_from.len() < self.steps.len()
+        {
+            cursor = self.step(pred)?;
+            continues_from.push(self.step_own(cursor));
+        }
         Some(StepInputs {
             nodes: &self.nodes,
             elements: &self.elements,
             classification: &self.classification,
-            sets: self.sets.iter().filter(|(n, _)| self.step_uses_set(step, n)).map(|(n, s)| (n.as_str(), s)).collect(),
+            sets: own.sets,
             materials: &self.materials,
             sections: &self.sections,
             reference_points: &self.reference_points,
@@ -1525,6 +2088,29 @@ impl Model {
             ties: &self.ties,
             masses: &self.masses,
             springs: &self.springs,
+            connectors: &self.connectors,
+            boundary_conditions: own.boundary_conditions,
+            loads: own.loads,
+            load_amplitudes: own.load_amplitudes,
+            boundary_condition_amplitudes: own.boundary_condition_amplitudes,
+            model_gravity: own.model_gravity,
+            initial_fields: if crate::initial::acts_in(&step.procedure) { &self.initial_fields } else { &NO_FIELDS },
+            fluid_domains: &self.fluid_domains,
+            fluid_regions: &self.fluid_regions,
+            step: step.as_solved(),
+            imperfection: own.imperfection,
+            continues_from,
+        })
+    }
+
+    fn step_own<'a>(&'a self, step: &'a Step) -> StepOwn<'a> {
+        let reads_model_gravity = self
+            .loads
+            .iter()
+            .filter(|(n, _)| step.loads.contains(*n))
+            .any(|(_, l)| matches!(l, crate::Load::HydrostaticPressure { gravity, up, .. } if gravity.is_none() || up.is_none()));
+        StepOwn {
+            sets: self.sets.iter().filter(|(n, _)| self.step_uses_set(step, n)).map(|(n, s)| (n.as_str(), s)).collect(),
             boundary_conditions: self
                 .boundary_conditions
                 .iter()
@@ -1532,10 +2118,34 @@ impl Model {
                 .map(|(n, b)| (n.as_str(), b))
                 .collect(),
             loads: self.loads.iter().filter(|(n, _)| step.loads.contains(*n)).map(|(n, l)| (n.as_str(), l)).collect(),
-            initial_fields: if crate::initial::acts_in(&step.procedure) { &self.initial_fields } else { &NO_FIELDS },
-            fluid_domains: &self.fluid_domains,
+            load_amplitudes: step.loads.iter().filter_map(|l| self.amplitude_of_load(l).map(|a| (l.as_str(), a))).collect(),
+            boundary_condition_amplitudes: step
+                .boundary_conditions
+                .iter()
+                .filter_map(|b| self.amplitude_of_boundary_condition(b).map(|a| (b.as_str(), a)))
+                .collect(),
+            model_gravity: if reads_model_gravity {
+                self.loads
+                    .iter()
+                    .filter_map(|(n, l)| match l {
+                        crate::Load::Gravity { acceleration, .. } => Some((n.as_str(), *acceleration)),
+                        _ => None,
+                    })
+                    .collect()
+            } else {
+                BTreeMap::new()
+            },
             step,
-        })
+            imperfection: match &step.procedure {
+                Procedure::NonlinearStatic(n) => n
+                    .imperfection
+                    .as_ref()
+                    .and_then(|i| self.step(&i.step))
+                    .filter(|b| matches!(b.procedure, Procedure::Buckle { .. }))
+                    .map(|b| Box::new(self.step_own(b))),
+                _ => None,
+            },
+        }
     }
 
     /// The steps in analysis order.
@@ -1565,7 +2175,11 @@ impl Model {
             }
         };
         if !wanted(&step.procedure) {
-            return Err(Error::Invalid(format!("step `{}` is a {} step, not a {what} one", step.name, step.procedure.name())));
+            let mut message = format!("step `{}` is a {} step, not a {what} one", step.name, step.procedure.name());
+            if what == "nonlinear static" {
+                message.push_str(": edit its procedure to nonlinear_static (model.step.edit), or solve it with the linear static solver");
+            }
+            return Err(Error::Invalid(message));
         }
         Ok(step)
     }
@@ -1578,7 +2192,7 @@ impl Model {
         self.steps.iter_mut().find(|s| s.name == name).ok_or_else(|| Error::NotFound(format!("step `{name}`")))
     }
 
-    fn check_step(&self, step: &Step) -> Result<()> {
+    fn check_step(&self, step: &Step, at: usize) -> Result<()> {
         if let Some(label) = &step.label
             && (label.chars().count() > MAX_STEP_LABEL || label.chars().any(char::is_control))
         {
@@ -1588,15 +2202,26 @@ impl Model {
         for set in step.procedure.sets() {
             require(&self.sets, "set", set).map_err(|e| context("step", &step.name, e))?;
         }
+        // A fluid step takes its conditions from its domain or region and always writes its flow fields.
+        let no_conditions = |what: &str| -> Result<()> {
+            if step.boundary_conditions.is_empty() && step.loads.is_empty() && step.output.is_empty() {
+                return Ok(());
+            }
+            Err(context(
+                "step",
+                &step.name,
+                Error::Invalid(format!(
+                    "a fluid step takes its conditions from its {what} and always writes velocity, pressure and wall forces: list no boundary conditions, loads or output"
+                )),
+            ))
+        };
         if let Some(domain) = step.procedure.fluid_domain() {
             require(&self.fluid_domains, "fluid domain", domain).map_err(|e| context("step", &step.name, e))?;
-            if !(step.boundary_conditions.is_empty() && step.loads.is_empty() && step.output.is_empty()) {
-                return Err(context(
-                    "step",
-                    &step.name,
-                    Error::Invalid("a fluid step takes its conditions from its fluid domain and always writes velocity, pressure and wall forces: list no boundary conditions, loads or output".into()),
-                ));
-            }
+            no_conditions("fluid domain")?;
+        }
+        if let Some(region) = step.procedure.fluid_region() {
+            require(&self.fluid_regions, "fluid region", region).map_err(|e| context("step", &step.name, e))?;
+            no_conditions("fluid region")?;
         }
         for b in &step.boundary_conditions {
             require(&self.boundary_conditions, "boundary condition", b).map_err(|e| context("step", &step.name, e))?;
@@ -1604,10 +2229,54 @@ impl Model {
         for l in &step.loads {
             require(&self.loads, "load", l).map_err(|e| context("step", &step.name, e))?;
         }
-        if let Procedure::NonlinearStatic(n) = &step.procedure
-            && let Some(name) = n.load_paths.keys().find(|l| !step.loads.contains(*l))
+        if let Procedure::NonlinearStatic(n) = &step.procedure {
+            if let Some(name) = n.load_paths.keys().find(|l| !step.loads.contains(*l)) {
+                return Err(context("step", &step.name, Error::Invalid(format!("load `{name}` has a load path but the step does not list it"))));
+            }
+            if let Some(pred_name) = &n.continues_from {
+                if pred_name == &step.name {
+                    return Err(context("step", &step.name, Error::Invalid("cannot continue from itself".into())));
+                }
+                let pred_idx = self.step_index(pred_name).map_err(|e| context("step", &step.name, e))?;
+                if pred_idx >= at {
+                    return Err(context("step", &step.name, Error::Invalid(format!("continues from `{pred_name}`, which does not come before it"))));
+                }
+                let pred = self.steps.get(pred_idx).ok_or_else(|| Error::NotFound(format!("step `{pred_name}`")))?;
+                let Procedure::NonlinearStatic(pn) = &pred.procedure else {
+                    return Err(context(
+                        "step",
+                        &step.name,
+                        Error::Invalid(format!(
+                            "continues from `{pred_name}`, which is a {} step, not a nonlinear_static one",
+                            pred.procedure.name()
+                        )),
+                    ));
+                };
+                if pn.nonlinear_geometry != n.nonlinear_geometry {
+                    return Err(context(
+                        "step",
+                        &step.name,
+                        Error::Invalid(format!(
+                            "continues from `{pred_name}`, so both must agree on `nonlinear_geometry` ({} vs {})",
+                            pn.nonlinear_geometry, n.nonlinear_geometry
+                        )),
+                    ));
+                }
+                if let Some(name) = n.load_paths.keys().find(|l| pred.loads.contains(*l)) {
+                    return Err(context(
+                        "step",
+                        &step.name,
+                        Error::Invalid(format!(
+                            "continues from `{pred_name}` where load `{name}` is already active; `load_paths` only applies to loads starting in this step"
+                        )),
+                    ));
+                }
+            }
+        }
+        if let Procedure::Harmonic(h) = &step.procedure
+            && let Some(p) = h.phases.iter().find(|p| !step.loads.contains(&p.load))
         {
-            return Err(context("step", &step.name, Error::Invalid(format!("load `{name}` has a load path but the step does not list it"))));
+            return Err(context("step", &step.name, Error::Invalid(format!("load `{}` has a phase but the step does not list it", p.load))));
         }
         Ok(())
     }
@@ -1621,18 +2290,52 @@ impl Model {
         if self.steps.len() >= MAX_STEPS {
             return Err(Error::Limit(format!("a model holds at most {MAX_STEPS} steps")));
         }
-        self.check_step(&step)?;
         let at = match before {
             Some(b) => self.step_index(b)?,
             None => self.steps.len(),
         };
+        self.check_step(&step, at)?;
         self.steps.insert(at, step);
         Ok(())
     }
 
     /// Replace a step's definition (procedure, output and table entries), keeping its place.
     pub fn replace_step(&mut self, step: Step) -> Result<()> {
-        self.check_step(&step)?;
+        let at = self.step_index(&step.name)?;
+        self.check_step(&step, at)?;
+        for later in self.steps.iter().skip(at + 1) {
+            if let Procedure::NonlinearStatic(ln) = &later.procedure
+                && ln.continues_from.as_deref() == Some(step.name.as_str())
+            {
+                let Procedure::NonlinearStatic(n) = &step.procedure else {
+                    return Err(context(
+                        "step",
+                        &later.name,
+                        Error::Invalid(format!("continues from `{}`, so `{}` must remain a nonlinear_static step", step.name, step.name)),
+                    ));
+                };
+                if n.nonlinear_geometry != ln.nonlinear_geometry {
+                    return Err(context(
+                        "step",
+                        &later.name,
+                        Error::Invalid(format!(
+                            "continues from `{}`, so both must agree on `nonlinear_geometry` ({} vs {})",
+                            step.name, n.nonlinear_geometry, ln.nonlinear_geometry
+                        )),
+                    ));
+                }
+                if let Some(load) = ln.load_paths.keys().find(|l| step.loads.contains(*l)) {
+                    return Err(context(
+                        "step",
+                        &later.name,
+                        Error::Invalid(format!(
+                            "continues from `{}` where load `{load}` would be active; `load_paths` only applies to loads starting in `{}`",
+                            step.name, later.name
+                        )),
+                    ));
+                }
+            }
+        }
         let name = step.name.clone();
         *self.step_mut(&name)? = step;
         Ok(())
@@ -1640,6 +2343,20 @@ impl Model {
 
     pub fn remove_step(&mut self, name: &str) -> Result<()> {
         let i = self.step_index(name)?;
+        let referrers: Vec<String> = self
+            .steps
+            .iter()
+            .filter_map(|s| {
+                if let Procedure::NonlinearStatic(n) = &s.procedure
+                    && (n.continues_from.as_deref() == Some(name) || n.imperfection.as_ref().is_some_and(|imp| imp.step == name))
+                {
+                    Some(format!("step `{}`", s.name))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        crate::not_in_use("step", name, referrers)?;
         self.steps.remove(i);
         Ok(())
     }
@@ -1662,11 +2379,32 @@ impl Model {
     /// Make a load active or inactive in a step.
     pub fn set_load_active(&mut self, step: &str, name: &str, active: bool) -> Result<()> {
         require(&self.loads, "load", name)?;
+        if active {
+            for later in &self.steps {
+                if let Procedure::NonlinearStatic(ln) = &later.procedure
+                    && ln.continues_from.as_deref() == Some(step)
+                    && ln.load_paths.contains_key(name)
+                {
+                    return Err(context(
+                        "step",
+                        &later.name,
+                        Error::Invalid(format!(
+                            "continues from `{step}` where load `{name}` would be active; `load_paths` only applies to loads starting in `{}`",
+                            later.name
+                        )),
+                    ));
+                }
+            }
+        }
         let step = self.step_mut(step)?;
         switch(&mut step.loads, name, active);
         // A load the step no longer lists takes its own load path with it.
         if !active && let Procedure::NonlinearStatic(n) = &mut step.procedure {
             n.load_paths.remove(name);
+        }
+        // And its phase.
+        if !active && let Procedure::Harmonic(h) = &mut step.procedure {
+            h.phases.retain(|p| p.load != name);
         }
         Ok(())
     }
@@ -1731,6 +2469,39 @@ mod tests {
             assert!(bad.validate().is_err(), "{bad:?}");
         }
         assert!(port(Target::Set("in".into()), 1).is_electromagnetic());
+    }
+
+    #[test]
+    fn open_boundaries_and_sources_validate() {
+        let set = || Target::Set("out".into());
+        assert!(BoundaryCondition::Absorbing { target: set() }.validate().is_ok());
+        assert!(BoundaryCondition::Absorbing { target: Target::ReferencePoint("RP".into()) }.validate().is_err());
+        let layer = |reflection| BoundaryCondition::MatchedLayer { target: set(), reflection };
+        assert!(layer(1e-6).validate().is_ok() && layer(1e-6).is_electromagnetic() && layer(1e-6).dofs().list().is_empty());
+        for r in [0.0, 1.0, -1e-6, f64::NAN, f64::INFINITY] {
+            assert!(layer(r).validate().is_err(), "{r}");
+        }
+        assert!(BoundaryCondition::MatchedLayer { target: Target::ReferencePoint("RP".into()), reflection: 1e-6 }.validate().is_err());
+
+        let dipole = |point, moment| crate::Load::Dipole { point, moment };
+        assert!(dipole([0.0; 3], [0.0, 0.0, 1e-3]).validate().is_ok() && dipole([0.0; 3], [0.0, 0.0, 1e-3]).is_electromagnetic());
+        for (p, m) in [([0.0; 3], [0.0; 3]), ([f64::NAN, 0.0, 0.0], [1.0, 0.0, 0.0]), ([0.0; 3], [f64::INFINITY, 0.0, 0.0])] {
+            assert!(dipole(p, m).validate().is_err(), "{p:?} {m:?}");
+        }
+        let wave = |direction, field| crate::Load::PlaneWave { direction, field };
+        assert!(wave([0.0, 0.0, -2.0], [1.0, 0.0, 0.0]).validate().is_ok());
+        assert!(wave([1.0, 1.0, 0.0], [1e300, -1e300, 0.0]).validate().is_ok(), "no square overflows");
+        assert!(wave([1.0, 0.0, 0.0], [0.0, 1e200, 0.0]).validate().is_ok(), "across");
+        for (d, e) in [
+            ([0.0; 3], [1.0, 0.0, 0.0]),
+            ([0.0, 0.0, 1.0], [0.0; 3]),
+            ([0.0, 0.0, 1.0], [1.0, 0.0, 1e-3]),
+            ([1.0, 0.0, 0.0], [1e-200, 1e200, 0.0]),
+            ([0.0, 0.0, f64::NAN], [1.0, 0.0, 0.0]),
+        ] {
+            assert!(wave(d, e).validate().is_err(), "{d:?} {e:?}");
+        }
+        assert_eq!(wave([0.0, 0.0, 1.0], [1.0, 0.0, 0.0]).kind(), "plane_wave");
     }
 
     #[test]
@@ -1931,6 +2702,40 @@ mod tests {
         assert!(plain.get("load_paths").is_none());
     }
 
+    /// A hydrostatic pressure without `gravity` or `up` reads the model's gravity loads, in the
+    /// step or not: changing one changes the step's inputs (so a solved result is stale), and
+    /// only then.
+    #[test]
+    fn step_inputs_hold_the_gravity_a_hydrostatic_pressure_reads() {
+        let hydrostatic = |gravity, up| crate::Load::HydrostaticPressure { set: "s".into(), density: 1000.0, level: 1.0, gravity, up };
+        let inputs = |m: &Model| serde_json::to_string(&m.step_inputs("Static").unwrap()).unwrap();
+        let g = |a: [f64; 3]| crate::Load::Gravity { acceleration: a, set: None };
+        // Whether changing the gravity `g`, which no step lists, changes the inputs of "Static".
+        let changes = |water: Option<crate::Load>| {
+            let mut m = Model::default();
+            m.add_set("s", Set { nodes: vec![1], ..Set::default() }).unwrap();
+            m.add_load("g", g([0.0, 0.0, -9.81])).unwrap();
+            let mut step = Step::new("Static", Procedure::Static {});
+            if let Some(w) = water {
+                m.add_load("water", w).unwrap();
+                step.loads.insert("water".into());
+            }
+            m.add_step(step, None).unwrap();
+            let before = inputs(&m);
+            m.replace_load("g", g([0.0, -9.81, 0.0])).unwrap();
+            before != inputs(&m)
+        };
+        assert!(changes(Some(hydrostatic(None, None))), "gravity and up from the model");
+        assert!(changes(Some(hydrostatic(Some(9.81), None))), "up from the model");
+        assert!(changes(Some(hydrostatic(None, Some([0.0, 0.0, 1.0])))), "gravity from the model");
+        assert!(!changes(Some(hydrostatic(Some(9.81), Some([0.0, 0.0, 1.0])))), "both given");
+        assert!(!changes(None), "no hydrostatic pressure");
+        // Without the case, the serialized inputs name no model gravity.
+        let mut m = Model::default();
+        m.add_step(Step::new("Static", Procedure::Static {}), None).unwrap();
+        assert!(!inputs(&m).contains("model_gravity"));
+    }
+
     /// A load path names a load of its step; switching the load off drops its path.
     #[test]
     fn load_paths_name_loads_of_their_step() {
@@ -1973,5 +2778,336 @@ mod tests {
         let coupled: Procedure = serde_json::from_value(serde_json::json!({"type": "coupled_temperature_displacement"})).unwrap();
         assert!(coupled.is_thermal() && coupled.default_output().contains(&OutputVariable::Stress));
         assert_eq!(coupled.name(), "coupled_temperature_displacement");
+    }
+
+    /// A harmonic sweep is bounded, ordered and damped by non-negative numbers; its defaults are
+    /// one point, even spacing and no damping, and it writes displacements.
+    #[test]
+    fn a_harmonic_sweep_is_bounded() {
+        let p: Procedure = serde_json::from_value(serde_json::json!({"type": "harmonic", "start_hz": 10, "stop_hz": 10})).unwrap();
+        assert_eq!(p, Procedure::Harmonic(Harmonic::new(10.0, 10.0, 1)));
+        assert_eq!(p.name(), "harmonic");
+        assert!(p.validate().is_ok() && p.is_structural() && !p.is_thermal() && !p.is_electromagnetic() && !p.is_dynamic());
+        assert_eq!(p.default_output(), [OutputVariable::Displacement].into_iter().collect());
+        // It keeps displacements only: asking for anything else warns (check).
+        let computed: Vec<bool> = OutputVariable::ALL.iter().map(|v| v.computed_by(&p)).collect();
+        assert_eq!(computed, [true, false, false, false]);
+        // Written without its defaults, read back the same.
+        let written = serde_json::to_value(&p).unwrap();
+        assert_eq!(written, serde_json::json!({"type": "harmonic", "start_hz": 10.0, "stop_hz": 10.0, "points": 1}));
+        let full = serde_json::json!({
+            "type": "harmonic", "start_hz": 1, "stop_hz": 100, "points": 3, "spacing": "log",
+            "damping": {"alpha": 0.5, "beta": 1e-4, "structural": 0.02}, "phases": [{"load": "push", "phase": 1.5}]
+        });
+        let p: Procedure = serde_json::from_value(full).unwrap();
+        let Procedure::Harmonic(h) = &p else { panic!("{p:?}") };
+        assert_eq!(serde_json::from_value::<Procedure>(serde_json::to_value(&p).unwrap()).unwrap(), p);
+        assert_eq!((h.phase("push"), h.phase("other")), (1.5, 0.0));
+        assert!(serde_json::from_value::<Procedure>(serde_json::json!({"type": "harmonic", "start_hz": 1, "stop_hz": 2, "dt": 1})).is_err());
+        assert!(
+            serde_json::from_value::<Procedure>(serde_json::json!({"type": "harmonic", "start_hz": 1, "stop_hz": 2, "damping": {"zeta": 1}}))
+                .is_err()
+        );
+
+        let sweep = |start_hz, stop_hz, points| Harmonic::new(start_hz, stop_hz, points);
+        for h in [sweep(1.0, 1.0, 1), sweep(1.0, 2.0, 2), sweep(1e-3, MAX_HZ, MAX_HARMONIC_POINTS)] {
+            assert!(h.validate().is_ok(), "{h:?}");
+        }
+        let damped = |alpha, beta, structural| Harmonic { damping: Damping { alpha, beta, structural }, ..sweep(1.0, 2.0, 2) };
+        let phased = |phases: &[(&str, f64)]| Harmonic {
+            phases: phases.iter().map(|(load, phase)| LoadPhase { load: load.to_string(), phase: *phase }).collect(),
+            ..sweep(1.0, 2.0, 2)
+        };
+        for h in [
+            sweep(0.0, 1.0, 2),
+            sweep(-1.0, 1.0, 2),
+            sweep(f64::NAN, 1.0, 2),
+            sweep(1.0, f64::INFINITY, 2),
+            sweep(1.0, 2.0 * MAX_HZ, 2),
+            // Reversed, one point over a range, several points at one frequency.
+            sweep(2.0, 1.0, 2),
+            sweep(1.0, 2.0, 1),
+            sweep(1.0, 1.0, 2),
+            sweep(1.0, 2.0, 0),
+            sweep(1.0, 2.0, MAX_HARMONIC_POINTS + 1),
+            damped(-1.0, 0.0, 0.0),
+            damped(0.0, -1e-9, 0.0),
+            damped(0.0, 0.0, f64::NAN),
+            damped(0.0, 0.0, 2.0 * MAX_DAMPING),
+            phased(&[("push", f64::INFINITY)]),
+            phased(&[("push", 0.5), ("push", 1.0)]),
+        ] {
+            assert!(Procedure::Harmonic(h.clone()).validate().is_err(), "{h:?}");
+        }
+    }
+
+    /// The one damping type serves the frequency and the time domain: Rayleigh α and β alone for a
+    /// step without a frequency, the same bounds, a loss factor refused there by name.
+    #[test]
+    fn damping_serves_the_harmonic_and_the_time_domain() {
+        assert_eq!(Damping::rayleigh(2.0, 1e-6), Damping { alpha: 2.0, beta: 1e-6, structural: 0.0 });
+        assert!(Damping::default().is_undamped() && !Damping::rayleigh(0.0, 1e-6).is_undamped());
+        for ok in [Damping::default(), Damping::rayleigh(2.0, 1e-6), Damping::rayleigh(MAX_DAMPING, 0.0)] {
+            assert!(ok.validate_viscous().is_ok() && ok.validate().is_ok(), "{ok:?}");
+        }
+        let loss = Damping { structural: 0.02, ..Damping::rayleigh(1.0, 0.0) };
+        assert!(loss.validate().is_ok());
+        let e = loss.validate_viscous().unwrap_err().to_string();
+        assert!(e.contains("structural loss factor 0.02") && e.contains("harmonic"), "{e}");
+        for bad in [Damping::rayleigh(-1.0, 0.0), Damping::rayleigh(0.0, f64::NAN), Damping::rayleigh(2.0 * MAX_DAMPING, 0.0)] {
+            assert!(bad.validate_viscous().is_err() && bad.validate().is_err(), "{bad:?}");
+        }
+    }
+    /// The sweep's frequencies: evenly spaced, or in a constant ratio, ending on the stop exactly.
+    #[test]
+    fn harmonic_frequencies_are_spaced_from_start_to_stop() {
+        assert_eq!(Harmonic::new(10.0, 30.0, 5).frequencies(), [10.0, 15.0, 20.0, 25.0, 30.0]);
+        assert_eq!(Harmonic::new(7.0, 7.0, 1).frequencies(), [7.0]);
+        // 1, 10, 100, 1000 Hz: a ratio of 10 from one to the next.
+        let log = Harmonic { spacing: Spacing::Log, ..Harmonic::new(1.0, 1000.0, 4) }.frequencies();
+        for (f, want) in log.iter().zip([1.0, 10.0, 100.0, 1000.0]) {
+            assert!((f - want).abs() <= 1e-12 * want, "{log:?}");
+        }
+        assert_eq!(log.last(), Some(&1000.0));
+        // Wide logarithmic span where stop_hz / start_hz would overflow f64::MAX must stay finite.
+        let wide = Harmonic { spacing: Spacing::Log, ..Harmonic::new(1e-250, 1e76, 3) }.frequencies();
+        assert_eq!(wide[0], 1e-250);
+        assert_eq!(wide[2], 1e76);
+        assert!(wide[1].is_finite() && (wide[1] / 1e-87 - 1.0).abs() < 1e-12, "{wide:?}");
+    }
+
+    /// A phase names a load of its step; switching the load off drops its phase.
+    #[test]
+    fn phases_name_loads_of_their_step() {
+        let mut m = Model::default();
+        m.add_set("s", Set { nodes: vec![1], ..Set::default() }).unwrap();
+        m.add_load("q", crate::Load::Pressure { set: "s".into(), magnitude: 1.0 }).unwrap();
+        let h = Harmonic { phases: vec![LoadPhase { load: "q".into(), phase: 0.25 }], ..Harmonic::new(1.0, 2.0, 2) };
+        let e = m.add_step(Step::new("Bad", Procedure::Harmonic(h.clone())), None).unwrap_err().to_string();
+        assert!(e.contains("load `q` has a phase but the step does not list it"), "{e}");
+        let mut step = Step::new("Shake", Procedure::Harmonic(h));
+        step.loads.insert("q".into());
+        m.add_step(step, None).unwrap();
+        // A renamed load keeps its phase.
+        m.rename(crate::rename::Kind::Load, "q", "push").unwrap();
+        let Some(Procedure::Harmonic(h)) = m.step("Shake").map(|s| &s.procedure) else { panic!("step") };
+        assert_eq!(h.phases, [LoadPhase { load: "push".into(), phase: 0.25 }]);
+        m.set_load_active("Shake", "push", false).unwrap();
+        let Some(Procedure::Harmonic(h)) = m.step("Shake").map(|s| &s.procedure) else { panic!("step") };
+        assert!(h.phases.is_empty());
+    }
+
+    /// An implicit dynamic step: its defaults (average acceleration, undamped, a twentieth of
+    /// the step between frames), its increments, Newmark's β and γ of its HHT-α, and every bound.
+    #[test]
+    fn implicit_dynamic_procedures() {
+        let p: Procedure = serde_json::from_value(serde_json::json!({"type": "implicit_dynamic", "end_time": 1, "increment": 0.01})).unwrap();
+        assert_eq!(p, Procedure::ImplicitDynamic(ImplicitDynamic::new(1.0, 0.01)));
+        assert_eq!(p.name(), "implicit_dynamic");
+        assert!(p.validate().is_ok() && p.is_dynamic() && p.is_structural() && !p.is_thermal() && !p.is_electromagnetic());
+        assert_eq!(p.default_output(), [OutputVariable::Displacement, OutputVariable::Stress].into_iter().collect());
+        // Written without its defaults, read back the same.
+        assert_eq!(serde_json::to_value(&p).unwrap(), serde_json::json!({"type": "implicit_dynamic", "end_time": 1.0, "increment": 0.01}));
+        let full = serde_json::json!({
+            "type": "implicit_dynamic", "end_time": 2, "increment": 0.1, "hht_alpha": -0.1, "damping": {"alpha": 0.5, "beta": 1e-4},
+            "output_interval": 0.4, "history_interval": 0.2, "history_nodes": "tip", "initial_velocities": [{"set": "all", "velocity": [1, 0, 0]}]
+        });
+        let p: Procedure = serde_json::from_value(full).unwrap();
+        assert_eq!(serde_json::from_value::<Procedure>(serde_json::to_value(&p).unwrap()).unwrap(), p);
+        assert_eq!(p.sets().collect::<Vec<_>>(), ["tip", "all"]);
+        let Procedure::ImplicitDynamic(d) = &p else { panic!("{p:?}") };
+        // HHT-α: β = (1 − α)²/4 = 0.3025, γ = ½ − α = 0.6; α = 0 is β = ¼, γ = ½.
+        let (beta, gamma) = d.newmark();
+        assert!((beta - 0.3025).abs() < 1e-15 && (gamma - 0.6).abs() < 1e-15, "{beta} {gamma}");
+        assert_eq!(ImplicitDynamic::new(1.0, 0.1).newmark(), (0.25, 0.5));
+        // 20 increments of 0.1; frames every 4, history every 2.
+        assert_eq!((d.increments(), d.output_stride(), d.history_stride()), (20, 4, 2));
+        for bad in [json_step(serde_json::json!({"dt": 1})), json_step(serde_json::json!({"damping": {"zeta": 0.1}}))] {
+            assert!(serde_json::from_value::<Procedure>(bad).is_err());
+        }
+        // ⌈1 / 0.3⌉ = 4 increments of 0.25; round-off left of a division is not one more.
+        let d = ImplicitDynamic::new(1.0, 0.3);
+        assert_eq!((d.increments(), d.time_increment()), (4, 0.25));
+        assert_eq!(ImplicitDynamic::new(0.3, 0.1).increments(), 3);
+        // A twentieth of the step between frames by default, a thousandth between history
+        // samples (here less than an increment: every increment), never more than the step.
+        let d = ImplicitDynamic::new(1.0, 0.01);
+        assert_eq!((d.output_stride(), d.history_stride()), (5, 1));
+        let d = ImplicitDynamic { output_interval: Some(0.024), history_interval: Some(5.0), ..ImplicitDynamic::new(1.0, 0.01) };
+        assert_eq!((d.output_stride(), d.history_stride()), (2, 100));
+
+        let base = ImplicitDynamic::new(1.0, 0.01);
+        for bad in [
+            ImplicitDynamic::new(-1.0, 0.01),
+            ImplicitDynamic::new(1.0, 0.0),
+            ImplicitDynamic::new(f64::INFINITY, 0.01),
+            ImplicitDynamic::new(1e300, 1e-300),
+            ImplicitDynamic::new(2.0, 1e-6),
+            ImplicitDynamic { hht_alpha: 0.1, ..base.clone() },
+            ImplicitDynamic { hht_alpha: -0.34, ..base.clone() },
+            ImplicitDynamic { hht_alpha: f64::NAN, ..base.clone() },
+            ImplicitDynamic { damping: Damping::rayleigh(-1.0, 0.0), ..base.clone() },
+            ImplicitDynamic { damping: Damping::rayleigh(0.0, f64::NAN), ..base.clone() },
+            ImplicitDynamic { damping: Damping::rayleigh(f64::INFINITY, 0.0), ..base.clone() },
+            ImplicitDynamic { damping: Damping { structural: 0.02, ..Damping::rayleigh(1.0, 0.0) }, ..base.clone() },
+            ImplicitDynamic { output_interval: Some(1e-300), ..base.clone() },
+            ImplicitDynamic { history_interval: Some(-1.0), ..base.clone() },
+            ImplicitDynamic { initial_velocities: vec![InitialVelocity { set: "s".into(), velocity: [f64::NAN, 0.0, 0.0] }], ..base.clone() },
+        ] {
+            assert!(Procedure::ImplicitDynamic(bad.clone()).validate().is_err(), "{bad:?}");
+        }
+        // The bounds themselves are taken.
+        for good in [
+            ImplicitDynamic { hht_alpha: MIN_HHT_ALPHA, ..base.clone() },
+            ImplicitDynamic { damping: Damping::rayleigh(MAX_DAMPING, 0.0), ..base.clone() },
+            ImplicitDynamic::new(1.0, 1.0 / MAX_IMPLICIT_INCREMENTS as f64),
+        ] {
+            assert!(good.validate().is_ok(), "{good:?}");
+        }
+    }
+
+    /// An implicit dynamic step's JSON with `extra` fields added.
+    fn json_step(extra: serde_json::Value) -> serde_json::Value {
+        let mut v = serde_json::json!({"type": "implicit_dynamic", "end_time": 1, "increment": 0.1});
+        if let (Some(o), Some(e)) = (v.as_object_mut(), extra.as_object()) {
+            o.extend(e.clone());
+        }
+        v
+    }
+
+    #[test]
+    fn continued_nonlinear_steps_validate_order_geometry_rename_and_inputs() {
+        let mut m = Model::default();
+        m.add_set("s", Set { nodes: vec![1], ..Set::default() }).unwrap();
+        m.add_load("p", crate::Load::Pressure { set: "s".into(), magnitude: 1.0 }).unwrap();
+        m.add_load("q", crate::Load::Pressure { set: "s".into(), magnitude: 2.0 }).unwrap();
+        m.add_step(Step::new("Lin", Procedure::Static {}), None).unwrap();
+        let mut s1 = Step::new("Preload", Procedure::NonlinearStatic(NonlinearStatic { nonlinear_geometry: false, ..NonlinearStatic::default() }));
+        s1.loads.insert("p".into());
+        m.add_step(s1, None).unwrap();
+        let cont = |from: &str| NonlinearStatic { nonlinear_geometry: false, continues_from: Some(from.into()), ..NonlinearStatic::default() };
+        // Invalid targets: self, missing, non-nonlinear_static, later step, mismatched geometry, imperfection, scheduled preload.
+        assert!(m.add_step(Step::new("SelfRef", Procedure::NonlinearStatic(cont("SelfRef"))), None).is_err());
+        assert!(m.add_step(Step::new("Missing", Procedure::NonlinearStatic(cont("Nope"))), None).is_err());
+        assert!(m.add_step(Step::new("FromLin", Procedure::NonlinearStatic(cont("Lin"))), None).is_err());
+        assert!(m.add_step(Step::new("Before", Procedure::NonlinearStatic(cont("Preload"))), Some("Preload")).is_err());
+        let mismatch = NonlinearStatic { nonlinear_geometry: true, continues_from: Some("Preload".into()), ..NonlinearStatic::default() };
+        assert!(m.add_step(Step::new("Mismatch", Procedure::NonlinearStatic(mismatch)), None).is_err());
+        let with_imp = NonlinearStatic { imperfection: Some(Imperfection { step: "Lin".into(), mode: 1, scale: 0.1 }), ..cont("Preload") };
+        assert!(m.add_step(Step::new("Imp", Procedure::NonlinearStatic(with_imp)), None).is_err());
+        let mut sched = Step::new(
+            "Sched",
+            Procedure::NonlinearStatic(NonlinearStatic {
+                load_paths: BTreeMap::from([("p".to_string(), vec![[0.0, 0.0], [1.0, 1.0]])]),
+                ..cont("Preload")
+            }),
+        );
+        sched.loads.insert("p".into());
+        assert!(m.add_step(sched, None).is_err());
+
+        // Valid continuation.
+        let mut s2 = Step::new("Service", Procedure::NonlinearStatic(cont("Preload")));
+        s2.loads.insert("p".into());
+        s2.loads.insert("q".into());
+        m.add_step(s2, None).unwrap();
+
+        // Preload cannot be removed, nor switched to nonlinear_geometry=true, while Service continues from it.
+        assert!(matches!(m.remove_step("Preload"), Err(Error::InUse(_))));
+        assert!(
+            m.replace_step(Step::new(
+                "Preload",
+                Procedure::NonlinearStatic(NonlinearStatic { nonlinear_geometry: true, ..NonlinearStatic::default() })
+            ))
+            .is_err()
+        );
+        // Step inputs of Service include Preload's inputs.
+        let before = serde_json::to_vec(&m.step_inputs("Service").unwrap()).unwrap();
+        m.replace_load("p", crate::Load::Pressure { set: "s".into(), magnitude: 5.0 }).unwrap();
+        let after = serde_json::to_vec(&m.step_inputs("Service").unwrap()).unwrap();
+        assert_ne!(before, after);
+        // A load only the predecessor uses counts too: Service's own loads do not change.
+        m.add_load("r", crate::Load::Pressure { set: "s".into(), magnitude: 3.0 }).unwrap();
+        m.set_load_active("Preload", "r", true).unwrap();
+        let before = serde_json::to_vec(&m.step_inputs("Service").unwrap()).unwrap();
+        m.replace_load("r", crate::Load::Pressure { set: "s".into(), magnitude: 7.0 }).unwrap();
+        let after = serde_json::to_vec(&m.step_inputs("Service").unwrap()).unwrap();
+        assert_ne!(before, after);
+        // Rename Preload -> Tighten rewrites Service.continues_from.
+        m.rename(crate::rename::Kind::Step, "Preload", "Tighten").unwrap();
+        let Procedure::NonlinearStatic(sn) = &m.step("Service").unwrap().procedure else { panic!() };
+        assert_eq!(sn.continues_from.as_deref(), Some("Tighten"));
+    }
+
+    /// A chain writes the model-wide inputs once, not once per link.
+    #[test]
+    fn a_continuation_chain_writes_the_shared_inputs_once() {
+        let mut m = Model::default();
+        for label in 1..=300 {
+            m.set_node(label, [f64::from(label), 0.0, 0.0]).unwrap();
+        }
+        let nonlinear = |from: Option<&str>| {
+            Procedure::NonlinearStatic(NonlinearStatic {
+                nonlinear_geometry: false,
+                continues_from: from.map(Into::into),
+                ..NonlinearStatic::default()
+            })
+        };
+        m.add_step(Step::new("A", nonlinear(None)), None).unwrap();
+        m.add_step(Step::new("B", nonlinear(Some("A"))), None).unwrap();
+        m.add_step(Step::new("C", nonlinear(Some("B"))), None).unwrap();
+        let size = |name: &str| serde_json::to_vec(&m.step_inputs(name).unwrap()).unwrap().len();
+        // Three links cost their step definitions, not three copies of the 300 nodes.
+        assert!(size("C") < size("A") + size("A") / 4, "{} vs {}", size("C"), size("A"));
+        assert!(size("A") < size("B") && size("B") < size("C"));
+    }
+
+    /// The step an imperfection takes its mode from is an input of the step and of everything
+    /// that continues from it; a step that does not use it is not.
+    #[test]
+    fn an_imperfect_chain_follows_its_buckling_step() {
+        let mut m = Model::default();
+        m.add_set("s", Set { nodes: vec![1], ..Set::default() }).unwrap();
+        m.add_load("p", crate::Load::Pressure { set: "s".into(), magnitude: 1.0 }).unwrap();
+        m.add_load("q", crate::Load::Pressure { set: "s".into(), magnitude: 2.0 }).unwrap();
+        let mut buck = Step::new("Buck", Procedure::Buckle { modes: 1, shift: None });
+        buck.loads.insert("p".into());
+        m.add_step(buck, None).unwrap();
+        let imperfect = NonlinearStatic {
+            nonlinear_geometry: false,
+            imperfection: Some(Imperfection { step: "Buck".into(), mode: 1, scale: 0.1 }),
+            ..NonlinearStatic::default()
+        };
+        m.add_step(Step::new("Root", Procedure::NonlinearStatic(imperfect)), None).unwrap();
+        let kid = NonlinearStatic { nonlinear_geometry: false, continues_from: Some("Root".into()), ..NonlinearStatic::default() };
+        m.add_step(Step::new("Kid", Procedure::NonlinearStatic(kid)), None).unwrap();
+        m.add_step(Step::new("Other", Procedure::NonlinearStatic(NonlinearStatic { nonlinear_geometry: false, ..NonlinearStatic::default() })), None)
+            .unwrap();
+        let inputs = |m: &Model, name: &str| serde_json::to_vec(&m.step_inputs(name).unwrap()).unwrap();
+        let before: Vec<Vec<u8>> = ["Root", "Kid", "Other"].iter().map(|n| inputs(&m, n)).collect();
+        m.replace_load("p", crate::Load::Pressure { set: "s".into(), magnitude: 9.0 }).unwrap();
+        let after: Vec<Vec<u8>> = ["Root", "Kid", "Other"].iter().map(|n| inputs(&m, n)).collect();
+        assert_ne!(before[0], after[0], "the root's mode changed");
+        assert_ne!(before[1], after[1], "so did everything continued from it");
+        assert_eq!(before[2], after[2], "a step with no imperfection does not read the buckling step");
+    }
+
+    /// A continued step's load path rises from 0 to 1: what the step removes fades with the load
+    /// factor, so a path that falls or stops short would bring it back.
+    #[test]
+    fn a_continued_step_takes_a_rising_load_path_only() {
+        let step = |path: &[[f64; 2]], from: Option<&str>| NonlinearStatic {
+            load_path: Some(path.to_vec()),
+            continues_from: from.map(Into::into),
+            ..NonlinearStatic::default()
+        };
+        let cyclic = [[0.0, 0.0], [0.5, 1.0], [1.0, 0.0]];
+        let short = [[0.0, 0.0], [1.0, 0.5]];
+        let rising = [[0.0, 0.0], [0.5, 0.2], [0.8, 0.2], [1.0, 1.0]];
+        for path in [&cyclic[..], &short[..]] {
+            assert!(step(path, None).validate().is_ok(), "an independent step cycles freely");
+            let e = step(path, Some("A")).validate().unwrap_err().to_string();
+            assert!(e.contains("rises from 0 to 1"), "{e}");
+        }
+        assert!(step(&rising, Some("A")).validate().is_ok());
     }
 }

@@ -12,7 +12,7 @@ use crate::{CommandKind, CommandSpec, EngineError, Result, Session, StepResult};
 pub const PATH: CommandSpec = CommandSpec {
     id: "results.path",
     label: "Path Plot",
-    params: r#"{"step":"Load","field":"stress_xx","points":[[20,5,20],[80,5,20]],"samples":101,"frame":null,"mode":null,"path":"top-fibre.csv"} — interpolate the existing nodal scalar field with the containing solid element's shape functions along 2 to 1000 reference-coordinate polyline points, at equally spaced arc-length stations (2 to 10000 samples, default 101). Supports tet4/tet10/wedge6/pyramid5/hex8/hex20, including curved quadratic geometry; shell, beam, rod and 2D elements in the model are left out. Outside elements gives null, never nearest-node values; unresolved inverse searches are errors. Shared faces use the lowest element label. Stale results, unavailable intermediate fields and categorical contact_status are refused. Nonlinear stored frames give displacements, and stress and contact fields where the step saved them; temperature requires omitted/null frame. `frame` is from 0 and `mode` from 1; omitted/null frame selects the final state, and omitted/null mode selects mode 1. Optional CSV is distance,x,y,z,value in the same display units as the reply, with empty values at gaps. Replies {step,field,distance,xyz,values,elements,units}. The index is cached per exact result/definition; caps are 500000 mesh elements, 2000000 result nodes, 96 MiB index allocations, 4096 candidates per station, 2000000 total BVH visits, 14000000 separately capped construction basis/enclosure work units and 4000000 query basis/enclosure work units. Construction and sampling report progress and support cancellation."#,
+    params: r#"{"step":"Load","field":"stress_xx","points":[[20,5,20],[80,5,20]],"samples":101,"frame":null,"mode":null,"path":"top-fibre.csv"} — interpolate the existing nodal scalar field with the containing solid element's shape functions along 2 to 1000 reference-coordinate polyline points, at equally spaced arc-length stations (2 to 10000 samples, default 101). Supports tet4/tet10/wedge6/pyramid5/pyramid13/hex8/hex20, including curved quadratic geometry; shell, beam, rod and 2D elements in the model are left out. Outside elements gives null, never nearest-node values; unresolved inverse searches are errors. Shared faces use the lowest element label. Stale results, unavailable intermediate fields and categorical contact_status are refused. Nonlinear stored frames give displacements, and stress and contact fields where the step saved them; temperature requires omitted/null frame. `frame` is from 0 and `mode` from 1; omitted/null frame selects the final state, and omitted/null mode selects mode 1. Optional CSV is distance,x,y,z,value in the same display units as the reply, with empty values at gaps. Replies {step,field,distance,xyz,values,elements,units}. The index is cached per exact result/definition; caps are 500000 mesh elements, 2000000 result nodes, 96 MiB index allocations, 4096 candidates per station, 2000000 total BVH visits, 14000000 separately capped construction basis/enclosure work units and 4000000 query basis/enclosure work units. Construction and sampling report progress and support cancellation."#,
     form: Some(super::forms::RESULTS_PATH),
     kind: CommandKind::Session,
     requires: &[crate::requirement::Requirement::Result],
@@ -101,7 +101,27 @@ fn pick(result: &StepResult, field: Field, p: &Value) -> Result<Pick> {
                 return Err(EngineError::invalid("frame", "no such explicit field frame"));
             }
         }
+        Kind::Harmonic(h) => {
+            if mode.is_some() {
+                return Err(EngineError::invalid("mode", "harmonic results have frequencies, not modes (pick one with `frame`)"));
+            }
+            let k = frame.unwrap_or_else(|| h.frames.len().saturating_sub(1));
+            if h.frames.get(k).is_none() {
+                return Err(EngineError::invalid("frame", format!("must be from 0 to {}", h.frames.len().saturating_sub(1))));
+            }
+        }
         Kind::Fluid(_) => return Err(EngineError::invalid("step", "path plots currently interpolate solid nodal fields; fluid fields are per cell")),
+        Kind::FluidFv(_) => {
+            return Err(EngineError::invalid("step", "path plots currently interpolate solid nodal fields; finite-volume fields are per cell"));
+        }
+        Kind::Magnetostatic(_) => {
+            if mode.is_some() {
+                return Err(EngineError::invalid("mode", "magnetostatic results have no modes"));
+            }
+            if frame.is_some() {
+                return Err(EngineError::invalid("frame", "magnetostatic results have one state"));
+            }
+        }
     }
     if !Field::available(result).any(|f| f == field) {
         return Err(EngineError::invalid("field", "field is not available for this solved step"));
@@ -125,7 +145,7 @@ pub(super) fn path_index(s: &mut Session, step: &str, result: &Arc<StepResult>) 
 
 fn path(s: &mut Session, p: &Value) -> Result<Value> {
     fieldcraft_model::progress::check()?;
-    let step = step_for(s, p, Want::Any)?;
+    let step = step_for(s, p, Want::Mesh("results.path"))?;
     let result = current_result(s, &step)?;
     let field_id = p.get("field").filter(|v| !v.is_null()).ok_or_else(|| EngineError::param("field", crate::schema::ProblemKind::Required))?;
     let field = field_id.as_str().and_then(Field::parse).ok_or_else(|| EngineError::invalid("field", "use a supported nodal contour field id"))?;
@@ -356,6 +376,7 @@ mod tests {
                     load_factor: 0.0,
                     displacement: vec![[0.0; 3]; r.nodes.len()],
                     reaction: vec![],
+                    reference_points: vec![],
                     stress: vec![],
                     contacts: vec![],
                 },
@@ -363,6 +384,7 @@ mod tests {
                     load_factor: 0.5,
                     displacement: vec![[0.0; 3]; r.nodes.len()],
                     reaction: vec![],
+                    reference_points: vec![],
                     stress: vec![[5.0e6, 0.0, 0.0, 0.0, 0.0, 0.0]; r.nodes.len()],
                     contacts: vec![],
                 },
@@ -481,6 +503,7 @@ mod tests {
                     load_factor: 1.0,
                     displacement: vec![[0.0; 3]; count],
                     reaction: vec![],
+                    reference_points: vec![],
                     stress: vec![],
                     contacts: vec![],
                 },
@@ -488,6 +511,7 @@ mod tests {
                     load_factor: 1.0,
                     displacement: vec![[0.0001, 0.0, 0.0]; count],
                     reaction: vec![],
+                    reference_points: vec![],
                     stress: vec![],
                     contacts: vec![],
                 },
@@ -658,6 +682,54 @@ mod tests {
         for value in reply["values"].as_array().unwrap() {
             let si = s.units().to_si(Quantity::HeatFlux, value.as_f64().unwrap()).unwrap();
             assert!((si - 1250.0).abs() < 1e-7, "{si}");
+        }
+    }
+
+    #[test]
+    fn tet10_and_tet4_blocks_resolve_interior_and_surface_paths() {
+        for kind in ["tet10", "tet4"] {
+            let setup = json!([
+                {"command": "model.units", "params": {"system": "mm-t-s-N-MPa"}},
+                {"command": "mesh.block", "params": {
+                    "body": "Box",
+                    "kind": kind,
+                    "divisions": [2, 1, 2],
+                    "corners": [[0,0,0],[1000,0,0],[1000,500,0],[0,500,0],[0,0,750],[1000,0,750],[1000,500,750],[0,500,750]]
+                }},
+                {"command": "model.set.create", "params": {"name": "all", "geometry": [{"body": "Box"}]}},
+                {"command": "model.material.create", "params": {"name": "Mat", "elastic": {"type": "isotropic", "young": 1000, "poisson": 0}, "density": 1}},
+                {"command": "model.section.create", "params": {"name": "s", "set": "all", "material": "Mat", "kind": {"type": "solid"}}},
+                {"command": "model.step.create", "params": {"name": "Modes", "procedure": {"type": "frequency", "modes": 7}}},
+                {"command": "solve.frequency", "params": {}}
+            ]);
+            let mut s = Session::default();
+            s.run_script(&setup).unwrap();
+
+            for (points, samples) in [
+                (json!([[100, 250, 300], [900, 250, 300]]), 11),
+                (json!([[100, 100, 100], [100.001, 100, 100]]), 2),
+                (json!([[700, 300, 500], [700.001, 300, 500]]), 2),
+                (json!([[899, 0, 300], [899.001, 0, 300]]), 2),
+                (json!([[900, 0, 300.00007], [900.001, 0, 300.00007]]), 2),
+                (json!([[100, 0, 300], [900, 0, 300]]), 11),
+            ] {
+                let reply = s
+                    .execute("results.path", &json!({"step": "Modes", "field": "displacement", "mode": 7, "samples": samples, "points": points}))
+                    .unwrap();
+                let values = reply["values"].as_array().unwrap();
+                assert_eq!(values.len(), samples, "{kind} {points:?}");
+                assert!(values.iter().all(|v| v.as_f64().is_some_and(f64::is_finite)), "{kind} {points:?}: {values:?}");
+            }
+
+            let gap = s
+                .execute(
+                    "results.path",
+                    &json!({"step": "Modes", "field": "displacement", "mode": 7, "samples": 2, "points": [[-10, 250, 300], [100, 250, 300]]}),
+                )
+                .unwrap();
+            let gap_values = gap["values"].as_array().unwrap();
+            assert!(gap_values[0].is_null(), "{kind}: {gap_values:?}");
+            assert!(gap_values[1].as_f64().is_some_and(f64::is_finite), "{kind}: {gap_values:?}");
         }
     }
 }

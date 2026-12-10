@@ -31,7 +31,7 @@
 # nightly run on `develop` (ci.yml, 03:23 UTC) starts this workflow when it completes (the
 # `workflow_run` trigger). packaging/nightly.sh builds that run's commit, and skips the night when
 # the run failed (a red develop), when it is the weekly macOS-oracle run, or when the commit is the
-# newest nightly's. That run already passed the full gate, the heavy tests and the oracle, so a
+# newest nightly's. That run already passed the full gate and the oracle, so a
 # nightly reuses its result: the verify jobs do not run again. The same packaging jobs build
 # version `<MAJOR.MINOR.PATCH>-nightly.<YYYYMMDD>.<run>.<attempt>` of that commit, and the
 # `release` job signs SHA256SUMS.txt as for a release and PUBLISHES the pre-release
@@ -153,8 +153,10 @@ jobs:
           echo "### FieldCraft v$VERSION (\`${SHA::9}\`)" >>"$GITHUB_STEP_SUMMARY"
 
   # The full gate, the heavy tests and the oracle on Linux and macOS: the `release` job needs them,
-  # so a release never drafts or signs a commit that fails any of them. Each restores the cache of
-  # its ci.yml counterpart on develop (same shared-key), so it starts warm.
+  # so a release never drafts or signs a commit that fails any of them. verify-ci and verify-oracle
+  # restore the cache of their ci.yml counterpart on develop (same shared-key), so they start warm.
+  # The `heavy` cache is saved only by heavy.yml (monthly), so verify-heavy may start cold or stale
+  # (rust-cache has no cross-key fallback); so does nightly-tests.yml, which never saves.
   verify-ci:
     name: Verify (cargo xtask ci)
     # A nightly reuses CI's nightly run of the same commit (packaging/nightly.sh).
@@ -190,7 +192,8 @@ jobs:
     # A nightly reuses CI's nightly run of the same commit (packaging/nightly.sh).
     if: github.event_name != 'workflow_run'
     runs-on: blacksmith-16vcpu-ubuntu-2404
-    timeout-minutes: 60
+    # A cold build takes about 12 minutes; the heavy tests themselves ran past 45 by v0.10.1.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@1.99.1  # the version in rust-toolchain.toml
@@ -218,7 +221,9 @@ jobs:
           - os: macos-15
             cache: oracle-macos
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
+    # Caches are saved on main only, so a dry run from another branch builds cold: about
+    # 110 minutes of compiling on macos-15 before the cases run (v0.10.1 dry run).
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@1.99.1  # the version in rust-toolchain.toml
@@ -237,8 +242,9 @@ jobs:
     # The secrets' environment: `release` on main and for a nightly only (the version job).
     environment: ${{ needs.version.outputs.environment }}
     runs-on: macos-15
-    # A cold release build with thin LTO takes about an hour; a warm one far less.
-    timeout-minutes: 120
+    # A cold release build with thin LTO (every dry run from a branch other than main) ran past
+    # two hours in the v0.10.1 dry run; a warm one takes about 90 minutes.
+    timeout-minutes: 180
     outputs:
       signing: ${{ steps.package.outputs.signing }}
     env:
@@ -293,7 +299,7 @@ jobs:
     # The secrets' environment: `release` on main and for a nightly only (the version job).
     environment: ${{ needs.version.outputs.environment }}
     runs-on: ubuntu-22.04
-    timeout-minutes: 90
+    timeout-minutes: 120
     env:
       FIELDCRAFT_VERSION: ${{ needs.version.outputs.version }}
       # The .deb and .rpm builders (both MIT), pinned.
@@ -377,10 +383,9 @@ jobs:
           path: dist/release/*
           if-no-files-found: error
 
-  # Not yet part of the release: the `release` job neither waits for it nor attaches its bundle
-  # (the artifact name is outside `release-*`) until a dry run has built it, so a failure here costs
-  # no draft and no signature. It runs on every release run and dry run, and uploads the bundle as
-  # the `flatpak-x86_64` workflow artifact (docs/releasing.md, "Flatpak repository").
+  # Part of the release since 0.10.1: the `release` job waits for it and attaches the bundle (in
+  # SHA256SUMS.txt), which the Flatpak repository on Pages then serves (docs/releasing.md,
+  # "Flatpak repository").
   flatpak:
     name: Flatpak x86_64
     needs: version
@@ -420,7 +425,7 @@ jobs:
         run: packaging/linux/flatpak-bundle.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: flatpak-x86_64
+          name: release-flatpak-x86_64
           path: dist/release/*.flatpak
           if-no-files-found: error
 
@@ -465,10 +470,11 @@ jobs:
     name: Draft release, nightly or dry-run artifacts
     # The only job that publishes anything: it waits for every verify and packaging job, but a
     # nightly, whose verify jobs reuse CI's nightly run and are skipped (packaging/nightly.sh).
-    needs: [version, verify-ci, verify-heavy, verify-oracle, macos, linux, windows]
+    needs: [version, verify-ci, verify-heavy, verify-oracle, macos, linux, flatpak, windows]
     if: >-
       !cancelled() && needs.version.outputs.build == 'true' &&
-      needs.macos.result == 'success' && needs.linux.result == 'success' && needs.windows.result == 'success' &&
+      needs.macos.result == 'success' && needs.linux.result == 'success' && needs.flatpak.result == 'success' &&
+      needs.windows.result == 'success' &&
       (needs.version.outputs.nightly == 'true' ||
         (needs.verify-ci.result == 'success' && needs.verify-heavy.result == 'success' && needs.verify-oracle.result == 'success'))
     # The secrets' environment: `release` on main and for a nightly only (the version job).
@@ -516,11 +522,13 @@ jobs:
           cp -- "fieldcraft-$VERSION-linux-x86_64.tar.gz" fieldcraft-linux-x86_64.tar.gz
           cp -- "fieldcraft-$VERSION.x86_64.rpm" fieldcraft-linux-x86_64.rpm
           cp -- "fieldcraft_${VERSION}_amd64.deb" fieldcraft-linux-x86_64.deb
+          cp -- "fieldcraft-$VERSION-linux-x86_64.flatpak" fieldcraft-linux-x86_64.flatpak
       - name: Check the set and write the checksums
         run: |
           for f in "fieldcraft-$VERSION-macos-aarch64.dmg" "fieldcraft-cli-$VERSION-macos-aarch64.zip" \
             "fieldcraft-$VERSION-linux-x86_64.tar.gz" "fieldcraft-$VERSION-linux-x86_64.AppImage" \
             "fieldcraft_${VERSION}_amd64.deb" "fieldcraft-$VERSION.x86_64.rpm" \
+            "fieldcraft-$VERSION-linux-x86_64.flatpak" \
             "fieldcraft-$VERSION-windows-x64.zip" THIRD-PARTY-LICENSES.txt; do
             test -s "artifacts/$f" || { echo "::error::missing $f"; exit 1; }
           done
@@ -567,7 +575,7 @@ jobs:
           fi
           # A nightly says what it is first (docs/releasing.md, "Nightly builds").
           if [ "$NIGHTLY" = true ]; then
-            printf '%s\n\n' "**Nightly build** of \`develop\` at \`${SHA::9}\`, which passed [CI's nightly run]($GATE) (the full gate, the heavy tests and the oracle). Nightlies are for trying what is coming; the newest $NIGHTLY_KEEP are kept. FieldCraft installed from a nightly is offered newer nightlies and newer releases; one installed from a release is never offered a nightly." >notes.md
+            printf '%s\n\n' "**Nightly build** of \`develop\` at \`${SHA::9}\`, which passed [CI's nightly run]($GATE) (the full gate and the oracle). Nightlies are for trying what is coming; the newest $NIGHTLY_KEEP are kept. FieldCraft installed from a nightly is offered newer nightlies and newer releases; one installed from a release is never offered a nightly." >notes.md
           fi
           awk -v v="$VERSION" -v m="$macos" -v u="$updates" '{ gsub(/\{version\}/, v); gsub(/\{macos_signing\}/, m); gsub(/\{update_signing\}/, u); print }' \
             .github/release-notes.md >>notes.md

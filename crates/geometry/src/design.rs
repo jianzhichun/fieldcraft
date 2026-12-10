@@ -10,8 +10,8 @@ use solidcraft_kernel::{KernelError, guard};
 
 use crate::{Face, Result, Shape};
 
-/// The grid centres are matched on, relative to their spread.
-const GRID: f64 = 1e-6; // unit-factors: relative to the spread
+/// The grid centres are ordered on, relative to their spread (or a body's size).
+pub(crate) const GRID: f64 = 1e-6; // unit-factors: relative to the spread
 
 /// Largest design file opened (SolidCraft's own limit).
 pub const MAX_DESIGN_BYTES: usize = solidcraft_io::MAX_DESIGN_BYTES;
@@ -28,6 +28,12 @@ pub struct Design {
     pub errors: Vec<FeatureError>,
     /// The partitions applied ([`Design::partitioned`]), in order; empty for the design as opened.
     pub cuts: Vec<crate::partition::CutReport>,
+    /// Part and sub-assembly instances placed from the design's occurrences or STEP tree.
+    pub instances: Vec<crate::PartInstance>,
+    /// Occurrences left out of [`Design::instances`] (a non-rigid placement), one message each.
+    pub instance_warnings: Vec<String>,
+    /// The instances as opened, before any partition: what [`Design::partitioned`] remaps from.
+    pub(crate) source_instances: std::sync::Arc<Vec<crate::PartInstance>>,
     /// The bodies as opened, before any partition: what [`Design::partitioned`] starts from.
     pub(crate) source: std::sync::Arc<Vec<Shape>>,
     /// The bodies as opened with the face merges on them ([`Design::merged`]): what
@@ -37,6 +43,8 @@ pub struct Design {
     pub(crate) history: Option<std::sync::Arc<crate::features::History>>,
     /// The defeatures applied ([`Design::defeatured`]) and the design as opened before them.
     pub(crate) defeat: Option<std::sync::Arc<crate::defeature::Applied>>,
+    /// The heals applied ([`Design::healed`]) and the design as opened before them.
+    pub(crate) heal: Option<std::sync::Arc<crate::heal::Applied>>,
 }
 
 /// A feature of the design that failed to rebuild.
@@ -126,22 +134,33 @@ pub fn open_geometry(path: &str, bytes: &[u8]) -> Result<(Design, Vec<String>)> 
         return Err(crate::Error::Invalid(format!("{}; import it with geometry.import.mesh", crate::formats::no_brep(&name))));
     }
     if !is_exchange_file(path) {
-        return open_design(bytes).map(|d| (d, Vec::new()));
+        return open_design(bytes).map(|d| {
+            let warnings = d.instance_warnings.clone();
+            (d, warnings)
+        });
     }
     let imported = guard("read CAD exchange", || solidcraft_io::step_import_feature(bytes, path).map_err(|e| KernelError::Invalid(e.to_string())))
         .map_err(|e| crate::Error::Invalid(format!("cannot open `{path}`: {e}")))?;
+    let skip: Vec<u64> = match &imported.kind {
+        solidcraft_doc::FeatureKind::Import { skip, .. } => skip.clone(),
+        _ => Vec::new(),
+    };
     let mut doc = Document::new(&imported.name);
     let id = doc.add_feature(imported.kind, Some(&imported.name)).map_err(|e| crate::Error::Invalid(format!("import `{path}`: {e}")))?;
     let feature = doc.feature_mut(id).ok_or_else(|| crate::Error::Failed(format!("missing import feature for `{path}`")))?;
     feature.body_names = imported.body_names;
-    let design = rebuild_with_body_names(&doc, BodyNames::Exchange).map_err(|e| crate::Error::Failed(format!("import `{path}`: {e}")))?;
+    let mut design = rebuild_with_body_names(&doc, BodyNames::Exchange).map_err(|e| crate::Error::Failed(format!("import `{path}`: {e}")))?;
     if let Some(error) = design.errors.first() {
         return Err(crate::Error::Invalid(format!("cannot build `{path}`: {}", error.message)));
     }
     if design.bodies.is_empty() {
         return Err(crate::Error::Invalid(format!("no bodies in `{path}`")));
     }
+    let extracted = crate::instances::from_step(&imported.import, &skip, &design.bodies);
+    design.source_instances = std::sync::Arc::new(extracted.instances.clone());
+    design.instances = extracted.instances;
     let mut warnings = imported.warnings;
+    warnings.extend(extracted.warnings);
     for (body, hidden) in design.bodies.iter().zip(imported.invisible) {
         if hidden {
             warnings.push(format!("Body `{}` is marked invisible in the source and was included in the analysis geometry.", body.name));
@@ -260,6 +279,10 @@ fn rebuild_with_body_names(doc: &Document, naming: BodyNames) -> Result<Design> 
             e
         })
         .collect();
+    let extracted = match naming {
+        BodyNames::Design => crate::instances::from_solidcraft(doc, &model.state(), &renamed)?,
+        BodyNames::Exchange => crate::instances::Extracted { instances: Vec::new(), warnings: Vec::new() },
+    };
     Ok(Design {
         name: doc.name.clone(),
         source: std::sync::Arc::new(bodies.clone()),
@@ -267,8 +290,12 @@ fn rebuild_with_body_names(doc: &Document, naming: BodyNames) -> Result<Design> 
         bodies,
         errors,
         cuts: Vec::new(),
+        source_instances: std::sync::Arc::new(extracted.instances.clone()),
+        instances: extracted.instances,
+        instance_warnings: extracted.warnings,
         history: Some(std::sync::Arc::new(history)),
         defeat: None,
+        heal: None,
     })
 }
 

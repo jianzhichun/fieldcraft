@@ -562,3 +562,313 @@ fn element_output_asks_section_forces_of_general_beam_sections() {
     assert!(text.contains(&format!("*ELEMENT OUTPUT, ELSET={rod}\nS, E\n")), "{text}");
     assert!(text.contains(&format!("*ELEMENT OUTPUT, ELSET={bar}\nSF, SE\n")) && !text.contains("*ELEMENT OUTPUT\n"), "{text}");
 }
+
+/// Regressions of 12-07 (Nastran customer decks): an RBE3 whose reference grid is on no element
+/// takes a moment (it has six degrees of freedom; the model check counts it as rotational), and a
+/// CONM2 on that grid under gravity solves (its translations needed by the mass do not take the
+/// rotations away).
+#[test]
+fn an_rbe3_reference_off_the_mesh_takes_a_moment_and_a_point_mass() {
+    let mut d = String::from("SOL 101\nCEND\nSUBCASE 1\n  LABEL = MX\n  SPC = 1\n  LOAD = 42\nSUBCASE 2\n  LABEL = GZ\n  SPC = 1\n  LOAD = 40\nBEGIN BULK\n");
+    for j in 0..3 {
+        for i in 0..3 {
+            d.push_str(&format!("GRID,{},,{}.,{}.,0.\n", 3 * j + i + 1, 10 * i, 10 * j));
+        }
+    }
+    for (e, (a, b, c, q)) in [(1, 2, 5, 4), (2, 3, 6, 5), (4, 5, 8, 7), (5, 6, 9, 8)].into_iter().enumerate() {
+        d.push_str(&format!("CQUAD4,{},1,{a},{b},{c},{q}\n", e + 1));
+    }
+    d.push_str("PSHELL,1,1,2.,1,,1\nMAT1,1,210000.,,.3,7.85-9\nSPC1,1,123456,1,4,7\n");
+    d.push_str("GRID,800,,25.,10.,15.\nRBE3,801,,800,123456,1.0,123,2,3,5\n,6,8,9\nCONM2,802,800,0,.002,0.,0.,0.\n");
+    d.push_str("MOMENT,42,800,,500.,1.,0.,0.\nGRAV,40,,9810.,0.,0.,-1.\nENDDATA\n");
+    let dir = folder();
+    let path = dir.join("rbe3.bdf");
+    std::fs::write(&path, d).unwrap();
+    let mut s = Session::default();
+    let read = s.execute("deck.read", &json!({"format": "nastran", "path": path, "units": "mm-t-s-N-MPa"})).unwrap();
+    assert_eq!(read["unknown_count"], 0, "{read}");
+    for (step, k) in [("MX", 3usize), ("GZ", 2)] {
+        let r = s.execute("solve.static", &json!({"step": step})).unwrap();
+        assert!(r["energy"]["residual"].as_f64().unwrap() < 1e-9, "{step}: {r}");
+        let p = s.execute("solve.probe", &json!({"step": step, "nodes": [800]})).unwrap();
+        let n = &p["nodes"][0];
+        let v = if k < 3 { n["displacement"][k].as_f64().unwrap() } else { n["rotation"][k - 3].as_f64().unwrap() };
+        assert!(v.abs() > 0.0 && v.is_finite(), "{step}: {p}");
+    }
+}
+
+/// Several static steps solved as one series (solve.static `steps`, and solve.run for
+/// consecutive static steps) give each step the result it has alone: three load cases on one
+/// support share a factorization, a fourth on another support factors its own.
+#[test]
+fn a_series_of_static_steps_solves_each_as_alone() {
+    let mut d = String::from("SOL 101\nCEND\n");
+    for (sid, load, spc) in [(1, 41, 1), (2, 42, 1), (3, 43, 1), (4, 41, 2)] {
+        d.push_str(&format!("SUBCASE {sid}\n  LABEL = C{sid}\n  SPC = {spc}\n  LOAD = {load}\n"));
+    }
+    d.push_str("BEGIN BULK\n");
+    for j in 0..3 {
+        for i in 0..5 {
+            d.push_str(&format!("GRID,{},,{}.,{}.,0.\n", 5 * j + i + 1, 10 * i, 10 * j));
+        }
+    }
+    let mut e = 1;
+    for j in 0..2 {
+        for i in 0..4 {
+            let a = 5 * j + i + 1;
+            d.push_str(&format!("CQUAD4,{e},1,{a},{},{},{}\n", a + 1, a + 6, a + 5));
+            e += 1;
+        }
+    }
+    d.push_str("PSHELL,1,1,2.,1,,1\nMAT1,1,210000.,,.3,7.85-9\nSPC1,1,123456,1,6,11\nSPC1,2,123456,1,6,11,2,7,12\n");
+    d.push_str("FORCE,41,15,,10.,0.,0.,1.\nFORCE,42,5,,10.,0.,1.,0.\nMOMENT,43,10,,100.,1.,0.,0.\nENDDATA\n");
+    let dir = folder();
+    let path = dir.join("series.bdf");
+    std::fs::write(&path, d).unwrap();
+    let read = |s: &mut Session| {
+        s.execute("deck.read", &json!({"format": "nastran", "path": path, "units": "mm-t-s-N-MPa"})).unwrap();
+    };
+    let probe = |s: &mut Session, step: &str| -> Vec<f64> {
+        let p = s.execute("solve.probe", &json!({"step": step, "nodes": [5, 10, 15]})).unwrap();
+        p["nodes"].as_array().unwrap().iter().flat_map(|n| (0..3).map(move |k| n["displacement"][k].as_f64().unwrap())).collect()
+    };
+    let steps = ["C1", "C2", "C3", "C4"];
+    let mut alone = Session::default();
+    read(&mut alone);
+    let mut want = Vec::new();
+    for st in steps {
+        alone.execute("solve.static", &json!({"step": st})).unwrap();
+        want.push(probe(&mut alone, st));
+    }
+    let mut series = Session::default();
+    read(&mut series);
+    let r = series.execute("solve.static", &json!({"steps": steps})).unwrap();
+    assert_eq!(r["steps"].as_array().unwrap().len(), 4, "{r}");
+    // each step's summary in the display units, as the step's own reply gives it
+    let one = alone.execute("solve.static", &json!({"step": "C1"})).unwrap();
+    for key in ["max_displacement", "max_von_mises"] {
+        assert_eq!(r["steps"][0][key]["value"], one[key]["value"], "{key}: {r} against {one}");
+    }
+    assert_eq!(r["steps"][0]["reaction_total"], one["reaction_total"], "{r} against {one}");
+    let mut all = Session::default();
+    read(&mut all);
+    all.execute("solve.run", &json!({})).unwrap();
+    for (k, st) in steps.iter().enumerate() {
+        for s in [&mut series, &mut all] {
+            let got = probe(s, st);
+            let scale = want[k].iter().fold(0.0f64, |m, x| m.max(x.abs()));
+            assert!(scale > 0.0);
+            for (g, w) in got.iter().zip(&want[k]) {
+                assert!((g - w).abs() <= 1e-9 * scale, "{st}: {got:?} against {:?}", want[k]);
+            }
+        }
+    }
+    assert!(series.execute("solve.static", &json!({"steps": steps, "step": "C1"})).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Relative agreement of a solve before and after a write → read round trip: the deck carries
+/// every number exactly (`numbers_read_back_exactly` in the decks tests), so the two solves differ
+/// only by round-off; the bar the other round-trip tests here use.
+const ROUND_TRIP: f64 = 1e-12;
+
+/// Equal within [`ROUND_TRIP`] relative to `scale`, the magnitude the values are measured against.
+fn close(a: f64, b: f64, scale: f64) -> bool {
+    (a - b).abs() <= scale * ROUND_TRIP
+}
+
+/// The oracle's recipe with `solve.static` and (optionally) the commands it names dropped, plus `model.units`
+/// first so its millimetre and MPa numbers mean what they say.
+fn recipe_commands(recipe: &str, dropped: impl Fn(&Value) -> bool) -> Value {
+    let commands: Vec<Value> = serde_json::from_str::<Vec<Value>>(recipe).unwrap().into_iter().filter(|command| !dropped(command)).collect();
+    let mut script = vec![json!({"command":"model.units","params":{"system":"mm-t-s-N-MPa"}})];
+    script.extend(commands);
+    Value::Array(script)
+}
+
+fn is_command(command: &Value, id: &str) -> bool {
+    command["command"].as_str() == Some(id)
+}
+
+/// Two oracle recipes in generalized plane strain: the model's section, reference point and reference-point
+/// loads survive deck.write and deck.read, and the static solve gives the same displacements.
+#[test]
+fn generalized_plane_strain_oracle_models_read_back_and_solve_the_same() {
+    let cases = [
+        ("tension", include_str!("../../../../../tests/oracle/generalized-plane-strain-tension/recipe.json")),
+        ("bending", include_str!("../../../../../tests/oracle/generalized-plane-strain-bending/recipe.json")),
+    ];
+    for (case, recipe) in cases {
+        let dir = folder();
+        let path = dir.join(format!("{case}.inp"));
+        let mut s = Session::default();
+        s.run_script(&recipe_commands(recipe, |command| is_command(command, "solve.static"))).unwrap();
+        let before_point = s.model.reference_points().values().next().cloned().unwrap();
+        let original = s.execute("solve.static", &json!({})).unwrap();
+        s.execute("deck.write", &json!({"format":"abaqus","path":path})).unwrap();
+        s.execute("deck.read", &json!({"format":"abaqus","path":path,"units":"mm-t-s-N-MPa"})).unwrap();
+
+        let points: Vec<_> = s.model.reference_points().values().collect();
+        assert_eq!(points.len(), 1, "{case}: one reference point");
+        assert_eq!(points[0].label, before_point.label, "{case}: label");
+        assert!(points[0].xyz.iter().zip(before_point.xyz).all(|(a, b)| close(*a, b, 1.0)), "{case}: xyz {:?}", points[0].xyz);
+        let sections: Vec<_> = s.model.sections().values().collect();
+        assert_eq!(sections.len(), 1, "{case}: one section");
+        assert!(matches!(sections[0].kind, fieldcraft_model::SectionKind::GeneralizedPlaneStrain { .. }), "{case}");
+        assert!(sections[0].reference_point.is_some(), "{case}: the section names its reference point");
+        let loads_on_point = s.model.steps()[0]
+            .loads
+            .iter()
+            .filter(|name| {
+                use fieldcraft_model::{Load, Target};
+                matches!(
+                    s.model.load(name),
+                    Some(Load::Force { target: Target::ReferencePoint(_), .. } | Load::Moment { target: Target::ReferencePoint(_), .. })
+                )
+            })
+            .count();
+        assert!(loads_on_point >= 1, "{case}: a load on the reference point");
+
+        let resumed = s.execute("solve.static", &json!({})).unwrap();
+        let scale = original["max_displacement"]["value"].as_f64().unwrap();
+        assert_eq!(original["max_displacement"]["node"], resumed["max_displacement"]["node"], "{case}");
+        assert!(close(scale, resumed["max_displacement"]["value"].as_f64().unwrap(), scale), "{case}: max displacement");
+        let (before, after) = (&original["reference_points"][0]["displacement"], &resumed["reference_points"][0]["displacement"]);
+        for (a, b) in before.as_array().unwrap().iter().zip(after.as_array().unwrap()) {
+            assert!(close(a.as_f64().unwrap(), b.as_f64().unwrap(), scale), "{case}: reference point {before} vs {after}");
+        }
+    }
+}
+
+/// The NAFEMS LE7 axisymmetric shell (its pressure swapped for a ring force) keeps its shell section and its
+/// beam2 meridian through deck.write and deck.read, and solves the same.
+#[test]
+fn axisymmetric_shell_model_reads_back_and_solves_the_same() {
+    let dir = folder();
+    let path = dir.join("shell.inp");
+    let recipe = include_str!("../../../../../tests/oracle/nafems-le7-axisymmetric-shell/recipe.json");
+    let dropped = |command: &Value| {
+        is_command(command, "solve.static") || is_command(command, "model.step.create") || command["params"]["name"].as_str() == Some("pressure")
+    };
+    let mut script = recipe_commands(recipe, dropped);
+    let ring = json!([
+        {"command":"model.load.create","params":{"name":"ring","type":"force","target":{"set":"F"},"vector":[1.0,0,0]}},
+        {"command":"model.step.create","params":{"name":"Ring","procedure":{"type":"static"},"boundary_conditions":["F","A"],"loads":["ring"]}}
+    ]);
+    script.as_array_mut().unwrap().extend(ring.as_array().unwrap().iter().cloned());
+    let mut s = Session::default();
+    s.run_script(&script).unwrap();
+    let section = s.model.sections().values().next().unwrap().clone();
+    let original = s.execute("solve.static", &json!({"step":"Ring"})).unwrap();
+    s.execute("deck.write", &json!({"format":"abaqus","path":path})).unwrap();
+    s.execute("deck.read", &json!({"format":"abaqus","path":path,"units":"mm-t-s-N-MPa"})).unwrap();
+
+    let read = s.model.sections().values().next().unwrap();
+    match (&read.kind, &section.kind) {
+        (
+            fieldcraft_model::SectionKind::AxisymmetricShell { thickness: got },
+            fieldcraft_model::SectionKind::AxisymmetricShell { thickness: want },
+        ) => {
+            assert!(close(*got, *want, *want), "thickness {got} vs {want}");
+        }
+        other => panic!("section kind: {other:?}"),
+    }
+    assert!(s.model.elements().values().all(|element| element.kind == fieldcraft_model::ElementKind::Beam2), "every element is beam2");
+    let resumed = s.execute("solve.static", &json!({"step":"Ring"})).unwrap();
+    let scale = original["max_displacement"]["value"].as_f64().unwrap();
+    assert_eq!(original["max_displacement"]["node"], resumed["max_displacement"]["node"]);
+    assert!(close(scale, resumed["max_displacement"]["value"].as_f64().unwrap(), scale), "max displacement");
+}
+
+/// The solved displacement of every node of `step`, in node order.
+fn displacement_field(s: &Session, step: &str) -> Vec<(u32, [f64; 3])> {
+    match s.result(step).map(|r| r.as_ref()) {
+        Some(crate::StepResult::Implicit(fieldcraft_solver::StepResult::Static(r))) => {
+            r.nodes.iter().copied().zip(r.displacement.iter().copied()).collect()
+        }
+        other => panic!("no static result for {step}: {}", other.is_some()),
+    }
+}
+
+/// NAFEMS LE7 with axisymmetric shells under its internal pressure (element `*DLOAD` P) solves to the same displacement field, node by node and sign by sign, after a round trip: a pressure read with the wrong sign or on the wrong edges would move it.
+#[test]
+fn pressurised_axisymmetric_shell_model_solves_the_same_field() {
+    let dir = folder();
+    let path = dir.join("le7-shell.inp");
+    let recipe = include_str!("../../../../../tests/oracle/nafems-le7-axisymmetric-shell/recipe.json");
+    let mut s = Session::default();
+    s.run_script(&recipe_commands(recipe, |command| is_command(command, "solve.static"))).unwrap();
+    let step = s.model.steps()[0].name.clone();
+    s.execute("solve.static", &json!({ "step": step })).unwrap();
+    let before = displacement_field(&s, &step);
+    s.execute("deck.write", &json!({"format":"abaqus","path":path,"units":"mm-t-s-N-MPa"})).unwrap();
+    let read = s.execute("deck.read", &json!({"format":"abaqus","path":path,"units":"mm-t-s-N-MPa"})).unwrap();
+    assert_eq!(read["history_imported"], true, "{read}");
+    s.execute("solve.static", &json!({ "step": step })).unwrap();
+    let after = displacement_field(&s, &step);
+    let scale = before.iter().flat_map(|(_, u)| u.iter().map(|v| v.abs())).fold(0.0, f64::max);
+    assert!(scale > 0.0);
+    assert_eq!(before.len(), after.len());
+    for ((n, u), (m, v)) in before.iter().zip(&after) {
+        assert_eq!(n, m);
+        for k in 0..3 {
+            assert!(close(u[k], v[k], scale), "node {n} component {k}: {} vs {}", u[k], v[k]);
+        }
+    }
+}
+
+/// A row on the set of every node, reference node included, splits by direction: 1-2 reach the mesh and 3-5 the reference point. With the plate held in plane, the thickness force stretches it by F·L/(D·A), D the constrained modulus.
+#[test]
+fn generalized_plane_strain_rows_on_a_set_with_the_reference_node_solve_to_theory() {
+    let deck = "*NODE\n1,0.,0.,0.\n2,2.,0.,0.\n3,2.,1.,0.\n4,0.,1.,0.\n900,1.,0.5,0.\n*NSET,NSET=NALL\n1,2,3,4,900\n*ELEMENT,TYPE=CPEG4,ELSET=all\n1,1,2,3,4\n*MATERIAL,NAME=Steel\n*ELASTIC\n210000.,0.3\n*DENSITY\n7.85e-9\n*SOLID SECTION,ELSET=all,MATERIAL=Steel,REF NODE=900\n2.\n*STEP,NAME=Load\n*STATIC\n*BOUNDARY\nNALL,1,2,0.\n*CLOAD\nNALL,3,5.\n*END STEP\n";
+    let path = folder().join("wider-set.inp");
+    std::fs::write(&path, deck).unwrap();
+    let mut s = Session::default();
+    s.execute("deck.read", &json!({"format":"abaqus","path":path,"units":"mm-t-s-N-MPa"})).unwrap();
+    let reply = s.execute("solve.static", &json!({"step":"Load"})).unwrap();
+    let (young, nu, thickness, area, force) = (210_000.0_f64, 0.3_f64, 2.0, 2.0, 5.0);
+    let constrained = young * (1.0 - nu) / ((1.0 + nu) * (1.0 - 2.0 * nu));
+    let expected = force * thickness / (constrained * area);
+    let uz = reply["reference_points"][0]["displacement"][2].as_f64().unwrap();
+    assert!(close(uz, expected, expected), "Uz {uz} vs {expected}");
+}
+
+#[test]
+fn component_sets_write_as_hypermesh_components_and_read_back() {
+    let dir = folder();
+    let path = dir.join("components.bdf");
+    let mut s = Session::default();
+    s.execute("model.units", &json!({"system":"mm-t-s-N-MPa"})).unwrap();
+    let m = s
+        .execute("mesh.shell.faces", &json!({"plates":[{"name":"Floor","outline":[[0,0,0],[100,0,0],[100,60,0],[0,60,0]]}],"size":10,"name":"Shell"}))
+        .unwrap();
+    let n = m["elements"].as_u64().unwrap() as u32;
+    s.run_script(&json!([
+        {"command":"model.material.create","params":{"name":"Steel","elastic":{"type":"isotropic","young":"210 GPa","poisson":0.3}}},
+        {"command":"model.set.create","params":{"name":"FLOOR_PART","elements":(1..=n).collect::<Vec<u32>>(),"component":true}},
+        {"command":"model.section.create","params":{"name":"FloorSection","set":"FLOOR_PART","material":"Steel","kind":{"type":"shell","thickness":"2 mm"}}},
+        {"command":"model.step.create","params":{"name":"Load","procedure":{"type":"static"}}}
+    ]))
+    .unwrap();
+    // A component groups elements: a set of nodes alone is refused.
+    let e = s.execute("model.set.create", &json!({"name":"tips","nodes":[1],"component":true})).unwrap_err().to_string();
+    assert!(e.starts_with("invalid input: "), "{e}");
+    let r = s.execute("deck.write", &json!({"format":"nastran","path":path})).unwrap();
+    assert!(!r["warnings"].to_string().contains("also in component"), "{r}");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.lines().any(|l| l.starts_with("$HMNAME COMP") && l.contains("\"FLOOR_PART\"")), "{text}");
+    s.execute("deck.read", &json!({"format":"nastran","path":path,"units":"mm-t-s-N-MPa"})).unwrap();
+    assert!(s.model.sets().get("FLOOR_PART").is_some_and(|x| x.component), "{:?}", s.model.sets().keys().collect::<Vec<_>>());
+}
+
+#[test]
+fn overlapping_components_warn_when_written() {
+    let dir = folder();
+    let path = dir.join("overlap.bdf");
+    let mut s = bar();
+    s.execute("model.set.create", &json!({"name":"A","elements":[1, 2],"component":true})).unwrap();
+    s.execute("model.set.create", &json!({"name":"B","elements":[2],"component":true})).unwrap();
+    let r = s.execute("deck.write", &json!({"format":"nastran","path":path})).unwrap();
+    let w = r["warnings"].to_string();
+    assert!(w.contains("set `B`") && w.contains("1 of its elements are also in component `A`"), "{w}");
+}

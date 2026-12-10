@@ -12,7 +12,7 @@ use common::nastran;
 use fieldcraft_decks::{Error, with_steps};
 use fieldcraft_model::{
     BeamProfile, BeamTheory, BoundaryCondition, Coupling, CouplingKind, Distribution, Dofs, Elastic, ElementFace, ElementKind, Formulation,
-    Integration, Load, Material, Model, Procedure, ReferencePoint, Section, SectionKind, Set, Step, Target,
+    GeometryRef, Integration, Load, Material, Model, Procedure, ReferencePoint, Section, SectionKind, Set, Step, Target,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -153,8 +153,17 @@ fn bar(n: u32) -> Model {
     m.add_set("root", Set { faces: vec![ElementFace { element: 1, face: 6 }], ..Set::default() }).unwrap();
     m.add_set("end", Set { faces: vec![ElementFace { element: n, face: 4 }], ..Set::default() }).unwrap();
     m.add_material("Steel", steel()).unwrap();
-    m.add_section("bar", Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Formulation::default() })
-        .unwrap();
+    m.add_section(
+        "bar",
+        Section {
+            set: "all".into(),
+            material: "Steel".into(),
+            kind: SectionKind::Solid {},
+            formulation: Formulation::default(),
+            reference_point: None,
+        },
+    )
+    .unwrap();
     m.add_boundary_condition("clamp", BoundaryCondition::Fixed { target: Target::Set("root".into()) }).unwrap();
     m
 }
@@ -194,12 +203,39 @@ fn plate() -> Model {
     )
     .unwrap();
     let shell = SectionKind::Shell { thickness: 2.0, offset: 0.0, points: 5 };
-    m.add_section("skin", Section { set: "all".into(), material: "Aluminium".into(), kind: shell, formulation: Formulation::default() }).unwrap();
+    m.add_section(
+        "skin",
+        Section { set: "all".into(), material: "Aluminium".into(), kind: shell, formulation: Formulation::default(), reference_point: None },
+    )
+    .unwrap();
     m.add_boundary_condition("clamp", BoundaryCondition::Fixed { target: Target::Set("edge".into()) }).unwrap();
     m.add_load("press", Load::Pressure { set: "top".into(), magnitude: 0.01 }).unwrap();
     m.add_load("weight", Load::Gravity { acceleration: [0.0, 0.0, -9810.0], set: None }).unwrap();
     m.add_step(static_step("Sag", &["clamp"], &["press", "weight"]), None).unwrap();
     m
+}
+
+/// Geometry bodies name their components (N5): an ASCII body by its name, a body with no ASCII
+/// name as `BODY_<n>`, and the deck reports the body → component map.
+#[test]
+fn geometry_bodies_become_components_with_a_name_map() {
+    let mut m = plate();
+    let tag = m.geometry_tag(&GeometryRef::face("TOP", "f1").unwrap()).unwrap();
+    for e in 1..=4 {
+        m.tag_element(e, tag).unwrap();
+    }
+    let written = fieldcraft_decks::format("nastran").unwrap().write(&m, fieldcraft_model::units::Preset::MmTonneS).unwrap();
+    assert!(written.text.lines().any(|l| l.starts_with("$HMNAME COMP") && l.contains("\"TOP\"")), "{}", written.text);
+    assert_eq!(written.components, vec![("TOP".into(), "TOP".into())]);
+
+    let mut m = plate();
+    let tag = m.geometry_tag(&GeometryRef::face("机身", "f1").unwrap()).unwrap();
+    for e in 1..=4 {
+        m.tag_element(e, tag).unwrap();
+    }
+    let written = fieldcraft_decks::format("nastran").unwrap().write(&m, fieldcraft_model::units::Preset::MmTonneS).unwrap();
+    assert_eq!(written.components, vec![("机身".into(), "BODY_1".into())]);
+    assert!(written.text.contains("\"BODY_1\""), "{}", written.text);
 }
 
 /// Reference corners of each solid kind, slightly distorted, with straight edges (mid-side nodes
@@ -208,6 +244,7 @@ fn solid(kind: ElementKind) -> Vec<[f64; 3]> {
     let corners: Vec<[f64; 3]> = match kind {
         ElementKind::Tet4 | ElementKind::Tet10 => vec![[0.0, 0.0, 0.0], [2.0, 0.1, 0.0], [0.2, 1.5, 0.1], [0.3, 0.2, 1.7]],
         ElementKind::Wedge6 => vec![[0.0, 0.0, 0.0], [2.0, 0.0, 0.1], [0.1, 1.5, 0.0], [0.1, 0.1, 1.2], [2.1, 0.0, 1.3], [0.0, 1.6, 1.1]],
+        ElementKind::Pyramid13 => vec![[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0, 2.0, 0.0], [0.0, 2.0, 0.0], [1.0, 1.0, 2.0]],
         _ => vec![
             [0.0, 0.0, 0.0],
             [2.0, 0.1, 0.0],
@@ -242,8 +279,17 @@ fn one_element(kind: ElementKind) -> Model {
     m.add_set("all", Set { elements: vec![7], ..Set::default() }).unwrap();
     m.add_set("base", Set { faces: vec![ElementFace { element: 7, face: 1 }], ..Set::default() }).unwrap();
     m.add_material("Steel", steel()).unwrap();
-    m.add_section("s", Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: Formulation::default() })
-        .unwrap();
+    m.add_section(
+        "s",
+        Section {
+            set: "all".into(),
+            material: "Steel".into(),
+            kind: SectionKind::Solid {},
+            formulation: Formulation::default(),
+            reference_point: None,
+        },
+    )
+    .unwrap();
     m.add_boundary_condition("hold", BoundaryCondition::Fixed { target: Target::Set("base".into()) }).unwrap();
     m.add_load("push", Load::Pressure { set: "base".into(), magnitude: 1.0 }).unwrap();
     m.add_step(static_step("Load", &["hold"], &["push"]), None).unwrap();
@@ -287,7 +333,8 @@ fn general_frame(girder: BeamProfile) -> Model {
         m.set_element(e, ElementKind::Beam2, nodes.to_vec()).unwrap();
         m.add_set(name, Set { elements: vec![e], ..Set::default() }).unwrap();
         let kind = SectionKind::Beam { profile, orientation: [0.0, 1.0, 0.0] };
-        m.add_section(name, Section { set: name.into(), material: "Steel".into(), kind, formulation: Formulation::default() }).unwrap();
+        m.add_section(name, Section { set: name.into(), material: "Steel".into(), kind, formulation: Formulation::default(), reference_point: None })
+            .unwrap();
     }
     m.add_set("foot", Set { nodes: vec![1], ..Set::default() }).unwrap();
     m.add_set("end", Set { nodes: vec![3], ..Set::default() }).unwrap();
@@ -557,6 +604,17 @@ fn solids_keep_nastran_node_order_and_positive_jacobians() {
     assert!(check_nastran_solid("CHEXA", &model_order).unwrap_err().contains("G13"));
 }
 
+#[test]
+fn pyramid13_writes_a_thirteen_grid_cpyram_in_model_edge_order() {
+    let model = one_element(ElementKind::Pyramid13);
+    let deck = nastran::write(&model).unwrap();
+    let parsed = read(&deck);
+    let card = parsed.cards("CPYRAM").next().expect("CPYRAM card");
+    assert_eq!(int(&card[0]), 7);
+    let nodes: Vec<u32> = card[2..15].iter().map(|field| int(field)).collect();
+    assert_eq!(nodes, model.element(7).unwrap().nodes);
+}
+
 // ---------------------------------------------------------------------------------------------
 // The rest of the model.
 
@@ -572,7 +630,13 @@ fn beams_rods_orthotropy_couplings_and_prescribed_motion() {
     m.add_material("Carbon", ortho.clone()).unwrap();
     m.replace_section(
         "bar",
-        Section { set: "all".into(), material: "Carbon".into(), kind: SectionKind::Solid {}, formulation: Formulation::default() },
+        Section {
+            set: "all".into(),
+            material: "Carbon".into(),
+            kind: SectionKind::Solid {},
+            formulation: Formulation::default(),
+            reference_point: None,
+        },
     )
     .unwrap();
     // A beam and a rod hanging off the tip, and a shell lying in z = 0 with the same material.
@@ -592,12 +656,19 @@ fn beams_rods_orthotropy_couplings_and_prescribed_motion() {
             material: "Steel".into(),
             kind: SectionKind::Beam { profile: i, orientation: [0.0, 0.0, 1.0] },
             formulation: Formulation::default(),
+            reference_point: None,
         },
     )
     .unwrap();
     m.add_section(
         "rod",
-        Section { set: "rod".into(), material: "Steel".into(), kind: SectionKind::Rod { area: 3.5 }, formulation: Formulation::default() },
+        Section {
+            set: "rod".into(),
+            material: "Steel".into(),
+            kind: SectionKind::Rod { area: 3.5 },
+            formulation: Formulation::default(),
+            reference_point: None,
+        },
     )
     .unwrap();
     m.add_section(
@@ -607,6 +678,7 @@ fn beams_rods_orthotropy_couplings_and_prescribed_motion() {
             material: "Carbon".into(),
             kind: SectionKind::Shell { thickness: 1.0, offset: 0.5, points: 3 },
             formulation: Formulation::default(),
+            reference_point: None,
         },
     )
     .unwrap();
@@ -651,6 +723,7 @@ fn beams_rods_orthotropy_couplings_and_prescribed_motion() {
     let tri = r.cards("CTRIA3").next().unwrap();
     assert_eq!((int(&tri[5]), real(&tri[6])), (1, -0.5));
     assert!(r.cards("CORD2R").next().is_some());
+    assert!(deck.lines().any(|l| l.starts_with("$HMNAME SYSTCOL") && l.contains("\"MAT_AXIS\"")), "the material axis system is named: {deck}");
 
     // The beam: its I section's flanges lie along the orientation (Nastran's element z axis).
     let pbeaml = r.cards("PBEAML").next().unwrap();
@@ -701,6 +774,7 @@ fn euler_bernoulli_beams_are_bars_without_shear_flexibility() {
             material: "Steel".into(),
             kind: SectionKind::Beam { profile, orientation: [0.0, 0.0, 1.0] },
             formulation: Formulation { beam_theory: BeamTheory::EulerBernoulli, ..Formulation::default() },
+            reference_point: None,
         },
     )
     .unwrap();
@@ -789,7 +863,8 @@ fn steps_are_chosen_and_mixed_solutions_are_refused() {
 
 #[test]
 fn what_nastran_cannot_express_is_named() {
-    let solid = |f: Formulation| Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: f };
+    let solid =
+        |f: Formulation| Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation: f, reference_point: None };
     let mut m = cantilever();
     m.replace_section("bar", solid(Formulation { hybrid: true, ..Formulation::default() })).unwrap();
     assert!(unsupported(&m).contains("hybrid"));
@@ -838,6 +913,7 @@ fn what_nastran_cannot_express_is_named() {
             material: "Aluminium".into(),
             kind: SectionKind::Shell { thickness: 2.0, offset: 0.0, points: 1 },
             formulation: Formulation::default(),
+            reference_point: None,
         },
     )
     .unwrap();
@@ -848,7 +924,13 @@ fn what_nastran_cannot_express_is_named() {
     m.add_material("Fibre", Material { elastic: Some(ortho), density: Some(1.6e-9), ..Material::default() }).unwrap();
     m.add_section(
         "bars",
-        Section { set: "bars".into(), material: "Fibre".into(), kind: SectionKind::Rod { area: 1.0 }, formulation: Formulation::default() },
+        Section {
+            set: "bars".into(),
+            material: "Fibre".into(),
+            kind: SectionKind::Rod { area: 1.0 },
+            formulation: Formulation::default(),
+            reference_point: None,
+        },
     )
     .unwrap();
     assert!(unsupported(&m).contains("beams or rods"));
@@ -876,7 +958,13 @@ fn conflicting_values_and_ids_at_the_top_of_the_range() {
     m.add_set("bar2", Set { elements: vec![99_999_999], ..Set::default() }).unwrap();
     m.add_section(
         "bar2",
-        Section { set: "bar2".into(), material: "Steel".into(), kind: SectionKind::Rod { area: 1.0 }, formulation: Formulation::default() },
+        Section {
+            set: "bar2".into(),
+            material: "Steel".into(),
+            kind: SectionKind::Rod { area: 1.0 },
+            formulation: Formulation::default(),
+            reference_point: None,
+        },
     )
     .unwrap();
     let deck = nastran::write(&m).unwrap();
@@ -952,4 +1040,58 @@ fn nonlinear_static_steps_are_refused_by_name() {
     s.set_procedure(Procedure::NonlinearStatic(fieldcraft_model::NonlinearStatic::default()));
     m.replace_step(s).unwrap();
     assert!(unsupported(&m).contains(&format!("step `{name}`: nonlinear static steps (Nastran's SOL 400")), "{}", unsupported(&m));
+}
+
+/// More gravity loads than a run selects (nine): three unit `GRAV` along X, Y and Z, and each
+/// step's gravity as its components in its `LOAD` beside its other loads, so one deck holds every
+/// step; FieldZ's reader gives each step its gravity back.
+#[test]
+fn many_gravity_steps_share_three_unit_grav() {
+    let mut m = plate();
+    let along = |i: u32| [100.0 * f64::from(i), -50.0, -9810.0 * f64::from(1 + i)];
+    for i in 0..12 {
+        m.add_load(&format!("g{i}"), Load::Gravity { acceleration: along(i), set: None }).unwrap();
+        m.add_step(static_step(&format!("Case{i}"), &["clamp"], &["press", &format!("g{i}")]), None).unwrap();
+    }
+    let deck = nastran::write(&m).unwrap();
+    let r = read(&deck);
+    let grav: Vec<_> = r.cards("GRAV").collect();
+    assert_eq!(grav.len(), 3, "{deck}");
+    for (k, g) in grav.iter().enumerate() {
+        let mut n = [0.0; 3];
+        n[k] = 1.0;
+        assert_eq!([real(&g[2]), real(&g[3]), real(&g[4]), real(&g[5])], [1.0, n[0], n[1], n[2]]);
+    }
+    assert!(deck.contains("\"GRAV_X\"") && deck.contains("\"GRAV_Z\""));
+    // Case0 has no x component: its LOAD names the pressure and the Y and Z sets only.
+    let case0 = &r.subcases[1];
+    let load = r.cards("LOAD").find(|l| l[0] == case0["LOAD"]).unwrap();
+    let terms: Vec<(f64, u32)> = load[2..].chunks(2).filter(|c| !c[1].is_empty()).map(|c| (real(&c[0]), int(&c[1]))).collect();
+    assert_eq!(terms.len(), 3, "{terms:?}");
+    assert!(!terms.iter().any(|(_, l)| *l == int(&grav[0][0])));
+    // FieldZ's own reader: each step's gravity sums to the one it was written from.
+    let back = fieldcraft_decks::nastran::read::read_limited(&deck, fieldcraft_model::units::Preset::MmTonneS, fieldcraft_decks::abaqus::Limits::default()).unwrap();
+    let si = common::si(&m);
+    for step in back.model.steps().iter().filter(|s| s.name.starts_with("Case")) {
+        let mut total = [0.0; 3];
+        for name in &step.loads {
+            if let Load::Gravity { acceleration, .. } = back.model.loads()[name.as_str()] {
+                (0..3).for_each(|k| total[k] += acceleration[k]);
+            }
+        }
+        let Load::Gravity { acceleration: want, .. } = si.loads()[format!("g{}", &step.name[4..]).as_str()] else { panic!() };
+        assert!((0..3).all(|k| (total[k] - want[k]).abs() <= 1e-9 * want[2].abs()), "{}: {total:?} vs {want:?}", step.name);
+    }
+}
+
+/// Up to nine gravity loads keep one `GRAV` each, under the load's own name.
+#[test]
+fn nine_gravity_loads_keep_their_own_grav() {
+    let mut m = plate();
+    for i in 0..8 {
+        m.add_load(&format!("g{i}"), Load::Gravity { acceleration: [0.0, 0.0, -9810.0 * f64::from(1 + i)], set: None }).unwrap();
+        m.add_step(static_step(&format!("Case{i}"), &["clamp"], &[&format!("g{i}")]), None).unwrap();
+    }
+    let r = read(&nastran::write(&m).unwrap());
+    assert_eq!(r.cards("GRAV").count(), 9);
 }

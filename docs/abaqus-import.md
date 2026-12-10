@@ -6,6 +6,9 @@
 {"command":"deck.read","params":{"format":"abaqus","path":"part.inp","units":"mm-t-s-N-MPa"}}
 ```
 
+The `path` may be pasted as copied (quotes, `~`, a `file://` link); see [File paths](file-paths.md).
+A relative path is read from the application's current folder, so give the full path.
+
 Choose the input's consistent unit system. A deck has no intrinsic units; FieldCraft does not
 infer them from its numbers, title or comments. Without `units`, the command uses the current
 display **preset**, ignoring individual display overrides. The reply states that preset.
@@ -85,23 +88,50 @@ the current document; save existing work before running it in a session you are 
   non-zero I12 and warping constants are refused. A material `DENSITY` of 0 is a massless
   material. `SECTION CONTROLS` is reported in the warnings and not used (the shells are fully
   integrated).
-- `DLOAD` in a step: `P` on shells (an element-based shell pressure is positive along the element
-  normal, the opposite of a surface `DSLOAD`; read as pressing on the shell's negative side) and
-  `P1`–`P6` on solid faces, element by
-  element or on an element set, as one pressure-field load per step; `GRAV` on an element set
-  (magnitude and direction) as gravity. A target and face given twice in one step is refused;
-  `OP=NEW` clears pressures and gravity alike.
-- `STEP, PERTURBATION` on `STATIC`: the step's own loads about the base state's boundary
-  conditions; nothing of it carries into later steps. A step name with characters a FieldCraft
-  name cannot hold (`LC2_2.7g`) is read with `_` for each, and a warning.
+- Generalized plane strain: `CPEG3`, `CPEG4`, `CPEG4I`, `CPEG4R`, `CPEG6`, `CPEG8` and `CPEG8R`
+  with `*SOLID SECTION, REF NODE=`. The reference node is a label or a node set holding exactly
+  that node; it leaves the mesh and becomes the reference point `RP<label>` at its coordinates.
+  Wider node sets (such as the set of every node) may hold it: the set keeps its mesh nodes, and a
+  `*BOUNDARY` or `*CLOAD` row on it splits by direction, FieldCraft's own choice:
+  directions 1-2 apply to the mesh nodes and 3-5 (out-of-plane translation, rotations about X and Y)
+  to the reference point. A row on the node's label or a one-node set applies every direction to
+  the point.
+  The data line gives the length between the bounding planes (default one unit) with zero initial
+  angles.
+- Axisymmetric shells: `SAX1` with `*SHELL SECTION`, thickness and optional point count. The point
+  count must be odd and at least three (Simpson's rule) and then has no effect: the model
+  integrates a homogeneous section in closed form, which such a rule gives exactly. A smaller or
+  even count is refused.
 - The writer's linear history: `STEP` with `STATIC`, `FREQUENCY` or `BUCKLE`, plus `BOUNDARY`
   and `CLOAD`. Boundary targets may be node labels or node sets; supported fixed, symmetry,
   displacement and concentrated force/moment forms are converted to the corresponding model
   objects.
+- Element pressures, `DLOAD` on an element label or element set: `P` on an axisymmetric shell
+  (SAX) is a pressure on its meridian, positive along Abaqus's positive normal (node 1 → node 2
+  turned 90° counter-clockwise; Analysis User's Guide 2016, §29.6.9), the side the model's edge
+  pressure pushes toward, so the sign carries over; `Pn` on a 2D continuum element is a pressure
+  on its edge n, positive against that facet's outward normal (§34.4.3), as the model's. Each
+  target and edge becomes one edge set, shared by the steps that load it; a zero pressure is no
+  load. `P` on a conventional shell (an element-based shell pressure is positive along the element
+  normal, the opposite of a surface `DSLOAD`; read as pressing on the shell's negative side) and
+  `P1`–`P6` on solid faces become one pressure-field
+  load per step; a target and face given twice in one step is refused. Other pressure types, `P`
+  on other elements, `Pn` on an edge or face an element lacks and pressures in a frequency step
+  leave the step unread with a warning.
+- Distributed load history: `DSLOAD` with load type `P` on an element surface becomes a pressure
+  load on that surface's set; `DLOAD` on an element set becomes gravity (`GRAV`, magnitude and a
+  unit direction), a body force (`BX`, `BY`, `BZ`; the components given for one set in one step
+  form one vector) or a centrifugal load (`CENTRIF`, the squared angular velocity, a point on the
+  axis and the axis direction). `OP=NEW` and `OP=MOD` follow the same rules as `CLOAD`; a zero pressure, gravity magnitude or squared angular velocity removes
+  the load. A zero body-force component clears only that component: the body force stays while any other component is
+  non-zero, and is removed once all three are zero.
+- `STEP, PERTURBATION` on `STATIC`: the step's own loads about the base state's boundary
+  conditions; nothing of it carries into later steps. A step name with characters a FieldCraft
+  name cannot hold (`LC2_2.7g`) is read with `_` for each, and a warning.
 
 The reader inverts the writer's supported solid, shell, planar, beam and truss element types:
-tet4/tet10/wedge6/pyramid5/hex8/hex20; tri3/quad4/quad8 shells; plane stress, plane strain and
-axisymmetric triangles/quadrilaterals; B31 and B33 beams, the planar B21 (Timoshenko) and two-/three-node trusses. Encoded reduced,
+tet4/tet10/wedge6/pyramid5/hex8/hex20; tri3/quad4/quad8 shells; plane stress, plane strain,
+generalized plane strain and axisymmetric triangles/quadrilaterals; SAX1 axisymmetric shells; B31 and B33 beams, the planar B21 (Timoshenko) and two-/three-node trusses. Encoded reduced,
 incompatible-mode and hybrid formulations are assigned to sections. A section mixing full and
 reduced hex elements is refused by name instead of being guessed or split.
 
@@ -152,6 +182,12 @@ buckling step after any general step remains unread, even when that step carried
 buckling is not Lanczos, but with that single field the request is the same. An explicitly named
 solver other than Lanczos stays unread.
 
+Refused, with their line: a generalized plane strain section without `REF NODE=`, a reference
+node that is missing or used by an element, a `REF NODE=` node set of more than one node, a node set
+holding a reference node that also names an element set or a surface, and a nonzero initial
+angle (the model starts the bounding planes parallel). `OFFSET` on `SAX1` is refused: the shell's nodes are its mid-surface. `SAX2` is refused
+until the writer writes it. `REF NODE` on a plane strain element is ignored, as the format states.
+
 ## Unread data and refusals
 
 The reply lists unread keywords with their original one-based physical lines. `unknown` holds
@@ -182,6 +218,15 @@ whose `NSET` is missing or cannot be resolved. Each case gives a line-numbered w
 A model-level `*BOUNDARY` is accepted only before the first `*STEP`. If it appears after a
 successful step, that block and all following steps remain unread and no boundary is added to the
 model.
+
+Distributed loads the model cannot represent leave their step and the later steps unread, with a
+line-numbered warning: `DSLOAD` types other than `P` (such as `PI`, `PE` or a traction), `DLOAD`
+types other than the pressures and body loads above (such as `BR`), body-load rows on element
+labels instead of sets, an `AMPLITUDE` or other parameter, `CENTRIF`
+with a negative squared angular velocity or a zero axis, global `BX`/`BY`/`BZ` in an
+axisymmetric model, a target set without faces or elements, and a repeated row for the same
+target and load type in one step. A distributed load in a frequency step is refused like
+`CLOAD`.
 
 Recognized material behaviors keep the current `MATERIAL` context even when they are unread.
 This includes `HYPERELASTIC`, `PLASTIC`, `RATE DEPENDENT`, `SPECIFIC HEAT`, `INELASTIC HEAT
@@ -221,7 +266,10 @@ reader preserves the values instead of guessing a total-load intent.
 
 ## Bounds and automation
 
-Files are checked against the session's read roots and capped at 64 MiB. Nodes, elements and
+Files are checked against the session's read roots and capped at 512 MiB (`MAX_INPUT_BYTES`;
+the text is read once and the parser borrows its lines, so a deck at the cap needs roughly two to
+three times that in memory before the model is built) and at 16 million keyword and data
+records. Nodes, elements and
 set and surface memberships are capped by the session's import limits, the same ones the
 orphan-mesh import uses, so a host or test with a smaller budget is refused at once. Physical
 lines are capped at 256 bytes; logical keyword continuation, total record count, property-value collection,
@@ -241,21 +289,27 @@ The syntax and supported options follow Dassault Systemes' public documentation,
 and version: the "Input syntax rules" chapter of the *Abaqus 2017 Analysis User's Guide*, and
 the `*NODE`, `*ELEMENT`, `*NSET`, `*SURFACE`, `*ELASTIC` and `*SOLID SECTION` entries of the
 *Abaqus 2017 Keywords Reference Guide* and its `*BEAM SECTION` entry in the 2025 edition.
+Generalized plane strain and axisymmetric shells follow the `*SOLID SECTION` and `*SHELL SECTION`
+entries (`REF NODE`, the data lines) of the *Abaqus 2016 Keywords Reference Guide* and §28.1.3
+"Two-dimensional solid element library" and §29.6.9 "Axisymmetric shell element library" of the
+*Abaqus 2016 Analysis User's Guide*.
 
 The analysis history follows the `*STEP`, `*STATIC`, `*FREQUENCY`, `*BUCKLE`, `*BOUNDARY`,
-`*CLOAD` and `*TRANSFORM` entries of the *Abaqus 6.11 Keywords Reference Manual* and these
+`*CLOAD`, `*DLOAD`, `*DSLOAD` and `*TRANSFORM` entries of the *Abaqus 6.11 Keywords Reference Manual* and these
 sections of the *Abaqus 6.11 Analysis User's Manual*:
 
 | Rule | Source |
 | --- | --- |
 | Model data ends at the first `*STEP`; a model-level `*BOUNDARY` after it is not model data | 1.3.1 "Defining a model in Abaqus" |
 | Step names and other labels are case-insensitive | 1.2.1 "Input syntax rules" |
-| `OP=MOD` (default) modifies or adds; `OP=NEW` releases every definition of its kind; one step uses one `OP` per kind | `*BOUNDARY` and `*CLOAD` entries; 32.3.1, "Removing boundary conditions"; 32.4.1, "Modifying loads" |
+| `OP=MOD` (default) modifies or adds; `OP=NEW` releases every definition of its kind; one step uses one `OP` per kind | `*BOUNDARY`, `*CLOAD`, `*DLOAD` and `*DSLOAD` entries (the last two as the own choice below); 32.3.1, "Removing boundary conditions"; 32.4.1, "Modifying loads" |
 | A general step starts from the last general step; a perturbation step's conditions and loads do not affect later steps | 6.1.2 "General and linear perturbation procedures"; 32.3.1, "Boundary condition propagation"; 32.4.1 |
 | Loads on one target in one step add; a later step redefines a load only through the same target spelling; a node loaded through a set and by its label receives the sum | 32.4.1, "Modifying loads" |
 | A boundary condition is modified only through the target it was given on | 32.3.1, "Modifying boundary conditions" |
 | A type-format and a direct-format condition on one degree of freedom conflict in model data | 32.3.1, "Using the type format" |
 | Loads and boundary conditions at a transformed node are in its local system | 2.1.5 "Transformed coordinate systems" |
+| `GRAV` gives a magnitude and a direction; `CENTRIF` gives the square of the angular velocity, a point on the axis and the axis direction; `BX`, `BY` and `BZ` are body forces per unit volume in the global directions | `*DLOAD` entry; 32.4.3 "Distributed loads" |
+| `P` on an element-based surface is a pressure on its faces | `*DSLOAD` entry; 32.4.3 |
 | `*BUCKLE` defaults to `EIGENSOLVER=SUBSPACE`; its data line starts with the number of eigenvalues; its base state is the end of the last general step | `*BUCKLE` entry; 6.1.2 |
 
 These rules are FieldCraft's own conservative choices, not statements of the documentation:
@@ -271,3 +325,17 @@ These rules are FieldCraft's own conservative choices, not statements of the doc
 - A `*BUCKLE` without `EIGENSOLVER` is read only when its data line holds just the number of
   modes, where the subspace and Lanczos requests coincide.
 - An unnamed step is named `ImportedStepN`, avoiding every step name in the input.
+- A `GRAV` direction is normalised, as Abaqus does; a direction already a unit vector within 8ε
+  (the writer's normalisation errs by about 3.5u and the reader's norm by about 2.5u, with
+  u = ε/2) is read exactly. A zero direction is left unread.
+- A body force on one set in one step is one load: `BX`, `BY` and `BZ` rows for the same set
+  combine into one vector, a component given in an earlier step keeps its value under `OP=MOD`,
+  and a component never given is zero.
+- `OP=NEW` on `*DLOAD` releases the element pressures and the body loads; on `*DSLOAD` it releases the
+  surface pressures. One does not release the other's loads (the documentation does not state the
+  interaction).
+- A repeated `DSLOAD` or `DLOAD` row for the same target and load type in one step is left
+  unread instead of summed or overwritten.
+- Gravity and centrifugal loads are read on the named set, also when the writer expanded a
+  whole-model load into one row per section set. A `GRAV` row with a blank element set loads the
+  whole model, as in Abaqus.

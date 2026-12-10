@@ -27,7 +27,8 @@
 //!   bodies of revolution);
 //! - [`shell`]: flat MITC4 quadrilateral and MITC3 triangle shells with a drilling rotation, six
 //!   degrees of freedom per node;
-//! - [`beam`]: two-node Timoshenko beams with profile section properties;
+//! - [`beam`]: two-node Timoshenko and Euler–Bernoulli beams with profile section properties;
+//! - [`beam3`]: the three-node Timoshenko beam, straight or curved, with assumed strains;
 //! - [`pipe`]: pressure inside and around a pipe: Lamé's wall stresses and the loads on its beam;
 //! - [`frame`]: local axes of shells and beams and the rotation of their matrices;
 //! - [`face`]: consistent nodal forces of pressure on element faces;
@@ -39,6 +40,8 @@
 //!   their curl–curl and mass matrices (docs/rfc/0001-electromagnetics.md);
 //! - [`heat`]: heat conduction (conductivity, capacity, sources, surface flux and convection,
 //!   heat flux); thermal strain loads and stresses are in [`element`];
+//! - [`magnetostatic`]: 2D magnetostatics (reluctivity, current, magnetization, \(\mathbf{B}=\nabla\times A_z\),
+//!   Maxwell stress; docs/rfc/0004-magnetostatics.md);
 //! - [`uniform`]: uniform-strain (one-point) hexahedron and tetrahedron kinematics, hourglass
 //!   shape vectors and element frequency bounds for explicit dynamics;
 //! - [`rotation`]: incrementally objective stress updates (Hughes–Winget Jaumann, Flanagan–Taylor
@@ -63,8 +66,10 @@
 // Matrix kernels over fixed small dimensions read as the textbook formulas with index loops.
 #![allow(clippy::needless_range_loop)]
 
+pub mod axishell;
 pub mod basis;
 pub mod beam;
+pub mod beam3;
 pub mod constitutive;
 pub mod contact;
 pub mod dense;
@@ -79,12 +84,14 @@ pub mod heat;
 pub mod hybrid;
 pub mod jet;
 pub mod locate;
+pub mod magnetostatic;
 pub mod material;
 pub mod mortar;
 pub mod nedelec;
 pub mod pipe;
 pub mod plane;
 pub mod plasticity;
+pub mod pml;
 pub mod quadrature;
 pub mod rotation;
 pub mod shape;

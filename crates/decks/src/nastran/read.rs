@@ -41,8 +41,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use fieldcraft_model::units::{DisplaySystem, Preset, Quantity};
 use fieldcraft_model::{
     BeamProfile, BeamTheory, BoundaryCondition, Coupling, CouplingKind, Distribution, Dofs, Elastic, ElementFace, ElementKind, Equation,
-    EquationTerm, FacePressure, Formulation, Load, MAX_LABEL, Material, MaterialAxis, Model, OrientationRule, Ply, Procedure, Section, SectionKind,
-    Set, Step, Target, progress,
+    EquationTerm, FacePressure, Formulation, Load, MAX_LABEL, Mass, Material, MaterialAxis, Model, OrientationRule, Ply, PointMass, Procedure, Section,
+    SectionKind, Set, Step, Target, progress,
 };
 
 use crate::abaqus::{Limits, Read, Unknown};
@@ -102,6 +102,14 @@ struct HyperMesh {
     sets: BTreeMap<u32, (String, Option<u32>)>,
     /// Subcase titles (`$HMNAME LOADSTEP`), by subcase id.
     loadsteps: BTreeMap<u32, String>,
+    /// Load collector names (`$HMNAME LOADCOL`), by load set id.
+    loadcols: BTreeMap<u32, String>,
+}
+
+/// A load collector's name from the deck (`$HMNAME LOADCOL`), as a model name (ASCII, unique by
+/// the caller's `name`), else `fallback`.
+fn collector_name(loadcols: &BTreeMap<u32, String>, sid: u32, fallback: &str) -> String {
+    loadcols.get(&sid).and_then(|n| fieldcraft_model::suggest_name(n)).unwrap_or_else(|| fallback.to_string())
 }
 
 /// A HyperMesh name comment's id and quoted name (`      12"name" …`, after its keyword), and
@@ -271,6 +279,9 @@ fn lex(text: &str) -> Result<Lexed> {
                             }
                             "MAT" => {
                                 hm.materials.insert(id, name);
+                            }
+                            "LOADCOL" => {
+                                hm.loadcols.insert(id, name);
                             }
                             _ => {}
                         }
@@ -545,10 +556,17 @@ fn control(lexed: &Lexed) -> Result<Control> {
         let key = key.split('(').next().unwrap_or("").trim().to_ascii_uppercase();
         let value = value.trim();
         let target = subcases.last_mut().unwrap_or(&mut global);
+        // the same selection given twice in one subcase: the last, as Nastran takes it (UWM 602), and said
+        let mut again = |slot: &mut Option<u32>, what: &str, value: u32| {
+            if slot.is_some_and(|old| old != value) {
+                warnings.push(format!("{what} given twice (line {line}): {what} = {value} is read, the last, as Nastran does"));
+            }
+            *slot = Some(value);
+        };
         match key.as_str() {
-            "SPC" => target.spc = Some(int_value(line, "SPC", value)?),
-            "MPC" => target.mpc = Some(int_value(line, "MPC", value)?),
-            "LOAD" => target.load = Some(int_value(line, "LOAD", value)?),
+            "SPC" => again(&mut target.spc, "SPC", int_value(line, "SPC", value)?),
+            "MPC" => again(&mut target.mpc, "MPC", int_value(line, "MPC", value)?),
+            "LOAD" => again(&mut target.load, "LOAD", int_value(line, "LOAD", value)?),
             "LABEL" => target.label = Some(value.to_string()),
             "ANALYSIS" if value.eq_ignore_ascii_case("STATICS") => {}
             "ANALYSIS" => return Err(case_error(line, format!("ANALYSIS = {value} is not read: this reader takes statics"))),
@@ -610,7 +628,7 @@ struct ElementRecord {
 enum Property {
     Shell { mid: u32, thickness: f64, line: usize },
     Composite { z0: Option<f64>, plies: Vec<(u32, f64, f64)>, line: usize },
-    Beam { mid: u32, profile: BeamProfile, theory: BeamTheory, line: usize },
+    Beam { mid: u32, profile: BeamProfile, theory: BeamTheory, line: usize, card: &'static str },
 }
 
 impl Property {
@@ -626,6 +644,10 @@ struct MaterialRecord {
     material: Material,
     lamina: bool,
     line: usize,
+    /// A MAT1's G when E, G and ν are all given and G is not E/2(1+ν): Nastran uses all three --
+    /// E and ν in the plane of a shell, G in its transverse shear; E in a beam's extension and
+    /// bending, G in its torsion and transverse shear (Quick Reference Guide, MAT1).
+    shear: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -646,6 +668,11 @@ struct Bulk {
     properties: BTreeMap<u32, Property>,
     materials: BTreeMap<u32, MaterialRecord>,
     rbe2: Vec<(u32, u32, Vec<u8>, Vec<u32>, usize, Option<u32>)>,
+    /// RBE3s as read: eid, reference grid, its components, the weighted grids, line, component.
+    rbe3: Vec<(u32, u32, Vec<u8>, Vec<u32>, usize, Option<u32>)>,
+    /// CONM1s and CONM2s: eid, grid, card, mass per direction, inertia (the model's [I11, I22, I33,
+    /// I12, I13, I23]), line, component.
+    masses: Vec<(u32, u32, &'static str, [f64; 3], Option<[f64; 6]>, usize, Option<u32>)>,
     mpc: BTreeMap<u32, Vec<(Vec<(u32, u8, f64)>, usize)>>,
     mpcadd: BTreeMap<u32, (Vec<u32>, usize)>,
     spc1: BTreeMap<u32, BTreeMap<Vec<u8>, BTreeSet<u32>>>,
@@ -658,6 +685,27 @@ struct Bulk {
     wtmass: f64,
     unknown: Vec<Unknown>,
     warnings: Vec<String>,
+}
+
+/// A general beam section's printed numbers: a J above I1 + I2 by the print's rounding is read as
+/// the sum (the model refuses a J above the polar moment), and I1 + I2 under A²/2π, a disc's (the
+/// least any section has), by a print's rounding is read as given; each said once.
+fn printed_section(warnings: &mut Vec<String>, card: &str, pid: u32, line: usize, a: f64, i1: f64, i2: f64, j: f64) -> f64 {
+    let polar = i1 + i2;
+    let j = if j > polar && j <= polar * (1.0 + PRINTED) {
+        warnings.push(format!("{card} {pid} (line {line}): J {j} exceeds I1 + I2 = {polar} by the print's rounding; read as {polar}"));
+        polar
+    } else {
+        j
+    };
+    let disc = a * a / (2.0 * std::f64::consts::PI);
+    if polar < disc * (1.0 - 1e-12) {
+        warnings.push(format!(
+            "{card} {pid} (line {line}): I1 + I2 = {polar} is {:.2} ppm below A²/2π = {disc}, a disc's (the print's rounding); read as given",
+            (disc - polar) / disc * 1e6
+        ));
+    }
+    j
 }
 
 fn insert_once<T>(map: &mut BTreeMap<u32, T>, id: u32, value: T, e: &Entry, what: &str) -> Result<()> {
@@ -717,7 +765,7 @@ fn bulk(entries: &[Entry], limits: Limits) -> Result<Bulk> {
                 let data = ElementData::Shell(ShellElement { pid, theta, zoffs });
                 insert_once(&mut b.elements, eid, ElementRecord { kind, nodes, data, line: e.line, component: e.component }, e, "element")?;
             }
-            "CBEAM" => {
+            "CBEAM" | "CBAR" => {
                 let eid = e.id(0, "element id")?;
                 let pid = e.opt_id(1, "PID")?.unwrap_or(eid);
                 let nodes = vec![e.id(2, "GA")?, e.id(3, "GB")?];
@@ -726,7 +774,7 @@ fn bulk(entries: &[Entry], limits: Limits) -> Result<Bulk> {
                     // resolved against the grids once all are read
                     [f64::NAN, e.id(4, "G0")? as f64, 0.0]
                 } else if e.blank(4) && e.blank(5) && e.blank(6) {
-                    return Err(e.fail(format!("beam {eid}: give its orientation vector or G0 (BEAMOR defaults are not read)")));
+                    return Err(e.fail(format!("beam {eid}: give its orientation vector or G0 (BEAMOR and BAROR defaults are not read)")));
                 } else {
                     [e.real_or(4, "X1", 0.0)?, e.real_or(5, "X2", 0.0)?, e.real_or(6, "X3", 0.0)?]
                 };
@@ -865,7 +913,7 @@ fn bulk(entries: &[Entry], limits: Limits) -> Result<Bulk> {
                     "BOX" if dims[2] == dims[3] => BeamProfile::Box { width: dims[0], height: dims[1], thickness: dims[2] },
                     _ => return Err(e.fail(format!("PBEAML {pid}: an unsymmetric {shape} (unequal flanges or walls) is not read"))),
                 };
-                insert_once(&mut b.properties, pid, Property::Beam { mid, profile, theory: BeamTheory::Timoshenko, line: e.line }, e, "property")?;
+                insert_once(&mut b.properties, pid, Property::Beam { mid, profile, theory: BeamTheory::Timoshenko, line: e.line, card: "PBEAM" }, e, "property")?;
             }
             "PBEAM" => {
                 let pid = e.id(0, "PID")?;
@@ -911,28 +959,25 @@ fn bulk(entries: &[Entry], limits: Limits) -> Result<Bulk> {
                     (k1, k2) if k1 > 0.0 && k2 > 0.0 => BeamTheory::Timoshenko,
                     _ => return Err(e.fail(format!("PBEAM {pid}: shear factors K1 {} and K2 {} (one zero, or negative) are not read", k.0, k.1))),
                 };
-                // A circle's J = I1 + I2 printed to a few digits can come out above the sum; within
-                // the print's rounding it is the sum (the model refuses a J above the polar moment).
-                let polar = i1 + i2;
-                let j = if j > polar && j <= polar * (1.0 + PRINTED) {
-                    b.warnings
-                        .push(format!("PBEAM {pid} (line {}): J {j} exceeds I1 + I2 = {polar} by the print's rounding; read as {polar}", e.line));
-                    polar
-                } else {
-                    j
-                };
+                let j = printed_section(&mut b.warnings, "PBEAM", pid, e.line, a, i1, i2, j);
                 let profile = BeamProfile::General { area: a, iy: i1, iz: i2, torsion: j, shear_y: k.1 * a, shear_z: k.0 * a };
-                insert_once(&mut b.properties, pid, Property::Beam { mid, profile, theory, line: e.line }, e, "property")?;
+                insert_once(&mut b.properties, pid, Property::Beam { mid, profile, theory, line: e.line, card: "PBEAM" }, e, "property")?;
             }
             "MAT1" => {
                 let mid = e.id(0, "MID")?;
-                let (young, shear, nu) = (e.real(1, "E")?, e.real(2, "G")?, e.real(3, "NU")?);
-                let (young, poisson) = match (young, shear, nu) {
+                let (young, g_given, nu) = (e.real(1, "E")?, e.real(2, "G")?, e.real(3, "NU")?);
+                let mut shear = None;
+                let (young, poisson) = match (young, g_given, nu) {
                     (Some(y), g, Some(n)) => {
                         if let Some(g) = g
                             && ((y / (2.0 * (1.0 + n)) - g) / g).abs() > 0.01
                         {
-                            b.warnings.push(format!("MAT1 {mid} (line {}): G {g} differs from E/2(1+ν); E and ν are read", e.line));
+                            b.warnings.push(format!(
+                                "MAT1 {mid} (line {}): G {g} differs from E/2(1+ν) = {:.6}; read as Nastran uses the three: E and ν in a shell's plane and a beam's bending, G in transverse shear and torsion",
+                                e.line,
+                                y / (2.0 * (1.0 + n))
+                            ));
+                            shear = Some(g);
                         }
                         (y, n)
                     }
@@ -943,7 +988,7 @@ fn bulk(entries: &[Entry], limits: Limits) -> Result<Bulk> {
                 // a blank density is Nastran's 0: massless, not unknown
                 let density = Some(e.real_or(4, "RHO", 0.0)?);
                 let material = Material { elastic: Some(Elastic::Isotropic { young, poisson }), density, ..Material::default() };
-                insert_once(&mut b.materials, mid, MaterialRecord { material, lamina: false, line: e.line }, e, "material")?;
+                insert_once(&mut b.materials, mid, MaterialRecord { material, lamina: false, line: e.line, shear }, e, "material")?;
             }
             "MAT8" => {
                 let mid = e.id(0, "MID")?;
@@ -962,7 +1007,112 @@ fn bulk(entries: &[Entry], limits: Limits) -> Result<Bulk> {
                 let density = Some(e.real_or(7, "RHO", 0.0)?);
                 let elastic = Elastic::EngineeringConstants { young: [e1, e2, e2], poisson: [nu12, 0.0, 0.0], shear: [g12, g1z, g2z] };
                 let material = Material { elastic: Some(elastic), density, ..Material::default() };
-                insert_once(&mut b.materials, mid, MaterialRecord { material, lamina: true, line: e.line }, e, "material")?;
+                insert_once(&mut b.materials, mid, MaterialRecord { material, lamina: true, line: e.line, shear: None }, e, "material")?;
+            }
+            "PBAR" => {
+                // PID MID A I1 I2 J NSM; C1…F2 (stress points); K1 K2 I12
+                let pid = e.id(0, "PID")?;
+                let mid = e.id(1, "MID")?;
+                let a = e.real_req(2, "A")?;
+                let (i1, i2, j) = (e.real_or(3, "I1", 0.0)?, e.real_or(4, "I2", 0.0)?, e.real_or(5, "J", 0.0)?);
+                if e.real_or(6, "NSM", 0.0)? != 0.0 {
+                    return Err(e.fail(format!("PBAR {pid}: non-structural mass NSM {} is not read", e.raw(6))));
+                }
+                if e.real_or(18, "I12", 0.0)? != 0.0 {
+                    return Err(e.fail(format!("PBAR {pid}: a product of inertia I12 is not read (principal axes only)")));
+                }
+                // blank shear factors: no transverse shear flexibility (Quick Reference Guide, PBAR)
+                let theory = match (e.real(16, "K1")?, e.real(17, "K2")?) {
+                    (None, None) => BeamTheory::EulerBernoulli,
+                    (Some(k1), Some(k2)) if k1 > 0.0 && k2 > 0.0 => BeamTheory::Timoshenko,
+                    _ => return Err(e.fail(format!("PBAR {pid}: shear factors K1 {} and K2 {} (one blank, zero or negative) are not read", e.raw(16), e.raw(17)))),
+                };
+                let (k1, k2) = (e.real_or(16, "K1", 1.0)?, e.real_or(17, "K2", 1.0)?);
+                let j = printed_section(&mut b.warnings, "PBAR", pid, e.line, a, i1, i2, j);
+                let profile = BeamProfile::General { area: a, iy: i1, iz: i2, torsion: j, shear_y: k2 * a, shear_z: k1 * a };
+                insert_once(&mut b.properties, pid, Property::Beam { mid, profile, theory, line: e.line, card: "PBAR" }, e, "property")?;
+            }
+            "CONM2" => {
+                // EID G CID M X1 X2 X3; I11 I21 I22 I31 I32 I33
+                let eid = e.id(0, "EID")?;
+                let g = e.id(1, "G")?;
+                if e.int(2, "CID")?.is_some_and(|c| c != 0) {
+                    return Err(e.fail(format!("CONM2 {eid}: coordinate system CID {} is not read (basic only)", e.raw(2))));
+                }
+                let m = e.real_or(3, "M", 0.0)?;
+                if [4, 5, 6].iter().any(|&i| e.real_or(i, "X", 0.0).is_ok_and(|x| x != 0.0)) {
+                    return Err(e.fail(format!("CONM2 {eid}: a mass offset from its grid (X1…X3) is not read")));
+                }
+                let c = (8..14).map(|i| e.real_or(i, "inertia", 0.0)).collect::<Result<Vec<f64>>>()?;
+                // Nastran's [I11 −I21 −I31; −I21 I22 −I32; −I31 −I32 I33]: the tensor's products are −I21, −I31, −I32
+                let inertia = c.iter().any(|v| *v != 0.0).then(|| [c[0], c[2], c[5], -c[1], -c[3], -c[4]]);
+                b.masses.push((eid, g, "CONM2", [m; 3], inertia, e.line, e.component));
+            }
+            "CONM1" => {
+                // EID G CID M11 M21 M22 M31 M32; M33 M41 … M53; M54 … M66: the grid's 6 × 6 mass matrix
+                let eid = e.id(0, "EID")?;
+                let g = e.id(1, "G")?;
+                if e.int(2, "CID")?.is_some_and(|c| c != 0) {
+                    return Err(e.fail(format!("CONM1 {eid}: coordinate system CID {} is not read (basic only)", e.raw(2))));
+                }
+                let m = (3..24).map(|i| e.real_or(i, "Mij", 0.0)).collect::<Result<Vec<f64>>>()?;
+                // lower triangle by rows from M11: index of Mij (i ≥ j, 1-based) in m
+                let at = |i: usize, j: usize| i * (i - 1) / 2 + j - 1;
+                if [(2, 1), (3, 1), (3, 2)].iter().any(|&(i, j)| m[at(i, j)] != 0.0) {
+                    return Err(e.fail(format!("CONM1 {eid}: translational masses coupled between directions are not read")));
+                }
+                if (4..=6).any(|i| (1..=3).any(|j| m[at(i, j)] != 0.0)) {
+                    return Err(e.fail(format!("CONM1 {eid}: translations coupled to rotations (a mass offset from its grid) are not read")));
+                }
+                let mass = [m[at(1, 1)], m[at(2, 2)], m[at(3, 3)]];
+                // the rotations' block is the inertia tensor itself (no product-of-inertia sign convention)
+                let t = [m[at(4, 4)], m[at(5, 5)], m[at(6, 6)], m[at(5, 4)], m[at(6, 4)], m[at(6, 5)]];
+                let inertia = t.iter().any(|v| *v != 0.0).then_some(t);
+                b.masses.push((eid, g, "CONM1", mass, inertia, e.line, e.component));
+            }
+            "RBE3" => {
+                // EID (blank) REFGRID REFC; groups WTi Ci Gi,1 …; UM … not read
+                let eid = e.id(0, "EID")?;
+                let refgrid = e.id(2, "REFGRID")?;
+                let refc = e.components(3, "REFC")?;
+                let end = (4..e.fields.len()).find(|&i| e.text(i).starts_with("UM") || e.text(i).starts_with("ALPHA")).unwrap_or(e.fields.len());
+                if end < e.fields.len() {
+                    return Err(e.fail(format!("RBE3 {eid}: {} (dependent degrees of freedom of the reference or thermal expansion) is not read", e.text(end))));
+                }
+                let mut groups: Vec<(f64, Vec<u8>, Vec<u32>)> = Vec::new();
+                let mut i = 4;
+                while i < end {
+                    if e.blank(i) {
+                        i += 1;
+                        continue;
+                    }
+                    let wt = e.real_req(i, "WT")?;
+                    let c = e.components(i + 1, "C")?;
+                    let mut k = i + 2;
+                    let mut grids = Vec::new();
+                    while k < end && !e.raw(k).contains('.') {
+                        if !e.blank(k) {
+                            grids.push(e.id(k, "G")?);
+                        }
+                        k += 1;
+                    }
+                    groups.push((wt, c, grids));
+                    i = k;
+                }
+                // one weight and C 123 over every grid (as the customer decks write it): FieldZ's
+                // distributing coupling, equal weights on the nodes' translations
+                let (wt, c) = match groups.first() {
+                    Some((w, c, _)) => (*w, c.clone()),
+                    None => return Err(e.fail(format!("RBE3 {eid} has no weighted grids"))),
+                };
+                if groups.iter().any(|(w, cc, _)| *w != wt || *cc != c) || !(wt > 0.0) || c != [1, 2, 3] {
+                    return Err(e.fail(format!("RBE3 {eid}: unequal weights or components other than 123 on the grids are not read (one weight, C 123)")));
+                }
+                let gms: Vec<u32> = groups.into_iter().flat_map(|(_, _, g)| g).collect();
+                if gms.is_empty() {
+                    return Err(e.fail(format!("RBE3 {eid} has no weighted grids")));
+                }
+                b.rbe3.push((eid, refgrid, refc, gms, e.line, e.component));
             }
             "RBE2" => {
                 let eid = e.id(0, "EID")?;
@@ -1208,6 +1358,9 @@ pub fn read_limited(text: &str, preset: Preset, limits: Limits) -> Result<Read> 
 
     // Materials (densities scaled by WTMASS).
     let mut materials: BTreeMap<u32, (String, bool)> = BTreeMap::new();
+    // a MAT1 whose G is its own: the beams' material (E, and the ν giving that G), made on first use
+    let mut beam_specs: BTreeMap<u32, (Material, String)> = BTreeMap::new();
+    let mut beam_materials: BTreeMap<u32, String> = BTreeMap::new();
     for (&mid, m) in &b.materials {
         let mut material = m.material.clone();
         material.elastic = match material.elastic {
@@ -1232,6 +1385,19 @@ pub fn read_limited(text: &str, preset: Preset, limits: Limits) -> Result<Read> 
             None => None,
         };
         let name = out.name(lexed.hypermesh.materials.get(&mid).cloned().unwrap_or_else(|| material_name(mid, m)));
+        if let (Some(g), Some(Elastic::Isotropic { young, poisson })) = (m.shear, material.elastic.clone()) {
+            let g = out.si(Quantity::Pressure, g, m.line)?;
+            // shells: isotropic in the plane (G12 = E/2(1+ν)), G in transverse shear, as a one-ply lamina
+            let in_plane = young / (2.0 * (1.0 + poisson));
+            let lamina =
+                Material { elastic: Some(Elastic::EngineeringConstants { young: [young; 3], poisson: [poisson; 3], shear: [in_plane, g, g] }), ..material.clone() };
+            out.model.add_material(&name, lamina).map_err(|e| error(m.line, e.to_string()))?;
+            materials.insert(mid, (name.clone(), true));
+            // beams: E in extension and bending, G = E/2(1+ν′) in torsion and shear; made when a
+            // beam uses it
+            beam_specs.insert(mid, (Material { elastic: Some(Elastic::Isotropic { young, poisson: young / (2.0 * g) - 1.0 }), ..material }, name));
+            continue;
+        }
         out.model.add_material(&name, material).map_err(|e| error(m.line, e.to_string()))?;
         materials.insert(mid, (name, m.lamina));
     }
@@ -1303,7 +1469,7 @@ pub fn read_limited(text: &str, preset: Preset, limits: Limits) -> Result<Read> 
         let card = match (&property, &group) {
             (Property::Shell { .. }, Group::Shell { .. }) => "PSHELL",
             (Property::Composite { .. }, Group::Shell { .. }) => "PCOMP",
-            (Property::Beam { .. }, Group::Beam { .. }) => "PBEAM",
+            (Property::Beam { card, .. }, Group::Beam { .. }) => card,
             _ => return Err(error(line, format!("element {first}: property {pid} (line {}) is not for this kind of element", property.line()))),
         };
         // a HyperMesh export's property name, else the card and its id
@@ -1319,8 +1485,24 @@ pub fn read_limited(text: &str, preset: Preset, limits: Limits) -> Result<Read> 
         };
         let formulation = Formulation::default();
         let (material, kind, formulation) = match property {
-            Property::Beam { mid, profile, theory, line } => {
-                let (material, lamina) = material_of(mid, line, &format!("property {pid}"))?;
+            Property::Beam { mid, profile, theory, line, .. } => {
+                if let Some((beam, name)) = beam_specs.get(&mid)
+                    && !beam_materials.contains_key(&mid)
+                {
+                    let Some(Elastic::Isotropic { poisson, .. }) = beam.elastic else { unreachable!() };
+                    if !(poisson > -1.0 && poisson < 0.5) {
+                        return Err(error(line, format!(
+                            "property {pid}: MAT1 {mid}'s E and G give a beam Poisson's ratio E/2G − 1 = {poisson:.4}, outside −1…0.5; a beam of it is not read"
+                        )));
+                    }
+                    let beam_name = out.name(format!("{name}_beam"));
+                    out.model.add_material(&beam_name, beam.clone()).map_err(|e| error(line, e.to_string()))?;
+                    beam_materials.insert(mid, beam_name);
+                }
+                let (material, lamina) = match beam_materials.get(&mid) {
+                    Some(name) => (name.clone(), false),
+                    None => material_of(mid, line, &format!("property {pid}"))?,
+                };
                 if lamina {
                     return Err(error(line, format!("property {pid}: a beam of a lamina (MAT8) is not read")));
                 }
@@ -1377,7 +1559,7 @@ pub fn read_limited(text: &str, preset: Preset, limits: Limits) -> Result<Read> 
             }
         };
         // sections, couplings and boundary conditions are named as their sets (each kind its own namespace)
-        out.model.add_section(&section, Section { set, material, kind, formulation }).map_err(|e| error(line, e.to_string()))?;
+        out.model.add_section(&section, Section { set, material, kind, formulation, reference_point: None }).map_err(|e| error(line, e.to_string()))?;
     }
 
     // The case control's named sets of grids (`$HMSET` type 18).
@@ -1413,6 +1595,59 @@ pub fn read_limited(text: &str, preset: Preset, limits: Limits) -> Result<Read> 
         let coupling =
             Coupling { reference_point: String::new(), reference_node: Some(*gn), set: set.clone(), kind: CouplingKind::Kinematic, dofs, component };
         out.model.add_coupling(&set, coupling).map_err(|e| error(*line, e.to_string()))?;
+    }
+    let rbe2_lines: BTreeMap<u32, usize> = b.rbe2.iter().map(|r| (r.0, r.4)).collect();
+    for (eid, refgrid, refc, gms, line, component) in &b.rbe3 {
+        if let Some(other) = rbe2_lines.get(eid) {
+            out.warnings.push(format!("RBE3 {eid} (line {line}) has the element id of RBE2 {eid} (line {other}); both are read, as couplings `RBE2 {eid}` and `RBE3 {eid}`"));
+        }
+        let mut nodes = gms.clone();
+        nodes.sort_unstable();
+        nodes.dedup();
+        if nodes.contains(refgrid) {
+            return Err(error(*line, format!("RBE3 {eid}: grid {refgrid} is both the reference and a weighted grid")));
+        }
+        for g in nodes.iter().chain([refgrid]) {
+            point(*g, *line)?;
+        }
+        let set = out.add_set(format!("RBE3 {eid}"), Set { nodes, ..Set::default() }, *line)?;
+        let dofs = Dofs::try_from(refc.clone()).map_err(|e| error(*line, e.to_string()))?;
+        let component = component.and_then(|c| lexed.hypermesh.components.get(&c)).and_then(|n| fieldcraft_model::suggest_name(n));
+        let coupling = Coupling {
+            reference_point: String::new(),
+            reference_node: Some(*refgrid),
+            set: set.clone(),
+            kind: CouplingKind::Distributing,
+            dofs,
+            component,
+        };
+        out.model.add_coupling(&set, coupling).map_err(|e| error(*line, e.to_string()))?;
+    }
+
+    // Point masses (CONM1, CONM2), with WTMASS as on densities.
+    for (eid, g, card, m, inertia, line, _component) in &b.masses {
+        point(*g, *line)?;
+        if m.iter().all(|v| *v == 0.0) && inertia.is_none() {
+            out.warnings.push(format!("{card} {eid} (line {line}): no mass and no inertia; left out"));
+            continue;
+        }
+        let m = [out.si(Quantity::Mass, m[0] * b.wtmass, *line)?, out.si(Quantity::Mass, m[1] * b.wtmass, *line)?, out.si(Quantity::Mass, m[2] * b.wtmass, *line)?];
+        let inertia = match inertia {
+            Some(i) => Some(
+                i.iter().map(|v| out.si(Quantity::RotaryInertia, v * b.wtmass, *line)).collect::<Result<Vec<f64>>>()?.try_into().unwrap_or([0.0; 6]),
+            ),
+            None => None,
+        };
+        let set = out.add_set(format!("{card} {eid}"), Set { nodes: vec![*g], ..Set::default() }, *line)?;
+        let mass = if m.iter().all(|v| *v == 0.0) {
+            None
+        } else if m[0] == m[1] && m[1] == m[2] {
+            Some(Mass::Isotropic(m[0]))
+        } else {
+            Some(Mass::Directional(m))
+        };
+        let pm = PointMass { target: Target::Set(set.clone()), mass, inertia };
+        out.model.add_mass(&set, pm).map_err(|e| error(*line, e.to_string()))?;
     }
 
     // Equations, by MPC set (expanded through MPCADD): each set's entries read once, in the order
@@ -1519,7 +1754,7 @@ pub fn read_limited(text: &str, preset: Preset, limits: Limits) -> Result<Read> 
             }
             let acceleration =
                 [out.si(Quantity::Acceleration, g[0], at)?, out.si(Quantity::Acceleration, g[1], at)?, out.si(Quantity::Acceleration, g[2], at)?];
-            let name = out.name(format!("GRAV {sid}{suffix}"));
+            let name = out.name(collector_name(&lexed.hypermesh.loadcols, sid, &format!("GRAV {sid}{suffix}")));
             out.model.add_load(&name, Load::Gravity { acceleration, set: None }).map_err(|e| error(at, e.to_string()))?;
             names.push(name);
         }
@@ -1540,7 +1775,7 @@ pub fn read_limited(text: &str, preset: Preset, limits: Limits) -> Result<Read> 
             if faces.is_empty() {
                 return Err(error(at, format!("load set {sid}: its pressures name no element of the model")));
             }
-            let name = out.name(format!("PLOAD4 {sid}{suffix}"));
+            let name = out.name(collector_name(&lexed.hypermesh.loadcols, sid, &format!("PLOAD4 {sid}{suffix}")));
             out.model.add_load(&name, Load::PressureField { faces }).map_err(|e| error(at, e.to_string()))?;
             names.push(name);
         }
@@ -1555,7 +1790,7 @@ pub fn read_limited(text: &str, preset: Preset, limits: Limits) -> Result<Read> 
                 let v = bits.map(f64::from_bits);
                 let q = if kind == "FORCE" { Quantity::Force } else { Quantity::Moment };
                 let vector = [out.si(q, v[0], at)?, out.si(q, v[1], at)?, out.si(q, v[2], at)?];
-                let set = out.add_set(format!("{kind} {sid}{suffix}"), Set { nodes, ..Set::default() }, at)?;
+                let set = out.add_set(collector_name(&lexed.hypermesh.loadcols, sid, &format!("{kind} {sid}{suffix}")), Set { nodes, ..Set::default() }, at)?;
                 let target = Target::Set(set.clone());
                 let load = if kind == "FORCE" {
                     Load::Force { target, vector, distribution: Distribution::PerNode }
@@ -1592,6 +1827,18 @@ pub fn read_limited(text: &str, preset: Preset, limits: Limits) -> Result<Read> 
                 None => vec![(1.0, sid)],
             };
             for (scale, li) in parts {
+                // a load set no card defines (an export that left its cards out): the step is read
+                // without it and said to be incomplete, the rest of the deck as given
+                if !b.loads.contains_key(&li) {
+                    out.warnings.push(format!(
+                        "SUBCASE {} (line {}): LOAD {sid} {} load set {li}, which no GRAV, PLOAD4, PLOAD2, FORCE or MOMENT defines; step `{}` is read without it, so its loads are incomplete: add them before solving it",
+                        case.id,
+                        case.line,
+                        if li == sid { "is" } else { "combines" },
+                        step.name
+                    ));
+                    continue;
+                }
                 step.loads.extend(load_of(&mut out, li, scale, case.line)?);
             }
         }
@@ -1613,7 +1860,7 @@ pub fn read_limited(text: &str, preset: Preset, limits: Limits) -> Result<Read> 
     unknown_all.sort_by_key(|u| u.line);
     let unknown_count = unknown_all.len();
     let unknown = unknown_all.iter().take(MAX_UNKNOWN_SHOWN).cloned().collect();
-    Ok(Read { model: out.model, unknown, unknown_all, unknown_count, warnings: out.warnings, transforms: Vec::new() })
+    Ok(Read { model: out.model, unknown, unknown_all, unknown_count, warnings: out.warnings, transforms: Vec::new(), reference_sets: Default::default() })
 }
 
 impl ElementData {

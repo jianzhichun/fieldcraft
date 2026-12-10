@@ -8,6 +8,7 @@
 //! meshers, the viewport and the checks all see the merged face. The B-rep is not changed.
 
 use fieldcraft_geometry::virtual_faces::merged_face_name;
+use fieldcraft_model::units::Quantity;
 use fieldcraft_model::FaceMerge;
 use fieldcraft_model::geometry::{Entity, GeometryRef};
 use serde_json::{Value, json};
@@ -18,7 +19,7 @@ use crate::{CommandKind, CommandSpec, EngineError, Result, Session};
 pub const FACES_MERGE: CommandSpec = CommandSpec {
     id: "geometry.faces.merge",
     label: "Merge Faces",
-    params: r#"{"name": "Fillet", "faces": [{"body": "Base", "face": "F3:blend#0"}, {"body": "Base", "face": "F3:blend#1"}]} — makes two or more adjacent faces of one body one face for meshing only (virtual topology): the meshers, the checks and the viewport take them as one face `merge:<name>`, without the edges between them (an edge they leave in pieces along a neighbour is one edge), on the surface they share (none when they lie on different surfaces: the projection mesher and node relaxation keep to each B-rep piece's own surface, the other meshers to the tessellation). The design's B-rep is not changed. A face name also selects the pieces a partition cut it into, and may be a face an earlier merge made. The model keeps the merge and applies it again, by persistent face names, whenever the design is opened (after the partitions: on a body they cut, in each cell where its faces, or their pieces, touch); one that no longer applies (a face gone, faces that no longer touch) is listed with the design's errors. The body loses its mesh (`replaced`; remesh it); sets naming the merged faces no longer resolve (`stale_sets`: name `merge:<name>` instead). Faces on several bodies, faces that do not touch along an edge, or a face the body lacks are an error. One undo step"#,
+    params: r#"{"name": "Fillet", "faces": [{"body": "Base", "face": "F3:blend#0"}, {"body": "Base", "face": "F3:blend#1"}]} — makes two or more adjacent faces of one body one face for meshing only (virtual topology): the meshers, the checks and the viewport take them as one face `merge:<name>`, without the edges between them (an edge they leave in pieces along a neighbour is one edge), on the surface they share (none when they lie on different surfaces: the projection mesher and node relaxation keep to each B-rep piece's own surface, the other meshers to the tessellation). The design's B-rep is not changed. A face name also selects the pieces a partition cut it into, and may be a face an earlier merge made. The model keeps the merge and applies it again, by persistent face names, whenever the design is opened (after the partitions: on a body they cut, in each cell where its faces, or their pieces, touch); one that no longer applies (a face gone, faces that no longer touch) is listed with the design's errors. The body loses its mesh (`replaced`; remesh it); sets naming the merged faces no longer resolve (`stale_sets`: name `merge:<name>` instead). A face may also be picked by a point on it: {"body": "Base", "at": [x, y, z], "tolerance"?: length} names the face whose exact surface is nearest the point (display units; default tolerance a thousandth of the body's diagonal), which also works on a body whose faces cannot be triangulated. Faces on several bodies, faces that do not touch along an edge, or a face the body lacks are an error. One undo step"#,
     form: Some(super::forms::FACES_MERGE),
     kind: CommandKind::Model,
     requires: &[Requirement::Design],
@@ -38,7 +39,7 @@ pub const FACES_MERGE_DELETE: CommandSpec = CommandSpec {
 pub const FACE_ABSORB: CommandSpec = CommandSpec {
     id: "geometry.face.absorb",
     label: "Absorb Faces",
-    params: r#"{"name": "Sliver", "face": {"body": "Base", "face": "F4:side#2"}, "into"?: "F1:+z" (default: the neighbour it shares the longest edges with)} | {"name"?: "Absorb", "from_check": true} — absorbs a tiny or sliver face into a neighbour for meshing only (virtual topology, as geometry.faces.merge): the meshers, the checks and the viewport take the two as one face that keeps the neighbour's name, so sets on the neighbour still select it and the tiny face no longer drives the mesh. The B-rep is not changed. `from_check`: every small and sliver face the last geometry.check found (and marked) on the open design, each into its best neighbour, as `<name>-1`, `<name>-2`, … in the check's order (a face already absorbed by an earlier one is `skipped`). Kept in the model and applied again by persistent names whenever the design is opened (delete one with geometry.faces.merge.delete); the bodies lose their meshes (`replaced`); sets naming an absorbed face are `stale_sets`. Replies `absorbed` ([{name, body, face, into}]) and `skipped`. One undo step"#,
+    params: r#"{"name": "Sliver", "face": {"body": "Base", "face": "F4:side#2"}, "into"?: "F1:+z" (default: the neighbour it shares the longest edges with)} | {"name"?: "Absorb", "from_check": true} — absorbs a tiny or sliver face into a neighbour for meshing only (virtual topology, as geometry.faces.merge): the meshers, the checks and the viewport take the two as one face that keeps the neighbour's name, so sets on the neighbour still select it and the tiny face no longer drives the mesh. The B-rep is not changed. `from_check`: every small and sliver face the last geometry.check found (and marked) on the open design, each into its best neighbour, as `<name>-1`, `<name>-2`, … in the check's order (a face already absorbed by an earlier one is `skipped`). Kept in the model and applied again by persistent names whenever the design is opened (delete one with geometry.faces.merge.delete); the bodies lose their meshes (`replaced`); sets naming an absorbed face are `stale_sets`. Replies `absorbed` ([{name, body, face, into}]) and `skipped`. A face may also be picked by a point on it: {"body": "Base", "at": [x, y, z], "tolerance"?: length} names the face whose exact surface is nearest the point (display units; default tolerance a thousandth of the body's diagonal), which also works on a body whose faces cannot be triangulated. One undo step"#,
     form: Some(super::forms::FACE_ABSORB),
     kind: CommandKind::Model,
     requires: &[Requirement::Design],
@@ -48,7 +49,7 @@ pub const FACE_ABSORB: CommandSpec = CommandSpec {
 pub const FACE_SPLIT: CommandSpec = CommandSpec {
     id: "geometry.face.split",
     label: "Split Face",
-    params: r#"{"name": "Band", "face": {"body": "Base", "face": "F1:+z"}, "datum": "Mid" (a datum plane)} — splits a face along the curve where a datum plane crosses it, for meshing only (virtual topology; partitions cut whole bodies): the meshers, the checks and the viewport take it as two faces on its surface, `split:<name>:a` on the plane's negative side and `split:<name>:b` on the other, with the cut as an edge between them (a row of nodes along it; seed it like any edge), and the face's edges cut where the plane crosses them. The B-rep is not changed. Applied after the face merges, by persistent names, whenever the design is opened (a merge cannot name a split face); moving the datum moves the cut, and the datum cannot be deleted while a split uses it. The body loses its mesh (`replaced`); sets naming the face no longer resolve (`stale_sets`). A plane that does not cross the face is an error. Delete with geometry.face.split.delete. One undo step"#,
+    params: r#"{"name": "Band", "face": {"body": "Base", "face": "F1:+z"}, "datum": "Mid" (a datum plane)} — splits a face along the curve where a datum plane crosses it, for meshing only (virtual topology; partitions cut whole bodies): the meshers, the checks and the viewport take it as two faces on its surface, `split:<name>:a` on the plane's negative side and `split:<name>:b` on the other, with the cut as an edge between them (a row of nodes along it; seed it like any edge), and the face's edges cut where the plane crosses them. The B-rep is not changed. Applied after the face merges, by persistent names, whenever the design is opened (a merge cannot name a split face); moving the datum moves the cut, and the datum cannot be deleted while a split uses it. The body loses its mesh (`replaced`); sets naming the face no longer resolve (`stale_sets`). A plane that does not cross the face is an error. A face may also be picked by a point on it: {"body": "Base", "at": [x, y, z], "tolerance"?: length} names the face whose exact surface is nearest the point (display units; default tolerance a thousandth of the body's diagonal), which also works on a body whose faces cannot be triangulated. Delete with geometry.face.split.delete. One undo step"#,
     form: Some(super::forms::FACE_SPLIT),
     kind: CommandKind::Model,
     requires: &[Requirement::Design, Requirement::DatumPlane],
@@ -67,6 +68,63 @@ pub const FACE_SPLIT_DELETE: CommandSpec = CommandSpec {
 
 /// Most faces one merge lists.
 const MAX_FACES: usize = fieldcraft_model::virtual_faces::MAX_FACE_MERGE_FACES;
+
+/// A face pick `{"body", "face"}` or `{"body", "at": [x, y, z], "tolerance"?: length}`: the
+/// point resolves to the face whose exact B-rep surface is nearest it, without tessellating the
+/// body, so a face whose triangulation fails can still be picked. Points and the tolerance are
+/// in the display units; the tolerance defaults to a thousandth of the body's diagonal.
+fn face_pick(s: &Session, v: &Value) -> Result<Value> {
+    let Some(o) = v.as_object() else { return Ok(v.clone()) };
+    if !o.contains_key("at") {
+        return Ok(v.clone());
+    }
+    let body = o.get("body").and_then(Value::as_str).ok_or_else(|| EngineError::invalid("face", "`at` needs the `body` it is on"))?;
+    let point = super::xyz(v, "at")?;
+    let shape = s
+        .design
+        .as_deref()
+        .and_then(|d| d.body(body))
+        .ok_or_else(|| EngineError::Params(format!("the open design has no body `{}`", body.chars().take(200).collect::<String>())))?;
+    // Display units to the design's (millimetres, the geometry layer's units).
+    let display = s.units();
+    let mm = |x: f64| display.to_si(Quantity::Length, x).map(|si| si * 1e3).unwrap_or(f64::NAN);
+    let point = point.map(mm);
+    if !point.iter().all(|x| x.is_finite()) {
+        return Err(EngineError::invalid("at", "not a point in the model's units"));
+    }
+    let tolerance = match o.get("tolerance").and_then(Value::as_f64) {
+        Some(t) => mm(t),
+        None => shape.size().map(|d| 1e-3 * d).unwrap_or(1.0),
+    };
+    if !(tolerance.is_finite() && tolerance > 0.0) {
+        return Err(EngineError::invalid("tolerance", "must be a positive length"));
+    }
+    let (face, _) = shape.face_nearest(point, tolerance).ok_or_else(|| {
+        EngineError::Params(format!(
+            "no face of body `{body}` within {tolerance} of [{}, {}, {}]",
+            point[0], point[1], point[2]
+        ))
+    })?;
+    Ok(json!({"body": body, "face": face}))
+}
+
+/// `v` with every face pick it holds (a `face` object, or each entry of a `faces` array)
+/// resolved by [`face_pick`]; anything else is left as given.
+fn resolve_picks(s: &Session, v: &Value) -> Result<Value> {
+    let Some(o) = v.as_object() else { return Ok(v.clone()) };
+    let mut out = o.clone();
+    if let Some(face) = o.get("face") {
+        out.insert("face".into(), face_pick(s, face)?);
+    }
+    if let Some(Value::Array(faces)) = o.get("faces") {
+        let mut resolved = Vec::with_capacity(faces.len());
+        for f in faces {
+            resolved.push(face_pick(s, f)?);
+        }
+        out.insert("faces".into(), Value::Array(resolved));
+    }
+    Ok(Value::Object(out))
+}
 
 /// The body and the face names of `faces` (`[{body, face}]`, all on one body).
 fn faces_of(p: &Value) -> Result<(String, Vec<String>)> {
@@ -122,6 +180,7 @@ pub(super) fn reapply(s: &mut Session, features: &[String], bodies: &[String], r
 }
 
 fn merge(s: &mut Session, p: &Value) -> Result<Value> {
+    let p = &resolve_picks(s, p)?;
     let name = super::name(p)?.to_string();
     let (body, faces) = faces_of(p)?;
     if s.design.as_deref().and_then(|d| d.body(&body)).is_none() {
@@ -170,6 +229,7 @@ fn to_absorb(s: &Session, p: &Value) -> Result<Vec<(String, String)>> {
 }
 
 fn absorb(s: &mut Session, p: &Value) -> Result<Value> {
+    let p = &resolve_picks(s, p)?;
     let faces = to_absorb(s, p)?;
     let one = faces.len() == 1 && p.get("face").is_some();
     let name = match p.get("name") {
@@ -225,6 +285,7 @@ fn absorb(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn split(s: &mut Session, p: &Value) -> Result<Value> {
+    let p = &resolve_picks(s, p)?;
     let name = super::name(p)?.to_string();
     let r: GeometryRef = super::req(p, "face")?;
     let Entity::Face(face) = r.entity else { return Err(EngineError::invalid("face", "give {\"body\", \"face\"}")) };
@@ -317,6 +378,35 @@ mod tests {
         // Deleting it brings the halves back.
         s.execute("geometry.faces.merge.delete", &json!({"name": "Hole"})).unwrap();
         assert_eq!(faces(&s), before);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A face can be picked by a point on it (exact B-rep distance, no tessellation): the plate's
+    /// hole halves merge when named only by points on their surfaces, and a point off every face
+    /// says so.
+    #[test]
+    fn faces_can_be_picked_by_points_on_them() {
+        let (mut s, dir) = halved_plate();
+        let body = s.design.as_ref().unwrap().bodies[0].name.clone();
+        // The sample plate: 40 x 30 x 10, a Ø10 hole centred at (15, 15); its halves meet along
+        // y = 15, so (15, 20, 5) is on the upper half-cylinder and (15, 10, 5) on the lower.
+        let r = s
+            .execute(
+                "geometry.faces.merge",
+                &json!({"name": "Hole", "faces": [
+                    {"body": body, "at": [15.0, 20.0, 5.0]},
+                    {"body": body, "at": [15.0, 10.0, 5.0]},
+                ]}),
+            )
+            .unwrap();
+        assert_eq!((r["face"].as_str(), r["brep_faces"].as_u64()), (Some("merge:Hole"), Some(2)), "{r}");
+        assert!(faces(&s).contains(&"merge:Hole".to_string()));
+        // Off every face: refused with the distance it looked within.
+        let e = s
+            .execute("geometry.face.absorb", &json!({"name": "X", "face": {"body": body, "at": [15.0, 15.0, 100.0]}}))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("no face of body"), "{e}");
         std::fs::remove_dir_all(dir).ok();
     }
 

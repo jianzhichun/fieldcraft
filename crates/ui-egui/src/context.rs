@@ -91,7 +91,7 @@ fn inspector_selection(app: &ModelApp) -> Option<Info> {
 /// example, clicking Show on a Check Model row keeps the report open and shows the selected
 /// definition's properties beneath it).
 fn inspector_secondary(app: &ModelApp) -> Option<Info> {
-    if app.reply.is_some() && crate::results::shown(&app.session).is_none() { inspector_selection(app) } else { None }
+    if app.reply.is_some() && !crate::results::panel_active(app) { inspector_selection(app) } else { None }
 }
 
 /// Whether the persistent `inspector` panel currently splits into a primary report and secondary
@@ -261,6 +261,11 @@ pub(crate) fn mark_selected(app: &mut ModelApp, selected: Option<(Def, String)>)
     app.selected = selected;
 }
 
+/// The column the transient cards cover: [`WIDTH`] wide, ending at the cards' right edge `right`.
+fn form_column(right: f32, space: Rect) -> Rect {
+    Rect::from_min_max(pos2(right - WIDTH, space.top()), pos2(right, space.bottom()))
+}
+
 /// Draw transient cards (`app.refused` stacked above `app.dialog`) above `panel_runtime` in Step 4 of
 /// `ModelApp::shell`. Anchors beside `Zone::Right` when at least `MIN_VIEWPORT_WIDTH` remains for
 /// the 3D viewport, and overlaps `Zone::Right` at `space.right()` on narrow windows.
@@ -288,6 +293,10 @@ pub fn panel(app: &mut ModelApp, ui: &mut egui::Ui) {
         .width(WIDTH)
         .bounded_anchor(&ctx)
         .x;
+    // The cards start below a folded side card's header strip they would stand over.
+    let column = form_column(right, space);
+    let mut area = area;
+    area.min.y = kit::within(app.shell.below_folded(column, area.top(), gap), area.top(), area.bottom());
     let mut drawn: Vec<Rect> = Vec::new();
     for card in &shown {
         let bounds = match drawn.last() {
@@ -406,6 +415,7 @@ fn form(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens, bounds: Rect, anchor:
     let running = app.busy().map(str::to_string);
     let relax_note = app.relax_note().or_else(|| app.node_move_note());
     let fluid_note = app.fluid_note();
+    let contact_linear_steps = app.contact_linear_steps();
     let units = app.session.units().clone();
     // Escape closes an open menu or the command search, not the form under it.
     let escape_elsewhere = app.ui.menu.is_some() || app.ui.palette;
@@ -419,6 +429,9 @@ fn form(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens, bounds: Rect, anchor:
             _ => {}
         }
     }
+    let can_save = app.has_save_picker();
+    let can_open = app.has_open_picker();
+    let mut browse = false;
     let session = &app.session;
     let selection = &app.pick.selection;
     // The set Use selection will make on OK is offered with the others.
@@ -427,6 +440,12 @@ fn form(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens, bounds: Rect, anchor:
     let Some(spec) = fieldcraft_engine::find_command(d.command) else {
         app.dialog = None;
         return None;
+    };
+    let spec_id = spec.id;
+    let browse_path = match spec_id {
+        "deck.read" => Some(can_open),
+        "mesh.export.vol" => Some(can_save),
+        _ => None,
     };
     // The form's widgets are its own, keyed by this opening: the keyboard focus and typed text of
     // the form it replaces (egui drops focus from a widget no longer drawn) never land here.
@@ -438,13 +457,18 @@ fn form(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens, bounds: Rect, anchor:
         _ => Vec::new(),
     };
     let missing = problems.iter().map(|(_, m)| m.as_str()).collect::<Vec<_>>().join("\n");
-    let (mut invalid, mut create, mut hover_body, mut use_selection) = (0, None, None, false);
+    let (mut invalid, mut create, mut hover_body, mut use_selection, mut switch_step) = (0, None, None, false, None);
     let ctx = ui.ctx().clone();
     let side = kit::frame::Side::Right;
     let frame = kit::Panel::feature_frame(&ctx, kit::LayoutMode::current(&ctx), side);
     // The card keeps its id across openings; its fields are keyed by `form_id`.
-    let card = kit::Panel::new(spec.label, egui::Id::unique(FORM), anchor, bounds, side, frame).width(WIDTH);
-    let heading = kit::FeatureOptions { icon: spec.id, title: spec.label, drag_key: "", moved: Vec2::ZERO, docked: anchor, apply_label: None };
+    let editing = d.edit_index.is_some();
+    let title = match d.edit_index {
+        Some(index) => format!("Edit {} (Step {})", spec.label, index + 1),
+        None => spec.label.to_string(),
+    };
+    let card = kit::Panel::new(&title, egui::Id::unique(FORM), anchor, bounds, side, frame).width(WIDTH);
+    let heading = kit::FeatureOptions { icon: spec.id, title: &title, drag_key: "", moved: Vec2::ZERO, docked: anchor, apply_label: None };
     let mut out = (false, kit::Action::None);
     let mut attempted = false;
     let shown = card.window(&ctx).show(&ctx, |ui| {
@@ -454,6 +478,9 @@ fn form(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens, bounds: Rect, anchor:
             ui.vertical(|ui| {
                 let tip = match target {
                     selection::Target::Members => crate::words::ts("The selection becomes the set's members (geometry by name, the mesh by label)"),
+                    selection::Target::Set | selection::Target::TargetSet if editing => {
+                        crate::words::ts("Names an existing set matching the selection (cannot create a new set while editing a History step)")
+                    }
                     selection::Target::Set | selection::Target::TargetSet => {
                         crate::words::ts("Names a set of the selection here: an existing set with the same members, or a new one made on OK")
                     }
@@ -488,6 +515,22 @@ fn form(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens, bounds: Rect, anchor:
         match (spec.form, params.as_object().cloned()) {
             (Some(fields), Some(mut obj)) => {
                 let refused = d.refused.as_ref().map(|(k, p)| (k.as_str(), p.as_str()));
+                let step = obj.get("step").and_then(Value::as_str);
+                let field_choices = (spec.id == "results.contour")
+                    .then(|| fieldcraft_engine::results::Field::form_choices(session, step))
+                    .flatten()
+                    .map(|(ids, _)| ids.into_iter().map(String::from).collect::<Vec<_>>());
+                ui.data_mut(|d| {
+                    let id = egui::Id::unique(crate::form::FIELD_CHOICES);
+                    match field_choices {
+                        Some(ids) => {
+                            d.insert_temp(id, ids);
+                        }
+                        None => {
+                            d.remove::<Vec<String>>(id);
+                        }
+                    }
+                });
                 let cx = crate::form::Context {
                     units: &units,
                     names: &|c| {
@@ -507,13 +550,20 @@ fn form(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens, bounds: Rect, anchor:
                     problems: &problems,
                     picked: picked.clone(),
                     selection: Some(selection),
+                    browse_path,
+                    allow_create: !editing,
                 };
                 let out = crate::form::show(ui, t, &cx, fields, &mut obj);
                 invalid = out.invalid;
                 create = out.create;
                 hover_body = out.hover_body;
+                if out.browse.is_some() {
+                    browse = true;
+                }
                 if out.changed {
-                    d.text = Value::Object(obj).to_string();
+                    // A load's region stays when its type moves the set between target and `set`.
+                    let old = serde_json::from_str(&d.text).unwrap_or(Value::Null);
+                    d.text = crate::selection::carry_region(d.command, &old, &Value::Object(obj)).to_string();
                     d.error = None;
                     d.refused = None;
                 }
@@ -535,6 +585,19 @@ fn form(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens, bounds: Rect, anchor:
             kit::status_line(ui, note, kit::StatusTone::Dim);
             if let Some(problem) = problem {
                 kit::status_line(ui, problem, kit::StatusTone::Error);
+            }
+        }
+        for step in &contact_linear_steps {
+            let note = format!(
+                "Contact needs a nonlinear static step: change step `{step}`'s procedure (one increment is enough for small sliding)."
+            );
+            kit::check_status_line(ui, &format!("fc_contact_linear:{step}"), &format!("Step `{step}` is linear static"), kit::CheckStatus::Warning);
+            kit::status_line(ui, &note, kit::StatusTone::Dim);
+            if kit::button(ui, format!("Switch `{step}` to nonlinear static"), kit::Button::Enabled(running.is_none()))
+                .backing_on_hover_text("Change this step's procedure to nonlinear static (small sliding, one increment)")
+                .clicked()
+            {
+                switch_step = Some(step.clone());
             }
         }
         // Read after the fields are drawn: a field holding something that is not a value, or
@@ -579,7 +642,15 @@ fn form(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens, bounds: Rect, anchor:
     }
     if cancel {
         app.close_dialog();
-    } else if let Some((collection, path)) = create {
+    } else if let Some(step) = switch_step {
+        let _ = app.make_step_nonlinear(&step);
+    } else if browse {
+        match spec_id {
+            "mesh.export.vol" => app.browse_vol_path(),
+            "deck.read" => app.browse_deck_path(),
+            _ => {}
+        }
+    } else if !editing && let Some((collection, path)) = create {
         app.create_from_form(collection, path);
     } else if action == kit::Action::Ok && ready {
         app.submit_dialog();
@@ -840,6 +911,100 @@ mod tests {
         frame(app, ctx, vec![]);
     }
 
+    /// With the Results card folded the compass and the legend's room reach the viewport's right
+    /// edge, below the folded header; open, they keep left of its column.
+    #[test]
+    fn a_folded_results_card_frees_its_column() {
+        let ctx = egui::Context::default();
+        let mut app = with_results();
+        frames_at(&mut app, &ctx, vec2(1280.0, 800.0), 4);
+        let (axis, results) = (app.layout["axis_view"], app.layout["context:results"]);
+        assert!(axis.right() <= results.left(), "open: compass {axis:?} beside {results:?}");
+        let bar_open = app.layout.get("selection_bar").copied().expect("the selection bar is drawn");
+        app.with_panels(|_, panels| panels.set_panel_folded(crate::panels::PANEL_RESULTS, true)).expect("panels").expect("fold");
+        frames_at(&mut app, &ctx, vec2(1280.0, 800.0), 4);
+        assert_eq!(app.layout["selection_bar"].top(), bar_open.top(), "folding Results does not move the selection bar");
+        let (axis, strip, view) = (app.layout["axis_view"], app.layout["context:results"], app.layout["viewport"]);
+        assert!(strip.height() < results.height(), "folded: {strip:?}");
+        assert!(
+            axis.right() > view.right() - 2.0 * kit::SHELL_GAP - 130.0 && axis.top() >= strip.bottom(),
+            "folded: compass {axis:?} under {strip:?} in {view:?}"
+        );
+    }
+
+    /// A horizontal-only drag of the results legend keeps its top and bottom.
+    #[test]
+    fn a_horizontal_legend_drag_keeps_its_height_and_top() {
+        let ctx = egui::Context::default();
+        let mut app = with_results();
+        app.run("results.contour", json!({"field": "von_mises", "bands": 24})).unwrap();
+        app.ui.legend_anchor = crate::shell::LegendAnchor { corner: crate::shell::Corner::BottomRight, offset: [20.0, 20.0] };
+        frames_at(&mut app, &ctx, vec2(1280.0, 800.0), 4);
+        let before = app.layout["legend"];
+        let from = before.left_top() + vec2(30.0, 6.0);
+        drag(&mut app, &ctx, from, from - vec2(30.0, 0.0));
+        frames_at(&mut app, &ctx, vec2(1280.0, 800.0), 2);
+        let after = app.layout["legend"];
+        assert!(after.left() < before.left() - 15.0, "{before:?} {after:?}");
+        assert_eq!((after.top(), after.bottom()), (before.top(), before.bottom()));
+    }
+
+    /// The cards' column ends at their right edge, so a strip in the dock column beside it is not covered.
+    #[test]
+    fn the_form_column_ends_at_the_cards_right_edge() {
+        let space = Rect::from_min_max(pos2(0.0, 100.0), pos2(1280.0, 700.0));
+        let column = form_column(1270.0, space);
+        assert_eq!((column.left(), column.right()), (1270.0 - WIDTH, 1270.0));
+        let strip_beside = Rect::from_min_size(pos2(1270.0 + 4.0, 165.0), vec2(WIDTH, 32.0));
+        assert!(!column.intersects(strip_beside));
+    }
+
+    /// A transient form beside a folded Results card starts below its header strip.
+    #[test]
+    fn a_form_stays_below_a_folded_results_strip() {
+        let ctx = egui::Context::default();
+        let mut app = with_results();
+        app.with_panels(|_, panels| panels.set_panel_folded(crate::panels::PANEL_RESULTS, true)).expect("panels").expect("fold");
+        app.start("model.material.create").unwrap();
+        frames_at(&mut app, &ctx, vec2(1280.0, 800.0), 4);
+        let (form, strip) = (app.layout["context:form"], app.layout["context:results"]);
+        assert!(!form.intersects(strip), "form {form:?} over folded strip {strip:?}");
+    }
+
+    /// Dragging the legend by its body moves it and keeps its corner; Reset Layout puts it back; it
+    /// never overlaps the compass or the navigation bar from any corner.
+    #[test]
+    fn the_legend_drags_and_stays_clear_of_the_other_overlays() {
+        let ctx = egui::Context::default();
+        let mut app = with_results();
+        frames_at(&mut app, &ctx, vec2(1280.0, 800.0), 4);
+        let legend = app.layout["legend"];
+        let from = legend.left_top() + vec2(30.0, 6.0);
+        let to = egui::pos2(700.0, 600.0);
+        drag(&mut app, &ctx, from, to);
+        frames_at(&mut app, &ctx, vec2(1280.0, 800.0), 2);
+        let moved = app.layout["legend"];
+        assert!(moved.center().distance(legend.center()) > 200.0, "moved from {legend:?} to {moved:?}");
+        assert!(app.ui.legend_anchor != crate::shell::LegendAnchor::default());
+        assert!(app.viewport.rect.is_some_and(|v| v.contains_rect(moved)));
+        // Another window size keeps it in its corner.
+        let corner = app.ui.legend_anchor.corner;
+        frames_at(&mut app, &ctx, vec2(1100.0, 700.0), 3);
+        assert_eq!(app.ui.legend_anchor.corner, corner);
+        for corner in ["top_left", "top_right", "bottom_left", "bottom_right"] {
+            app.ui.legend_anchor = serde_json::from_value(json!({"corner": corner, "offset": [0.0, 0.0]})).unwrap();
+            frames_at(&mut app, &ctx, vec2(1280.0, 800.0), 3);
+            let legend = app.layout["legend"];
+            for other in ["axis_view", "nav_bar", "selection_bar"] {
+                if let Some(o) = app.layout.get(other) {
+                    assert!(!o.intersects(legend), "{corner}: legend {legend:?} over {other} {o:?}");
+                }
+            }
+        }
+        app.reset_panel_layout().expect("reset");
+        assert_eq!(app.ui.legend_anchor, crate::shell::LegendAnchor::default());
+    }
+
     /// The right side places persistent Results in `Zone::Right` and the transient form side-by-side
     /// beside it, each inside the viewport between the ribbon and History, while the viewport
     /// reaches the window's right edge.
@@ -903,7 +1068,7 @@ mod tests {
         app.select_definition(Some((Def::Material, "Steel".into())));
         app.selected_mesh = true;
         let value = json!({"nodes": 3, "elements": 4});
-        app.reply = Some(crate::reply::Reply { command: "model.info".into(), label: "Model Info".into(), params: json!({}), value });
+        app.reply = Some(crate::reply::Reply { command: "model.info".into(), label: "Model Info".into(), params: json!({}), value, can_rerun: true });
         app
     }
 
@@ -1060,6 +1225,91 @@ mod tests {
             assert_eq!(shown(&mut app, &ctx), ["context:form", "context:reply", "context:results"], "{report}");
             assert_eq!(typed(&app), before, "{report}: the form stays, with what was typed in it");
         }
+    }
+
+    #[test]
+    fn vol_file_field_accepts_a_pasted_path() {
+        let ctx = egui::Context::default();
+        let mut app = ModelApp::new(fieldcraft_engine::Session::default());
+        app.open_form("mesh.export.vol", json!({"path": ""}));
+        shown(&mut app, &ctx);
+        let opening = app.dialog.as_ref().unwrap().opening;
+        let id = egui::Id::unique(("fc_form", egui::Id::unique(("fc_form", "mesh.export.vol", opening)), "path"));
+        ctx.memory_mut(|m| m.request_focus(id));
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![egui::Event::Paste("/mesh output/coil.vol".into())]);
+        let params: Value = serde_json::from_str(&app.dialog.as_ref().unwrap().text).unwrap();
+        assert_eq!(params["path"], "/mesh output/coil.vol");
+    }
+
+    #[test]
+    fn read_deck_browse_button_picks_file_and_submits_deck_read() {
+        let dir = crate::files::tests::temp("context-deck-browse");
+        let deck_str = crate::files::tests::input_deck(&dir);
+
+        let mut app = ModelApp::new(fieldcraft_engine::Session::default());
+        let picked = deck_str.clone();
+        let requests = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = requests.clone();
+        app.services.pick_file = Some(Box::new(move |request| {
+            seen.borrow_mut().push(request);
+            let path = picked.clone();
+            Box::pin(async move { Some(path) })
+        }));
+
+        app.start("deck.read").unwrap();
+        let ctx = egui::Context::default();
+        frames_at(&mut app, &ctx, vec2(1280.0, 800.0), 3);
+
+        let panel = app.layout.get("context").copied().expect("context panel is drawn");
+        let browse = solidcraft_ui_registry::rects("dialog:button:")
+            .into_iter()
+            .find(|(k, _)| k.ends_with(":Browse…"))
+            .map(|(_, r)| r)
+            .expect("Browse… button is drawn");
+        let opening = app.dialog.as_ref().unwrap().opening;
+        let path_id = egui::Id::unique(("fc_form", egui::Id::unique(("fc_form", "deck.read", opening)), "path"));
+        let path_rect = ctx.read_response(path_id).expect("path text box is drawn").rect;
+        assert!(panel.contains_rect(browse), "Browse… stays inside the form card: {browse:?} in {panel:?}");
+        assert!(browse.left() >= path_rect.right() - 1.0, "Browse… sits beside the path text box: {browse:?} vs {path_rect:?}");
+        assert!((browse.center().y - path_rect.center().y).abs() < 2.0, "Browse… aligns with the path text box: {browse:?} vs {path_rect:?}");
+        assert_eq!(solidcraft_ui_registry::count_of("dialog:ok:enabled"), Some(0.0), "OK waits for a path");
+
+        click(&mut app, &ctx, browse.center());
+        app.logic(&ctx);
+        frames_at(&mut app, &ctx, vec2(1280.0, 800.0), 2);
+
+        assert_eq!(requests.borrow().as_slice(), &[crate::FilePicker::Open { filters: crate::files::deck_filters() }]);
+        let params: Value = serde_json::from_str(&app.dialog.as_ref().unwrap().text).unwrap();
+        assert_eq!(params["format"], "abaqus");
+        assert_eq!(params["path"], deck_str);
+        assert_eq!(solidcraft_ui_registry::count_of("dialog:ok:enabled"), Some(1.0), "OK enables once path is picked");
+
+        let ok = solidcraft_ui_registry::rect_of("dialog:ok").expect("OK button");
+        click(&mut app, &ctx, ok.center());
+        assert!(app.loading.is_some(), "OK submits deck.read as a background job");
+        app.wait_loaded();
+        assert!(app.dialog.is_none(), "successful deck.read closes the form");
+        assert_eq!(app.reply.as_ref().map(|r| r.command.as_str()), Some("deck.read"));
+        assert_eq!(app.session.model.elements().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_deck_browse_button_is_disabled_without_picker() {
+        let mut app = ModelApp::new(fieldcraft_engine::Session::default());
+        app.start("deck.read").unwrap();
+        let ctx = egui::Context::default();
+        frames_at(&mut app, &ctx, vec2(1280.0, 800.0), 3);
+
+        let browse = solidcraft_ui_registry::rects("dialog:button:")
+            .into_iter()
+            .find(|(k, _)| k.ends_with(":Browse…"))
+            .map(|(_, r)| r)
+            .expect("Browse… button is drawn even without a picker");
+        click(&mut app, &ctx, browse.center());
+        assert!(app.picker.is_none());
+        assert_eq!(app.dialog.as_ref().map(|d| d.command), Some("deck.read"));
     }
 
     /// Show on a row of Check Model selects what it names and keeps the report open above the
@@ -1343,5 +1593,70 @@ mod tests {
         assert!(value_text(&long).starts_with("500 items: 0, 1, 2"));
         let text = json!({"a": "x".repeat(400)});
         assert!(value_text(&text).ends_with('…') && value_text(&text).chars().count() == 161);
+    }
+
+    #[test]
+    fn contact_dialog_offers_one_click_switch_to_nonlinear_static() {
+        let ctx = egui::Context::default();
+        let mut s = fieldcraft_engine::Session::default();
+        s.run_script(&fieldcraft_engine::sample::cantilever()).unwrap();
+        let mut app = ModelApp::new(s);
+        app.start("interaction.contact.pair").unwrap();
+        frames_at(&mut app, &ctx, vec2(1280.0, 800.0), 3);
+        let btn = solidcraft_ui_registry::rect_of("dialog:button::Switch `Load` to nonlinear static")
+            .expect("the 1-click nonlinear static offer in the contact dialog");
+        click(&mut app, &ctx, btn.center());
+        frames_at(&mut app, &ctx, vec2(1280.0, 800.0), 2);
+        assert!(app.dialog.as_ref().is_some_and(|d| d.command == "interaction.contact.pair"), "the contact dialog stays open");
+        assert!(
+            matches!(
+                app.session.model.step("Load").unwrap().procedure,
+                fieldcraft_model::Procedure::NonlinearStatic(ref n) if !n.nonlinear_geometry && n.initial_increment == 1.0
+            ),
+            "{:?}",
+            app.session.model.step("Load").unwrap().procedure
+        );
+        assert!(
+            solidcraft_ui_registry::rect_of("dialog:button::Switch `Load` to nonlinear static").is_none(),
+            "the warning and button clear once the step is nonlinear static"
+        );
+    }
+
+    #[test]
+    fn model_check_offers_one_click_switch_to_nonlinear_static() {
+        let ctx = egui::Context::default();
+        let mut s = fieldcraft_engine::Session::default();
+        s.run_script(&fieldcraft_engine::sample::cantilever()).unwrap();
+        let mut app = ModelApp::new(s);
+        app.run("interaction.contact.general", json!({"name": "all"})).unwrap();
+        app.run("model.check", json!({})).unwrap();
+        frames_at(&mut app, &ctx, vec2(1280.0, 800.0), 3);
+        let diags = app.reply.as_ref().unwrap().value["diagnostics"].as_array().unwrap();
+        assert!(
+            diags.iter().any(|d| d["subject"] == "step `Load`"
+                && d["message"]
+                    == "contact needs a nonlinear static step: change step `Load`'s procedure (one increment is enough for small sliding)"),
+            "{diags:?}"
+        );
+        let btn = solidcraft_ui_registry::rect_of("dialog:button::Switch `Load` to nonlinear static")
+            .expect("the 1-click nonlinear static offer in model.check");
+        click(&mut app, &ctx, btn.center());
+        frames_at(&mut app, &ctx, vec2(1280.0, 800.0), 2);
+        assert!(
+            matches!(
+                app.session.model.step("Load").unwrap().procedure,
+                fieldcraft_model::Procedure::NonlinearStatic(ref n) if !n.nonlinear_geometry && n.initial_increment == 1.0
+            ),
+            "{:?}",
+            app.session.model.step("Load").unwrap().procedure
+        );
+        let reply = app.reply.as_ref().expect("model.check stays open and refreshes");
+        assert_eq!(reply.command, "model.check");
+        let after = reply.value["diagnostics"].as_array().unwrap();
+        assert!(!after.iter().any(|d| d["message"].as_str().is_some_and(|m| m.contains("contact needs a nonlinear static step"))), "{after:?}");
+        assert!(
+            solidcraft_ui_registry::rect_of("dialog:button::Switch `Load` to nonlinear static").is_none(),
+            "the 1-click button clears once the step is nonlinear static"
+        );
     }
 }

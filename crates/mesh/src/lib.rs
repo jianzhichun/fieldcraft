@@ -23,11 +23,17 @@ pub mod quality;
 pub mod relax;
 pub mod seeds;
 pub mod shell;
+pub mod shellfaces;
 pub mod size;
 pub mod surface;
 pub mod tet;
 pub mod transition;
 mod vec3;
+
+/// Smallest chordal tolerance, relative to the bounding-box diagonal.
+pub const MIN_RELATIVE_TOLERANCE: f64 = 1e-5;
+/// Default chordal tolerance, relative to the bounding-box diagonal.
+pub const DEFAULT_RELATIVE_TOLERANCE: f64 = 1e-3; // unit-factors: relative to the bounding-box diagonal
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum Error {
