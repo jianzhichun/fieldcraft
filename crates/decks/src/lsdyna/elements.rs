@@ -36,14 +36,15 @@ pub(crate) enum Keyword {
 }
 
 impl Keyword {
-    pub(crate) fn of(kind: ElementKind) -> Keyword {
-        match kind {
+    pub(crate) fn of(kind: ElementKind) -> Option<Keyword> {
+        Some(match kind {
             ElementKind::Hex20 => Keyword::SolidH20,
             ElementKind::Tet4 | ElementKind::Tet10 | ElementKind::Wedge6 | ElementKind::Pyramid5 | ElementKind::Hex8 => Keyword::Solid,
             ElementKind::Tri3 | ElementKind::Tri6 | ElementKind::Quad4 | ElementKind::Quad8 => Keyword::Shell,
             ElementKind::Rod2 | ElementKind::Rod3 => Keyword::Beam,
-            ElementKind::Beam2 => Keyword::BeamOrientation,
-        }
+            ElementKind::Beam2 | ElementKind::Beam3 => Keyword::BeamOrientation,
+            ElementKind::Pyramid13 => return None,
+        })
     }
 
     pub(crate) fn name(self) -> &'static str {
@@ -57,11 +58,12 @@ impl Keyword {
     }
 }
 
-/// Positions in the model's node list, in LS-DYNA's order (repeats for degenerate forms).
-pub(crate) fn order(kind: ElementKind) -> &'static [usize] {
-    match kind {
+/// Positions in the model's node list, in LS-DYNA's order (repeats for degenerate forms), or
+/// `None` for a kind LS-DYNA has no element for.
+pub(crate) fn order(kind: ElementKind) -> Option<&'static [usize]> {
+    Some(match kind {
         ElementKind::Rod2 | ElementKind::Beam2 => &[0, 1],
-        ElementKind::Rod3 => &[0, 1, 2],
+        ElementKind::Rod3 | ElementKind::Beam3 => &[0, 1, 2],
         ElementKind::Tri3 => &[0, 1, 2, 2],
         ElementKind::Tri6 => &[0, 1, 2, 2, 3, 4, 5, 5],
         ElementKind::Quad4 => &[0, 1, 2, 3],
@@ -71,14 +73,15 @@ pub(crate) fn order(kind: ElementKind) -> &'static [usize] {
         ElementKind::Wedge6 => &[1, 0, 3, 4, 2, 2, 5, 5],
         // The degenerate hexahedron: the base, then the apex four times.
         ElementKind::Pyramid5 => &[0, 1, 2, 3, 4, 4, 4, 4],
+        ElementKind::Pyramid13 => return None,
         ElementKind::Hex8 => &[0, 1, 2, 3, 4, 5, 6, 7],
         ElementKind::Hex20 => &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19],
-    }
+    })
 }
 
 /// The element's node labels in LS-DYNA's order.
 pub(crate) fn connectivity(kind: ElementKind, nodes: &[u32]) -> Option<Vec<u32>> {
-    order(kind).iter().map(|&i| nodes.get(i).copied()).collect()
+    order(kind)?.iter().map(|&i| nodes.get(i).copied()).collect()
 }
 
 /// Hourglass control a reduced-integration formulation needs (`*HOURGLASS`).
@@ -91,11 +94,17 @@ pub(crate) enum Hourglass {
     Shell,
 }
 
+/// *SECTION_SHELL NIP that integrates 2D forms 13 and 15 at 2 × 2 Gauss points; forms 12 and 14 have one point only
+/// (Keyword Manual Vol. I R14, *SECTION_SHELL, NIP).
+const FULL_2D_POINTS: u32 = 4;
+
 /// A part's element formulation.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Elform {
     pub(crate) elform: i32,
     pub(crate) hourglass: Option<Hourglass>,
+    /// NIP of *SECTION_SHELL for a 2D form: 4 is its 2 × 2 Gauss rule; None leaves the default (one point).
+    pub(crate) nip: Option<u32>,
 }
 
 /// The formulation of a section's elements of one kind.
@@ -107,12 +116,23 @@ pub(crate) struct Elform {
 /// integrated), reduced 2 (one-point) with hourglass control; tri3 4 (C0 triangle); quad8 23;
 /// tri6 24. Rods: 3 (truss). Beams: 2 (the Belytschko–Schwer resultant beam, whose section is
 /// its area, second moments, torsion constant and shear area; no integration rule applies; an
-/// Euler–Bernoulli section has no counterpart, the resultant beam always taking a shear area). 2D (in the XY plane): plane stress 12, plane strain 13, both one-point
-/// forms on quad4 (written for reduced integration, with hourglass control) and tri3 (exact at one
-/// point); quadratic 2D elements and axisymmetric sections have no form written here.
-/// What it cannot express is the reason, naming the section.
+/// Euler–Bernoulli section has no counterpart, the resultant beam always taking a shear area). 2D (in the XY plane): plane stress 12, one point only (quad4 written for
+/// reduced integration with hourglass control, full integration refused); plane strain 13, quad4
+/// with NIP 4 (2 × 2 Gauss) and reduced quad4 refused, as for form 15; tri3 at one point (exact).
+/// Axisymmetric: ELFORM 15 (the volume-weighted solid, the only one fit for implicit linear and
+/// eigenvalue analysis, *SECTION_SHELL Remark 11), tri3 at one point, quad4 with NIP 4 (2 × 2
+/// Gauss, which the manual's version history calls selective-reduced). Reduced quad4 on forms 13 and 15
+/// is refused: those forms are 2D solids (Keyword Manual Vol. I R14, Appendix A), and the public
+/// manuals do not state which hourglass control acts on a 2D solid form in an implicit step
+/// (*HOURGLASS, *CONTROL_HOURGLASS); full integration needs none. Twist (no hoop displacement),
+/// incompatible modes, hybrid and the quadratic kinds have no form; form 14 is never written. Quadratic
+/// 2D elements are not written. The 2D axisymmetric shell (beam form 8) is not written, its
+/// formulation being unpublished, and generalized plane strain has no form (LS-DYNA Keyword User's
+/// Manual Vol. I, R14: `*SECTION_BEAM` ELFORM 8 and its Remarks 1 and 9, `*SECTION_SHELL` ELFORM
+/// 12–15; the R14 Theory Manual has no section on beam forms 7 and 8). What it cannot express is
+/// the reason, naming the section.
 pub(crate) fn elform(kind: ElementKind, section: &SectionKind, f: Formulation, section_name: &str) -> Result<Elform, String> {
-    let plain = |elform| Ok(Elform { elform, hourglass: None });
+    let plain = |elform| Ok(Elform { elform, hourglass: None, nip: None });
     let reduced = f.integration == Integration::Reduced;
     let no = |what: &str| Err(format!("section `{section_name}`: {what} {}", kind.name()));
     match section {
@@ -128,7 +148,7 @@ pub(crate) fn elform(kind: ElementKind, section: &SectionKind, f: Formulation, s
             }
             match kind {
                 ElementKind::Hex8 if f.incompatible_modes => plain(-18),
-                ElementKind::Hex8 if reduced => Ok(Elform { elform: 1, hourglass: Some(Hourglass::Solid) }),
+                ElementKind::Hex8 if reduced => Ok(Elform { elform: 1, hourglass: Some(Hourglass::Solid), nip: None }),
                 ElementKind::Hex8 => plain(2),
                 ElementKind::Wedge6 if reduced => plain(15),
                 ElementKind::Wedge6 => plain(2),
@@ -138,11 +158,12 @@ pub(crate) fn elform(kind: ElementKind, section: &SectionKind, f: Formulation, s
                 _ if reduced && kind.is_quadratic() => no("there is no reduced-integration form of"),
                 ElementKind::Tet10 => plain(16),
                 ElementKind::Hex20 => plain(23),
+                ElementKind::Pyramid13 => Err(format!("section `{section_name}`: LS-DYNA has no 13-node pyramid element (pyramid13)")),
                 _ => no("a solid section cannot hold"),
             }
         }
         SectionKind::Shell { .. } => match kind {
-            ElementKind::Quad4 if reduced => Ok(Elform { elform: 2, hourglass: Some(Hourglass::Shell) }),
+            ElementKind::Quad4 if reduced => Ok(Elform { elform: 2, hourglass: Some(Hourglass::Shell), nip: None }),
             ElementKind::Quad4 => plain(16),
             ElementKind::Tri3 => plain(4),
             _ if reduced && kind.is_quadratic() => {
@@ -162,17 +183,50 @@ pub(crate) fn elform(kind: ElementKind, section: &SectionKind, f: Formulation, s
                 no("the Euler–Bernoulli beam theory has no LS-DYNA counterpart written here (its resultant beam always takes a shear area) for")
             }
             ElementKind::Beam2 => plain(2),
+            ElementKind::Beam3 => no("LS-DYNA's beams have two nodes (a third is an orientation node); there is no counterpart for"),
             _ => no("a beam section cannot hold"),
         },
-        SectionKind::Axisymmetric { .. } => {
-            no("axisymmetric sections are not written to LS-DYNA decks yet (its axisymmetric forms count loads per radian; not verified):")
+        SectionKind::Axisymmetric { twist: true } => {
+            no("LS-DYNA's axisymmetric solid (*SECTION_SHELL ELFORM 15) has no hoop displacement, so a section with twist has no form for")
         }
+        SectionKind::Axisymmetric { twist: false } => match kind {
+            ElementKind::Tri3 | ElementKind::Quad4 if f.hybrid || f.incompatible_modes => {
+                no("LS-DYNA's axisymmetric solid (*SECTION_SHELL ELFORM 15) has no incompatible-mode or hybrid variant for")
+            }
+            ElementKind::Tri3 => plain(15),
+            ElementKind::Quad4 if reduced => no(
+                "LS-DYNA's public manuals do not state which hourglass control acts on its 2D solid forms in an implicit step, so its axisymmetric solid (*SECTION_SHELL ELFORM 15) is written fully integrated only (set the section's integration to full) for",
+            ),
+            ElementKind::Quad4 => Ok(Elform { elform: 15, hourglass: None, nip: Some(FULL_2D_POINTS) }),
+            _ => no("LS-DYNA's 2D forms are linear; there is no form for"),
+        },
+        SectionKind::AxisymmetricShell { .. } => match kind {
+            ElementKind::Beam2 => no(
+                "LS-DYNA's public manuals give the cards of its 2D axisymmetric shell (*SECTION_BEAM ELFORM 8) and not its formulation, so a deck cannot be shown to match this element; not written for",
+            ),
+            ElementKind::Beam3 => no("LS-DYNA's 2D axisymmetric shell (*SECTION_BEAM ELFORM 8) has two nodes; there is no counterpart for"),
+            _ => no("an axisymmetric shell section cannot hold"),
+        },
+        SectionKind::GeneralizedPlaneStrain { .. } => no(
+            "LS-DYNA's 2D element forms are plane stress, plane strain and axisymmetric (ELFORM 12 to 15), none with a reference node for the out-of-plane stretch and rotations of generalized plane strain; there is no form for",
+        ),
         SectionKind::PlaneStress { .. } | SectionKind::PlaneStrain { .. } => {
             let form = if matches!(section, SectionKind::PlaneStress { .. }) { 12 } else { 13 };
             match kind {
+                ElementKind::Tri3 | ElementKind::Quad4 if f.hybrid || f.incompatible_modes => {
+                    no("LS-DYNA's plane forms (*SECTION_SHELL ELFORM 12 and 13) have no incompatible-mode or hybrid variant for")
+                }
                 ElementKind::Tri3 => plain(form),
-                ElementKind::Quad4 if reduced => Ok(Elform { elform: form, hourglass: Some(Hourglass::Shell) }),
-                ElementKind::Quad4 => no("LS-DYNA's 2D forms integrate at one point (set the section's integration to reduced) for"),
+                // Plane stress (form 12) is shell-class: its reduced quad4 takes the shell stiffness
+                // hourglass control, which *HOURGLASS Remark 10 gives for shells in implicit analysis.
+                ElementKind::Quad4 if reduced && form == 12 => Ok(Elform { elform: form, hourglass: Some(Hourglass::Shell), nip: None }),
+                ElementKind::Quad4 if form == 12 => no(
+                    "LS-DYNA's plane stress form (*SECTION_SHELL ELFORM 12) integrates at one point only (NIP 4 exists for forms 13 and 15 only; set the section's integration to reduced) for",
+                ),
+                ElementKind::Quad4 if reduced => no(
+                    "LS-DYNA's public manuals do not state which hourglass control acts on its 2D solid forms in an implicit step, so its plane strain form (*SECTION_SHELL ELFORM 13) is written fully integrated only (set the section's integration to full) for",
+                ),
+                ElementKind::Quad4 => Ok(Elform { elform: form, hourglass: None, nip: Some(FULL_2D_POINTS) }),
                 _ => no("LS-DYNA's 2D forms are linear; there is no form for"),
             }
         }
@@ -186,12 +240,17 @@ mod tests {
     #[test]
     fn every_kind_maps_every_node_once_except_degenerate_repeats() {
         for kind in ElementKind::ALL {
-            let o = order(kind);
+            let nodes: Vec<u32> = (1..=kind.node_count() as u32).collect();
+            let Some(o) = order(kind) else {
+                assert_eq!(kind, ElementKind::Pyramid13);
+                assert!(Keyword::of(kind).is_none());
+                assert!(connectivity(kind, &nodes).is_none());
+                continue;
+            };
             let mut seen: Vec<usize> = o.to_vec();
             seen.sort_unstable();
             seen.dedup();
             assert_eq!(seen, (0..kind.node_count()).collect::<Vec<_>>(), "{}", kind.name());
-            let nodes: Vec<u32> = (1..=kind.node_count() as u32).collect();
             assert_eq!(connectivity(kind, &nodes).unwrap().len(), o.len());
             assert!(connectivity(kind, &nodes[..1]).is_none());
         }
@@ -201,11 +260,12 @@ mod tests {
     fn formulations_map_or_say_why_not() {
         let solid = SectionKind::Solid {};
         let full = Formulation::default();
+        assert!(elform(ElementKind::Pyramid13, &solid, full, "sphere").unwrap_err().contains("pyramid13"));
         let reduced = Formulation { integration: Integration::Reduced, ..full };
         let im = Formulation { incompatible_modes: true, ..full };
         let hybrid = Formulation { hybrid: true, ..full };
         assert_eq!(elform(ElementKind::Hex8, &solid, full, "s").unwrap().elform, 2);
-        assert_eq!(elform(ElementKind::Hex8, &solid, reduced, "s").unwrap(), Elform { elform: 1, hourglass: Some(Hourglass::Solid) });
+        assert_eq!(elform(ElementKind::Hex8, &solid, reduced, "s").unwrap(), Elform { elform: 1, hourglass: Some(Hourglass::Solid), nip: None });
         assert_eq!(elform(ElementKind::Hex8, &solid, im, "s").unwrap().elform, -18);
         assert_eq!(elform(ElementKind::Tet4, &solid, hybrid, "s").unwrap().elform, 13);
         assert_eq!(elform(ElementKind::Tet10, &solid, full, "s").unwrap().elform, 16);
@@ -222,11 +282,39 @@ mod tests {
         assert!(elform(ElementKind::Hex8, &shell, full, "s").is_err());
         assert_eq!(elform(ElementKind::Rod2, &SectionKind::Rod { area: 1.0 }, full, "s").unwrap().elform, 3);
         let beam = SectionKind::Beam { profile: fieldcraft_model::BeamProfile::Circle { radius: 1.0 }, orientation: [0.0, 0.0, 1.0] };
-        assert_eq!(elform(ElementKind::Beam2, &beam, full, "s").unwrap(), Elform { elform: 2, hourglass: None });
+        assert_eq!(elform(ElementKind::Beam2, &beam, full, "s").unwrap(), Elform { elform: 2, hourglass: None, nip: None });
         assert_eq!(elform(ElementKind::Beam2, &beam, reduced, "s").unwrap().elform, 2, "a resultant beam has no integration rule");
         assert!(elform(ElementKind::Rod2, &beam, full, "s").unwrap_err().contains("a beam section cannot hold rod2"));
         let shear_rigid = Formulation { beam_theory: BeamTheory::EulerBernoulli, ..full };
         let e = elform(ElementKind::Beam2, &beam, shear_rigid, "frame").unwrap_err();
         assert!(e.contains("section `frame`: the Euler–Bernoulli beam theory has no LS-DYNA counterpart") && e.ends_with("for beam2"), "{e}");
+        let ring = SectionKind::AxisymmetricShell { thickness: 1.0 };
+        let e = elform(ElementKind::Beam2, &ring, full, "dome").unwrap_err();
+        assert!(e.starts_with("section `dome`: LS-DYNA's public manuals give the cards") && e.ends_with("not written for beam2"), "{e}");
+        let e = elform(ElementKind::Beam3, &ring, full, "dome").unwrap_err();
+        assert!(e.contains("has two nodes") && e.ends_with("for beam3"), "{e}");
+        assert!(elform(ElementKind::Quad4, &ring, full, "dome").unwrap_err().ends_with("an axisymmetric shell section cannot hold quad4"));
+        let gps = SectionKind::GeneralizedPlaneStrain { thickness: 1.0 };
+        for k in [ElementKind::Tri3, ElementKind::Tri6, ElementKind::Quad4, ElementKind::Quad8] {
+            let e = elform(k, &gps, full, "prism").unwrap_err();
+            assert!(e.contains("none with a reference node") && e.ends_with(&format!("there is no form for {}", k.name())), "{e}");
+        }
+        let ring = SectionKind::Axisymmetric { twist: false };
+        assert_eq!(elform(ElementKind::Tri3, &ring, full, "s").unwrap(), Elform { elform: 15, hourglass: None, nip: None });
+        assert_eq!(elform(ElementKind::Quad4, &ring, full, "s").unwrap(), Elform { elform: 15, hourglass: None, nip: Some(4) });
+        assert!(elform(ElementKind::Quad4, &ring, reduced, "s").unwrap_err().contains("which hourglass control acts"));
+        assert!(elform(ElementKind::Quad4, &SectionKind::PlaneStress { thickness: 1.0 }, full, "s").unwrap_err().contains("ELFORM 12"));
+        let strain = SectionKind::PlaneStrain { thickness: 1.0 };
+        assert_eq!(elform(ElementKind::Quad4, &strain, full, "s").unwrap(), Elform { elform: 13, hourglass: None, nip: Some(4) });
+        assert!(elform(ElementKind::Quad4, &strain, reduced, "s").unwrap_err().contains("ELFORM 13) is written fully integrated only"));
+        assert_eq!(
+            elform(ElementKind::Quad4, &SectionKind::PlaneStress { thickness: 1.0 }, reduced, "s").unwrap(),
+            Elform { elform: 12, hourglass: Some(Hourglass::Shell), nip: None }
+        );
+        assert!(elform(ElementKind::Quad4, &ring, im, "disk").unwrap_err().ends_with("variant for quad4"));
+        assert!(elform(ElementKind::Quad4, &ring, hybrid, "disk").unwrap_err().ends_with("variant for quad4"));
+        assert!(elform(ElementKind::Quad8, &ring, full, "disk").unwrap_err().ends_with("there is no form for quad8"));
+        let e = elform(ElementKind::Tri3, &SectionKind::Axisymmetric { twist: true }, full, "disk").unwrap_err();
+        assert!(e.starts_with("section `disk`:") && e.contains("has no hoop displacement") && e.ends_with("for tri3"), "{e}");
     }
 }

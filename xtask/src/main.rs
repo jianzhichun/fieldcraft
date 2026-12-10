@@ -39,10 +39,15 @@ commands:
                   --no-build stages target/book-src only
   licences        write THIRD-PARTY-LICENSES.txt (the licences of every shipped crate; the
                   release workflow runs it before packaging, the file is not committed)
-  test [--heavy] [CARGO ARGS] [-- TEST ARGS]
+  test [--heavy|--nightly] [-p CRATE]... [CARGO ARGS] [-- TEST ARGS]
                   build the tests with the ci profile, then run every test binary at once;
                   --heavy runs only the ignored tests instead (heavy verification and corpus
-                  tests, and the benchmarks) and the doc tests alongside: the CI heavy job
+                  tests, and the benchmarks) but the nightly ones, and the doc tests alongside:
+                  the monthly heavy run; -p limits the build and the run to those crates
+                  (repeatable); --nightly runs only the ignored tests named nightly_* (the
+                  last path segment; an hour or more each): the Nightly tests workflow.
+                  Test args after -- narrow a heavy or nightly run to the tests whose path
+                  contains one of them
   corpus [--part NAME]... [--bless NAME|all]... [--jobs N] [--no-write]
                   build every meshing test corpus part (tests/corpus, analytic shapes), tessellate
                   and mesh it, check every tet mesh's validity and each part against its
@@ -89,17 +94,15 @@ fn main() -> ExitCode {
         Some("book") => book::run(&root(), !rest.contains(&"--no-build")),
         Some("licences") => licences::run(&root()),
         Some("test") => {
-            let (heavy, rest) = match rest.split_first() {
-                Some((&"--heavy", after)) => (true, after),
-                _ => (false, &rest[..]),
+            let (tier, rest) = match rest.split_first() {
+                Some((&"--heavy", after)) => (test::Tier::Heavy, after),
+                Some((&"--nightly", after)) => (test::Tier::Nightly, after),
+                _ => (test::Tier::Gate, &rest[..]),
             };
-            let (cargo_args, test_args) = rest.iter().position(|a| *a == "--").map_or((rest, &[][..]), |i| (&rest[..i], &rest[i + 1..]));
-            if heavy {
-                let ignored: Vec<&str> = ["--ignored"].into_iter().chain(test_args.iter().copied()).collect();
-                test::run(&[], cargo_args, &ignored, vec![test::doc_tests(cargo_args, test_args)])
-            } else {
-                test::run(&[], cargo_args, test_args, vec![])
-            }
+            test::split_args(rest).and_then(|a| {
+                let side = if tier == test::Tier::Heavy { vec![test::doc_tests(&a.packages, &a.cargo_args, &a.test_args)] } else { vec![] };
+                test::run(tier, &a.packages, &a.cargo_args, &a.test_args, side)
+            })
         }
         Some("affected") => affected::run(&rest),
         Some("ci") => match rest.as_slice() {
@@ -232,7 +235,7 @@ fn wasm_check() -> Result<(Command, usize), String> {
 }
 
 /// The quick gates first, so they fail fast; the wasm check runs while the test binaries do,
-/// which leaves cargo's build lock free. The heavy tests and the doc tests are the CI heavy job's
+/// which leaves cargo's build lock free. The heavy tests and the doc tests are the monthly heavy run's
 /// (`cargo xtask test --heavy`).
 fn cmd_ci() -> Result<(), String> {
     quick_gates()?;
@@ -240,7 +243,7 @@ fn cmd_ci() -> Result<(), String> {
     c.args(["clippy", "--workspace", "--all-targets", "--profile", "ci", "--", "-D", "warnings"]);
     run(c, "cargo clippy -D warnings")?;
     let (wasm, n) = wasm_check()?;
-    test::run(&[], &[], &[], vec![(format!("wasm32-unknown-unknown check ({n} crates)"), wasm)])?;
+    test::run(test::Tier::Gate, &[], &[], &[], vec![(format!("wasm32-unknown-unknown check ({n} crates)"), wasm)])?;
     eprintln!("ci: all gates passed");
     Ok(())
 }
@@ -284,7 +287,7 @@ fn cmd_ci_affected(base: &str) -> Result<(), String> {
     } else {
         vec![]
     };
-    test::run(&packages, &[], &[], side)?;
+    test::run(test::Tier::Gate, &packages, &[], &[], side)?;
     eprintln!("ci: all gates passed for {} affected crate(s)", packages.len());
     Ok(())
 }

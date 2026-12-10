@@ -57,7 +57,7 @@ pub struct Parts {
 type Step = fn(&mut Parts) -> Result<()>;
 
 /// `STEPS[i]` takes format `i + 1` to `i + 2`.
-const STEPS: [Step; FORMAT_VERSION as usize - 1] = [v1_to_v2, v2_to_v3::v2_to_v3, v3_to_v4, v4_to_v5];
+const STEPS: [Step; FORMAT_VERSION as usize - 1] = [v1_to_v2, v2_to_v3::v2_to_v3, v3_to_v4, v4_to_v5, v5_to_v6, v6_to_v7];
 
 /// The format version a manifest declares, checked before anything else in it is read: a later
 /// format than this version reads is [`Error::Version`] (naming the program that wrote it), a
@@ -146,8 +146,25 @@ fn v3_to_v4(parts: &mut Parts) -> Result<()> {
     set_format(parts, 4)
 }
 
+/// Format 4 → 5. External result frames and their display parameters are optional, and so are the
+/// frictionless and cylindrical boundary conditions (#980). A format 4 file has none of them, so
+/// only the tag changes.
 fn v4_to_v5(parts: &mut Parts) -> Result<()> {
     set_format(parts, 5)
+}
+
+/// Format 5 → 6. Adds optional assembly `instances` metadata to `model.json`; format 5 files
+/// have none, so only the tag changes.
+fn v5_to_v6(parts: &mut Parts) -> Result<()> {
+    set_format(parts, 6)
+}
+
+/// Format 6 → 7. Adds the optional body healing recipes (`geometry.heal`) kept in `model.json`
+/// (`heals`), replayed when the design is rebuilt; a format 6 file has none, so only the tag
+/// changes. Development builds before this step wrote the same field under `fieldcraft/5`; those
+/// files pass the tag-only steps 5 → 6 → 7 and keep their recipes.
+fn v6_to_v7(parts: &mut Parts) -> Result<()> {
+    set_format(parts, 7)
 }
 
 #[cfg(test)]
@@ -236,14 +253,42 @@ mod tests {
     #[test]
     fn v4_to_v5_changes_only_the_tag() {
         let mut p = parts("fieldcraft/4");
-        let before = p.clone();
-        v4_to_v5(&mut p).unwrap();
-        assert_eq!(p.manifest["format"], "fieldcraft/5");
-        let mut manifest = p.manifest.clone();
-        manifest["format"] = before.manifest["format"].clone();
-        assert_eq!(manifest, before.manifest);
-        assert_eq!((&p.model, &p.mesh, &p.journal), (&before.model, &before.mesh, &before.journal));
-        assert!(v4_to_v5(&mut Parts { manifest: json!([]), ..before }).is_err());
+        p.manifest["geometry"] = json!({"meshes": [{"path": "plate.stl", "unit": "in"}]});
+        let mut expected = p.clone();
+        expected.manifest["format"] = json!("fieldcraft/5");
+        step(&mut p, 4).unwrap();
+        assert_eq!(p, expected);
+        assert!(v4_to_v5(&mut Parts { manifest: json!([]), ..p }).is_err());
+    }
+
+    #[test]
+    fn v5_to_v6_changes_only_the_tag() {
+        let mut p = parts("fieldcraft/5");
+        let mut expected = p.clone();
+        expected.manifest["format"] = json!("fieldcraft/6");
+        step(&mut p, 5).unwrap();
+        assert_eq!(p, expected);
+    }
+
+    #[test]
+    fn v6_to_v7_changes_only_the_tag() {
+        let mut p = parts("fieldcraft/6");
+        p.model = json!({"heals": [{"name": "Heal 1", "bodies": ["Case"], "sew": 0.05}]});
+        let mut expected = p.clone();
+        expected.manifest["format"] = json!("fieldcraft/7");
+        step(&mut p, 6).unwrap();
+        assert_eq!(p, expected);
+        assert!(v6_to_v7(&mut Parts { manifest: json!([]), ..p }).is_err());
+    }
+
+    #[test]
+    fn a_development_format_5_file_with_heals_reaches_the_current_format_unchanged() {
+        let mut p = parts("fieldcraft/5");
+        p.model = json!({"heals": [{"name": "Heal 1", "bodies": ["Case"], "sew": 0.05}]});
+        let model = p.model.clone();
+        assert_eq!(migrate(&mut p).unwrap(), 5);
+        assert_eq!(p.manifest["format"], FORMAT);
+        assert_eq!(p.model, model);
     }
 
     #[test]

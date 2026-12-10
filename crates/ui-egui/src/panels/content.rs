@@ -77,6 +77,11 @@ impl FieldCraftPanelController {
     }
 }
 
+/// A panel's heading: no status, no attention mark, its actions in the ⋯ menu with no heading.
+fn presentation(title: String, icon: String, actions: Vec<RuntimeAction>) -> PanelPresentation {
+    PanelPresentation { title, icon, status: None, attention: false, actions, menu_heading: None }
+}
+
 impl PanelController for FieldCraftPanelController {
     fn availability(&self, _owner: &ContentOwner, _models: &dyn PanelModels) -> Availability {
         let shared = self.shared.borrow();
@@ -96,14 +101,7 @@ impl PanelController for FieldCraftPanelController {
 
     fn presentation(&self) -> PanelPresentation {
         match self.id {
-            PANEL_BROWSER => PanelPresentation {
-                title: tr("panel.browser").into(),
-                icon: "list".into(),
-                status: None,
-                attention: false,
-                actions: Vec::new(),
-                menu_heading: None,
-            },
+            PANEL_BROWSER => presentation(tr("panel.browser").into(), "list".into(), Vec::new()),
             PANEL_HISTORY => {
                 let actions = [
                     ("first", tr("ui.history_first")),
@@ -116,36 +114,15 @@ impl PanelController for FieldCraftPanelController {
                     Some(RuntimeAction { id: ControlId::new(id).ok()?, label: label.into(), enabled: true, disabled_reason: None, pressed: None })
                 })
                 .collect();
-                PanelPresentation {
-                    title: tr("panel.history").into(),
-                    icon: "ui.views".into(),
-                    status: None,
-                    attention: false,
-                    actions,
-                    menu_heading: None,
-                }
+                presentation(tr("panel.history").into(), "ui.views".into(), actions)
             }
-            PANEL_RESULTS => PanelPresentation {
-                title: tr("panel.results").into(),
-                icon: "results.deformed".into(),
-                status: None,
-                attention: false,
-                actions: Vec::new(),
-                menu_heading: None,
-            },
+            PANEL_RESULTS => presentation(tr("panel.results").into(), "results.deformed".into(), Vec::new()),
             PANEL_INSPECTOR => {
                 let shared = self.shared.borrow();
                 let (icon, title) = shared.inspector_heading.clone().unwrap_or_else(|| ("list".into(), tr("panel.inspector").into()));
-                PanelPresentation { title, icon, status: None, attention: false, actions: Vec::new(), menu_heading: None }
+                presentation(title, icon, Vec::new())
             }
-            _ => PanelPresentation {
-                title: self.id.into(),
-                icon: "list".into(),
-                status: None,
-                attention: false,
-                actions: Vec::new(),
-                menu_heading: None,
-            },
+            _ => presentation(self.id.into(), "list".into(), Vec::new()),
         }
     }
 
@@ -212,10 +189,8 @@ impl FramePanelContent for FieldCraftFrameContent<'_> {
         if !matches!(slot, ContentSlot::Body | ContentSlot::Inline) {
             return Ok(());
         }
-        // The host draws its chrome with labels it has translated (`resolved_labels`); the
-        // panels' own content is FieldCraft's, whose labels the catalogue translates, as
-        // SolidCraft's panel content restores it (the kit's form headers name their close
-        // button by its message id, `ui.close`).
+        // The panel host draws its chrome with labels already translated; a body's kit widgets
+        // pass message ids (`ui.close`), which must be looked up again.
         let _catalog_labels = solidcraft_ui_text::catalog_labels();
         let outer = egui::Rect::from_min_size(
             egui::pos2(context.outer.origin.x, context.outer.origin.y),
@@ -279,7 +254,9 @@ pub(crate) fn execute_commands(app: &mut ModelApp, commands: Vec<PanelCommand>) 
                 app.ui.show_timeline = open;
             }
             PanelCommand::ClearResults => {
-                let _ = app.run("results.clear", serde_json::json!({}));
+                let command = if app.plot().is_some() { "results.clear" } else { "results.external.view" };
+                let params = if app.plot().is_some() { serde_json::json!({}) } else { serde_json::json!({"show": false}) };
+                let _ = app.run(command, params);
             }
             PanelCommand::ClearInspectorTop => {
                 crate::context::clear_inspector_top(app);

@@ -1,23 +1,26 @@
 //! `results.xy`: one quantity of a solved step against its natural axis — a nodal field per
-//! frame against the load factor (nonlinear static) or time (explicit, transient heat), a mode
-//! shape's value or the frequencies against the mode number, and an explicit step's histories
+//! frame against the load factor (nonlinear static), time (explicit, transient heat) or frequency
+//! (harmonic: a frequency response), a mode shape's value or the frequencies against the mode
+//! number, and an explicit step's histories
 //! (energies, momentum, constraint force, history nodes) against time. Read-only; with `path`
 //! the series is also written as a two-column CSV.
 
 use fieldcraft_solver::{BucklingResult, FrequencyResult, StaticResult};
 use serde_json::{Value, json};
 
+use super::fluid_forces::{self, NO_REFERENCE};
 use super::opt;
 use super::results::{Cell, Table, Want, step_for};
 use crate::requirement::Requirement;
 use crate::results::{Field, Kind, Pick, Quantity, field_values, with_unit};
 use crate::schema::ProblemKind;
 use crate::{CommandKind, CommandSpec, EngineError, Result, Session, StepResult};
+use fieldcraft_fv::result::FvResult;
 
 pub const XY: CommandSpec = CommandSpec {
     id: "results.xy",
     label: "XY Plot",
-    params: r#"{"step": "Load", "y": {"field": "displacement_z", "node": 21}, "x": "auto", "every": 1, "path": "tip.csv"} — a quantity of a solved step against its natural axis: `x` "load_factor" (nonlinear static), "time" (explicit, transient heat), "mode" (frequency and buckling) or "auto" (the step's own, the default). `y` is {"field": <a contour field id>, "node": <label>} (a nodal field per frame or mode: on nonlinear static steps the displacements, whose frames start at load factor 0; on heat steps the temperature), {"energy": "kinetic|internal|hourglass|viscous|external|constraint|contact|friction|plastic|eroded|added_kinetic|balance"}, {"history": "constraint_force_x|_y|_z|momentum_x|_y|_z|increment"}, {"history_node": 21, "quantity": "displacement|displacement_x|…|velocity_z"} (explicit histories), {"reaction": "top", "component": "x|y|z|magnitude"} (nonlinear static: the reaction sum on a set per frame), "frequency" (frequency steps) or "load_factor" (buckling steps). On nonlinear static steps `x` may instead be {"displacement": "top", "component": "x|y|z|magnitude"} (the mean displacement of a set's nodes per frame) or {"displacement_node": 21, "component": …}: a reaction against it is a force–travel curve. An explicit step's `constraint_force` history is its reaction against time. At most 100000 points: `every` keeps one in so many (by default enough to fit). A stale result is refused. With `path` the series is written as CSV (a header line, then x,y rows). Replies {step, x: {label, values}, y: {label, values}, points, every, frames?} (`frames`: the field frame of each point, for results.frame)"#,
+    params: r#"{"step": "Load", "y": {"field": "displacement_z", "node": 21}, "x": "auto", "every": 1, "path": "tip.csv"} — a quantity of a solved step against its natural axis: `x` "load_factor" (nonlinear static), "time" (explicit, transient heat), "mode" (frequency and buckling), "frequency" (harmonic: one point per frequency of the sweep, a frequency response) or "auto" (the step's own, the default). `y` is {"field": <a contour field id>, "node": <label>} (a nodal field per frame or mode: on nonlinear static steps the displacements, whose frames start at load factor 0; on heat steps the temperature; on harmonic steps the displacements (the real part), amplitude, phase and imaginary part), {"energy": "kinetic|internal|hourglass|viscous|external|constraint|contact|friction|plastic|eroded|added_kinetic|balance"}, {"history": "constraint_force_x|_y|_z|momentum_x|_y|_z|increment"}, {"history_node": 21, "quantity": "displacement|displacement_x|…|velocity_z"} (explicit histories), {"reaction": "top", "component": "x|y|z|magnitude"} (nonlinear static: the reaction sum on a set per frame), "frequency" (frequency steps) or "load_factor" (buckling steps). On nonlinear static steps `x` may instead be {"displacement": "top", "component": "x|y|z|magnitude"} (the mean displacement of a set's nodes per frame) or {"displacement_node": 21, "component": …}: a reaction against it is a force–travel curve. An explicit step's `constraint_force` history is its reaction against time. At most 100000 points: `every` keeps one in so many (by default enough to fit). A stale result is refused. With `path` the series is written as CSV (a header line, then x,y rows). Replies {step, x: {label, values}, y: {label, values}, points, every, frames?} (`frames`: the field frame of each point, for results.frame)"#,
     form: Some(super::forms::RESULTS_XY),
     kind: CommandKind::Session,
     requires: &[Requirement::Result],
@@ -33,6 +36,8 @@ enum Axis {
     LoadFactor,
     Time,
     Mode,
+    /// A harmonic step's frequencies.
+    Frequency,
 }
 
 impl Axis {
@@ -41,11 +46,12 @@ impl Axis {
             Axis::LoadFactor => "load_factor",
             Axis::Time => "time",
             Axis::Mode => "mode",
+            Axis::Frequency => "frequency",
         }
     }
 
     fn parse(id: &str) -> Option<Axis> {
-        [Axis::LoadFactor, Axis::Time, Axis::Mode].into_iter().find(|a| a.id() == id)
+        [Axis::LoadFactor, Axis::Time, Axis::Mode, Axis::Frequency].into_iter().find(|a| a.id() == id)
     }
 
     fn label(self, s: &Session) -> String {
@@ -53,6 +59,7 @@ impl Axis {
             Axis::LoadFactor => "Load factor".into(),
             Axis::Time => with_unit("Time", crate::results::unit_of(Quantity::Time, s.units()).as_deref()),
             Axis::Mode => "Mode".into(),
+            Axis::Frequency => with_unit("Frequency", crate::results::unit_of(Quantity::Frequency, s.units()).as_deref()),
         }
     }
 }
@@ -136,8 +143,10 @@ pub fn plottable(r: &StepResult) -> Vec<Field> {
         Kind::Static(_) | Kind::Frequency(_) | Kind::Buckling(_) => shapes.to_vec(),
         Kind::Explicit(_) => Field::available(r).collect(),
         Kind::Heat(_) => vec![Field::Temperature],
-        Kind::Cavity(_) => Field::available(r).collect(),
-        Kind::Fluid(_) => Vec::new(),
+        Kind::Cavity(_) | Kind::Harmonic(_) => Field::available(r).collect(),
+        // One state: nothing to plot against.
+        Kind::Magnetostatic(_) => Vec::new(),
+        Kind::Fluid(_) | Kind::FluidFv(_) => Vec::new(),
     }
 }
 
@@ -147,10 +156,17 @@ fn ids(list: &[&str]) -> String {
 
 /// The series `y` asks for on step `step`'s result `r`, against `axis`.
 fn series<'a>(s: &'a Session, step: &str, r: &'a StepResult, axis: Axis, y: &Value) -> Result<Series<'a>> {
+    if let StepResult::FluidFv(f) = r {
+        return fv_series(s, step, f.as_ref(), y);
+    }
     let x_label = axis.label(s);
     let units = s.units();
     let unit = |q: Quantity| crate::results::unit_of(q, units);
-    let x_shown = || if axis == Axis::Time { shown_as(s, Quantity::Time) } else { plain() };
+    let x_shown = || match axis {
+        Axis::Time => shown_as(s, Quantity::Time),
+        Axis::Frequency => shown_as(s, Quantity::Frequency),
+        Axis::LoadFactor | Axis::Mode => plain(),
+    };
     let not_explicit = || y_error(format!("step `{step}` is not an explicit dynamic step; it has no histories"));
     if let Some(name) = y.as_str() {
         let Some(modal) = r.kind().modal() else {
@@ -211,7 +227,12 @@ fn series<'a>(s: &'a Session, step: &str, r: &'a StepResult, axis: Axis, y: &Val
                 (modes.len(), false, Box::new(|i| i as f64 + 1.0))
             }
             Kind::Cavity(c) => (c.modes.len(), false, Box::new(|i| i as f64 + 1.0)),
+            Kind::Harmonic(h) => (h.frames.len(), true, Box::new(move |i| h.frames.get(i).map_or(f64::NAN, |f| f.frequency))),
+            Kind::Magnetostatic(_) => {
+                return Err(y_error(format!("step `{step}` is a magnetostatic step: one state, nothing to plot against")));
+            }
             Kind::Fluid(_) => return Err(y_error(format!("step `{step}` is a fluid step: its fields are per cell (solve.probe)"))),
+            Kind::FluidFv(_) => return Err(y_error(format!("step `{step}` is a finite-volume fluid step: its fields are not shown yet"))),
         };
         let point = move |i: usize| -> Result<(f64, f64)> {
             let pick = if frames { Pick { mode: 1, frame: Some(i) } } else { Pick { mode: i + 1, frame: None } };
@@ -422,12 +443,86 @@ fn natural(step: &str, r: &StepResult) -> Result<Axis> {
         ))),
         Kind::Explicit(_) | Kind::Heat(_) => Ok(Axis::Time),
         Kind::Frequency(_) | Kind::Buckling(_) | Kind::Cavity(_) => Ok(Axis::Mode),
+        Kind::Harmonic(_) => Ok(Axis::Frequency),
+        Kind::Magnetostatic(_) => Err(EngineError::Params(format!("step `{step}` is a magnetostatic step: one state, nothing to plot against"))),
         Kind::Fluid(_) => Err(EngineError::Params(format!("step `{step}` is a fluid step: it has no series to plot yet"))),
+        Kind::FluidFv(_) => Ok(Axis::Time),
     }
 }
 
+/// A finite-volume step's series against time: `{"history": "c_d" | "c_l" | "force_x" | "force_y" | "force_z", "wall": group}`
+/// or `{"probe": k, "field": "speed" | "velocity_x" | "velocity_y" | "velocity_z" | "pressure"}`.
+fn fv_series<'a>(s: &'a Session, step: &str, f: &'a FvResult, y: &Value) -> Result<Series<'a>> {
+    let units = s.units();
+    let unit = |q: Quantity| crate::results::unit_of(q, units);
+    let times = &f.history.times;
+    let time = move |i: usize| times.get(i).copied().unwrap_or(f64::NAN);
+    let (y_label, values, y_shown): (String, Vec<f64>, Shown<'a>) = if let Some(name) = y.get("history") {
+        let name = name.as_str().ok_or_else(|| y_error("`history` must be a name"))?;
+        let wall = y.get("wall").and_then(Value::as_str).ok_or_else(|| y_error("a finite-volume history needs `wall`: a force group"))?;
+        let group = fluid_forces::wall_group(f, wall).map_err(|e| y_error(e.to_string()))?;
+        match name {
+            "c_d" | "c_l" => {
+                let reference = f.reference.as_ref().ok_or_else(|| y_error(format!("step `{step}`: {NO_REFERENCE}")))?;
+                let drag = name == "c_d";
+                let values = group.forces.iter().map(|force| {
+                    let (d, l) = reference.coefficients(*force);
+                    if drag { d } else { l }
+                });
+                let label = if drag { "Drag coefficient C_d" } else { "Lift coefficient C_l" };
+                (format!("{label} on {wall}"), values.collect(), plain())
+            }
+            "force_x" | "force_y" | "force_z" => {
+                let k = match name {
+                    "force_x" => 0,
+                    "force_y" => 1,
+                    _ => 2,
+                };
+                let values = group.forces.iter().map(|force| force[k]).collect();
+                let label =
+                    with_unit(&format!("Force {} on {wall}", name.trim_start_matches("force_").to_uppercase()), unit(Quantity::Force).as_deref());
+                (label, values, shown_as(s, Quantity::Force))
+            }
+            _ => return Err(y_error("`history` must be one of c_d, c_l, force_x, force_y, force_z")),
+        }
+    } else if let Some(k) = y.get("probe") {
+        let count = f.history.probes.len();
+        let index =
+            k.as_u64().and_then(|k| usize::try_from(k).ok()).filter(|k| *k < count).ok_or_else(|| {
+                y_error(if count == 0 { "the step has no probes".to_string() } else { format!("probe must be 0 to {}", count - 1) })
+            })?;
+        let probe = &f.history.probes[index];
+        let field = y.get("field").and_then(Value::as_str).ok_or_else(|| y_error("a probe needs `field`"))?;
+        let component = |c: usize| probe.velocity.iter().map(move |v| f64::from(v[c])).collect::<Vec<f64>>();
+        let (title, q, values): (&str, Quantity, Vec<f64>) = match field {
+            "speed" => (
+                "Speed",
+                Quantity::Velocity,
+                probe.velocity.iter().map(|v| v.iter().map(|c| f64::from(*c) * f64::from(*c)).sum::<f64>().sqrt()).collect(),
+            ),
+            "velocity_x" => ("Velocity X", Quantity::Velocity, component(0)),
+            "velocity_y" => ("Velocity Y", Quantity::Velocity, component(1)),
+            "velocity_z" => ("Velocity Z", Quantity::Velocity, component(2)),
+            "pressure" => ("Pressure", Quantity::Pressure, probe.pressure.iter().map(|p| f64::from(*p)).collect()),
+            _ => return Err(y_error("`field` must be speed, velocity_x, velocity_y, velocity_z or pressure")),
+        };
+        (with_unit(&format!("{title} at probe {index}"), unit(q).as_deref()), values, shown_as(s, q))
+    } else {
+        return Err(y_error("a finite-volume step has `history` (with `wall`) or `probe` (with `field`)"));
+    };
+    Ok(Series {
+        x_label: Axis::Time.label(s),
+        y_label,
+        len: times.len(),
+        point: Box::new(move |i| Ok((time(i), values.get(i).copied().unwrap_or(f64::NAN)))),
+        x_shown: shown_as(s, Quantity::Time),
+        y_shown,
+        frames: false,
+    })
+}
+
 fn xy(s: &mut Session, p: &Value) -> Result<Value> {
-    let step = step_for(s, p, Want::Any)?;
+    let step = step_for(s, p, Want::Mesh("results.xy"))?;
     let (r, current) = s.latest_result(&step).ok_or_else(|| EngineError::Params(format!("step `{step}` has no result")))?;
     let x_travel = p.get("x").filter(|x| x.is_object());
     let axis = match x_travel {
@@ -437,7 +532,7 @@ fn xy(s: &mut Session, p: &Value) -> Result<Value> {
             Some(id) => Some(Axis::parse(id).ok_or_else(|| {
                 EngineError::invalid(
                     "x",
-                    "must be \"auto\", \"load_factor\", \"time\", \"mode\" or a travel ({\"displacement\": set} or {\"displacement_node\": label})",
+                    "must be \"auto\", \"load_factor\", \"time\", \"mode\", \"frequency\" or a travel ({\"displacement\": set} or {\"displacement_node\": label})",
                 )
             })?),
         },

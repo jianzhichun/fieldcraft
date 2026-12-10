@@ -66,11 +66,7 @@ fn wrap(r: Result<Value, String>) -> Outcome {
 }
 
 fn button(name: Option<&str>) -> egui::PointerButton {
-    match name {
-        Some("right") => egui::PointerButton::Secondary,
-        Some("middle") => egui::PointerButton::Middle,
-        _ => egui::PointerButton::Primary,
-    }
+    name.and_then(crate::navigation::NavButton::from_id).map_or(egui::PointerButton::Primary, crate::navigation::NavButton::pointer)
 }
 
 fn key_from(name: &str) -> Option<egui::Key> {
@@ -215,8 +211,8 @@ fn privacy_json(app: &ModelApp) -> Value {
         "available": app.usage_available(),
         "usage_sharing": p.usage_sharing,
         "usage_automation": p.usage_automation,
-        "recording": fieldcraft_engine::usage::enabled(),
-        "queued": fieldcraft_engine::usage::queued(),
+        "recording": app.usage_enabled(),
+        "queued": app.usage_queued(),
     })
 }
 
@@ -256,6 +252,16 @@ pub fn handle(app: &mut ModelApp, ctx: &egui::Context, req: &ControlRequest) -> 
             wrap(app.run(id, params))
         }
         "job.status" => ok(json!({"job": app.loading.as_ref().map(|l| l.to_json())})),
+        "job.preview" => {
+            let seen = p.get("revision").and_then(Value::as_u64);
+            match app.loading.as_ref() {
+                None => err("no job is running"),
+                Some(l) => match l.preview(seen) {
+                    Some(v) => ok(v),
+                    None => ok(json!({"preview": null})),
+                },
+            }
+        }
         "job.wait" => wait_job(app, req),
         "job.cancel" => {
             let job = app.loading.as_ref().map(|l| l.to_json());
@@ -280,7 +286,7 @@ pub fn handle(app: &mut ModelApp, ctx: &egui::Context, req: &ControlRequest) -> 
                 "file_picker": app.picker.is_some(),
                 "status": app.status,
                 "model": {"nodes": app.session.model.nodes().len(), "elements": app.session.model.elements().len()},
-                "results": app.session.results_report(),
+                "results": inspect_results(app),
                 "probe": app.probe,
                 "busy": app.busy(),
                 "job": app.loading.as_ref().map(|l| l.to_json()),
@@ -316,6 +322,7 @@ pub fn handle(app: &mut ModelApp, ctx: &egui::Context, req: &ControlRequest) -> 
                 }),
                 "privacy": privacy_json(app),
                 "settings": crate::settings::describe(app),
+                "spacemouse": crate::spacemouse_settings::describe(app),
                 "updates": app.update_json(),
                 "recent": app.recent.paths,
                 "version": crate::VERSION,
@@ -363,6 +370,11 @@ pub fn handle(app: &mut ModelApp, ctx: &egui::Context, req: &ControlRequest) -> 
             }
             match serde_json::from_value::<UiState>(cur) {
                 Ok(mut u) => {
+                    // The Navigation settings keep to what Settings › Navigation can hold, as
+                    // `ui.settings` checks them: a refusal changes nothing.
+                    if let Err(e) = u.navigation.validate() {
+                        return err(e);
+                    }
                     // The workspace and its tab stay together: a tab brings its workspace, a
                     // workspace alone its first tab.
                     if p.get("tab").is_some() {
@@ -419,6 +431,25 @@ pub fn handle(app: &mut ModelApp, ctx: &egui::Context, req: &ControlRequest) -> 
                     });
                     if let Some(Err(e)) = panel_err {
                         return err(e);
+                    }
+                    // `dark` chooses Light or Dark as the Appearance theme, even when it is the
+                    // tone shown already (a theme following the system, a theme file).
+                    if let Some(dark) = p.get("dark").and_then(Value::as_bool) {
+                        app.choose_theme_mode(dark);
+                    }
+                    // External `ui.set` edits take ownership of those Settings-backed fields so
+                    // Cancel in an open Settings window does not overwrite them.
+                    if p.get("history_dock").is_some() {
+                        app.settings_edited.history_dock = None;
+                    }
+                    if p.get("browser_float").is_some() {
+                        app.settings_edited.browser_float = None;
+                    }
+                    if p.get("browser_eye_left").is_some() {
+                        app.settings_edited.browser_eye_left = None;
+                    }
+                    if p.get("status_bar").is_some() {
+                        app.settings_edited.status_bar = None;
                     }
                     ok(json!(app.ui))
                 }
@@ -497,6 +528,8 @@ pub fn handle(app: &mut ModelApp, ctx: &egui::Context, req: &ControlRequest) -> 
             let name = s("name").unwrap_or_default().to_string();
             let target = match kind {
                 Some("body") => crate::menu::Target::Body(name),
+                Some("mesh") if app.session.model.classification().body_dimension(&name).is_some() => crate::menu::Target::Mesh(name),
+                Some("mesh") => return err("no mesh for the named body"),
                 Some("surface") => crate::menu::Target::Surface(name),
                 Some(k) => match serde_json::from_value::<crate::browser::Def>(json!(k)) {
                     Ok(def) => crate::menu::Target::Def(def, name),
@@ -728,7 +761,7 @@ pub fn handle(app: &mut ModelApp, ctx: &egui::Context, req: &ControlRequest) -> 
                 (Ok(width), Ok(height), Ok(scale)) => CaptureSize { width, height, scale },
                 (Err(e), ..) | (_, Err(e), _) | (.., Err(e)) => return err(e),
             };
-            Outcome::Done(capture_to(app, size, s("path")))
+            Outcome::Done(if b("clean") { capture_clean_to(app, size, s("path")) } else { capture_to(app, size, s("path")) })
         }
         "ui.render" => {
             let Some(path) = s("path") else { return err("missing `path`") };
@@ -749,6 +782,7 @@ pub fn handle(app: &mut ModelApp, ctx: &egui::Context, req: &ControlRequest) -> 
                 Ok(s) => s,
                 Err(e) => return err(e),
             };
+            app.put_appearance_in_effect(ctx);
             let (png, renderer) = match app.render_png(w, h, f64::from(scale)) {
                 Ok(drawn) => drawn,
                 Err(e) => return err(e),
@@ -782,7 +816,18 @@ pub fn window_size(ctx: &egui::Context) -> CaptureSize {
 
 /// Capture the whole window offscreen ([`ModelApp::capture`]) and save it as PNG (a reply).
 pub fn capture_to(app: &mut ModelApp, size: CaptureSize, path: Option<&str>) -> Value {
-    match app.capture(size) {
+    let image = app.capture(size);
+    saved_capture(image, size, path)
+}
+
+/// The viewport alone ([`ModelApp::capture_clean`]) saved as PNG (a reply).
+pub fn capture_clean_to(app: &mut ModelApp, size: CaptureSize, path: Option<&str>) -> Value {
+    let image = app.capture_clean(size);
+    saved_capture(image, size, path)
+}
+
+fn saved_capture(image: Result<egui::ColorImage, String>, size: CaptureSize, path: Option<&str>) -> Value {
+    match image {
         Ok(image) => {
             let mut reply = save_screenshot(&image, path);
             if let Some(r) = reply.get_mut("result").and_then(Value::as_object_mut) {
@@ -805,6 +850,18 @@ pub fn save_screenshot(image: &egui::ColorImage, path: Option<&str>) -> Value {
         Ok(()) => json!({"ok": true, "result": {"path": path, "width": w, "height": h}}),
         Err(e) => json!({"ok": false, "error": format!("{path}: {e}")}),
     }
+}
+
+/// The results report as drawn: while Animate plays, the view's frame is the animation's (the frame the picture shows),
+/// not the one last picked by `results.frame`, which the animation leaves as it is.
+fn inspect_results(app: &mut ModelApp) -> Value {
+    let mut report = app.session.results_report();
+    if let Some(plot) = app.plot().filter(|p| p.view.animate)
+        && let Some(k) = plot.pick.frame
+    {
+        report["view"]["frame"] = json!(k);
+    }
+    report
 }
 
 /// The title bar's Solve as `ui.inspect` reports it.
@@ -1174,6 +1231,50 @@ mod tests {
         assert!(app.session.model.step("Impact").is_some() && !app.session.is_dirty());
     }
 
+    /// `job.status` carries the live report of a running fluid solve (steps, device, stop, its series), and `job.preview` the
+    /// field preview only when its revision changed.
+    #[test]
+    fn job_status_carries_live() {
+        let mut app = ModelApp::new(Session::default());
+        app.run_script(&json!([
+            {"command": "model.material.create", "params": {"name": "Oil", "density": 1.0, "fluid": {"type": "newtonian", "viscosity": 0.1}}},
+            {"command": "model.fluid_domain.create", "params": {"name": "Duct", "material": "Oil", "min": [0, 0, 0], "max": [2, 1, 0.125], "spacing": 0.125,
+                "faces": {"x_min": {"type": "velocity", "velocity": [0.1, 0, 0]}, "x_max": {"type": "pressure", "pressure": 0}}}},
+            {"command": "model.step.create", "params": {"name": "Flow", "procedure": {"type": "fluid", "domain": "Duct", "steps": 20, "frames": 2}}},
+        ]))
+        .unwrap();
+        let r = call(&mut app, "engine.execute", json!({"command": "solve.fluid", "params": {}, "wait": false}));
+        assert_eq!(r["ok"], true, "{r}");
+        // The finished job stays listed until the window collects it: wait for the solve's own stop report.
+        let progress = app.loading.as_ref().unwrap().progress.clone();
+        for _ in 0..2000 {
+            if progress.live().stop.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let r = call(&mut app, "job.status", json!({}));
+        let live = &r["result"]["job"]["live"];
+        assert_eq!(live["stop"]["reason"], "completed", "{r}");
+        assert!(live["total_steps"].as_u64().is_some_and(|n| n > 0) && live["steps"] == live["total_steps"], "{live}");
+        assert!(live["cells"].as_u64().is_some_and(|n| n > 0) && live["device"].as_str().is_some_and(|d| !d.is_empty()), "{live}");
+        assert!(live["series"].as_array().is_some_and(|s| s.iter().all(|s| s["points"].is_array())), "{live}");
+        assert!(r["result"]["job"].get("ns_per_cell_step").is_some() && r["result"]["job"].get("eta").is_some());
+        // A preview is read once per revision.
+        let r = call(&mut app, "job.preview", json!({}));
+        assert_eq!(r["result"]["preview"], Value::Null, "the lattice run has none: {r}");
+        fieldcraft_model::progress::scoped(Some(progress), || {
+            fieldcraft_model::progress::live_preview("vorticity", 1.5, &std::sync::Arc::new(vec![7, 9]), vec![0.5, -0.5]);
+        });
+        let r = call(&mut app, "job.preview", json!({"revision": 0}));
+        assert_eq!(r["result"]["labels"], json!([7, 9]), "{r}");
+        assert_eq!((r["result"]["values"].clone(), r["result"]["revision"].clone()), (json!([0.5, -0.5]), json!(1)));
+        let r = call(&mut app, "job.preview", json!({"revision": 1}));
+        assert_eq!(r["result"], json!({"revision": 1, "same": true}), "{r}");
+        app.wait_loaded();
+        assert_eq!(call(&mut app, "job.preview", json!({}))["ok"], false);
+    }
+
     /// `ui.drop` stands in for the window system: the next frame opens the files as a drop does.
     #[test]
     fn dropped_files_open_as_a_drop_does() {
@@ -1333,6 +1434,21 @@ mod tests {
         }
     }
 
+    /// `ui.set` keeps the Navigation settings to what Settings › Navigation can hold, as
+    /// `ui.settings` does: a wheel that stops or turns the other way, or one key for two orbit
+    /// actions, is refused and changes nothing.
+    #[test]
+    fn ui_set_refuses_navigation_settings_the_page_cannot_hold() {
+        let mut app = ModelApp::new(Session::default());
+        for bad in [json!({"wheel_zoom_speed": 0}), json!({"wheel_zoom_speed": -1}), json!({"roll_key": "alt", "free_orbit_key": "alt"})] {
+            let r = call(&mut app, "ui.set", bad.clone());
+            assert_eq!(r["ok"], false, "{bad}: {r}");
+            assert_eq!(app.ui.navigation, crate::navigation::NavSettings::default(), "{bad}");
+        }
+        assert_eq!(call(&mut app, "ui.set", json!({"wheel_zoom_speed": 2.0}))["ok"], true);
+        assert_eq!(app.ui.navigation.wheel_zoom_speed, 2.0);
+    }
+
     #[test]
     fn ui_set_validates_browser_width_and_syncs_panels() {
         let mut app = ModelApp::new(Session::default());
@@ -1459,6 +1575,24 @@ mod tests {
     }
 
     #[test]
+    fn ui_set_places_the_legend_and_refuses_hostile_offsets() {
+        let mut app = ModelApp::new(Session::default());
+        let r = call(&mut app, "ui.set", json!({"legend_anchor": "bottom_right"}));
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(app.ui.legend_anchor.corner, crate::shell::Corner::BottomRight);
+        let r = call(&mut app, "ui.set", json!({"legend_anchor": {"corner": "top_right", "offset": [40.0, 80.0]}}));
+        assert_eq!(r["ok"], true, "{r}");
+        let inspect = call(&mut app, "ui.inspect", json!({}));
+        assert_eq!(inspect["result"]["ui"]["legend_anchor"], json!({"corner": "top_right", "offset": [40.0, 80.0]}));
+        for bad in [json!({"corner": "top_right", "offset": [-5.0, 0.0]}), json!({"corner": "top_right", "offset": [1e30, 0.0]}), json!("centre")] {
+            assert_eq!(call(&mut app, "ui.set", json!({"legend_anchor": bad.clone()}))["ok"], false, "{bad}");
+        }
+        assert_eq!(app.ui.legend_anchor.corner, crate::shell::Corner::TopRight, "a refusal changes nothing");
+        assert_eq!(call(&mut app, "ui.reset_layout", json!({}))["ok"], true);
+        assert_eq!(app.ui.legend_anchor, crate::shell::LegendAnchor::default());
+    }
+
+    #[test]
     fn ui_set_propagates_panel_visibility_error() {
         let mut app = ModelApp::new(Session::default());
         // Toggling Timeline off and back on while docked at Top succeeds (top-strip availability
@@ -1489,5 +1623,427 @@ mod tests {
         assert_eq!(r["ok"], true, "{r}");
         assert!(std::fs::read(&path).unwrap().starts_with(&[0x89, b'P', b'N', b'G']));
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// Run what the control channel queued, a frame per event, and settle.
+    fn settle(app: &mut ModelApp, ctx: &egui::Context) {
+        for _ in 0..400 {
+            if app.synthetic.is_empty() {
+                break;
+            }
+            frame(app, ctx);
+        }
+        frame(app, ctx);
+    }
+
+    fn set(app: &mut ModelApp, ctx: &egui::Context, settings: Value) {
+        let r = call_in(app, ctx, "ui.set", settings.clone());
+        assert_eq!(r["ok"], true, "{settings}: {r}");
+    }
+
+    /// The Navigation settings drive the real view: an orbit about the origin keeps it still on
+    /// screen; a free orbit goes over the top; the Roll key turns the picture like a dial; a
+    /// button's own drag; the wheel's speed and Zoom toward the cursor; a middle double-click.
+    #[test]
+    fn navigation_settings_drive_the_view() {
+        let mut app = ModelApp::new(Session::default());
+        let ctx = egui::Context::default();
+        app.open_sample("cantilever");
+        app.wait_loaded();
+        for _ in 0..4 {
+            frame(&mut app, &ctx);
+        }
+        let view = app.layout["viewport"];
+        let c = view.center() + egui::vec2(view.width() * 0.25, 0.0);
+        let drag = |app: &mut ModelApp, from: egui::Pos2, to: egui::Pos2, extra: Value| {
+            let mut p = json!({"x0": from.x, "y0": from.y, "x1": to.x, "y1": to.y, "steps": 20});
+            if let (Some(o), Some(e)) = (p.as_object_mut(), extra.as_object()) {
+                o.extend(e.clone());
+            }
+            assert_eq!(call_in(app, &ctx, "ui.drag", p)["ok"], true);
+            settle(app, &ctx);
+        };
+
+        // Orbit around the origin: it keeps its place on screen.
+        set(&mut app, &ctx, json!({"orbit_around": "origin"}));
+        let origin = crate::viewport::to_screen(&app, fieldcraft_render::Vec3::ZERO).unwrap();
+        let yaw = app.cam.yaw;
+        drag(&mut app, c, c + egui::vec2(90.0, 30.0), json!({}));
+        assert!((app.cam.yaw - yaw).abs() > 0.1, "it turned");
+        let now = crate::viewport::to_screen(&app, fieldcraft_render::Vec3::ZERO).unwrap();
+        assert!((now - origin).length() < 0.5, "{origin:?} -> {now:?}");
+
+        // A free orbit goes on over the pole: the view ends upside down.
+        set(&mut app, &ctx, json!({"free_orbit": true, "orbit_around": "view_centre"}));
+        let top = egui::pos2(c.x, view.top() + view.height() * 0.2);
+        drag(&mut app, top, top + egui::vec2(0.0, 400.0), json!({}));
+        assert!(app.cam.basis().1.z < 0.0, "{:?}", app.cam);
+        app.set_view(fieldcraft_render::StandardView::Iso);
+        frame(&mut app, &ctx);
+
+        // The Roll key: a quarter turn around the view's centre rolls the picture a quarter turn.
+        set(&mut app, &ctx, json!({"free_orbit": false, "roll_key": "alt"}));
+        let (yaw, pitch) = (app.cam.yaw, app.cam.pitch);
+        let centre = crate::viewport::to_screen(&app, app.cam.target).unwrap();
+        drag(&mut app, centre + egui::vec2(150.0, 0.0), centre + egui::vec2(0.0, 150.0), json!({"alt": true}));
+        // egui keeps the first few points of a drag for its threshold: a little of the turn.
+        assert!((app.cam.roll - std::f64::consts::FRAC_PI_2).abs() < 0.15, "{}", app.cam.roll);
+        assert_eq!((app.cam.yaw, app.cam.pitch), (yaw, pitch));
+        // A turntable orbit stands it upright again.
+        drag(&mut app, c, c + egui::vec2(300.0, 0.0), json!({}));
+        assert_eq!(app.cam.roll, 0.0);
+
+        // The middle button made a zoom: dragging down zooms out.
+        set(&mut app, &ctx, json!({"nav_button_map": {"middle": "zoom"}}));
+        let d = app.cam.distance;
+        drag(&mut app, c, c + egui::vec2(0.0, 100.0), json!({"button": "middle"}));
+        assert!(app.cam.distance > d * 1.5, "{d} -> {}", app.cam.distance);
+
+        // The wheel at twice the speed zooms twice as far, toward the view's centre when Zoom
+        // toward the cursor is off.
+        set(&mut app, &ctx, json!({"zoom_to_cursor": false, "wheel_zoom_speed": 1.0}));
+        let wheel = |app: &mut ModelApp| {
+            let before = app.cam;
+            call_in(app, &ctx, "ui.scroll", json!({"x": c.x, "y": c.y, "delta": 2}));
+            settle(app, &ctx);
+            ((app.cam.distance / before.distance).ln(), (app.cam.target - before.target).len())
+        };
+        let (one, moved) = wheel(&mut app);
+        assert!(one < 0.0 && moved < 1e-12, "{one} {moved}");
+        set(&mut app, &ctx, json!({"wheel_zoom_speed": 2.0}));
+        let (two, _) = wheel(&mut app);
+        assert!((two / one - 2.0).abs() < 1e-6, "{one} {two}");
+
+        // A middle double-click: Off leaves the view; Fit frames it again, keeping its turn.
+        set(&mut app, &ctx, json!({"nav_button_map": {}, "middle_double_click": "off"}));
+        call_in(&mut app, &ctx, "ui.scroll", json!({"x": c.x, "y": c.y, "delta": -40}));
+        settle(&mut app, &ctx);
+        let far = app.cam;
+        call_in(&mut app, &ctx, "ui.click", json!({"x": c.x, "y": c.y, "button": "middle", "double": true}));
+        settle(&mut app, &ctx);
+        assert_eq!(app.cam, far);
+        // Past egui's double-click time, so the next two clicks aren't a third and fourth.
+        for _ in 0..30 {
+            frame(&mut app, &ctx);
+        }
+        set(&mut app, &ctx, json!({"middle_double_click": "fit"}));
+        call_in(&mut app, &ctx, "ui.click", json!({"x": c.x, "y": c.y, "button": "middle", "double": true}));
+        settle(&mut app, &ctx);
+        assert!(app.cam.distance < far.distance * 0.5 && app.cam.yaw == far.yaw, "{far:?} -> {:?}", app.cam);
+    }
+
+    /// Two-finger trackpad scrolling zooms, as it always has, until Two-finger scroll pans is on;
+    /// then it pans (each way reversible), and in Fusion Shift + two fingers orbits.
+    #[test]
+    fn trackpad_scrolling_pans_when_asked() {
+        let mut app = ModelApp::new(Session::default());
+        let ctx = egui::Context::default();
+        app.open_sample("cantilever");
+        app.wait_loaded();
+        for _ in 0..4 {
+            frame(&mut app, &ctx);
+        }
+        let c = app.layout["viewport"].center();
+        let swipe = |app: &mut ModelApp, delta: egui::Vec2, modifiers: egui::Modifiers| {
+            app.synthetic.push(egui::Event::PointerMoved(c));
+            app.synthetic.push(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta,
+                modifiers,
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Trackpad,
+            });
+            settle(app, &ctx);
+        };
+        let before = app.cam;
+        swipe(&mut app, egui::vec2(0.0, 40.0), egui::Modifiers::NONE);
+        assert!(app.cam.distance < before.distance, "zooms by default");
+        set(&mut app, &ctx, json!({"trackpad_pan": true}));
+        let before = app.cam;
+        swipe(&mut app, egui::vec2(30.0, 0.0), egui::Modifiers::NONE);
+        assert_eq!(app.cam.distance, before.distance);
+        let right = app.cam.basis().0;
+        let moved = app.cam.target - before.target;
+        assert!(moved.dot(right) < 0.0, "the model follows the fingers to the right: {moved:?}");
+        set(&mut app, &ctx, json!({"pan_reverse_x": true}));
+        let before = app.cam;
+        swipe(&mut app, egui::vec2(30.0, 0.0), egui::Modifiers::NONE);
+        assert!((app.cam.target - before.target).dot(right) > 0.0, "reversed");
+        set(&mut app, &ctx, json!({"nav_preset": "fusion"}));
+        let before = app.cam;
+        swipe(&mut app, egui::vec2(30.0, 0.0), egui::Modifiers::SHIFT);
+        assert!((app.cam.yaw - before.yaw).abs() > 0.1, "Shift + two fingers orbits in Fusion");
+    }
+
+    /// One frame with these input events, as the platform would send them together.
+    fn frame_with(app: &mut ModelApp, ctx: &egui::Context, events: Vec<egui::Event>) {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0))),
+            events,
+            ..Default::default()
+        };
+        app.raw_input_hook(ctx, &mut raw);
+        let mut out = ctx.run_ui(raw, |ui| {
+            app.logic(ui.ctx());
+            app.ui(ui);
+        });
+        out.textures_delta.clear();
+    }
+
+    /// The cantilever sample, drawn, and the viewport's rect.
+    fn drawn_sample(ctx: &egui::Context) -> (ModelApp, egui::Rect) {
+        let mut app = ModelApp::new(Session::default());
+        app.open_sample("cantilever");
+        app.wait_loaded();
+        for _ in 0..4 {
+            frame(&mut app, ctx);
+        }
+        let view = app.layout["viewport"];
+        (app, view)
+    }
+
+    fn trackpad(delta: egui::Vec2, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta,
+            modifiers,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Trackpad,
+        }
+    }
+
+    /// With box selection on, a plain left drag draws the box and selects what is in it; the
+    /// camera stays where it was.
+    #[test]
+    fn a_box_drag_selects_and_leaves_the_camera() {
+        let ctx = egui::Context::default();
+        let (mut app, view) = drawn_sample(&ctx);
+        let r = call_in(&mut app, &ctx, "ui.select", json!({"filter": "nodes", "box_mode": true, "clear": true}));
+        assert_eq!(r["ok"], true, "{r}");
+        let cam = app.cam;
+        let (a, b) = (view.center() - egui::vec2(300.0, 200.0), view.center() + egui::vec2(300.0, 200.0));
+        let r = call_in(&mut app, &ctx, "ui.drag", json!({"x0": a.x, "y0": a.y, "x1": b.x, "y1": b.y, "steps": 10}));
+        assert_eq!(r["ok"], true);
+        settle(&mut app, &ctx);
+        assert_eq!(app.cam, cam, "no camera drag");
+        assert!(!app.pick.selection.is_empty(), "the box selected the nodes in it");
+    }
+
+    /// NX: a middle drag with the right button held pans, whichever went down first, and no orbit
+    /// point is marked while it pans; a middle drag alone orbits about a marked point.
+    #[test]
+    fn a_middle_drag_keeps_its_chord_whatever_the_press_order() {
+        let ctx = egui::Context::default();
+        let (mut app, view) = drawn_sample(&ctx);
+        set(&mut app, &ctx, json!({"nav_preset": "nx"}));
+        let c = view.center() + egui::vec2(view.width() * 0.25, 0.0);
+        let press = |button, pressed| egui::Event::PointerButton { pos: c, button, pressed, modifiers: egui::Modifiers::NONE };
+        let before = app.cam;
+        frame_with(&mut app, &ctx, vec![egui::Event::PointerMoved(c)]);
+        frame_with(&mut app, &ctx, vec![press(egui::PointerButton::Secondary, true)]);
+        frame_with(&mut app, &ctx, vec![press(egui::PointerButton::Middle, true)]);
+        for k in 1..=10 {
+            frame_with(&mut app, &ctx, vec![egui::Event::PointerMoved(c + egui::vec2(8.0 * k as f32, 0.0))]);
+        }
+        assert_eq!(app.viewport.marker, None, "a pan marks no orbit point");
+        frame_with(&mut app, &ctx, vec![press(egui::PointerButton::Middle, false), press(egui::PointerButton::Secondary, false)]);
+        assert_eq!((app.cam.yaw, app.cam.pitch), (before.yaw, before.pitch), "no orbit");
+        assert!((app.cam.target - before.target).len() > 0.0, "it panned");
+        // A middle drag alone orbits, its point marked.
+        settle(&mut app, &ctx);
+        frame_with(&mut app, &ctx, vec![press(egui::PointerButton::Middle, true)]);
+        for k in 1..=10 {
+            frame_with(&mut app, &ctx, vec![egui::Event::PointerMoved(c + egui::vec2(8.0 * k as f32, 0.0))]);
+        }
+        assert!(app.viewport.marker.is_some(), "the orbit point is marked");
+        frame_with(&mut app, &ctx, vec![press(egui::PointerButton::Middle, false)]);
+        assert!((app.cam.yaw - before.yaw).abs() > 0.1, "it orbited");
+    }
+
+    /// Two trackpad scrolls in one frame, the second with Shift (Fusion, Two-finger scroll pans):
+    /// the first pans and only the second orbits, its point marked.
+    #[test]
+    fn each_trackpad_scroll_does_what_its_own_keys_say() {
+        let ctx = egui::Context::default();
+        let (mut app, view) = drawn_sample(&ctx);
+        set(&mut app, &ctx, json!({"nav_preset": "fusion", "trackpad_pan": true}));
+        let c = view.center();
+        frame_with(&mut app, &ctx, vec![egui::Event::PointerMoved(c)]);
+        let yaw = app.cam.yaw;
+        frame_with(
+            &mut app,
+            &ctx,
+            vec![trackpad(egui::vec2(30.0, 0.0), egui::Modifiers::NONE), trackpad(egui::vec2(30.0, 0.0), egui::Modifiers::SHIFT)],
+        );
+        let turned = (app.cam.yaw - yaw).abs();
+        assert!((turned - 30.0 * 0.008).abs() < 1e-9, "only the Shift scroll orbits: {turned}");
+        assert!(app.viewport.marker.is_some(), "a trackpad orbit marks its point");
+    }
+
+    /// A zooming scroll then a panning one in the same frame: the pan moves by the distance the
+    /// zoom left, not the one before it (Zoom to cursor off, so only the pan moves the target).
+    #[test]
+    fn trackpad_scrolls_in_one_frame_apply_in_order() {
+        let ctx = egui::Context::default();
+        let (mut app, view) = drawn_sample(&ctx);
+        set(&mut app, &ctx, json!({"trackpad_pan": true, "trackpad_zoom_modifier": "alt", "zoom_to_cursor": false}));
+        frame_with(&mut app, &ctx, vec![egui::Event::PointerMoved(view.center())]);
+        let before = app.cam;
+        // Zooms out, so the model stays in view and nothing frames it again: 60 points at the
+        // default speed zoom by exp(60 × 0.0015) ≈ 1.094.
+        let events = vec![trackpad(egui::vec2(0.0, -60.0), egui::Modifiers::ALT), trackpad(egui::vec2(40.0, 0.0), egui::Modifiers::NONE)];
+        frame_with(&mut app, &ctx, events);
+        let after = app.cam;
+        assert!(after.distance > before.distance * 1.05, "the Alt scroll zooms out: {before:?} -> {after:?}");
+        let mut expected = before;
+        expected.zoom_at(after.distance / before.distance, None);
+        expected.pan(40.0, 0.0, f64::from(view.height()));
+        assert!((after.target - expected.target).len() < 1e-9 * after.distance, "{after:?} vs {expected:?}");
+    }
+
+    /// Fusion, Two-finger scroll pans: a Shift-scroll orbit keeps its point through a frame with
+    /// no scroll and Shift still held, and lets it go once Shift is.
+    #[test]
+    fn a_scroll_orbit_keeps_its_point_through_a_pause() {
+        let ctx = egui::Context::default();
+        let (mut app, view) = drawn_sample(&ctx);
+        set(&mut app, &ctx, json!({"nav_preset": "fusion", "trackpad_pan": true, "orbit_around": "cursor"}));
+        let shift = egui::Modifiers::SHIFT;
+        frame_with(&mut app, &ctx, vec![egui::Event::PointerMoved(view.center())]);
+        frame_with(&mut app, &ctx, vec![egui::Event::ModifiersChanged(shift), trackpad(egui::vec2(30.0, 0.0), shift)]);
+        let pivot = app.viewport.gesture_pivot;
+        assert!(pivot.is_some(), "the orbit chose its point");
+        frame_with(&mut app, &ctx, vec![egui::Event::ModifiersChanged(shift)]);
+        assert_eq!(app.viewport.gesture_pivot, pivot, "kept through the pause");
+        frame_with(&mut app, &ctx, vec![egui::Event::ModifiersChanged(shift), trackpad(egui::vec2(30.0, 0.0), shift)]);
+        assert_eq!(app.viewport.gesture_pivot, pivot, "the scroll goes on about the same point");
+        frame_with(&mut app, &ctx, vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+        assert_eq!(app.viewport.gesture_pivot, None, "Shift let go ends the orbit");
+    }
+
+    /// The Touchpad preset with Orbit around the cursor: Alt + motion over the model orbits about
+    /// the point under the pointer, which keeps its place on screen, through a pause with Alt
+    /// still held.
+    #[test]
+    fn a_touchpad_orbit_turns_about_the_point_under_the_pointer() {
+        let ctx = egui::Context::default();
+        let mut app = ModelApp::new(Session::default());
+        let c = [[0, 0, 0], [10, 0, 0], [10, 10, 0], [0, 10, 0], [0, 0, 10], [10, 0, 10], [10, 10, 10], [0, 10, 10]];
+        app.run("mesh.block", json!({"body": "Bar", "kind": "hex8", "corners": c, "divisions": [2, 2, 2]})).unwrap();
+        for _ in 0..4 {
+            frame(&mut app, &ctx);
+        }
+        app.set_view(fieldcraft_render::StandardView::Right);
+        app.fit_view();
+        frame(&mut app, &ctx);
+        set(&mut app, &ctx, json!({"nav_preset": "touchpad", "orbit_around": "cursor"}));
+        // The right view looks along −X: a point on the face x = 10, away from the block's centre.
+        let point = crate::results::tests::mm([10.0, 8.0, 5.0]);
+        let at = crate::viewport::to_screen(&app, point).unwrap();
+        assert!(app.surface_point(at).is_some_and(|q| q.dist(point) < 1e-9), "the pointer is over the point");
+        let start = at - egui::vec2(6.0, 0.0);
+        frame_with(&mut app, &ctx, vec![egui::Event::PointerMoved(start)]);
+        let yaw = app.cam.yaw;
+        frame_with(&mut app, &ctx, vec![egui::Event::ModifiersChanged(egui::Modifiers::ALT), egui::Event::PointerMoved(at)]);
+        assert!((app.cam.yaw - yaw).abs() > 0.0, "it orbited");
+        let now = crate::viewport::to_screen(&app, point).unwrap();
+        assert!((now - at).length() < 0.5, "{at:?} -> {now:?}");
+        // A frame with Alt held and no motion, then more motion: the same point stays put.
+        frame_with(&mut app, &ctx, vec![egui::Event::ModifiersChanged(egui::Modifiers::ALT)]);
+        frame_with(&mut app, &ctx, vec![egui::Event::ModifiersChanged(egui::Modifiers::ALT), egui::Event::PointerMoved(at + egui::vec2(6.0, 0.0))]);
+        let now = crate::viewport::to_screen(&app, point).unwrap();
+        assert!((now - at).length() < 0.5, "after the pause: {at:?} -> {now:?}");
+    }
+
+    /// With the Relax Nodes sphere placed, Alt + a two-finger scroll sizes it even with
+    /// Two-finger scroll pans on, and even when Alt is let go before the frame runs: the view
+    /// stays where it was.
+    #[test]
+    fn alt_scroll_sizes_the_relax_sphere_before_it_pans() {
+        let ctx = egui::Context::default();
+        let mut app = ModelApp::new(Session::default());
+        let c = [[0., 0., 0.], [4., 0., 0.], [4., 4., 0.], [0., 4., 0.], [0., 0., 4.], [4., 0., 4.], [4., 4., 4.], [0., 4., 4.]];
+        app.run("mesh.block", json!({"body": "A", "kind": "hex8", "corners": c, "divisions": [4, 4, 4]})).unwrap();
+        for _ in 0..4 {
+            frame(&mut app, &ctx);
+        }
+        app.start("mesh.node.relax").unwrap();
+        assert!(app.relax_place(crate::results::tests::mm([2.0, 2.0, 2.0])));
+        assert!(app.relax_scale_radius(1.0));
+        set(&mut app, &ctx, json!({"trackpad_pan": true}));
+        let radius = |app: &ModelApp| serde_json::from_str::<Value>(&app.dialog.as_ref().unwrap().text).unwrap()["radius"].as_f64().unwrap();
+        let (before, cam) = (radius(&app), app.cam);
+        let at = app.layout["viewport"].center();
+        frame_with(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+        frame_with(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::ALT),
+                trackpad(egui::vec2(0.0, 40.0), egui::Modifiers::ALT),
+                egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+            ],
+        );
+        assert!(radius(&app) > before, "{before} -> {}", radius(&app));
+        assert_eq!(app.cam, cam, "the view stays");
+    }
+
+    /// A button's own drag with keys the page's list doesn't hold, set through the control
+    /// channel, is kept when the Navigation page is drawn.
+    #[test]
+    fn the_navigation_page_keeps_a_mapping_it_cannot_list() {
+        let mut app = ModelApp::new(Session::default());
+        let ctx = egui::Context::default();
+        set(&mut app, &ctx, json!({"nav_button_map": {"left": "ctrl+alt+zoom"}}));
+        call_in(&mut app, &ctx, "ui.settings", json!({"page": "navigation"}));
+        for _ in 0..4 {
+            frame(&mut app, &ctx);
+        }
+        assert_eq!(app.ui.navigation.nav_button_map.get("left").map(String::as_str), Some("ctrl+alt+zoom"));
+    }
+
+    /// Settings › Navigation: `ui.settings` opens it, changes its settings by SolidCraft's names,
+    /// draws it, and Cancel puts back what the window found.
+    #[test]
+    fn the_navigation_page_changes_and_cancels() {
+        let mut app = ModelApp::new(Session::default());
+        let ctx = egui::Context::default();
+        let r = call_in(&mut app, &ctx, "ui.settings", json!({"page": "navigation"}));
+        assert_eq!(r["result"]["page"], "navigation", "{r}");
+        for _ in 0..3 {
+            frame(&mut app, &ctx);
+        }
+        let r = call_in(
+            &mut app,
+            &ctx,
+            "ui.settings",
+            json!({"set": {"nav_preset": "nx", "navigation": {"free_orbit": true, "orbit_around": "origin", "roll_key": "ctrl"}}}),
+        );
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["result"]["values"]["navigation"]["nav_preset"], "nx");
+        assert!(app.ui.navigation.free_orbit && !app.ui.navigation.right_drag_orbits);
+        for _ in 0..3 {
+            frame(&mut app, &ctx);
+        }
+        let bad = call_in(&mut app, &ctx, "ui.settings", json!({"set": {"navigation": {"wheel_zoom_speed": -1}}}));
+        assert_eq!(bad["ok"], false);
+        assert!(app.ui.navigation.free_orbit, "a refused change changes nothing");
+        call_in(&mut app, &ctx, "ui.settings", json!({"press": "cancel"}));
+        assert_eq!(app.ui.nav_preset, crate::navigation::DEFAULT_PRESET);
+        assert_eq!(app.ui.navigation, crate::navigation::NavSettings::default());
+    }
+
+    /// `ui.inspect` reports the frame the picture shows while Animate plays, not the frame last picked by hand.
+    #[test]
+    fn inspect_reports_the_animated_frame_drawn() {
+        let mut app = ModelApp::new(Session::default());
+        app.run_script(&fieldcraft_engine::sample::impact()).unwrap();
+        app.run("solve.explicit", json!({})).unwrap();
+        app.run("results.frame", json!({"frame": 3})).unwrap();
+        app.run("results.animate", json!({})).unwrap();
+        app.now = crate::results::PERIOD * 0.5;
+        let drawn = app.plot().and_then(|p| p.pick.frame).unwrap();
+        let r = call(&mut app, "ui.inspect", json!({}));
+        assert_eq!(r["result"]["results"]["view"]["frame"], json!(drawn), "{r}");
     }
 }

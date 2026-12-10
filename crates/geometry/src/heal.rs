@@ -254,14 +254,14 @@ impl Shape {
                 }
             }
         };
-        let keep = if points.is_empty() { solidcraft_kernel::KeptEdges::Native(&[]) } else { solidcraft_kernel::KeptEdges::Nearest { points: &points, tolerance } };
-        let options = solidcraft_kernel::MergeOptions { contract: solidcraft_kernel::Contract::Proved, grow_tolerances: false };
-        let merged = match solidcraft_kernel::merge_faces_with(ops, keep, options) {
+        let keep = if points.is_empty() { solidcore_ops::stitch::KeptEdges::Native(&[]) } else { solidcore_ops::stitch::KeptEdges::Nearest { points: &points, tolerance } };
+        let options = solidcore_ops::stitch::MergeOptions { contract: solidcore_ops::Contract::Proved, grow_tolerances: false };
+        let merged = match solidcore_ops::stitch::merge_faces_with(ops, keep, options) {
             Ok(Ok(b)) => b,
             Ok(Err(miss)) => {
                 step.error = Some(match miss {
-                    solidcraft_kernel::Miss::None(i) => format!("keep point {} is not near any edge", i + 1),
-                    solidcraft_kernel::Miss::Ambiguous(i) => format!("keep point {} is near two edges", i + 1),
+                    solidcore_ops::pick::Miss::None(i) => format!("keep point {} is not near any edge", i + 1),
+                    solidcore_ops::pick::Miss::Ambiguous(i) => format!("keep point {} is near two edges", i + 1),
                 });
                 return (None, step);
             }

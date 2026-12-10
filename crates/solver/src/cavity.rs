@@ -64,8 +64,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use fieldcraft_fem::dof::{DofLayout, Entity};
-use fieldcraft_fem::nedelec::{Barycentric, EdgeTet, Order, Potential, declare, gradient, slots};
+use fieldcraft_fem::dof::{DofLayout, DofSet, Entity};
+use fieldcraft_fem::nedelec::{Barycentric, EdgeTet, Order, Potential, gradient};
 use fieldcraft_model::{BoundaryCondition, ElementKind, Model, Procedure, Resolved, SectionKind};
 
 use crate::analysis::{BLOCK, Stats, TOLERANCE, factor_symmetric, lanczos_basis};
@@ -73,7 +73,7 @@ use crate::cholesky::{Factor, FactorError, UpperColumns};
 use crate::eigen::{Operator, Wanted, lanczos};
 use crate::ldlt::{Kind, Symmetric};
 use crate::ordering::fill_reducing_order;
-use crate::sparse::{Csr, NodeGraph, add_block};
+use crate::sparse::Csr;
 use crate::{Error, Limits, Result};
 
 /// The speed of light in vacuum, m/s (exact by the SI's definition of the metre, 2019).
@@ -114,15 +114,20 @@ pub struct CavityResult {
 
 /// One tetrahedron: label, corner labels, a tet10's mid-side nodes (each with its edge's
 /// corners), 1/μᵣ and εᵣ.
-struct Tet {
-    label: u32,
-    corners: [u32; 4],
+pub(crate) struct Tet {
+    pub(crate) label: u32,
+    pub(crate) corners: [u32; 4],
     midsides: Vec<(u32, [u32; 2])>,
-    nu: f64,
-    eps: f64,
+    pub(crate) nu: f64,
+    pub(crate) eps: f64,
 }
 
 impl Tet {
+    /// Whether the tetrahedron is vacuum (ν = ε = 1).
+    pub(crate) fn is_vacuum(&self) -> bool {
+        self.nu == 1.0 && self.eps == 1.0
+    }
+
     /// The nodes the field is given at, with their barycentric coordinates in the element on
     /// its sorted corners: the corners, and a tet10's mid-side nodes halfway along their (straight)
     /// edges.
@@ -141,7 +146,7 @@ impl Tet {
 }
 
 /// The tetrahedra of every section, by label.
-fn tetrahedra(model: &Model, resolved: &Resolved, warnings: &mut Vec<String>) -> Result<Vec<Tet>> {
+pub(crate) fn tetrahedra(model: &Model, resolved: &Resolved, warnings: &mut Vec<String>) -> Result<Vec<Tet>> {
     let mut out = Vec::new();
     let mut curved = false;
     for (name, section) in model.sections() {
@@ -187,27 +192,37 @@ fn tetrahedra(model: &Model, resolved: &Resolved, warnings: &mut Vec<String>) ->
 
 /// The edges and faces the active conductors hold, the nodes on them grouped into connected
 /// conductors (by the held edges), and the faces that absorb power.
-struct Walls {
-    edges: BTreeSet<[u32; 2]>,
-    faces: BTreeSet<[u32; 3]>,
+pub(crate) struct Walls {
+    pub(crate) edges: BTreeSet<[u32; 2]>,
+    pub(crate) faces: BTreeSet<[u32; 3]>,
     conductors: Vec<Vec<u32>>,
-    lossy: Vec<LossyFace>,
+    pub(crate) lossy: Vec<LossyFace>,
 }
 
 /// A face of a good conductor: the tetrahedron behind it, its corners and the metal's σ and μᵣ.
-struct LossyFace {
-    element: u32,
-    nodes: [u32; 3],
-    conductivity: f64,
-    permeability: f64,
+pub(crate) struct LossyFace {
+    pub(crate) element: u32,
+    pub(crate) nodes: [u32; 3],
+    pub(crate) conductivity: f64,
+    pub(crate) permeability: f64,
 }
 
-fn walls(model: &Model, resolved: &Resolved, bcs: &BTreeSet<String>, corners: &BTreeMap<u32, [u32; 4]>) -> Result<Walls> {
+/// `hold_conductors`: whether a good conductor's faces are held as a perfect conductor's (the
+/// cavity step's perturbation) or left free for their surface impedance (the driven step).
+pub(crate) fn walls(
+    model: &Model,
+    resolved: &Resolved,
+    bcs: &BTreeSet<String>,
+    corners: &BTreeMap<u32, [u32; 4]>,
+    hold_conductors: bool,
+) -> Result<Walls> {
     let (mut edges, mut faces, mut lossy) = (BTreeSet::new(), BTreeSet::new(), Vec::new());
-    // Each lossy face and the conductor holding it: a face counts its loss once (a perfect
-    // conductor over it too takes nothing away), and two conductors of different metals on one
-    // face are refused rather than one chosen in silence.
+    // Each lossy face and the conductor holding it: two conductors of different metals on one
+    // face are refused rather than one chosen in silence. Each side of a face (the element behind
+    // it) counts its loss once, however many conductors of that metal name it: an inner sheet
+    // named from both sides loses on both, and a perfect conductor over it takes nothing away.
     let mut metals: BTreeMap<[u32; 3], (&str, (f64, f64))> = BTreeMap::new();
+    let mut sides: BTreeSet<(u32, [u32; 3])> = BTreeSet::new();
     for name in bcs {
         let (target, metal) = match model.boundary_condition(name) {
             Some(BoundaryCondition::PerfectConductor { target }) => (target, None),
@@ -231,11 +246,13 @@ fn walls(model: &Model, resolved: &Resolved, bcs: &BTreeSet<String>, corners: &B
             let [a, b, d] = key[..] else {
                 return Err(Error::Invalid(format!("boundary condition `{name}`: element {} face {} is not a triangle", f.element, f.face)));
             };
-            faces.insert([a, b, d]);
-            edges.extend([[a, b], [a, d], [b, d]]);
+            if metal.is_none() || hold_conductors {
+                faces.insert([a, b, d]);
+                edges.extend([[a, b], [a, d], [b, d]]);
+            }
             let Some((conductivity, permeability)) = metal else { continue };
             match metals.get(&[a, b, d]) {
-                Some((_, held)) if *held == (conductivity, permeability) => continue,
+                Some((_, held)) if *held == (conductivity, permeability) => {}
                 Some((other, _)) => {
                     return Err(Error::Invalid(format!(
                         "boundary conditions `{other}` and `{name}` put different metals on element {} face {}",
@@ -244,9 +261,18 @@ fn walls(model: &Model, resolved: &Resolved, bcs: &BTreeSet<String>, corners: &B
                 }
                 None => {}
             }
-            metals.insert([a, b, d], (name.as_str(), (conductivity, permeability)));
-            lossy.push(LossyFace { element: f.element, nodes: [a, b, d], conductivity, permeability });
+            metals.entry([a, b, d]).or_insert((name.as_str(), (conductivity, permeability)));
+            if sides.insert((f.element, [a, b, d])) {
+                lossy.push(LossyFace { element: f.element, nodes: [a, b, d], conductivity, permeability });
+            }
         }
+    }
+    // With the conductors left free, a face that a perfect conductor holds too would lose its
+    // surface impedance in silence: refused, naming the conductor.
+    if !hold_conductors && let Some((_, (name, _))) = metals.iter().find(|(f, _)| faces.contains(*f)) {
+        return Err(Error::Invalid(format!(
+            "boundary condition `{name}`: its faces are held by a perfect conductor too, which leaves no field for the surface impedance; give each face one"
+        )));
     }
     // Conductors: the nodes of the held edges, joined by them.
     let conductors = connected(edges.iter().map(|[a, b]| (*a, *b))).into_values().collect();
@@ -387,7 +413,7 @@ impl Rows {
 }
 
 /// The rows and columns `keep` of `a`, in that order.
-fn restrict(a: &Csr, keep: &[usize]) -> Csr {
+pub(crate) fn restrict(a: &Csr, keep: &[usize]) -> Csr {
     let mut new = vec![usize::MAX; a.n];
     for (k, d) in keep.iter().enumerate() {
         if let Some(x) = new.get_mut(*d) {
@@ -434,14 +460,14 @@ impl Ordered {
     }
 }
 
-fn factor_error(e: FactorError) -> Error {
+pub(crate) fn factor_error(e: FactorError) -> Error {
     match e {
         FactorError::TooLarge { entries, limit } => Error::factor_limit(entries, limit),
         FactorError::OutOfMemory { entries } => Error::Limit(format!("not enough memory for the factorization ({entries} entries)")),
         FactorError::Cancelled => Error::Model(fieldcraft_model::Error::Cancelled),
         FactorError::Internal(what) => Error::Internal(what),
         FactorError::NotPositiveDefinite { .. } | FactorError::Singular { .. } => {
-            Error::Singular("the cavity's matrices are singular: a region no element reaches, or elements that are flat to working precision".into())
+            Error::Singular("the field's matrices are singular: a region no element reaches, or elements that are flat to working precision".into())
         }
     }
 }
@@ -511,76 +537,27 @@ pub fn solve_cavity(model: &Model, step: Option<&str>, limits: &Limits) -> Resul
     let Procedure::Cavity { modes, min_hz, max_hz, order } = step.procedure else {
         return Err(Error::Invalid(format!("step `{}` is a {} step, not a cavity", step.name, step.procedure.name())));
     };
-    let degree = order;
-    let order = match degree {
-        1 => Order::One,
-        2 => Order::Two,
-        d => return Err(Error::Invalid(format!("edge elements are of order 1 or 2, got {d}"))),
-    };
     let mut warnings: Vec<String> = resolved.warnings.iter().map(ToString::to_string).collect();
-    let tets = tetrahedra(model, &resolved, &mut warnings)?;
-    if tets.is_empty() {
-        return Err(Error::Invalid("the model has no tetrahedra for the field".into()));
-    }
-    let corners: BTreeMap<u32, [u32; 4]> = tets.iter().map(|t| (t.label, t.corners)).collect();
-    let walls = walls(model, &resolved, &step.boundary_conditions, &corners)?;
+    let system = crate::edges::EdgeSystem::new(model, &resolved, &step.boundary_conditions, order, true, limits, &mut warnings)?;
+    let degree = order;
+    let (order, tets, walls, layout, element_slots, points) =
+        (system.order, &system.tets, &system.walls, &system.layout, &system.slots, &system.points);
     if walls.faces.is_empty() {
         warnings.push("no conductor is active: every boundary is a magnetic wall (n × H = 0)".into());
     }
-
-    // The layout: every tetrahedron's edges (and faces at order 2).
-    let mut builder = DofLayout::builder();
-    for t in &tets {
-        declare(&mut builder, t.corners, order).map_err(|e| Error::Element { label: t.label, source: e })?;
-    }
-    let layout = builder.build();
-    if layout.dofs() > limits.max_dofs {
-        return Err(Error::Limit(format!("the cavity has {} unknowns; the limit is {}", layout.dofs(), limits.max_dofs)));
-    }
     let xyz = |l: u32| model.nodes().get(&l).map(|n| n.xyz).unwrap_or_default();
-    let element_slots: Vec<Vec<usize>> = tets
-        .iter()
-        .map(|t| slots(&layout, t.corners, order).ok_or_else(|| Error::Internal(format!("element {}: an edge the layout lacks", t.label))))
-        .collect::<Result<_>>()?;
-    let graph = NodeGraph::new(layout.slots(), element_slots.iter());
-    let (mut k, mut m) = (graph.zero_matrix(&layout), graph.zero_matrix(&layout));
+    // Each edge element once, for the matrices and the fields.
+    let elements = system.elements()?;
     let element =
-        |t: &Tet| EdgeTet::of_labels(order, t.corners.map(xyz), t.corners).map(|(e, _)| e).map_err(|e| Error::Element { label: t.label, source: e });
-    for (t, s) in tets.iter().zip(&element_slots) {
-        fieldcraft_model::progress::check()?;
-        let e = element(t)?;
-        let element_error = |source| Error::Element { label: t.label, source };
-        add_block(&mut k, &layout, s, order.kinds(), &e.curl_curl([t.nu; 3]).map_err(element_error)?.data)?;
-        add_block(&mut m, &layout, s, order.kinds(), &e.mass([t.eps; 3]).map_err(element_error)?.data)?;
-    }
-
+        |t: &Tet| system.index.get(&t.label).and_then(|i| elements.get(*i)).ok_or_else(|| Error::Internal(format!("no tetrahedron {}", t.label)));
+    let held = |s: usize| system.held(s);
     // The free unknowns, in a fill-reducing order of the slots by their points.
-    let centre = |ls: &[u32]| {
-        let w = 1.0 / ls.len() as f64;
-        ls.iter().fold([0.0; 3], |p, l| [0, 1, 2].map(|a| p[a] + w * xyz(*l)[a]))
-    };
-    let points: Vec<[f64; 3]> = (0..layout.slots())
-        .map(|s| match layout.entity(s) {
-            Some(Entity::Edge(e)) => centre(&e),
-            Some(Entity::Face(f)) => centre(&f),
-            Some(Entity::Node(l) | Entity::Point(l)) => xyz(l),
-            None => [0.0; 3],
-        })
-        .collect();
-    let held = |s: usize| match layout.entity(s) {
-        Some(Entity::Edge(e)) => walls.edges.contains(&e),
-        Some(Entity::Face(f)) => walls.faces.contains(&f),
-        _ => true,
-    };
-    let free: Vec<usize> = fill_reducing_order(&points, &graph.adjacency).into_iter().filter(|s| !held(*s)).flat_map(|s| layout.range(s)).collect();
+    let graph = system.pattern(std::iter::empty());
+    let free = system.free(&graph);
     if free.is_empty() {
         return Err(Error::Invalid("every edge lies on a perfect conductor; there is no field to resonate".into()));
     }
-    // One full matrix at a time beside the restricted ones.
-    let kf = restrict(&k, &free);
-    drop(k);
-    let mf = restrict(&m, &free);
-    drop(m);
+    let (kf, mf) = system.volume(&elements, &graph, &free, |_| true)?;
 
     // The discrete gradient on the free unknowns, a column per potential: the free nodes, a
     // conductor beyond the first (the sum of its nodes' potentials), the free edges (order 2).
@@ -614,7 +591,7 @@ pub fn solve_cavity(model: &Model, step: Option<&str>, limits: &Limits) -> Resul
     };
     // Summed by (row, column): two nodes of one conductor fall into one column.
     let mut entries: BTreeMap<(usize, Column), f64> = BTreeMap::new();
-    for (d, p, v) in gradient(&layout) {
+    for (d, p, v) in gradient(layout) {
         if let (Some(r), Some(c)) = (row_of(d), column(p)) {
             *entries.entry((r, c)).or_default() += v;
         }
@@ -699,14 +676,7 @@ pub fn solve_cavity(model: &Model, step: Option<&str>, limits: &Limits) -> Resul
             let from = lower.map_or(String::new(), |l| format!(" between {l} Hz and"));
             let to = if lower.is_some() { "" } else { " below" };
             // A boundary face of one tetrahedron that no conductor holds is a magnetic wall.
-            let mut faces: BTreeMap<[u32; 3], u32> = BTreeMap::new();
-            for [a, b, c, d] in tets.iter().map(|t| t.corners) {
-                for mut f in [[a, b, c], [a, b, d], [a, c, d], [b, c, d]] {
-                    f.sort_unstable();
-                    *faces.entry(f).or_default() += 1;
-                }
-            }
-            let magnetic = faces.iter().any(|(f, n)| *n == 1 && !walls.faces.contains(f));
+            let magnetic = system.sides.iter().any(|(f, n)| *n == 1 && !walls.faces.contains(f));
             let why = if magnetic && below > found_below {
                 "; with magnetic walls on a cavity with a handle (a ring), fields that are no gradient also lie at zero and are counted"
             } else {
@@ -729,10 +699,10 @@ pub fn solve_cavity(model: &Model, step: Option<&str>, limits: &Limits) -> Resul
     // Element by element: its nodes' field in every mode at once (the sums at each node in
     // element order, as one mode at a time would take them).
     let mut fields = vec![vec![[0.0; 3]; nodes.len()]; found.len()];
-    for ((t, s), points) in tets.iter().zip(&element_slots).zip(&samples) {
+    for ((t, s), points) in tets.iter().zip(element_slots).zip(&samples) {
         fieldcraft_model::progress::check()?;
         let e = element(t)?;
-        let dofs = layout.element_dofs(s, order.kinds()).unwrap_or_default();
+        let dofs = element_dofs(layout, s, order.kinds(), t.label)?;
         let rows: Vec<Option<usize>> = dofs.iter().map(|d| row_of(*d)).collect();
         for (c, l) in points {
             let values = e.values(*l);
@@ -748,7 +718,7 @@ pub fn solve_cavity(model: &Model, step: Option<&str>, limits: &Limits) -> Resul
             }
         }
     }
-    let quality = conductor_quality(&walls.lossy, &tets, &element_slots, &layout, order, &mf, &row_of, &element, &found)?;
+    let quality = conductor_quality(&walls.lossy, tets, element_slots, layout, order, &mf, &row_of, &elements, &found)?;
     let result_modes: Vec<CavityMode> = fields
         .into_iter()
         .zip(&found)
@@ -779,6 +749,13 @@ pub fn solve_cavity(model: &Model, step: Option<&str>, limits: &Limits) -> Resul
     Ok(CavityResult { step: step.name.clone(), nodes, modes: result_modes, order: degree, null_space, stats, warnings })
 }
 
+/// The global unknowns of element `label`'s slots. A slot the layout lacks is an internal error,
+/// never an element with fewer unknowns: it would take the field (and a conductor's loss, so a
+/// quality factor too high) as zero there without saying so.
+pub(crate) fn element_dofs(layout: &DofLayout, slot_ids: &[usize], kinds: DofSet, label: u32) -> Result<Vec<usize>> {
+    layout.element_dofs(slot_ids, kinds).ok_or_else(|| Error::Internal(format!("element {label}: an unknown the layout lacks")))
+}
+
 /// Each mode's quality factor from the conductors' losses (the module's **Conductor losses**);
 /// `None` for every mode when no conductor absorbs power.
 #[allow(clippy::too_many_arguments)]
@@ -790,7 +767,7 @@ fn conductor_quality(
     order: Order,
     mass: &Csr,
     row_of: &dyn Fn(usize) -> Option<usize>,
-    element: &dyn Fn(&Tet) -> Result<EdgeTet>,
+    elements: &[EdgeTet],
     found: &[(f64, &Vec<f64>)],
 ) -> Result<Vec<Option<f64>>> {
     if lossy.is_empty() {
@@ -806,11 +783,10 @@ fn conductor_quality(
             .get(&face.element)
             .copied()
             .ok_or_else(|| Error::Internal(format!("conductor face on element {}, which is no tetrahedron", face.element)))?;
-        let (Some(t), Some(s)) = (tets.get(i), element_slots.get(i)) else {
+        let (Some(t), Some(s), Some(e)) = (tets.get(i), element_slots.get(i), elements.get(i)) else {
             return Err(Error::Internal(format!("element {}: no slots", face.element)));
         };
-        let e = element(t)?;
-        let rows: Vec<Option<usize>> = layout.element_dofs(s, order.kinds()).unwrap_or_default().into_iter().map(row_of).collect();
+        let rows: Vec<Option<usize>> = element_dofs(layout, s, order.kinds(), face.element)?.into_iter().map(row_of).collect();
         // The face's corners in the element on its sorted corners; the opposite corner's coordinate is 0.
         let mut sorted = t.corners;
         sorted.sort_unstable();
@@ -867,6 +843,8 @@ fn conductor_quality(
 
 #[cfg(test)]
 mod tests {
+    use fieldcraft_fem::nedelec::{declare, slots};
+
     use super::*;
 
     #[test]
@@ -876,5 +854,45 @@ mod tests {
         // Without a min_hz the shift is below zero and no resonance: the plain message.
         let below = shift_error(FactorError::Singular { column: 0 }, None).to_string();
         assert!(!below.contains("resonance") && below.contains("flat to working precision"), "{below}");
+    }
+
+    /// A slot the layout lacks is an internal error naming the element, where an empty list of
+    /// unknowns would have taken the element's field as zero.
+    #[test]
+    fn an_unknown_the_layout_lacks_is_an_error() {
+        let mut builder = DofLayout::builder();
+        builder.edge([1, 2], Order::One.kinds());
+        let layout = builder.build();
+        let kinds = Order::One.kinds();
+        assert_eq!(element_dofs(&layout, &[0], kinds, 7).unwrap().len(), 1);
+        // The second slot does not exist.
+        let Err(Error::Internal(message)) = element_dofs(&layout, &[0, 1], kinds, 7) else { panic!("an internal error") };
+        assert!(message.contains("element 7"), "{message}");
+    }
+
+    /// `conductor_quality` on one tetrahedron whose slots the layout lacks fails, rather than
+    /// giving the face no loss (a quality factor too high); with its own slots it solves.
+    #[test]
+    fn a_conductor_face_on_an_element_the_layout_lacks_is_an_error() {
+        let corners = [1, 2, 3, 4];
+        let points = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let tet = Tet { label: 1, corners, midsides: Vec::new(), nu: 1.0, eps: 1.0 };
+        let mut builder = DofLayout::builder();
+        declare(&mut builder, corners, Order::One).unwrap();
+        let layout = builder.build();
+        let own = vec![slots(&layout, corners, Order::One).unwrap()];
+        let lacking = vec![vec![layout.slots(); own[0].len()]];
+        let lossy = [LossyFace { element: 1, nodes: [1, 2, 3], conductivity: 5.8e7, permeability: 1.0 }];
+        let mass = Csr { n: layout.dofs(), ptr: vec![0; layout.dofs() + 1], idx: Vec::new(), val: Vec::new() };
+        let mode = vec![0.0; layout.dofs()];
+        let found = [(1.0, &mode)];
+        let row_of = |d: usize| Some(d);
+        let elements = [EdgeTet::of_labels(Order::One, tet.corners.map(|c| points[c as usize - 1]), tet.corners).unwrap().0];
+        let run = |element_slots: &[Vec<usize>]| {
+            conductor_quality(&lossy, std::slice::from_ref(&tet), element_slots, &layout, Order::One, &mass, &row_of, &elements, &found)
+        };
+        let Err(Error::Internal(message)) = run(&lacking) else { panic!("an internal error") };
+        assert!(message.contains("element 1"), "{message}");
+        assert_eq!(run(&own).unwrap().len(), 1);
     }
 }

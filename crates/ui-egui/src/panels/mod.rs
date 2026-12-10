@@ -539,7 +539,7 @@ impl PanelHost {
         let show_tree = app.ui.show_tree;
         let show_timeline = app.ui.show_timeline;
 
-        let results_active = crate::results::shown(&app.session).is_some();
+        let results_active = crate::results::panel_active(app);
         let inspector_active = crate::context::inspector_active(app);
         let inspector_heading = crate::context::inspector_heading(app);
 
@@ -640,7 +640,7 @@ impl PanelHost {
 
         if let Some(frame) = self.host.frame() {
             for section in &frame.layout.sections {
-                app.shell.set_panel_geometry(section.zone, to_egui_rect(section.outer));
+                app.shell.set_panel_geometry(section.zone, to_egui_rect(section.outer), section.collapsed);
             }
         }
         true
@@ -681,7 +681,7 @@ impl PanelHost {
             let active_layout = frame.next_layout.as_ref().unwrap_or(&frame.layout);
             for section in &active_layout.sections {
                 let outer = to_egui_rect(section.outer);
-                app.shell.set_panel_geometry(section.zone, outer);
+                app.shell.set_panel_geometry(section.zone, outer, section.collapsed);
                 match section.instance.0.as_str() {
                     PANEL_BROWSER => {
                         app.place("browser", outer);
@@ -817,7 +817,7 @@ impl PanelHost {
     ) -> PanelResult<()> {
         // Keep shared availability/headings current even when Start page is shown.
         let top_strip = app.ui.show_timeline && self.history_dock == HistoryDock::Top && self.history_in_bottom_zone();
-        let results_active = crate::results::shown(&app.session).is_some();
+        let results_active = crate::results::panel_active(app);
         let inspector_active = crate::context::inspector_active(app);
         let inspector_heading = crate::context::inspector_heading(app);
         {
@@ -951,10 +951,17 @@ impl PanelHost {
     }
 
     pub(crate) fn set_browser_collapsed(&mut self, collapsed: bool) -> PanelResult<()> {
-        let inst = InstanceId::new(PANEL_BROWSER)?;
+        self.set_panel_folded(PANEL_BROWSER, collapsed)
+    }
+
+    /// Fold or unfold panel `id`: its section's header strip only, or its remembered state when it is not in a section.
+    pub(crate) fn set_panel_folded(&mut self, id: &str, collapsed: bool) -> PanelResult<()> {
+        let inst = InstanceId::new(id)?;
         let layout = self.runtime.layout().layout().clone();
         if let Ok(sec) = layout.containing(&inst) {
-            self.pending_browser_collapsed = None;
+            if id == PANEL_BROWSER {
+                self.pending_browser_collapsed = None;
+            }
             if sec.collapsed == collapsed {
                 return Ok(());
             }
@@ -969,7 +976,9 @@ impl PanelHost {
             let mut services = ContentServices { models: &models, commands: &mut commands, local: &mut self.local };
             self.runtime.dispatch(LayoutAction::Replace { expected_revision: None, layout: updated.clone() }, &mut self.native, &mut services)?;
             self.store.replace_live(&updated, self.runtime.layout().registry(), true)?;
-            self.pending_browser_collapsed = Some(collapsed);
+            if id == PANEL_BROWSER {
+                self.pending_browser_collapsed = Some(collapsed);
+            }
             Ok(())
         }
     }
@@ -1124,7 +1133,7 @@ impl PanelHost {
                 let has_content = match id {
                     PANEL_BROWSER => true,
                     PANEL_HISTORY => true,
-                    PANEL_RESULTS => crate::results::shown(&app.session).is_some(),
+                    PANEL_RESULTS => crate::results::panel_active(app),
                     PANEL_INSPECTOR => crate::context::inspector_active(app),
                     _ => false,
                 };
@@ -1296,8 +1305,13 @@ mod tests {
         app.run("model.material.create", json!({"name": "Steel", "elastic": {"type": "isotropic", "young": 210e9, "poisson": 0.3}})).unwrap();
         app.select_definition(Some((crate::browser::Def::Material, "Steel".into())));
         app.selected_mesh = true;
-        app.reply =
-            Some(crate::reply::Reply { command: "model.info".into(), label: "Model Info".into(), params: json!({}), value: json!({"nodes": 1}) });
+        app.reply = Some(crate::reply::Reply {
+            command: "model.info".into(),
+            label: "Model Info".into(),
+            params: json!({}),
+            value: json!({"nodes": 1}),
+            can_rerun: true,
+        });
         assert!(crate::context::inspector_active(&app));
         assert_eq!(crate::context::inspector_region_key(&app), Some("context:reply"));
         crate::context::clear_inspector_top(&mut app);

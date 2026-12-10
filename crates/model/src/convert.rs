@@ -5,6 +5,7 @@
 //! The visitors destructure every type field by field, so a new field does not compile until it
 //! is given its quantity here (or said to be dimensionless).
 
+use crate::steps::{FluidFv, ForceReference};
 use crate::units::Quantity as Q;
 use crate::*;
 
@@ -26,7 +27,7 @@ impl Quantities for Material {
             label: _,
             elastic,
             hyperelastic,
-            electromagnetic: _,
+            electromagnetic,
             density,
             fluid,
             plastic,
@@ -52,6 +53,10 @@ impl Quantities for Material {
                 f(Q::Pressure, c20);
                 f(Q::Pressure, c30);
             }
+        }
+        if let Some(em) = electromagnetic {
+            // The permittivity and permeability are ratios.
+            each(&mut em.magnetization, Q::Magnetization, f);
         }
         if let Some(rho) = density {
             f(Q::Density, rho);
@@ -162,7 +167,7 @@ fn directional(d: &mut Option<Directional>, q: Q, f: &mut dyn FnMut(Q, &mut f64)
 
 impl Quantities for Section {
     fn quantities(&mut self, f: &mut dyn FnMut(Q, &mut f64)) {
-        let Section { set: _, material: _, kind, formulation: _ } = self;
+        let Section { set: _, material: _, kind, formulation: _, reference_point: _ } = self;
         match kind {
             SectionKind::Solid {} | SectionKind::Axisymmetric { .. } => {}
             SectionKind::Shell { thickness, offset: _, points: _ } => f(Q::Length, thickness),
@@ -201,7 +206,10 @@ impl Quantities for Section {
                 }
             },
             SectionKind::Rod { area } => f(Q::Area, area),
-            SectionKind::PlaneStress { thickness } | SectionKind::PlaneStrain { thickness } => f(Q::Length, thickness),
+            SectionKind::PlaneStress { thickness } | SectionKind::PlaneStrain { thickness } | SectionKind::GeneralizedPlaneStrain { thickness } => {
+                f(Q::Length, thickness)
+            }
+            SectionKind::AxisymmetricShell { thickness } => f(Q::Length, thickness),
         }
     }
 }
@@ -242,16 +250,32 @@ impl Quantities for Spring {
     }
 }
 
+impl Quantities for Connector {
+    fn quantities(&mut self, f: &mut dyn FnMut(Q, &mut f64)) {
+        let Connector { kind: _, first: _, second: _, axis: _, axis2: _, stiffness, damping } = self;
+        if let Some(k) = stiffness {
+            each(&mut k[..3], Q::Stiffness, f);
+            each(&mut k[3..], Q::RotationalStiffness, f);
+        }
+        if let Some(c) = damping {
+            each(&mut c[..3], Q::Damping, f);
+            each(&mut c[3..], Q::RotationalDamping, f);
+        }
+    }
+}
+
 impl Quantities for BoundaryCondition {
     fn quantities(&mut self, f: &mut dyn FnMut(Q, &mut f64)) {
         match self {
             BoundaryCondition::Fixed { target: _ }
             | BoundaryCondition::Symmetry { target: _, plane: _ }
             | BoundaryCondition::PerfectConductor { target: _ } => {}
-            // Conductivity has no quantity of its own (the units carry no electric current): it is
-            // given and stored in S/m; the permeability is a ratio.
-            BoundaryCondition::Conductor { target: _, conductivity: _, permeability: _ } => {}
-            BoundaryCondition::WaveguidePort { target: _, port: _ } => {}
+            // The conductivity is an electrical conductivity (stored in S/m, like every quantity in
+            // SI); the permeability is a ratio.
+            BoundaryCondition::Conductor { target: _, conductivity, permeability: _ } => f(Q::ElectricalConductivity, conductivity),
+            BoundaryCondition::WaveguidePort { target: _, port: _ } | BoundaryCondition::Absorbing { target: _ } => {}
+            // A reflection is a ratio.
+            BoundaryCondition::MatchedLayer { target: _, reflection: _ } => {}
             // Three displacements, then three rotations.
             BoundaryCondition::Displacement { target: _, values } => {
                 for (i, v) in values.iter_mut().enumerate() {
@@ -261,6 +285,15 @@ impl Quantities for BoundaryCondition {
                 }
             }
             BoundaryCondition::Temperature { target: _, value } => f(Q::Temperature, value),
+            BoundaryCondition::Frictionless { target: _ } => {}
+            // The axis's direction is a ratio; its point and the held displacements are lengths.
+            BoundaryCondition::Cylindrical { target: _, origin, axis: _, radial, axial, tangential } => {
+                each(origin, Q::Length, f);
+                for v in [radial, axial, tangential].into_iter().flatten() {
+                    f(Q::Length, v);
+                }
+            }
+            BoundaryCondition::MagneticPotential { target: _, value } => f(Q::MagneticVectorPotential, value),
         }
     }
 }
@@ -286,11 +319,33 @@ impl Quantities for Load {
             }
             Load::Radiation { set: _, emissivity: _, ambient } => f(Q::Temperature, ambient),
             Load::HeatSource { set: _, power } => f(Q::HeatGeneration, power),
+            Load::CurrentDensity { set: _, density } => f(Q::ElectricCurrentDensity, density),
             Load::Temperature { target: _, value } => f(Q::Temperature, value),
             Load::PipePressure { set: _, internal, external } => {
                 f(Q::Pressure, internal);
                 f(Q::Pressure, external);
             }
+            // The up direction is a direction: any length, no unit.
+            Load::HydrostaticPressure { set: _, density, level, gravity, up: _ } => {
+                f(Q::Density, density);
+                f(Q::Length, level);
+                if let Some(g) = gravity {
+                    f(Q::Acceleration, g);
+                }
+            }
+            Load::BearingLoad { set: _, origin, axis: _, force } => {
+                each(origin, Q::Length, f);
+                each(force, Q::Force, f);
+            }
+            Load::RemoteLoad { set: _, point, force, moment } => {
+                each(point, Q::Length, f);
+                each(force, Q::Force, f);
+                each(moment, Q::Moment, f);
+            }
+            // The units carry no electric current: a moment is given and stored in A·m, a field in
+            // V/m (as a conductor's conductivity in S/m); a direction has no unit.
+            Load::Dipole { point, moment: _ } => each(point, Q::Length, f),
+            Load::PlaneWave { direction: _, field: _ } => {}
         }
     }
 }
@@ -327,13 +382,19 @@ impl Quantities for FluidDomain {
             thermal,
             porous,
             fans,
+            actuator_disks,
             baffles,
             free_surface,
             layers,
+            refinement,
         } = self;
         each(min, Q::Length, f);
         each(max, Q::Length, f);
         f(Q::Length, spacing);
+        for Refinement { level: _, min, max } in refinement {
+            each(min, Q::Length, f);
+            each(max, Q::Length, f);
+        }
         let BoxFaces { x_min, x_max, y_min, y_max, z_min, z_max } = faces;
         for c in [x_min, x_max, y_min, y_max, z_min, z_max] {
             face_condition(c, f);
@@ -413,6 +474,14 @@ impl Quantities for FluidDomain {
                 f(Q::Pressure, rise);
             }
         }
+        for ActuatorDisk { name: _, center, axis: _, radius, hub_radius, thickness, thrust, torque } in actuator_disks {
+            each(center, Q::Length, f);
+            f(Q::Length, radius);
+            f(Q::Length, hub_radius);
+            f(Q::Length, thickness);
+            f(Q::Force, thrust);
+            f(Q::Moment, torque);
+        }
         if let Some(FreeSurface { liquid }) = free_surface {
             for LiquidRegion { min, max } in liquid {
                 each(min, Q::Length, f);
@@ -422,11 +491,49 @@ impl Quantities for FluidDomain {
     }
 }
 
+impl Quantities for FluidRegion {
+    fn quantities(&mut self, f: &mut dyn FnMut(Q, &mut f64)) {
+        let FluidRegion { material: _, bodies: _, boundaries, periodic: _, depth: _, initial_velocity, acceleration, mach: _ } = self;
+        each(initial_velocity, Q::Velocity, f);
+        each(acceleration, Q::Acceleration, f);
+        for RegionBoundary { faces: _, condition } in boundaries {
+            match condition {
+                RegionCondition::Wall {} => {}
+                RegionCondition::MovingWall { velocity } => each(velocity, Q::Velocity, f),
+                RegionCondition::RotatingWall { spin, about } => {
+                    each(spin, Q::AngularVelocity, f);
+                    each(about, Q::Length, f);
+                }
+                RegionCondition::Inflow { velocity, gust: _ } => each(velocity, Q::Velocity, f),
+                RegionCondition::Outflow { pressure } => f(Q::Pressure, pressure),
+            }
+        }
+    }
+}
+
+impl Quantities for FluidFv {
+    fn quantities(&mut self, f: &mut dyn FnMut(Q, &mut f64)) {
+        let FluidFv { domain: _, end_time, time_step, frames: _, frames_from, ramp, reference, probes, vorticity_range: _ } = self;
+        f(Q::Time, end_time);
+        for t in [time_step, frames_from, ramp].into_iter().flatten() {
+            f(Q::Time, t);
+        }
+        if let Some(ForceReference { speed, length, depth }) = reference {
+            f(Q::Velocity, speed);
+            f(Q::Length, length);
+            f(Q::Length, depth);
+        }
+        for p in probes {
+            each(p, Q::Length, f);
+        }
+    }
+}
+
 impl Quantities for Step {
     fn quantities(&mut self, f: &mut dyn FnMut(Q, &mut f64)) {
         let Step { name: _, procedure, output: _, boundary_conditions: _, loads: _, equations_off: _, label: _, number: _ } = self;
         match procedure {
-            Procedure::Static {} | Procedure::CoupledTemperatureDisplacement {} => {}
+            Procedure::Static {} | Procedure::CoupledTemperatureDisplacement {} | Procedure::Magnetostatic {} => {}
             Procedure::Frequency { modes: _, min_hz, max_hz } | Procedure::Cavity { modes: _, min_hz, max_hz, order: _ } => {
                 for v in [min_hz, max_hz].into_iter().flatten() {
                     f(Q::Frequency, v);
@@ -435,6 +542,18 @@ impl Quantities for Step {
             Procedure::Driven { start_hz, stop_hz, points: _, order: _ } => {
                 f(Q::Frequency, start_hz);
                 f(Q::Frequency, stop_hz);
+            }
+            Procedure::Harmonic(h) => {
+                let Harmonic { start_hz, stop_hz, points: _, spacing: _, damping, phases } = h;
+                f(Q::Frequency, start_hz);
+                f(Q::Frequency, stop_hz);
+                // α is a rate (per time unit), β a time; the loss factor has no unit.
+                let Damping { alpha, beta, structural: _ } = damping;
+                f(Q::StrainRate, alpha);
+                f(Q::Time, beta);
+                for LoadPhase { load: _, phase } in phases {
+                    f(Q::Angle, phase);
+                }
             }
             // The shift is a load factor.
             Procedure::Buckle { modes: _, shift: _ } => {}
@@ -469,6 +588,32 @@ impl Quantities for Step {
                     f(Q::Time, target_increment);
                 }
             }
+            Procedure::ImplicitDynamic(d) => {
+                // The HHT-α parameter has no unit; Rayleigh's α is a rate (per time unit), β a time;
+                // the structural loss factor is disallowed in the time domain.
+                let crate::steps::ImplicitDynamic {
+                    end_time,
+                    increment,
+                    hht_alpha: _,
+                    damping,
+                    output_interval,
+                    history_interval,
+                    history_nodes: _,
+                    initial_velocities,
+                } = d;
+                f(Q::Time, end_time);
+                f(Q::Time, increment);
+                let crate::steps::Damping { alpha, beta, structural: _ } = damping;
+                f(Q::StrainRate, alpha);
+                f(Q::Time, beta);
+                for v in [output_interval, history_interval].into_iter().flatten() {
+                    f(Q::Time, v);
+                }
+                for InitialVelocity { set: _, velocity } in initial_velocities {
+                    each(velocity, Q::Velocity, f);
+                }
+            }
+            Procedure::FluidFv(x) => x.quantities(f),
             Procedure::Fluid {
                 domain: _,
                 end_time,
@@ -519,6 +664,7 @@ impl Quantities for Step {
                     load_paths: _,
                     imperfection,
                     arc_length,
+                    continues_from: _,
                 } = n;
                 // The buckling mode, scaled to a largest component of one, times `scale`.
                 if let Some(Imperfection { step: _, mode: _, scale }) = imperfection {
@@ -616,6 +762,27 @@ impl Quantities for MeshPlan {
     }
 }
 
+impl Quantities for Amplitude {
+    fn quantities(&mut self, f: &mut dyn FnMut(Q, &mut f64)) {
+        // The values are factors: dimensionless.
+        match self {
+            Amplitude::Tabular { points } => {
+                for p in points {
+                    f(Q::Time, &mut p.time);
+                }
+            }
+            Amplitude::SmoothStep { start_time, start_value: _, end_time, end_value: _ } => {
+                f(Q::Time, start_time);
+                f(Q::Time, end_time);
+            }
+            Amplitude::Periodic { frequency, start_time, a0: _, terms: _ } => {
+                f(Q::AngularVelocity, frequency);
+                f(Q::Time, start_time);
+            }
+        }
+    }
+}
+
 impl Model {
     /// Every dimensional number of the model, mesh included, with its quantity.
     fn quantities(&mut self, f: &mut dyn FnMut(Q, &mut f64)) {
@@ -625,6 +792,7 @@ impl Model {
             suppressed_bodies: _,
             elements: _,
             classification: _,
+            fluid_regions,
             display_units: _,
             sets: _,
             materials,
@@ -636,8 +804,12 @@ impl Model {
             ties,
             masses,
             springs,
+            connectors,
             boundary_conditions,
             loads,
+            amplitudes,
+            load_amplitudes: _,
+            boundary_condition_amplitudes: _,
             initial_fields,
             fluid_domains,
             steps,
@@ -656,6 +828,7 @@ impl Model {
             // Heal lengths are millimetres by the geometry contracts they feed; they are not
             // stored SI like the model's own dimensions.
             heals: _,
+            instances,
         } = self;
         for n in nodes.values_mut() {
             each(&mut n.xyz, Q::Length, f);
@@ -677,8 +850,10 @@ impl Model {
         }
         masses.values_mut().for_each(|x| x.quantities(f));
         springs.values_mut().for_each(|x| x.quantities(f));
+        connectors.values_mut().for_each(|x| x.quantities(f));
         boundary_conditions.values_mut().for_each(|x| x.quantities(f));
         loads.values_mut().for_each(|x| x.quantities(f));
+        amplitudes.values_mut().for_each(|x| x.quantities(f));
         for field in initial_fields.values_mut() {
             match field {
                 InitialField::Temperature { values, source: _ } => values.values_mut().for_each(|v| f(Q::Temperature, v)),
@@ -686,6 +861,7 @@ impl Model {
             }
         }
         fluid_domains.values_mut().for_each(|x| x.quantities(f));
+        fluid_regions.values_mut().for_each(|x| x.quantities(f));
         steps.iter_mut().for_each(|x| x.quantities(f));
         datums.values_mut().for_each(|x| x.quantities(f));
         seeds.iter_mut().for_each(|x| x.quantities(f));
@@ -694,6 +870,11 @@ impl Model {
         mesh_plans.values_mut().for_each(|x| x.quantities(f));
         for s in stitches {
             f(Q::Length, &mut s.tolerance);
+        }
+        for inst in instances {
+            f(Q::Length, &mut inst.transform[3]);
+            f(Q::Length, &mut inst.transform[7]);
+            f(Q::Length, &mut inst.transform[11]);
         }
     }
 
@@ -753,6 +934,18 @@ impl Model {
                 }
             }
         }
+        fn keep_by_id<T: Clone + PartialEq>(now: &[T], was: &[T], base: &[T], out: &mut [T], id_of: impl Fn(&T) -> &str) {
+            let was_by_id: BTreeMap<&str, &T> = was.iter().map(|item| (id_of(item), item)).collect();
+            let base_by_id: BTreeMap<&str, &T> = base.iter().map(|item| (id_of(item), item)).collect();
+            for (item, slot) in now.iter().zip(out.iter_mut()) {
+                let id = id_of(item);
+                if was_by_id.get(id) == Some(&item)
+                    && let Some(kept) = base_by_id.get(id)
+                {
+                    *slot = (*kept).clone();
+                }
+            }
+        }
         let (c, b) = (converted_base, base);
         keep_map(&self.materials, &c.materials, &b.materials, &mut out.materials);
         keep_map(&self.sections, &c.sections, &b.sections, &mut out.sections);
@@ -761,10 +954,13 @@ impl Model {
         keep_map(&self.ties, &c.ties, &b.ties, &mut out.ties);
         keep_map(&self.masses, &c.masses, &b.masses, &mut out.masses);
         keep_map(&self.springs, &c.springs, &b.springs, &mut out.springs);
+        keep_map(&self.connectors, &c.connectors, &b.connectors, &mut out.connectors);
         keep_map(&self.boundary_conditions, &c.boundary_conditions, &b.boundary_conditions, &mut out.boundary_conditions);
         keep_map(&self.loads, &c.loads, &b.loads, &mut out.loads);
+        keep_map(&self.amplitudes, &c.amplitudes, &b.amplitudes, &mut out.amplitudes);
         keep_map(&self.initial_fields, &c.initial_fields, &b.initial_fields, &mut out.initial_fields);
         keep_map(&self.fluid_domains, &c.fluid_domains, &b.fluid_domains, &mut out.fluid_domains);
+        keep_map(&self.fluid_regions, &c.fluid_regions, &b.fluid_regions, &mut out.fluid_regions);
         keep_list(&self.steps, &c.steps, &b.steps, &mut out.steps);
         keep_map(&self.datums, &c.datums, &b.datums, &mut out.datums);
         keep_list(&self.seeds, &c.seeds, &b.seeds, &mut out.seeds);
@@ -772,6 +968,7 @@ impl Model {
         keep_map(&self.relaxations, &c.relaxations, &b.relaxations, &mut out.relaxations);
         keep_map(&self.mesh_plans, &c.mesh_plans, &b.mesh_plans, &mut out.mesh_plans);
         keep_list(&self.stitches, &c.stitches, &b.stitches, &mut out.stitches);
+        keep_by_id(&self.instances, &c.instances, &b.instances, &mut out.instances, |inst| inst.id.as_str());
         Ok(out)
     }
 }
@@ -800,6 +997,86 @@ mod tests {
         assert!(m.converted(&|_, v| Some(v * f64::MAX * 4.0)).is_err());
     }
 
+    #[test]
+    fn round_trips_keep_unchanged_instances_by_id_across_reordering() {
+        let make = |id: &str, tx: f64| PartInstance {
+            id: id.into(),
+            occurrence_path: vec![1],
+            name: format!("Part:{id}"),
+            path: format!("Part:{id}"),
+            component: "Part".into(),
+            parent: None,
+            transform: [1.0, 0.0, 0.0, tx, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            bodies: vec![format!("B_{id}")],
+            visible: true,
+            suppressed: false,
+        };
+        let mut m = Model::default();
+        // Through millimetres and back each of these moves by an ulp, so only the by-id restore keeps them.
+        let to_mm = |q: Q, v: f64| (q == Q::Length).then_some(v * 1e3).or(Some(v));
+        let to_m = |q: Q, v: f64| (q == Q::Length).then(|| v / 1e3).or(Some(v));
+        let (x1, x2) = (7.1e-4, 1.05e-3);
+        assert_ne!(to_m(Q::Length, to_mm(Q::Length, x1).unwrap()).unwrap(), x1);
+        assert_ne!(to_m(Q::Length, to_mm(Q::Length, x2).unwrap()).unwrap(), x2);
+        let i1 = make("1", x1);
+        let i2 = make("2", x2);
+        m.set_instances(vec![i1.clone(), i2.clone()]).unwrap();
+        let mm = m.converted(&to_mm).unwrap();
+
+        let mut reordered = mm.clone();
+        reordered.set_instances(vec![mm.instances()[1].clone(), mm.instances()[0].clone(), make("3", 5.0)]).unwrap();
+
+        let back = reordered.from_converted(&mm, &m, &to_m).unwrap();
+        assert_eq!(back.instances().len(), 3);
+        assert_eq!(back.instances()[0], i2);
+        assert_eq!(back.instances()[1], i1);
+        assert_eq!(back.instances()[2].id, "3");
+        assert_eq!(back.instances()[2].origin(), [0.005, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_region_converts_to_millimetres_and_back() {
+        let mut m = Model::default();
+        m.add_material("Air", Material { density: Some(1.2), fluid: Some(Fluid::Newtonian { viscosity: 1.8e-5 }), ..Material::default() }).unwrap();
+        let inflow = RegionBoundary {
+            faces: vec![GeometryRef::face("Box", "x_min").unwrap()],
+            condition: RegionCondition::Inflow { velocity: [0.15, 0.0, 0.0], gust: None },
+        };
+        let region = FluidRegion {
+            material: "Air".into(),
+            bodies: vec![],
+            boundaries: vec![inflow],
+            periodic: vec![],
+            depth: Depth::Auto,
+            initial_velocity: [0.0; 3],
+            acceleration: [0.0; 3],
+            mach: None,
+        };
+        m.add_fluid_region("Wake", region).unwrap();
+        let flow = FluidFv {
+            domain: "Wake".into(),
+            end_time: 2.0,
+            time_step: None,
+            frames: 10,
+            frames_from: None,
+            ramp: None,
+            reference: None,
+            probes: vec![[0.5, 0.0, 0.0]],
+            vorticity_range: None,
+        };
+        m.add_step(Step::new("Flow", Procedure::FluidFv(flow)), None).unwrap();
+
+        let to_mm = |q: Q, v: f64| Some(if matches!(q, Q::Length | Q::Velocity) { v * 1e3 } else { v });
+        let to_m = |q: Q, v: f64| Some(if matches!(q, Q::Length | Q::Velocity) { v / 1e3 } else { v });
+        let mm = m.converted(&to_mm).unwrap();
+        let RegionCondition::Inflow { velocity, .. } = &mm.fluid_region("Wake").unwrap().boundaries[0].condition else { panic!("an inflow row") };
+        assert!((velocity[0] - 150.0).abs() < 1e-9);
+        let Procedure::FluidFv(converted) = &mm.step("Flow").unwrap().procedure else { panic!("a finite-volume step") };
+        assert!((converted.probes[0][0] - 500.0).abs() < 1e-9);
+        assert_eq!(converted.end_time, 2.0, "a time is not a length");
+        assert_eq!(mm.from_converted(&mm, &m, &to_m).unwrap(), m);
+    }
+
     /// A general beam profile's areas convert as areas and its second moments and torsion
     /// constant as fourth powers of a length.
     #[test]
@@ -816,7 +1093,11 @@ mod tests {
             crate::Material { elastic: Some(crate::Elastic::Isotropic { young: 2.1e11, poisson: 0.3 }), ..crate::Material::default() },
         )
         .unwrap();
-        m.add_section("b", Section { set: "all".into(), material: "Steel".into(), kind, formulation: crate::Formulation::default() }).unwrap();
+        m.add_section(
+            "b",
+            Section { set: "all".into(), material: "Steel".into(), kind, formulation: crate::Formulation::default(), reference_point: None },
+        )
+        .unwrap();
         let mm = crate::units::DisplaySystem::new(crate::units::Preset::MmTonneS);
         let shown = m.converted(&|q, v| mm.express(q, v).ok()).unwrap();
         let SectionKind::Beam { profile, .. } = shown.section("b").unwrap().kind else { panic!("a beam section") };

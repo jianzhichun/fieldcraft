@@ -18,13 +18,17 @@ pub mod caliber;
 pub mod catalogue;
 pub mod cmd;
 pub mod crash;
+pub mod external_view;
 pub mod flow;
+pub mod fv;
 pub mod logfile;
 pub mod machine;
 
 pub use cmd::analytic_surfaces;
+pub use cmd::edit::is_journal_step_editable;
 pub use cmd::file::OpenFileKind;
 pub use cmd::replace::{MESHERS, Replacement, replacement, thousands};
+pub use cmd::spacemouse_driver::use_installed_driver_folder;
 pub use cmd::update::enable_checks as enable_update_checks;
 /// Write an output (a picture, an export) where a user named, never over a model or design.
 pub use fieldcraft_io::fs::write_output;
@@ -81,6 +85,8 @@ pub enum EngineError {
     Explicit(#[from] fieldcraft_explicit::Error),
     #[error(transparent)]
     Fluid(#[from] fieldcraft_lbm::Error),
+    #[error(transparent)]
+    FiniteVolume(#[from] fieldcraft_fv::Error),
     /// The session lacks what the command needs ([`requirement`]); nothing was done.
     #[error("{0}")]
     Unavailable(requirement::Unavailable),
@@ -114,6 +120,7 @@ impl EngineError {
                 | EngineError::Solver(fieldcraft_solver::Error::Model(Cancelled))
                 | EngineError::Explicit(fieldcraft_explicit::Error::Model(Cancelled))
                 | EngineError::Fluid(fieldcraft_lbm::Error::Model(Cancelled) | fieldcraft_lbm::Error::Mesh(fieldcraft_mesh::Error::Model(Cancelled)))
+                | EngineError::FiniteVolume(fieldcraft_fv::Error::Cancelled)
         )
     }
 
@@ -157,12 +164,17 @@ impl EngineError {
 
 pub type Result<T> = std::result::Result<T, EngineError>;
 
-/// The result of a solved step, from the implicit, the explicit or the lattice Boltzmann solver.
+/// The result of a solved step, from the implicit, the explicit, the lattice Boltzmann or the
+/// finite-volume solver, or from the finite cell solver on a grid.
 #[derive(Debug, Clone, PartialEq)]
 pub enum StepResult {
     Implicit(fieldcraft_solver::StepResult),
     Explicit(ExplicitResult),
     Fluid(Box<fieldcraft_lbm::FluidResult>),
+    /// A static step solved with no mesh (`solve.static.grid`), kept on the body's surface
+    /// ([`results::GridResult`]).
+    Grid(Box<results::GridResult>),
+    FluidFv(Box<fieldcraft_fv::result::FvResult>),
 }
 
 impl StepResult {
@@ -171,6 +183,8 @@ impl StepResult {
             StepResult::Implicit(r) => r.step(),
             StepResult::Explicit(r) => &r.step,
             StepResult::Fluid(r) => &r.step,
+            StepResult::Grid(r) => &r.result.step,
+            StepResult::FluidFv(r) => &r.step,
         }
     }
 
@@ -179,18 +193,23 @@ impl StepResult {
         match self {
             StepResult::Implicit(r) => r.nodes(),
             StepResult::Explicit(r) => &r.nodes,
-            // A fluid result is per cell, not per node.
+            // A lattice fluid result is per cell, not per node.
             StepResult::Fluid(_) => &[],
+            StepResult::FluidFv(r) => &r.nodes,
+            // The points it is sampled at, labelled above every mesh node.
+            StepResult::Grid(r) => &r.result.nodes,
         }
     }
 
-    /// The result as a file keeps it.
-    pub fn as_stored(&self) -> fieldcraft_io::results::SolvedRef<'_> {
+    /// The result as a file keeps it; `None` for one files do not keep (a grid solve's).
+    pub fn as_stored(&self) -> Option<fieldcraft_io::results::SolvedRef<'_>> {
         use fieldcraft_io::results::SolvedRef;
         match self {
-            StepResult::Implicit(r) => SolvedRef::Implicit(r),
-            StepResult::Explicit(r) => SolvedRef::Explicit(r),
-            StepResult::Fluid(r) => SolvedRef::Fluid(r),
+            StepResult::Implicit(r) => Some(SolvedRef::Implicit(r)),
+            StepResult::Explicit(r) => Some(SolvedRef::Explicit(r)),
+            StepResult::Fluid(r) => Some(SolvedRef::Fluid(r)),
+            StepResult::FluidFv(r) => Some(SolvedRef::FluidFv(r)),
+            StepResult::Grid(_) => None,
         }
     }
 }
@@ -202,6 +221,7 @@ impl From<fieldcraft_io::results::Solved> for StepResult {
             Solved::Implicit(r) => StepResult::Implicit(r),
             Solved::Explicit(r) => StepResult::Explicit(r),
             Solved::Fluid(r) => StepResult::Fluid(r),
+            Solved::FluidFv(r) => StepResult::FluidFv(r),
         }
     }
 }
@@ -240,6 +260,11 @@ pub fn commands() -> &'static [CommandSpec] {
 }
 
 impl CommandSpec {
+    /// Keep a detailed report visible after this command changes the model.
+    pub fn shows_change_report(&self) -> bool {
+        self.id == cmd::deck::READ.id || self.id == cmd::replace::CLEAR.id
+    }
+
     /// The command as JSON for listings (`fieldcraft-cli commands --json`, the control channel's
     /// `engine.commands`, MCP `list_commands`): id, label, the parameter doc and, when described,
     /// the parameters as JSON Schema, and what it requires.
@@ -389,6 +414,16 @@ pub struct Session {
     results_stored: u64,
     /// [`Session::results_stored`] as last saved (or opened).
     saved_results: u64,
+    /// Imported solution values belong to their own grids. Session snapshots share the data.
+    external: Option<Arc<fieldcraft_io::external::Series>>,
+    /// Changes when an import replaces the dataset even if the model revision stays current.
+    external_generation: u64,
+    saved_external_generation: u64,
+    /// Series-wide contour range shared by desktop and headless renderers.
+    external_range: Arc<std::sync::Mutex<Option<view::ExternalRange>>>,
+    /// Field, frame, and displacement shown on the imported grid.
+    pub external_view: Option<external_view::ExternalView>,
+    saved_external_view: Option<external_view::ExternalView>,
     /// What the results display shows (`results.*`); `None` shows the model.
     pub results_view: Option<results::ResultsView>,
     /// The section plane the viewport and pictures cut the model by (`view.section`, in metres);
@@ -413,6 +448,16 @@ pub struct Session {
     /// Copies of the geometry files the model's file embeds, by content hash: opened where a file
     /// is missing, and embedded again when it saves packed.
     pub embedded: BTreeMap<String, Arc<Vec<u8>>>,
+    /// Packed design paths (original, resolved, and absolute) mapped to their `embedded` SHA-256
+    /// hash, so replaying `geometry.open` from step 0 falls back to `embedded` only for the
+    /// previously packed source.
+    pub(crate) embedded_design_paths: BTreeMap<String, String>,
+    /// Packed mesh paths (original, resolved, and absolute) mapped to their `embedded` SHA-256
+    /// hash, so replaying `geometry.import.mesh` from step 0 falls back to `embedded` only for
+    /// previously packed sources.
+    pub(crate) embedded_mesh_paths: BTreeMap<String, String>,
+    /// True when the session's base model was populated directly without journal commands (e.g. `deck.read`).
+    pub(crate) non_journalled_base: bool,
     /// The steps' preferred run settings (`solve.settings`): saved with the model, outside its
     /// definition, so neither journalled nor undone; the machine may override them
     /// (`FIELDCRAFT_SOLVE_BACKEND`, or a solve's own `backend`).
@@ -446,6 +491,9 @@ pub struct Session {
     /// sets it on its own model (and the control channel and the command search while they
     /// run); `None` (scratch sessions, the CLI, tests) counts nothing.
     pub origin: Option<usage::Origin>,
+    /// Where this session records usage events when [`Session::origin`] is set; `None` counts
+    /// nothing. Hosts attach a dedicated [`usage::Recorder`] per window or test.
+    pub usage: Option<Arc<usage::Recorder>>,
     /// What the last `geometry.check` found, drawn as markers while the design it checked is
     /// open ([`view::geometry_marks`]). Not an edit: neither journalled, saved nor undone.
     pub geometry_marks: Option<Arc<view::GeometryMarks>>,
@@ -456,6 +504,10 @@ pub struct Session {
     pub path_index: path::Cache,
     /// Last successful path query, in SI reference coordinates. Never journalled or saved.
     pub path_plot: Option<Arc<path::Plot>>,
+    /// The user's 3D mouse settings (`view.spacemouse.*`): a preference, not the model's, so
+    /// neither journalled, saved with the model nor undone; a file replacing the session keeps
+    /// them. The desktop app keeps them in its preferences and applies them to the device.
+    pub spacemouse: fieldcraft_spacemouse::DevicePrefs,
 }
 
 impl Session {
@@ -469,7 +521,7 @@ impl Session {
         if let Some(reason) = read_only::blocked(spec.id) {
             return Err(EngineError::Disabled { reason, command: spec.id.to_string() });
         }
-        let timer = usage::Timer::start(self.origin);
+        let timer = usage::Timer::start(self.usage.as_ref(), self.origin);
         let elements = self.model.elements().len();
         let progress = solver_diagnostic::is_solve(id).then(|| {
             let p = fieldcraft_model::progress::current().unwrap_or_default();
@@ -504,6 +556,7 @@ impl Session {
         let scope = crash::Scope::enter();
         let journaled = crash::command_begin(&scope, self, id, params);
         let (revision, opened) = (self.revision, self.opened);
+        let external = journaled.then(|| (self.external_generation, self.external_view.clone()));
         // Before format 3 the geometry and mesher commands read their numbers as millimetres in a
         // model built on a design or 3MF meshes, whatever it declared: a replayed journal from
         // then is read so. One that acted on a block typed in another unit cannot be replayed
@@ -556,7 +609,7 @@ impl Session {
         if let Some((mut before, document)) = before {
             // A command that makes the session another document (a new model) keeps the old
             // one in its undo step.
-            if self.document() != document {
+            if !document.matches(self) {
                 before.document = Some(document);
             }
             if result.is_err() {
@@ -581,7 +634,10 @@ impl Session {
             self.refresh_results();
         }
         drop(scope);
-        crash::command_done(self, journaled, self.revision != revision || self.opened != opened, id, params, &result);
+        let changed = self.revision != revision
+            || self.opened != opened
+            || external.is_some_and(|(generation, view)| generation != self.external_generation || view != self.external_view);
+        crash::command_done(self, journaled, changed, id, params, &result);
         result
     }
 
@@ -592,6 +648,23 @@ impl Session {
     /// Returns each step's output, in order. Other fields of a step (such as an `id` naming it)
     /// are left to the caller.
     pub fn run_script(&mut self, script: &Value) -> Result<Vec<Value>> {
+        self.run_script_with(script, |_| ())
+    }
+
+    /// Run a script and notify the caller after each successful command. If a later
+    /// command fails, the earlier notifications match the changes the session kept.
+    pub fn run_script_with(&mut self, script: &Value, succeeded: impl FnMut(&str)) -> Result<Vec<Value>> {
+        let run = self.run_script_kept(script, succeeded)?;
+        match run.failure {
+            Some(f) => Err(f.into_error()),
+            None => Ok(run.results),
+        }
+    }
+
+    /// [`Session::run_script_with`], keeping the replies of the steps before a failing step and
+    /// the failure itself. Only a script that is not a list of steps (or has a bad header) is an
+    /// error.
+    pub fn run_script_kept(&mut self, script: &Value, mut succeeded: impl FnMut(&str)) -> Result<ScriptRun> {
         let (steps, header) = match script {
             Value::Array(steps) => (steps, None),
             Value::Object(o) => {
@@ -620,11 +693,20 @@ impl Session {
             }
             self.pinned_input = Some(h.units.clone());
         }
-        let mut outputs = Vec::with_capacity(steps.len());
-        let mut failed = None;
+        let mut results = Vec::with_capacity(steps.len());
+        let mut failure = None;
         for (i, step) in steps.iter().enumerate() {
-            let Some(id) = step.get("command").and_then(Value::as_str) else {
-                failed = Some(EngineError::Params(format!("step {}: no `command`", i + 1)));
+            let cmd_name = step.get("command").and_then(Value::as_str);
+            if fieldcraft_model::progress::check().is_err() {
+                failure = Some(StepFailure {
+                    index: i,
+                    command: cmd_name.map(str::to_string),
+                    error: EngineError::Model(fieldcraft_model::Error::Cancelled),
+                });
+                break;
+            }
+            let Some(id) = cmd_name else {
+                failure = Some(StepFailure { index: i, command: None, error: EngineError::Params("no `command`".into()) });
                 break;
             };
             let mut params = step.get("params").cloned().unwrap_or(Value::Object(Default::default()));
@@ -634,19 +716,19 @@ impl Session {
                 fieldcraft_io::migrate::format_2_defaults(id, &mut params, system);
             }
             match self.execute(id, &params) {
-                Ok(v) => outputs.push(v),
-                Err(e) => {
-                    failed = Some(EngineError::Params(format!("step {} ({id}): {e}", i + 1)));
+                Ok(v) => {
+                    results.push(v);
+                    succeeded(id);
+                }
+                Err(error) => {
+                    failure = Some(StepFailure { index: i, command: Some(id.to_string()), error });
                     break;
                 }
             }
         }
         self.pinned_input = pinned;
         self.legacy_replay = was_legacy;
-        match failed {
-            Some(e) => Err(e),
-            None => Ok(outputs),
-        }
+        Ok(ScriptRun { results, failure })
     }
 
     /// The display system: the model's own, else the session's default.
@@ -808,6 +890,8 @@ impl Session {
     pub fn is_dirty(&self) -> bool {
         self.saved_revision.unwrap_or(0) != self.revision
             || self.view != self.saved_view
+            || self.external_view != self.saved_external_view
+            || self.external_generation != self.saved_external_generation
             || self.results_stored != self.saved_results
             || self.run != self.saved_run
     }
@@ -818,6 +902,25 @@ impl Session {
         self.results.get(step).filter(|(revision, _)| *revision == self.revision).map(|(_, r)| r)
     }
 
+    /// The imported result frames, including their own sampling geometry.
+    pub fn external_results(&self) -> Option<&fieldcraft_io::external::Series> {
+        self.external.as_deref()
+    }
+
+    /// A revision for cached scenes of imported results, independent of the analysis model.
+    pub fn external_generation(&self) -> u64 {
+        self.external_generation
+    }
+
+    /// Replace the imported dataset after validating it in full. Existing solves stay current.
+    pub fn set_external_results(&mut self, series: fieldcraft_io::external::Series) -> Result<()> {
+        series.check()?;
+        self.external_view = Some(external_view::ExternalView::initial(&series));
+        self.external = Some(Arc::new(series));
+        self.external_generation = next_revision();
+        Ok(())
+    }
+
     /// The steps with a current result.
     pub fn solved_steps(&self) -> impl Iterator<Item = &str> {
         self.results.iter().filter(|(_, (revision, _))| *revision == self.revision).map(|(name, _)| name.as_str())
@@ -826,6 +929,7 @@ impl Session {
     /// Keep a step's result for the current state. With no results shown, the display shows it;
     /// a view of the same step stays as it is (on mode 1 and the last frame if its own are gone).
     pub(crate) fn store_result(&mut self, result: StepResult) {
+        external_view::hide(self);
         match &mut self.results_view {
             None => self.results_view = Some(results::ResultsView::for_result(&result, &self.model)),
             Some(v) if v.step == result.step() && results::displacements(&result, v.pick()).is_err() => {
@@ -835,13 +939,36 @@ impl Session {
             Some(_) => {}
         }
         let step = result.step().to_string();
+        let changed = self.results.get(&step).is_none_or(|(_, old)| old.as_ref() != &result);
+        // What a save writes changes when the new result is one files keep, or replaces one.
+        let saved = result.as_stored().is_some() || self.results.get(&step).is_some_and(|(_, old)| old.as_stored().is_some());
         match fieldcraft_io::results::definition_hash(&self.model, &step, &self.sources) {
             Some(f) => self.result_inputs.insert(step.clone(), f),
             None => self.result_inputs.remove(&step),
         };
         self.results.insert(step.clone(), (self.revision, Arc::new(result)));
-        self.results_stored = self.results_stored.wrapping_add(1);
+        if changed {
+            self.invalidate_continued_after(&step);
+        }
+        if saved {
+            self.results_stored = self.results_stored.wrapping_add(1);
+        }
         cmd::views::show_pending(self, &step);
+    }
+
+    fn invalidate_continued_after(&mut self, root: &str) {
+        let mut stale = vec![root.to_string()];
+        for s in self.model.steps() {
+            if let fieldcraft_model::Procedure::NonlinearStatic(ns) = &s.procedure
+                && ns.continues_from.as_deref().is_some_and(|p| stale.iter().any(|x| x == p))
+            {
+                stale.push(s.name.clone());
+                if let Some((rev, _)) = self.results.get_mut(&s.name) {
+                    *rev = next_revision();
+                }
+                self.result_inputs.remove(&s.name);
+            }
+        }
     }
 
     /// Keep a result read from a file, solved from the definition `definition`: current when that
@@ -857,13 +984,14 @@ impl Session {
     }
 
     /// Every step's latest result with the definition it was solved from, as files keep them (a
-    /// result whose step is gone is kept with a definition no model has).
+    /// result whose step is gone is kept with a definition no model has); a result files do not
+    /// keep is left out.
     pub(crate) fn stored_results(&self) -> Vec<(&str, fieldcraft_io::results::StoredRef<'_>)> {
         self.results
             .iter()
-            .map(|(step, (_, r))| {
+            .filter_map(|(step, (_, r))| {
                 let definition = self.result_inputs.get(step).copied().unwrap_or([0; 32]);
-                (step.as_str(), fieldcraft_io::results::StoredRef { definition, result: r.as_stored() })
+                Some((step.as_str(), fieldcraft_io::results::StoredRef { definition, result: r.as_stored()? }))
             })
             .collect()
     }
@@ -873,10 +1001,21 @@ impl Session {
     /// others go stale.
     fn refresh_results(&mut self) {
         let revision = self.revision;
-        for (step, (solved, _)) in self.results.iter_mut().filter(|(_, (r, _))| *r != revision) {
+        for (step, (solved, result)) in self.results.iter_mut().filter(|(_, (r, _))| *r != revision) {
             let read = self.result_inputs.get(step).copied();
-            if read.is_some() && read == fieldcraft_io::results::definition_hash(&self.model, step, &self.sources) {
+            // A grid solve's result is solved on the design itself, not on a mesh.
+            let same_design = result.grid().is_none_or(|g| g.design.is(self.design.as_ref()));
+            if same_design && read.is_some() && read == fieldcraft_io::results::definition_hash(&self.model, step, &self.sources) {
                 *solved = revision;
+            }
+        }
+        for s in self.model.steps() {
+            if let fieldcraft_model::Procedure::NonlinearStatic(ns) = &s.procedure
+                && let Some(pred) = ns.continues_from.as_deref()
+                && self.results.get(pred).is_some_and(|(r, _)| *r != revision)
+                && let Some((r, _)) = self.results.get_mut(&s.name)
+            {
+                *r = next_revision();
             }
         }
     }
@@ -904,8 +1043,8 @@ impl Session {
     }
 
     /// An empty session to open a whole model into off the host's thread: this one's work caps,
-    /// file access, crash journal, command origin and display units, and its count of camera
-    /// requests, so a view the opened model shows is a request the host has not seen yet.
+    /// file access, crash journal, command origin, usage recorder and display units, and its count
+    /// of camera requests, so a view the opened model shows is a request the host has not seen yet.
     pub fn empty_like(&self) -> Session {
         Session {
             limits: self.limits,
@@ -913,8 +1052,10 @@ impl Session {
             crash_journal: self.crash_journal,
             solver_diagnostics: self.solver_diagnostics.clone(),
             origin: self.origin,
+            usage: self.usage.clone(),
             default_units: self.default_units.clone(),
             camera_requests: self.camera_requests,
+            spacemouse: self.spacemouse,
             ..Session::default()
         }
     }
@@ -932,7 +1073,125 @@ impl Session {
         self.saved_revision = Some(self.revision);
         self.saved_view = self.view.clone();
         self.saved_results = self.results_stored;
+        self.saved_external_generation = self.external_generation;
+        self.saved_external_view = self.external_view.clone();
         self.saved_run = self.run.clone();
+    }
+
+    /// Record the paths of packed geometry sources that have bytes in [`Session::embedded`],
+    /// so `geometry.open` and `geometry.import.mesh` can fall back to `embedded` during step-0
+    /// replay when the original disk path is missing (without ever falling back for a newly
+    /// entered, nonexistent path).
+    pub(crate) fn populate_embedded_paths(&mut self, sources: &fieldcraft_io::Geometry, journal: &[(String, Value)]) {
+        if let Some(design) = &sources.design
+            && self.embedded.contains_key(design.sha256())
+        {
+            let sha = design.sha256().to_string();
+            self.embedded_design_paths.insert(design.path().to_string(), sha.clone());
+            self.embedded_design_paths.insert(cmd::file::absolute(design.path()), sha.clone());
+            if let Some(raw) = journal.iter().rev().find(|(c, _)| c == "geometry.open").and_then(|(_, p)| p.get("path").and_then(Value::as_str)) {
+                let resolved = cmd::typed_path::resolve(raw);
+                let name = path_basename(design.path());
+                if !name.is_empty() && name == path_basename(&resolved) {
+                    self.embedded_design_paths.insert(resolved.clone(), sha.clone());
+                    self.embedded_design_paths.insert(cmd::file::absolute(&resolved), sha);
+                }
+            }
+        }
+        let reset_at =
+            journal.iter().rposition(|(c, p)| c == "geometry.open" && p.get("model").and_then(Value::as_str) == Some("new")).map_or(0, |idx| idx + 1);
+        let mesh_entries: Vec<&str> = journal
+            .get(reset_at..)
+            .unwrap_or_default()
+            .iter()
+            .filter(|(c, _)| c == "geometry.import.mesh")
+            .filter_map(|(_, p)| p.get("path").and_then(Value::as_str))
+            .collect();
+        let aligned = mesh_entries.len() == sources.meshes.len();
+        for (idx, src) in sources.meshes.iter().enumerate() {
+            if !self.embedded.contains_key(src.sha256()) {
+                continue;
+            }
+            let sha = src.sha256().to_string();
+            self.embedded_mesh_paths.insert(src.path().to_string(), sha.clone());
+            self.embedded_mesh_paths.insert(cmd::file::absolute(src.path()), sha.clone());
+            if aligned && let Some(raw) = mesh_entries.get(idx) {
+                let resolved = cmd::typed_path::resolve(raw);
+                let name = path_basename(src.path());
+                if !name.is_empty() && name == path_basename(&resolved) {
+                    self.embedded_mesh_paths.insert(resolved.clone(), sha.clone());
+                    self.embedded_mesh_paths.insert(cmd::file::absolute(&resolved), sha);
+                }
+            }
+        }
+    }
+
+    /// Packed bytes for `path` when `path` matches the session's packed design source.
+    pub(crate) fn embedded_design_bytes(&self, path: &str) -> Option<&[u8]> {
+        let abs = cmd::file::absolute(path);
+        if let Some(src) = &self.sources.design
+            && (src.path() == path || src.path() == abs)
+            && let Some(bytes) = self.embedded.get(src.sha256())
+        {
+            return Some(bytes.as_slice());
+        }
+        let sha = self.embedded_design_paths.get(path).or_else(|| self.embedded_design_paths.get(&abs))?;
+        self.embedded.get(sha).map(|b| b.as_slice())
+    }
+
+    /// Packed bytes for `path` when `path` matches one of the session's packed mesh sources.
+    pub(crate) fn embedded_mesh_bytes(&self, path: &str) -> Option<&[u8]> {
+        let abs = cmd::file::absolute(path);
+        if let Some(src) = self.sources.meshes.iter().find(|src| src.path() == path || src.path() == abs)
+            && let Some(bytes) = self.embedded.get(src.sha256())
+        {
+            return Some(bytes.as_slice());
+        }
+        let sha = self.embedded_mesh_paths.get(path).or_else(|| self.embedded_mesh_paths.get(&abs))?;
+        self.embedded.get(sha).map(|b| b.as_slice())
+    }
+}
+
+fn path_basename(p: &str) -> &str {
+    p.rsplit(['/', '\\']).next().unwrap_or(p)
+}
+
+/// What [`Session::run_script_kept`] ran.
+#[derive(Debug)]
+pub struct ScriptRun {
+    /// The reply of each step that worked, in order.
+    pub results: Vec<Value>,
+    /// The step that failed, which ended the run; `None` when every step worked.
+    pub failure: Option<StepFailure>,
+}
+
+/// The step a script stopped at.
+#[derive(Debug)]
+pub struct StepFailure {
+    /// The step's index, from 0.
+    pub index: usize,
+    /// The command it named; `None` when it named none.
+    pub command: Option<String>,
+    /// Its error.
+    pub error: EngineError,
+}
+
+impl StepFailure {
+    /// `{"step": its number from 1, "command"?, "error": the error's words}`.
+    pub fn to_json(&self) -> Value {
+        let mut v = serde_json::json!({"step": self.index + 1, "error": self.error.to_string()});
+        if let (Some(o), Some(c)) = (v.as_object_mut(), &self.command) {
+            o.insert("command".into(), Value::String(c.clone()));
+        }
+        v
+    }
+
+    /// The error a script that stops here returns, named after the step, as it always was.
+    pub fn into_error(self) -> EngineError {
+        match self.command {
+            Some(id) => EngineError::Params(format!("step {} ({id}): {}", self.index + 1, self.error)),
+            None => EngineError::Params(format!("step {}: {}", self.index + 1, self.error)),
+        }
     }
 }
 
@@ -1003,6 +1262,9 @@ mod tests {
             json!({"label": 1, "kind": "tet4", "nodes": [1, 1, 1, 1]}),
             json!({"label": 1, "kind": "hex20", "nodes": vec![u32::MAX; 20]}),
             json!({"path": ""}),
+            json!({"path": "file://"}),
+            json!({"path": "file:///a%00b"}),
+            json!({"format": "abaqus", "path": "file:///a%00b"}),
             json!({"path": 7}),
             json!({"path": "/"}),
             json!({"path": "/dev/zero"}),
@@ -1048,6 +1310,11 @@ mod tests {
             json!({"points": [[1e308, -1e308, 0], [0, 0, 0]]}),
             json!({"points": [[0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]]}),
             json!({"points": vec![[1, 1, 1]; 30_000]}),
+            // Beam section outlines (model.section.compute).
+            json!({"outline": [[0, 0], [1, 0]], "size": 1}),
+            json!({"outline": [[0, 0], [10, 0], [10, 10], [0, 10]], "holes": [[[1e308, 0], [0, 1], [1, 1]]], "size": 1e-300}),
+            json!({"outline": [[0, 0], [10, 0], [10, 10], [0, 10]], "size": 1e-9, "max_elements": 4}),
+            json!({"outline": [[0, 0], [10, 0], [10, 10], [0, 10]], "holes": [[[1, 1], [2, 1], [1, 2]]], "size": 2, "max_elements": 1000}),
             // Stress classification lines.
             json!({"step": "Bend", "from": [f64::NAN, 0, 0], "to": [1, 0, 0]}),
             json!({"step": "Bend", "from": [1e308, 0, 0], "to": [-1e308, 0, 0]}),
@@ -1119,6 +1386,12 @@ mod tests {
             json!({"name": "A", "type": "pipe_pressure", "set": "all", "internal": 1e308, "external": -1e308}),
             json!({"name": "A", "type": "pipe_pressure", "set": "all"}),
             json!({"name": "A", "type": "pipe_pressure", "set": "all", "internal": "high"}),
+            json!({"name": "A", "type": "hydrostatic_pressure", "set": "all", "density": 1e308, "level": 1e308, "gravity": 1e308, "up": [1e308, -1e308, 0]}),
+            json!({"name": "A", "type": "hydrostatic_pressure", "set": "all", "density": -1, "level": "deep", "up": [0, 0, 0]}),
+            json!({"name": "A", "type": "bearing_load", "set": "all", "origin": [0, 0, 0], "axis": [0, 0, 1], "force": [0, 0, 1e308]}),
+            json!({"name": "A", "type": "bearing_load", "set": "all", "origin": [1e308, 0, 0], "axis": [1e-320, 0, 0], "force": [0, 1e308, 0]}),
+            json!({"name": "A", "type": "remote_load", "set": "end", "point": [1e308, -1e308, 1e308], "force": [1e308, 1e308, 0], "moment": [0, 0, 1e308]}),
+            json!({"name": "A", "type": "remote_load", "set": "end", "point": [0, 0, 0]}),
             json!({"name": "A", "procedure": {"type": "frequency", "modes": 4294967295u64, "min_hz": -1}}),
             json!({"name": "A", "procedure": {"type": "frequency", "modes": 5}, "output": ["everything"], "before": 3}),
             // Electromagnetics: 1/μᵣ of 5e-324 overflows, and so does k₀² at 6.4e161 Hz.
@@ -1199,6 +1472,17 @@ mod tests {
             json!({"tolerance": 1e-300, "create": 1}),
             json!({"geometry": {"body": "Bar"}, "elements": [1, 99], "faces": [{"element": 1, "face": 200}]}),
             json!({"geometry": {"body": "Bar", "vertex": "v"}, "nodes": [1], "edges": [{"element": 1, "edge": 0}]}),
+            // Amplitudes and what follows them.
+            json!({"name": "A", "type": "tabular", "points": vec![json!({"time": 0, "value": 0}); fieldcraft_model::MAX_AMPLITUDE_POINTS + 1]}),
+            json!({"name": "A", "type": "tabular", "points": [{"time": 1e308, "value": -1e308}, {"time": -1e308, "value": 1}]}),
+            json!({"name": "A", "type": "tabular", "points": [{"time": "0 s", "value": "x"}]}),
+            json!({"name": "A", "type": "smooth_step", "start_time": -1e308, "start_value": -1e308, "end_time": 1e308, "end_value": 1e308}),
+            json!({"name": "A", "type": "periodic", "frequency": 1e308, "a0": 1e308, "terms": vec![json!({"a": 1e308, "b": -1e308}); 100]}),
+            json!({"name": "A", "type": "periodic", "frequency": -1, "a0": 0, "terms": []}),
+            json!({"name": "push", "type": "force", "target": {"set": "end"}, "vector": [1, 0, 0], "amplitude": 7}),
+            json!({"name": "push", "type": "force", "target": {"set": "end"}, "vector": [1, 0, 0], "amplitude": "x".repeat(100_000)}),
+            json!({"name": "clamp", "type": "fixed", "target": {"set": "root"}, "amplitude": "A"}),
+            json!({"kind": "amplitude", "from": "A", "to": "x".repeat(100_000)}),
         ];
         // Small work caps, so input that would mesh up to the production caps (needle triangles
         // need Steiner points all along them, an octree hex mesh is fitted and untangled) is
@@ -1304,12 +1588,25 @@ mod tests {
 
     pub(crate) struct TempDir(std::path::PathBuf);
     impl TempDir {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!("fieldcraft-engine-{}-{n}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            TempDir(dir)
+            Self::new_in(&std::env::temp_dir(), &N)
+        }
+
+        fn new_in(root: &std::path::Path, next: &std::sync::atomic::AtomicUsize) -> Self {
+            loop {
+                let n = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let dir = root.join(format!("fieldcraft-engine-{}-{n}", std::process::id()));
+                match std::fs::create_dir(&dir) {
+                    Ok(()) => return TempDir(dir),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("creating temp dir {}: {e}", dir.display()),
+                }
+            }
+        }
+
+        pub(crate) fn path(&self) -> &std::path::Path {
+            &self.0
         }
     }
     impl Drop for TempDir {
@@ -1498,5 +1795,67 @@ mod tests {
         s.execute("file.sample", &json!({"name": "cantilever"})).unwrap();
         assert_eq!(s.path, None, "a sample must not save over the last opened file");
         assert!(s.execute("file.save", &json!({})).is_err());
+    }
+
+    #[test]
+    fn run_script_kept_preserves_prior_replies_and_failure_details() {
+        let mut s = Session::default();
+        let ok_script = json!([
+            {"command": "mesh.node.add", "params": {"label": 1, "xyz": [0, 0, 0]}},
+            {"command": "mesh.node.add", "params": {"label": 2, "xyz": [1, 0, 0]}},
+        ]);
+        let run = s.run_script_kept(&ok_script, |_| ()).unwrap();
+        assert!(run.failure.is_none());
+        assert_eq!(run.results, vec![json!({"label": 1}), json!({"label": 2})]);
+
+        let mut s = Session::default();
+        let failing_script = json!([
+            {"command": "mesh.node.add", "params": {"label": 1, "xyz": [0, 0, 0]}},
+            {"command": "mesh.node.add", "params": {"label": 2, "xyz": [1, 0, 0]}},
+            {"command": "mesh.element.add", "params": {"label": 1, "kind": "tet4", "nodes": [1, 2, 3, 4]}},
+            {"command": "mesh.node.add", "params": {"label": 5, "xyz": [2, 0, 0]}},
+        ]);
+        let run = s.run_script_kept(&failing_script, |_| ()).unwrap();
+        assert_eq!(run.results, vec![json!({"label": 1}), json!({"label": 2})]);
+        let failure = run.failure.unwrap();
+        assert_eq!(failure.index, 2);
+        assert_eq!(failure.command.as_deref(), Some("mesh.element.add"));
+        let json_err = failure.to_json();
+        assert_eq!(json_err["step"], 3);
+        assert_eq!(json_err["command"], "mesh.element.add");
+        assert!(json_err["error"].as_str().is_some_and(|e| !e.is_empty()));
+        assert!(failure.into_error().to_string().starts_with("step 3 (mesh.element.add): "));
+
+        let mut s = Session::default();
+        let nameless = json!([
+            {"command": "mesh.node.add", "params": {"label": 1, "xyz": [0, 0, 0]}},
+            {"params": {}},
+        ]);
+        let run = s.run_script_kept(&nameless, |_| ()).unwrap();
+        assert_eq!(run.results, vec![json!({"label": 1})]);
+        let failure = run.failure.unwrap();
+        assert_eq!(failure.to_json(), json!({"step": 2, "error": "no `command`"}));
+        assert_eq!(failure.into_error().to_string(), "step 2: no `command`");
+    }
+
+    #[test]
+    fn temp_dir_skips_colliding_leftover_and_removes_on_drop() {
+        let root = TempDir::new();
+        let pid = std::process::id();
+        let leftover = root.path().join(format!("fieldcraft-engine-{pid}-0"));
+        std::fs::create_dir(&leftover).unwrap();
+
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let created_path = {
+            let dir = TempDir::new_in(root.path(), &next);
+            let path = dir.path().to_path_buf();
+            assert_eq!(path, root.path().join(format!("fieldcraft-engine-{pid}-1")));
+            assert!(path.is_dir());
+            assert_eq!(next.load(std::sync::atomic::Ordering::Relaxed), 2);
+            path
+        };
+
+        assert!(!created_path.exists(), "TempDir should remove its directory on drop");
+        assert!(leftover.is_dir(), "pre-existing directory must not be touched");
     }
 }

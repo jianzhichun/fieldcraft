@@ -51,7 +51,7 @@ pub const NODE_REMOVE: CommandSpec = CommandSpec {
 pub const ELEMENT_ADD: CommandSpec = CommandSpec {
     id: "mesh.element.add",
     label: "Add Element",
-    params: r#"{"label": 1, "kind": "rod2|beam2|tri3|tri6|quad4|quad8|tet4|tet10|wedge6|pyramid5|hex8|hex20", "nodes": [labels]} — adds or replaces"#,
+    params: r#"{"label": 1, "kind": "rod2|beam2|beam3|tri3|tri6|quad4|quad8|tet4|tet10|wedge6|pyramid5|pyramid13|hex8|hex20", "nodes": [labels]} — adds or replaces"#,
     form: Some(super::forms::ELEMENT_ADD),
     kind: CommandKind::Model,
     requires: &[Requirement::Nodes],
@@ -71,7 +71,7 @@ pub const ELEMENT_REMOVE: CommandSpec = CommandSpec {
 pub const QUALITY: CommandSpec = CommandSpec {
     id: "mesh.quality",
     label: "Mesh Quality",
-    params: r#"{"elements": [labels] (optional, default all), "bins": 10 (1..=1000), "profile"?: "hm-4.9"} — certified validity (det J > 0 everywhere), volume, and min/max/mean/worst/histogram per metric (angles in degrees; histograms over each metric's fixed range, out-of-range values in the end bins). With `profile`, the tri3 and quad4 shells counted as HyperMesh-aligned acceptance checks count them instead: `thresholds`, the eleven of HyperMesh's criteria 4.9 in order (Jacobian ≥ 0.7, aspect ≤ 5, skew ≤ 60°, warpage ≤ 15°, quad angles 45°–135°, taper ≤ 0.5 over quads; tria angles 20°–120°; edge length 7.5–20 millimetres over both), each {key, label, limit, minimum, failing, total}; `first_pass` (no shape threshold failed; lengths are counted, not charged); `gates`: `normal_consistency` (normals 170° or more apart across a shared edge within one planar cluster) and `shared_nodes` (unmerged node pairs in tiers of 0.1, 0.5, 1 and 2 millimetres, keyed le_0.1mm … le_2.0mm; in the 1 millimetre band slivers of one element apart from false connections), `pass` with no flip, no pair within 0.1 millimetre and no false connection. With `"profile": "mesh-6.8"`, the structured-shell checks of the training manual's §6.8 over the tri3 and quad4 shells, a part being a connected region of one shell section's elements: `irregular_interior_node_ratio` (interior nodes of valence ≠ 4 over interior nodes, per part region, nodes on free, T-joint and part-boundary edges excluded; hole rings and the transition ring beyond them reported apart and not counted: holes below 30 mm three rings, 30–150 mm out to the washer edge and one more, at least three, over 150 mm none; limit 2 %, regions under 100 counted nodes judged by count, at most 2), `tria_adjacent_pairs`, `tria_on_plate_edge`, `curved_transition_nodes` (irregular nodes where the elements' normals are 3°–35° apart), `holes` (closed free-edge loops with the mesh outside, d = perimeter/π: odd rims, rims whose longest segment exceeds 1.2 × the shortest, washers of 30–150 mm holes with fewer than two rings out to 1.5–2 d) and `pass`"#,
+    params: r#"{"elements": [labels] (optional, default all), "bins": 10 (1..=1000), "profile"?: "hm-4.9"} — certified validity (det J > 0 everywhere), volume, and min/max/mean/worst/histogram per metric (angles in degrees; histograms over each metric's fixed range, out-of-range values in the end bins). With `profile`, the tri3 and quad4 shells counted as HyperMesh-aligned acceptance checks count them instead: `thresholds`, the eleven of HyperMesh's criteria 4.9 in order (Jacobian ≥ 0.7, aspect ≤ 5, skew ≤ 60°, warpage ≤ 15°, quad angles 45°–135°, taper ≤ 0.5 over quads; tria angles 20°–120°; edge length 7.5–20 millimetres over both), each {key, label, limit, minimum, failing, total}; `first_pass` (no shape threshold failed; lengths are counted, not charged); `gates`: `normal_consistency` (normals 170° or more apart across a shared edge within one planar cluster) and `shared_nodes` (unmerged node pairs in tiers of 0.1, 0.5, 1 and 2 millimetres, keyed le_0.1mm … le_2.0mm; in the 1 millimetre band slivers of one element apart from false connections), `pass` with no flip, no pair within 0.1 millimetre and no false connection. With `"profile": "mesh-6.8"`, the structured-shell checks of the training manual's §6.8 over the tri3 and quad4 shells, a part being a connected region of one shell section's elements: `irregular_interior_node_ratio` (interior nodes of valence ≠ 4 over interior nodes, per part region, nodes on free, T-joint and part-boundary edges excluded; hole rings and the transition ring beyond them reported apart and not counted: holes below 30 millimetres three rings, 30–150 millimetres out to the washer edge and one more, at least three, over 150 millimetres none; limit 2 %, regions under 100 counted nodes judged by count, at most 2), `tria_adjacent_pairs`, `tria_on_plate_edge`, `curved_transition_nodes` (irregular nodes where the elements' normals are 3°–35° apart), `holes` (closed free-edge loops with the mesh outside, d = perimeter/π: odd rims, rims whose longest segment exceeds 1.2 × the shortest, washers of 30–150 millimetre holes with fewer than two rings out to 1.5–2 d) and `pass`"#,
     form: Some(super::forms::QUALITY),
     kind: CommandKind::Model,
     requires: &[Requirement::Mesh],
@@ -106,6 +106,16 @@ pub const EXPORT_STL: CommandSpec = CommandSpec {
     kind: CommandKind::Session,
     requires: &[Requirement::Mesh],
     run: export_stl,
+};
+
+pub const EXPORT_VOL: CommandSpec = CommandSpec {
+    id: "mesh.export.vol",
+    label: "Export Netgen Mesh",
+    params: r#"{"path": "part.vol", "materials"?: ["core", "air"], "boundaries"?: ["outer", "joint"]} — writes a linear XY Tri3/Quad4 or 3D Tet4/Hex8 mesh in meters. A path without an extension receives .vol. The optional materials list names element sets that partition the mesh into domains. With no list, each cell takes its section material name, CAD body name, or default, in that order. Boundary sets name exterior or shared edges in 2D and faces in 3D. Other boundaries use qualified CAD names, default or interface. Replies {path, dimension, points, cells, facets, coordinate_unit, domains: [{number, name, source}]}. Source is element_set, section_material, cad_body, or unassigned."#,
+    form: Some(super::forms::EXPORT_VOL),
+    kind: CommandKind::Session,
+    requires: &[Requirement::Mesh],
+    run: export_vol,
 };
 
 pub const DELAUNAY_POINTS: CommandSpec = CommandSpec {
@@ -242,7 +252,7 @@ pub fn analytic_surfaces(shape: &fieldcraft_geometry::Shape) -> Vec<Option<Analy
     shape.projection_surfaces().unwrap_or_default().into_iter().map(|f| f.map(analytic_surface)).collect()
 }
 
-fn analytic_surface(f: fieldcraft_geometry::FaceSurface) -> AnalyticSurface {
+pub(crate) fn analytic_surface(f: fieldcraft_geometry::FaceSurface) -> AnalyticSurface {
     use fieldcraft_geometry::FaceSurface as F;
     match f {
         F::Plane { normal, point } => AnalyticSurface::Plane { normal, point },
@@ -314,6 +324,7 @@ pub(super) fn mesh_body(
         // The mesh depends on the geometry only, not on the order the kernel lists it in.
         let soup = CanonicalSoup::new(&input.mesh.positions, &input.mesh.triangles, &input.mesh.tri_face)?;
         let surface = BoundarySurface::new(&soup.positions, &soup.triangles, &soup.tri_face, &surface_options(p, &input.mesh)?)
+            .map_err(|e| super::hex::surface_body(&input, e, !several))
             .map_err(tet_boundary_error)?
             .smooth_inside(&smooth_faces(&soup.analytic(&analytic)));
         fieldcraft_model::progress::stage(&format!("{}: Delaunay", input.name), None, "");
@@ -689,6 +700,30 @@ fn export_stl(s: &mut Session, p: &Value) -> Result<Value> {
     // The file has no unit of its own: it is in the display length (the command's frame).
     let length = s.input_units().symbol(fieldcraft_model::units::Quantity::Length).to_string();
     Ok(json!({"path": path, "triangles": triangles, "bytes": bytes.len(), "units": {"length": length}}))
+}
+
+fn export_vol(s: &mut Session, p: &Value) -> Result<Value> {
+    let requested = super::path_param(p, "path")?;
+    let name = std::path::Path::new(requested);
+    if matches!(requested.rsplit(std::path::is_separator).next(), None | Some("" | "." | "..")) {
+        return Err(EngineError::invalid("path", "choose a file name"));
+    }
+    let destination = match name.extension() {
+        None => format!("{requested}.vol"),
+        Some(ext) if ext.eq_ignore_ascii_case("vol") => requested.to_owned(),
+        _ => return Err(EngineError::invalid("path", "choose a .vol file")),
+    };
+    if destination.len() > fieldcraft_io::MAX_PATH_LEN {
+        return Err(EngineError::invalid("path", "the output path is too long"));
+    }
+    let path = s.checked_path(&destination, fieldcraft_io::roots::Access::Write)?;
+    let file = std::path::Path::new(&path);
+    let materials: Vec<String> = super::opt(p, "materials")?.unwrap_or_default();
+    let boundaries: Vec<String> = super::opt(p, "boundaries")?.unwrap_or_default();
+    let summary = fieldcraft_io::vol::write(file, &s.model, &materials, &boundaries)?;
+    Ok(json!({
+        "path": path, "dimension": summary.dimension, "points": summary.points, "cells": summary.cells, "facets": summary.facets, "coordinate_unit": "m", "domains": summary.domains
+    }))
 }
 
 /// The `bins` parameter of `mesh.quality` and `mesh.verify` (default 10; the report checks
@@ -1127,6 +1162,34 @@ fn surface_check(s: &mut Session, p: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn export_vol_keeps_coordinates_in_meters_and_leaves_the_model_unchanged() {
+        let dir = crate::tests::TempDir::new();
+        let path = dir.path().join("mesh.vol");
+        let mut s = Session::default();
+        s.execute("model.units", &json!({"system": "mm-t-s-N-MPa"})).unwrap();
+        for (label, xyz) in [(1, [0, 0, 0]), (2, [100, 0, 0]), (3, [0, 100, 0]), (4, [0, 0, 100])] {
+            s.execute("mesh.node.add", &json!({"label": label, "xyz": xyz})).unwrap();
+        }
+        s.execute("mesh.element.add", &json!({"label": 1, "kind": "tet4", "nodes": [1, 2, 3, 4]})).unwrap();
+
+        let journal = s.journal.len();
+        let reply = s.execute("mesh.export.vol", &json!({"path": dir.path().join("mesh")})).unwrap();
+        assert_eq!(reply["path"], path.to_str().unwrap());
+        assert!(s.execute("mesh.export.vol", &json!({"path": dir.path().join("mesh.stl")})).is_err());
+        assert_eq!(reply["coordinate_unit"], "m");
+        assert_eq!(reply["dimension"], 3);
+        assert_eq!(reply["facets"], 4);
+        assert_eq!(reply["domains"], json!([{"number": 1, "name": "default", "source": "unassigned"}]));
+        assert_eq!(s.journal.len(), journal);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("points\n4\n0e0 0e0 0e0\n1e-1 0e0 0e0\n"));
+
+        let rejected = s.execute("mesh.export.vol", &json!({"path": path, "materials": ["missing"]}));
+        assert!(rejected.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+
     #[test]
     fn export_stl_writes_the_skin_or_a_set() {
         let dir = std::env::temp_dir().join(format!("fieldcraft-stl-{}", std::process::id()));
@@ -1931,6 +1994,7 @@ mod tests {
                 diagonal: 3f64.sqrt(),
                 seeds: Vec::new(),
                 pieces: Vec::new(),
+                sheet: 0,
             };
             let error = super::mesh_body(None, &params, input, &CdtOptions::default(), &options, quality, false)
                 .err()
@@ -2021,6 +2085,138 @@ mod tests {
             assert!(edges.len() >= 5 && edges.iter().all(|e| names.iter().any(|n| n == e)), "{face}: {edges:?}");
         }
         assert_eq!(meshed, 2, "the top and bottom faces are flat and parallel to XY; the sides and hole are not");
+    }
+
+    #[test]
+    fn planar_polygon_body_set_resolves_checks_and_solves() {
+        for (kind, name, expected_body) in [("quad4", Some("Strip"), "Strip"), ("tri3", None, "Plane")] {
+            let mut s = Session::default();
+            let mut planar = json!({"polygon": [[0, 0], [10, 0], [10, 4], [0, 4]], "size": 1.0, "kind": kind});
+            if let Some(n) = name {
+                planar["name"] = json!(n);
+            }
+            let r = s.execute("mesh.planar", &planar).unwrap();
+            let count = r["elements"].as_u64().unwrap();
+
+            s.execute("model.set.create", &json!({"name": "whole_body", "geometry": [{"body": expected_body}]})).unwrap();
+            s.execute("model.set.create", &json!({"name": "whole_face", "geometry": [{"body": expected_body, "face": "area"}]})).unwrap();
+            let by_body = s.execute("model.set.resolve", &json!({"name": "whole_body"})).unwrap();
+            let by_face = s.execute("model.set.resolve", &json!({"name": "whole_face"})).unwrap();
+            let used_nodes: std::collections::BTreeSet<u32> = s.model.elements().values().flat_map(|e| e.nodes.iter().copied()).collect();
+            assert_eq!(by_body["elements"]["count"], count);
+            assert_eq!(by_body["nodes"]["count"], used_nodes.len());
+            assert_eq!(by_body, by_face);
+
+            for (cmd, params) in [
+                ("model.set.create", json!({"name": "left", "geometry": [{"body": expected_body, "edge": "e4"}]})),
+                ("model.set.create", json!({"name": "right", "geometry": [{"body": expected_body, "edge": "e2"}]})),
+                ("model.material.create", json!({"name": "Steel", "elastic": {"type": "isotropic", "young": 210000.0, "poisson": 0.3}})),
+                (
+                    "model.section.create",
+                    json!({"name": "plate", "set": "whole_body", "material": "Steel", "kind": {"type": "plane_stress", "thickness": 2.0}}),
+                ),
+                ("model.boundary_condition.create", json!({"name": "hold", "type": "fixed", "target": {"set": "left"}})),
+                ("model.load.create", json!({"name": "pull", "type": "traction", "set": "right", "vector": [10.0, 0.0, 0.0]})),
+                ("model.step.create", json!({"name": "Pull", "procedure": {"type": "static"}, "boundary_conditions": ["hold"], "loads": ["pull"]})),
+            ] {
+                s.execute(cmd, &params).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+            }
+            let check = s.execute("model.check", &json!({})).unwrap();
+            assert_eq!(check["ready"], true, "{check}");
+            assert_eq!(check["errors"], 0, "{check}");
+            let solved = s.execute("solve.static", &json!({})).unwrap();
+            let total = solved["reaction_total"][0].as_f64().unwrap();
+            assert!((total + 80.0).abs() < 1e-6, "{kind}: {solved}");
+
+            // A body that is genuinely absent from the mesh is still refused by resolve and check.
+            s.execute("model.set.create", &json!({"name": "missing", "geometry": [{"body": "Ghost"}]})).unwrap();
+            let err = s.execute("model.set.resolve", &json!({"name": "missing"})).unwrap_err().to_string();
+            assert!(err.contains("body Ghost is not on the mesh"), "{err}");
+            let check = s.execute("model.check", &json!({})).unwrap();
+            assert_eq!(check["ready"], false);
+            let msgs: Vec<String> = check["diagnostics"].as_array().unwrap().iter().map(|d| d["message"].as_str().unwrap().to_string()).collect();
+            assert!(msgs.iter().any(|m| m.contains("body Ghost is not on the mesh")), "{msgs:#?}");
+            assert!(msgs.iter().any(|m| m.contains("the mesh has no body Ghost")), "{msgs:#?}");
+
+            s.execute("mesh.tag.clear", &json!({})).unwrap();
+            let cleared = s.execute("model.set.resolve", &json!({"name": "whole_body"})).unwrap_err().to_string();
+            assert!(cleared.contains(&format!("body {expected_body} is not on the mesh (the mesh carries no geometry tags)")), "{cleared}");
+        }
+    }
+
+    #[test]
+    fn planar_design_body_face_body_set_resolves_checks_and_solves() {
+        use std::sync::Arc;
+
+        use fieldcraft_geometry::sample::{Plate, plate_design};
+        use fieldcraft_geometry::{FaceSurface, open_design};
+
+        let design = open_design(&plate_design(&Plate::default()).unwrap()).unwrap();
+        let body = &design.bodies[0];
+        let face = body
+            .faces()
+            .iter()
+            .zip(body.face_surfaces().unwrap())
+            .find(|(_, surface)| matches!(surface, Some(FaceSurface::Plane { normal, point }) if normal[2] > 0.5 && point[2] > 9.0))
+            .expect("plate design has a top XY-parallel face")
+            .0
+            .name
+            .clone();
+        let mut s = Session { design: Some(Arc::new(design)), ..Session::default() };
+
+        let r = s.execute("mesh.planar", &json!({"body": "Body1", "face": face, "tolerance": 0.2, "size": 4.0, "kind": "quad8"})).unwrap();
+
+        s.execute("model.set.create", &json!({"name": "body_set", "geometry": [{"body": "Body1"}]})).unwrap();
+        s.execute("model.set.create", &json!({"name": "face_set", "geometry": [{"body": "Body1", "face": face}]})).unwrap();
+        let by_body = s.execute("model.set.resolve", &json!({"name": "body_set"})).unwrap();
+        let by_face = s.execute("model.set.resolve", &json!({"name": "face_set"})).unwrap();
+        assert_eq!(by_body["elements"]["count"], r["elements"]);
+        assert_eq!(by_body["nodes"]["count"], r["nodes"]);
+        assert_eq!(by_body, by_face);
+
+        let max_x = s.model.nodes().values().map(|n| n.xyz[0]).fold(0.0_f64, f64::max);
+        let edges: Vec<String> = r["edges"].as_array().unwrap().iter().map(|e| e.as_str().unwrap().to_string()).collect();
+        let mut left_edge = None;
+        let mut right_edge = None;
+        for (idx, edge) in edges.iter().enumerate() {
+            let tmp = format!("edge_{idx}");
+            s.execute("model.set.create", &json!({"name": tmp, "geometry": [{"body": "Body1", "edge": edge}]})).unwrap();
+            let resolved = s.model.resolve_set(&tmp).unwrap();
+            if resolved.nodes.iter().all(|n| s.model.node(*n).unwrap().xyz[0].abs() < 1e-6) {
+                left_edge = Some(tmp);
+            } else if resolved.nodes.iter().all(|n| (s.model.node(*n).unwrap().xyz[0] - max_x).abs() < 1e-6) {
+                right_edge = Some(tmp);
+            }
+        }
+        let left_edge = left_edge.expect("x = 0 boundary edge");
+        let right_edge = right_edge.expect("x = width boundary edge");
+
+        for (cmd, params) in [
+            ("model.material.create", json!({"name": "Steel", "elastic": {"type": "isotropic", "young": 210000.0, "poisson": 0.3}})),
+            (
+                "model.section.create",
+                json!({"name": "plate", "set": "body_set", "material": "Steel", "kind": {"type": "plane_stress", "thickness": 10.0}}),
+            ),
+            ("model.boundary_condition.create", json!({"name": "hold", "type": "fixed", "target": {"set": left_edge}})),
+            ("model.load.create", json!({"name": "pull", "type": "traction", "set": right_edge, "vector": [10.0, 0.0, 0.0]})),
+            ("model.step.create", json!({"name": "Pull", "procedure": {"type": "static"}, "boundary_conditions": ["hold"], "loads": ["pull"]})),
+        ] {
+            s.execute(cmd, &params).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+        }
+
+        let check = s.execute("model.check", &json!({})).unwrap();
+        assert_eq!(check["ready"], true, "{check}");
+        assert_eq!(check["errors"], 0, "{check}");
+
+        let solved = s.execute("solve.static", &json!({})).unwrap();
+        let total = solved["reaction_total"][0].as_f64().unwrap();
+        // 10 MPa over depth 30 mm and thickness 10 mm = 3000 N.
+        assert!((total + 3000.0).abs() < 1e-4, "{solved}");
+
+        // Missing body refusal on a design-backed planar mesh.
+        s.execute("model.set.create", &json!({"name": "other", "geometry": [{"body": "OtherBody"}]})).unwrap();
+        let err = s.execute("model.set.resolve", &json!({"name": "other"})).unwrap_err().to_string();
+        assert!(err.contains("body OtherBody is not on the mesh"), "{err}");
     }
 }
 

@@ -123,7 +123,8 @@ pub fn with_steps(model: &Model, names: &[String]) -> Result<Model> {
     }
     let mut out = model.clone();
     let dropped: Vec<String> = model.steps().iter().map(|s| s.name.clone()).filter(|s| !names.contains(s)).collect();
-    for name in dropped {
+    // Last first: a step that continues from another goes before its predecessor.
+    for name in dropped.into_iter().rev() {
         out.remove_step(&name)?;
     }
     let idle: Vec<String> = out.equations().keys().filter(|e| out.steps().iter().all(|s| s.equations_off.contains(*e))).cloned().collect();
@@ -140,7 +141,7 @@ pub(crate) fn fluid_step(format: &'static str, step: &str) -> Error {
 
 /// Every writer's first check: the model has no fluid step.
 pub(crate) fn refuse_fluid(format: &'static str, model: &Model) -> Result<()> {
-    match model.steps().iter().find(|s| s.procedure.fluid_domain().is_some()) {
+    match model.steps().iter().find(|s| s.procedure.is_fluid()) {
         Some(step) => Err(fluid_step(format, &step.name)),
         None => Ok(()),
     }
@@ -167,6 +168,7 @@ pub(crate) fn unsupported(format: &'static str, items: BTreeSet<String>) -> Resu
 /// Heat transfer in a model, which no writer expresses yet: heat transfer and coupled
 /// temperature–displacement steps, temperature boundary conditions, heat loads, temperature
 /// fields and initial (temperature or stress) fields. Thermal material properties alone are left out of the decks (nothing uses them).
+/// Frictionless and cylindrical supports, which no writer expresses yet either.
 /// Electromagnetics, which no deck format describes: its steps, perfect conductors and the
 /// materials with electromagnetic properties.
 pub(crate) fn thermal_items(model: &Model) -> BTreeSet<String> {
@@ -185,6 +187,18 @@ pub(crate) fn thermal_items(model: &Model) -> BTreeSet<String> {
     for name in model.boundary_conditions().iter().filter(|(_, b)| b.is_electromagnetic()).map(|(n, _)| n) {
         out.insert(format!("boundary condition `{name}`: conductors (no deck format describes them)"));
     }
+    // Frictionless and cylindrical supports hold each node along directions of its own: written
+    // as per-node equations or local coordinate systems later; refused rather than dropped.
+    for (name, bc) in model.boundary_conditions().iter().filter(|(_, b)| b.holds_directions()) {
+        let kind = if matches!(bc, BoundaryCondition::Frictionless { .. }) { "frictionless" } else { "cylindrical" };
+        out.insert(format!("boundary condition `{name}`: {kind} supports (not written to decks yet; FieldCraft's own solvers take them)"));
+    }
+    for name in model.boundary_conditions().iter().filter(|(_, b)| b.is_magnetostatic()).map(|(n, _)| n) {
+        out.insert(format!("boundary condition `{name}`: prescribed magnetic potentials (no deck format describes them)"));
+    }
+    for (name, load) in model.loads().iter().filter(|(_, l)| l.is_magnetostatic()) {
+        out.insert(format!("load `{name}`: {} loads (no deck format describes them)", load.kind()));
+    }
     // A material's permittivity and permeability too: left out, a deck would drop them unsaid.
     for name in model.materials().iter().filter(|(_, m)| m.electromagnetic.is_some()).map(|(n, _)| n) {
         out.insert(format!("material `{name}`: electromagnetic properties (no deck format describes them)"));
@@ -198,15 +212,37 @@ pub(crate) fn thermal_items(model: &Model) -> BTreeSet<String> {
     out
 }
 
+/// Amplitudes, which no writer expresses yet: every load and boundary condition active in a step
+/// that follows one, named with it. A deck that dropped them would apply the loads in full from
+/// the start.
+pub(crate) fn amplitude_items(model: &Model) -> BTreeSet<String> {
+    let active = |name: &str, bc: bool| model.steps().iter().any(|s| if bc { s.boundary_conditions.contains(name) } else { s.loads.contains(name) });
+    let loads = model
+        .load_amplitudes()
+        .iter()
+        .filter(|(l, _)| active(l, false))
+        .map(|(l, a)| format!("load `{l}`: follows amplitude `{a}` (amplitudes are not written to decks yet)"));
+    let bcs = model
+        .boundary_condition_amplitudes()
+        .iter()
+        .filter(|(b, _)| active(b, true))
+        .map(|(b, a)| format!("boundary condition `{b}`: follows amplitude `{a}` (amplitudes are not written to decks yet)"));
+    loads.chain(bcs).collect()
+}
+
 /// The concentrated loads of a set of active loads: the resolved nodal values of every force,
-/// traction (degrees of freedom 1–3) and moment (4–6), summed per node and degree of freedom so
+/// traction, hydrostatic pressure, bearing load and remote load (degrees of freedom 1–3) and
+/// moment (4–6), summed per node and degree of freedom so
 /// loads sharing a node add up; zero sums are left out.
 pub fn concentrated_loads<'a>(model: &Model, r: &Resolved, active: impl IntoIterator<Item = &'a String>) -> BTreeMap<(u32, u8), f64> {
     let mut out: BTreeMap<(u32, u8), f64> = BTreeMap::new();
     for name in active {
         let first_dof = match model.load(name) {
             Some(Load::Moment { .. }) => 4,
-            Some(Load::Force { .. } | Load::Traction { .. }) => 1,
+            // Hydrostatic, bearing and remote loads resolve to nodal forces, as tractions do.
+            Some(
+                Load::Force { .. } | Load::Traction { .. } | Load::HydrostaticPressure { .. } | Load::BearingLoad { .. } | Load::RemoteLoad { .. },
+            ) => 1,
             _ => continue,
         };
         for (node, v) in r.nodal_loads.get(name).map(Vec::as_slice).unwrap_or_default() {

@@ -9,8 +9,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::connector::axis_zero;
 use crate::loads::Distribution;
 use crate::{BoundaryCondition, Elastic, ElementKind, Error, Extent, FluidDomain, Load, Model, Procedure, Result, SectionKind, Target};
+
+/// Phrase starting the warning and refusal for contact in a linear static step, matched by UI
+/// quick-fixes to offer switching the step to nonlinear static.
+pub const CONTACT_LINEAR_STEP_HINT: &str = "contact needs a nonlinear static step";
 
 /// How serious a [`Diagnostic`] is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -79,10 +84,14 @@ pub struct Resolved {
     /// Every spring and dashpot at every node of its target (or between its two ends), by
     /// definition name, then node.
     pub springs: Vec<crate::ResolvedSpring>,
+    /// Every connector at every node of its target (or between its two ends), by definition name,
+    /// then node.
+    pub connectors: Vec<crate::ResolvedConnector>,
     /// The check's warnings (a resolved model has no errors).
     pub warnings: Vec<Diagnostic>,
-    /// How each element of a 2D section (plane stress, plane strain, axisymmetric) extends out
-    /// of its plane; empty for a model without 2D sections. A model is 2D or not as a whole.
+    /// How each element of a 2D section (plane stress, plane strain, axisymmetric, and the line
+    /// elements of an axisymmetric shell) extends out of its plane; empty for a model without 2D
+    /// sections. A model is 2D or not as a whole.
     pub planar: BTreeMap<u32, Extent>,
     /// Whether the model's axisymmetric sections carry twist (the hoop displacement as a third
     /// unknown); a model has it in all of them or in none.
@@ -103,14 +112,19 @@ impl Resolved {
         if self.planar.values().any(|e| *e == Extent::Revolved) { Some(Extent::Revolved) } else { self.planar.values().next().copied() }
     }
 
-    /// The edges of a set that belong to 2D elements: where a 2D model's surface loads act.
+    /// The edges of a set that belong to the elements of 2D sections (an axisymmetric shell
+    /// element's one edge is the element itself): where a 2D model's surface loads act.
     pub fn planar_edges(&self, set: &str) -> Vec<crate::ElementEdge> {
         self.sets.get(set).map(|s| s.edges.iter().filter(|e| self.planar.contains_key(&e.element)).copied().collect()).unwrap_or_default()
     }
 
-    /// The node labels point masses, springs and dashpots act on (repeats possible).
+    /// The node labels point masses, springs, dashpots and connectors act on (repeats possible).
     pub fn discrete_labels(&self) -> impl Iterator<Item = u32> + '_ {
-        self.masses.iter().map(|m| m.node).chain(self.springs.iter().flat_map(|s| std::iter::once(s.first).chain(s.second)))
+        self.masses
+            .iter()
+            .map(|m| m.node)
+            .chain(self.springs.iter().flat_map(|s| std::iter::once(s.first).chain(s.second)))
+            .chain(self.connectors.iter().flat_map(|c| std::iter::once(c.first).chain(c.second)))
     }
 
     /// The nodes a boundary condition, force or moment acts on.
@@ -124,9 +138,6 @@ impl Resolved {
 
 /// Labels listed in a message before it says how many more there are.
 const LISTED: usize = 5;
-
-/// A vector is parallel to an element's axis when the sine of the angle between them is below this.
-const PARALLEL: f64 = 1e-9; // unit-factors: the sine of an angle
 
 fn first_labels(labels: &[u32]) -> String {
     let shown: Vec<String> = labels.iter().take(LISTED).map(u32::to_string).collect();
@@ -198,18 +209,19 @@ impl Model {
     }
 
     /// The mesh nodes with rotational degrees of freedom: those of shells (2D elements that are
-    /// not `planar`: plane stress, plane strain or axisymmetric) and of beams. Reference points
-    /// rotate too.
+    /// not `planar`: plane stress, plane strain or axisymmetric) and of beams (`beam2`), which
+    /// includes the meridians of axisymmetric shells. Reference points rotate too.
     pub fn rotational_nodes(&self, planar: impl Fn(u32) -> bool) -> BTreeSet<u32> {
         self.elements
             .iter()
-            .filter(|(l, e)| (e.kind.dimension() == 2 && !planar(**l)) || e.kind == ElementKind::Beam2)
+            .filter(|(l, e)| (e.kind.dimension() == 2 && !planar(**l)) || matches!(e.kind, ElementKind::Beam2 | ElementKind::Beam3))
             .flat_map(|(_, e)| e.nodes.iter().copied())
             .collect()
     }
 
     /// The mesh nodes with rotational degrees of freedom under the model's own sections: those of
-    /// shells and beams, not of plane stress, plane strain or axisymmetric elements.
+    /// shells and beams (`beam2`, and so axisymmetric shells), not of plane stress, plane strain or
+    /// axisymmetric elements.
     pub fn rotating_nodes(&self) -> BTreeSet<u32> {
         let planar: BTreeSet<u32> = self
             .sections
@@ -221,7 +233,7 @@ impl Model {
         self.rotational_nodes(|l| planar.contains(&l))
     }
 
-    fn analyze(&self) -> (Resolved, Vec<Diagnostic>) {
+    pub(crate) fn analyze(&self) -> (Resolved, Vec<Diagnostic>) {
         let mut d = Diagnostics::default();
         let mut resolved = Resolved::default();
         let shown = self.display_units.clone().unwrap_or_default();
@@ -232,8 +244,8 @@ impl Model {
 
         // A model of fluid steps alone needs no mesh: its domains carry their own grid; one of
         // point masses, springs and dashpots alone is its own mesh.
-        let fluid_only = !self.steps.is_empty() && self.steps.iter().all(|s| s.procedure.fluid_domain().is_some());
-        if self.elements.is_empty() && !fluid_only && self.masses.is_empty() && self.springs.is_empty() {
+        let fluid_only = !self.steps.is_empty() && self.steps.iter().all(|s| s.procedure.is_fluid());
+        if self.elements.is_empty() && !fluid_only && self.masses.is_empty() && self.springs.is_empty() && self.connectors.is_empty() {
             d.error("model", "the mesh has no elements");
         }
         // Sets.
@@ -244,8 +256,7 @@ impl Model {
             }
             if r.is_empty() {
                 // Name what it lists that the mesh lacks: a face the design renamed or lost.
-                let gone: Vec<String> =
-                    set.geometry.iter().filter(|g| self.classification.tags_selected_by(g).is_empty()).map(|g| g.to_string()).collect();
+                let gone: Vec<String> = set.geometry.iter().filter(|g| !self.classification.has_set_tags(g)).map(|g| g.to_string()).collect();
                 let message = if gone.is_empty() {
                     "resolves to nothing on the current mesh".to_string()
                 } else {
@@ -309,15 +320,19 @@ impl Model {
                 | SectionKind::Composite { .. }
                 | SectionKind::PlaneStress { .. }
                 | SectionKind::PlaneStrain { .. }
+                | SectionKind::GeneralizedPlaneStrain { .. }
                 | SectionKind::Axisymmetric { .. } => k.dimension() == 2,
-                SectionKind::Beam { .. } => k == ElementKind::Beam2,
+                SectionKind::Beam { .. } => matches!(k, ElementKind::Beam2 | ElementKind::Beam3),
+                SectionKind::AxisymmetricShell { .. } => k == ElementKind::Beam2,
                 SectionKind::Rod { .. } => matches!(k, ElementKind::Rod2 | ElementKind::Rod3),
             };
             // The linear element with an incompatible-modes formulation for this kind of section.
-            let incompatible_kind = if sec.kind.is_planar() { ElementKind::Quad4 } else { ElementKind::Hex8 };
+            let incompatible_kind = if sec.kind.is_continuum_2d() { ElementKind::Quad4 } else { ElementKind::Hex8 };
             let mut wrong = Vec::new();
             let mut not_hex8 = Vec::new();
             let mut along = Vec::new();
+            let mut shear_rigid_beam3 = Vec::new();
+            let mut folded = Vec::new();
             let mut taken: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
             for &e in &r.elements {
                 let Some(el) = self.elements.get(&e) else { continue };
@@ -327,10 +342,15 @@ impl Model {
                 if sec.formulation.incompatible_modes && el.kind != incompatible_kind {
                     not_hex8.push(e);
                 }
-                if let SectionKind::Beam { orientation, .. } = sec.kind
-                    && self.parallel_to_axis(&el.nodes, orientation)
-                {
-                    along.push(e);
+                if let SectionKind::Beam { orientation, .. } = sec.kind {
+                    match self.axis_problem(&el.nodes, orientation) {
+                        Some(crate::AxisProblem::Parallel) => along.push(e),
+                        Some(crate::AxisProblem::Folded) => folded.push(e),
+                        _ => {}
+                    }
+                }
+                if el.kind == ElementKind::Beam3 && !sec.formulation.beam_theory.is_timoshenko() {
+                    shear_rigid_beam3.push(e);
                 }
                 match owner.get(&e) {
                     Some(other) => taken.entry(other).or_default().push(e),
@@ -357,6 +377,15 @@ impl Model {
             if !along.is_empty() {
                 d.error(&subject, format!("the orientation vector is parallel to elements {}", first_labels(&along)));
             }
+            if !folded.is_empty() {
+                d.error(&subject, format!("elements {}: {}", first_labels(&folded), crate::AxisProblem::Folded));
+            }
+            if !shear_rigid_beam3.is_empty() {
+                d.error(
+                    &subject,
+                    format!("beam3 elements {} are Timoshenko beams: the Euler-Bernoulli theory is for beam2 only", first_labels(&shear_rigid_beam3)),
+                );
+            }
             for (other, labels) in taken {
                 d.error(&subject, format!("elements {} are also in section `{other}`", first_labels(&labels)));
             }
@@ -366,7 +395,23 @@ impl Model {
                 }
             }
         }
-        let unsectioned: Vec<u32> = self.elements.keys().filter(|e| !owner.contains_key(e)).copied().collect();
+        // A finite-volume region's cells are its grid: they need no section (no solid behaviour applies to them).
+        let fluid_cells: std::collections::BTreeSet<u32> = self
+            .fluid_regions
+            .values()
+            .flat_map(|r| {
+                if r.bodies.is_empty() {
+                    self.elements
+                        .iter()
+                        .filter(|(_, e)| matches!(e.kind, ElementKind::Hex8 | ElementKind::Wedge6))
+                        .map(|(l, _)| *l)
+                        .collect::<Vec<u32>>()
+                } else {
+                    r.bodies.iter().flat_map(|b| self.body_elements(b)).collect()
+                }
+            })
+            .collect();
+        let unsectioned: Vec<u32> = self.elements.keys().filter(|e| !owner.contains_key(e) && !fluid_cells.contains(e)).copied().collect();
         if !unsectioned.is_empty() {
             d.error("model", format!("elements {} have no section", first_labels(&unsectioned)));
         }
@@ -379,16 +424,20 @@ impl Model {
             .find_map(|s| {
                 let why = match s.procedure {
                     Procedure::Frequency { .. } => "extracts frequencies",
+                    Procedure::Harmonic(_) => "is a harmonic response",
                     Procedure::ExplicitDynamic(_) => "is dynamic",
                     Procedure::HeatTransfer { transient: Some(_) } => "is transient heat transfer",
+                    Procedure::ImplicitDynamic(_) => "is implicit dynamic",
                     Procedure::Static {}
                     | Procedure::Buckle { .. }
                     | Procedure::NonlinearStatic(_)
                     | Procedure::Fluid { .. }
+                    | Procedure::FluidFv(_)
                     | Procedure::HeatTransfer { transient: None }
                     | Procedure::CoupledTemperatureDisplacement {}
                     | Procedure::Cavity { .. }
-                    | Procedure::Driven { .. } => {
+                    | Procedure::Driven { .. }
+                    | Procedure::Magnetostatic {} => {
                         return None;
                     }
                 };
@@ -422,16 +471,37 @@ impl Model {
                 }
             }
         }
+        if let Some(s) = self.steps.iter().find(|s| s.procedure.is_magnetostatic()) {
+            for (name, section) in self.sections() {
+                if !matches!(section.kind, SectionKind::PlaneStress { .. } | SectionKind::PlaneStrain { .. }) {
+                    d.error(
+                        format!("section `{name}`"),
+                        format!(
+                            "magnetostatic steps use plane stress or plane strain sections (docs/rfc/0004-magnetostatics.md); step `{}` is magnetostatic",
+                            s.name
+                        ),
+                    );
+                }
+            }
+        }
         for (n, b) in self.boundary_conditions.iter().filter(|(_, b)| b.is_electromagnetic()) {
+            let layer = matches!(b, BoundaryCondition::MatchedLayer { .. });
             if let Some(set) = b.target().set()
-                && resolved.sets.get(set).is_some_and(|r| r.faces.is_empty())
+                && let Some(r) = resolved.sets.get(set)
             {
-                d.error(format!("boundary condition `{n}`"), format!("set `{set}` has no element faces for the {} to lie on", em_kind(b)));
+                if layer && r.elements.is_empty() {
+                    d.error(format!("boundary condition `{n}`"), format!("set `{set}` has no elements for the matched layer to fill"));
+                } else if !layer && r.faces.is_empty() {
+                    d.error(
+                        format!("boundary condition `{n}`"),
+                        format!("set `{set}` has no element faces for the {} to lie on", b.em_kind().unwrap_or("conductor")),
+                    );
+                }
             }
             for s in self.steps.iter().filter(|s| s.boundary_conditions.contains(n) && !s.procedure.is_electromagnetic()) {
                 d.warning(
                     format!("boundary condition `{n}`"),
-                    format!("is a {}, which has no effect in {} step `{}`", em_kind(b), s.procedure.name(), s.name),
+                    format!("is a {}, which has no effect in {} step `{}`", b.em_kind().unwrap_or("conductor"), s.procedure.name(), s.name),
                 );
             }
         }
@@ -544,12 +614,18 @@ impl Model {
         // a coupling's reference node has six degrees of freedom wherever it is (the solver gives a
         // node of no element those its constraints need; one of solids it refuses by name)
         let references: BTreeSet<u32> = self.couplings.values().filter_map(|c| c.reference_node).collect();
+        let rp_labels = std::cell::OnceCell::new();
         let has_rotations = |t: &Target| match t {
             Target::ReferencePoint(_) => true,
             Target::Set(s) => {
                 let rotational = rotational.get_or_init(|| self.rotational_nodes(|l| resolved.planar.contains_key(&l)));
                 set_of(s).nodes.iter().any(|n| rotational.contains(n) || references.contains(n))
             }
+        };
+        let node_has_rotations = |n: u32| {
+            rp_labels.get_or_init(|| resolved.reference_point_nodes.values().copied().collect::<BTreeSet<u32>>()).contains(&n)
+                || references.contains(&n)
+                || rotational.get_or_init(|| self.rotational_nodes(|l| resolved.planar.contains_key(&l))).contains(&n)
         };
 
         // Boundary conditions.
@@ -566,10 +642,21 @@ impl Model {
             {
                 d.warning(&subject, format!("{target} has only solid-element nodes, which have no rotations to prescribe"));
             }
+            // A frictionless support holds the normal of element faces (2D models: element edges).
+            if let BoundaryCondition::Frictionless { target: Target::Set(s) } = bc
+                && !set_of(s).nodes.is_empty()
+                && set_of(s).faces.is_empty()
+                && resolved.planar_edges(s).is_empty()
+            {
+                d.error(&subject, format!("set `{s}` has no element faces (or 2D element edges) whose normal a frictionless support holds"));
+            }
         }
 
-        // Point masses, springs and dashpots.
-        let (masses, springs) = self.resolve_discrete(&resolved, &mut d, &has_rotations);
+        // Point masses, springs, dashpots and connectors.
+        let (masses, springs, connectors) = self.resolve_discrete(&resolved, &mut d, &has_rotations, &node_has_rotations);
+        resolved.masses = masses;
+        resolved.springs = springs;
+        resolved.connectors = connectors;
 
         // Loads.
         let mut nodal_loads = BTreeMap::new();
@@ -588,6 +675,9 @@ impl Model {
                 }
                 Load::Pressure { set, .. } if set_of(set).faces.is_empty() && resolved.planar_edges(set).is_empty() => {
                     d.error(&subject, format!("set `{set}` has no element faces (or 2D element edges) to press on"))
+                }
+                Load::CurrentDensity { set, .. } if set_of(set).elements.is_empty() => {
+                    d.error(&subject, format!("set `{set}` has no elements to carry the current"))
                 }
                 Load::BodyForce { set, .. } if set_of(set).elements.is_empty() => d.error(&subject, format!("set `{set}` has no elements")),
                 Load::PressureField { faces } => {
@@ -630,11 +720,17 @@ impl Model {
                             ),
                         );
                     }
+                    let curved: Vec<u32> =
+                        elements.iter().copied().filter(|e| self.elements.get(e).is_some_and(|el| el.kind == ElementKind::Beam3)).collect();
+                    if !curved.is_empty() {
+                        d.error(&subject, format!("a pipe pressure on beam3 elements ({}) is not supported yet: beam2 only", first_labels(&curved)));
+                    }
                 }
                 _ => {}
             }
             if resolved.is_planar() {
-                Self::check_planar_load(load, resolved.extent(), resolved.twist, &subject, &mut d);
+                let generalized = load.reference_point().is_some_and(|p| self.sections.values().any(|s| s.reference_point.as_deref() == Some(p)));
+                Self::check_planar_load(load, resolved.extent(), resolved.twist, generalized, &subject, &mut d);
             }
         }
 
@@ -642,6 +738,7 @@ impl Model {
         if self.steps.is_empty() {
             d.error("model", NO_STEP);
         }
+        let all_grounded = std::cell::OnceCell::new();
         let idle: BTreeSet<&str> = self.idle_steps().map(|s| s.name.as_str()).collect();
         for s in &self.steps {
             let subject = format!("step `{}`", s.name);
@@ -663,14 +760,14 @@ impl Model {
                 .boundary_conditions
                 .iter()
                 .filter_map(|b| self.boundary_conditions.get(b))
-                .any(|b| (1..=6).any(|dof| b.value(dof).is_some_and(|v| v != 0.0)));
+                .any(|b| (1..=6).any(|dof| b.value(dof).is_some_and(|v| v != 0.0)) || (b.holds_directions() && b.drives()));
             for set in s.procedure.sets() {
                 if set_of(set).nodes.is_empty() {
                     d.error(&subject, format!("set `{set}` has no nodes"));
                 }
             }
             // A fluid step writes its flow fields always and lists no output.
-            if s.procedure.fluid_domain().is_none() {
+            if !s.procedure.is_fluid() {
                 if s.output.is_empty() {
                     d.warning(&subject, "requests no output, so it writes no results");
                 }
@@ -678,15 +775,64 @@ impl Model {
                     d.warning(&subject, format!("requests {}, which a {} step does not compute", v.name(), s.procedure.name()));
                 }
             }
+            // Sources drive driven steps only (a cavity step says it ignores its loads).
+            if !s.procedure.is_electromagnetic() {
+                for l in s.loads.iter().filter(|l| self.loads.get(*l).is_some_and(Load::is_electromagnetic)) {
+                    d.error(
+                        &subject,
+                        format!("load `{l}` is an electromagnetic source, which drives driven steps only, not a {} step", s.procedure.name()),
+                    );
+                }
+            }
             match &s.procedure {
-                Procedure::Static {} | Procedure::NonlinearStatic(_) | Procedure::Buckle { .. } => {
+                Procedure::Static {} => {
                     if s.loads.is_empty() && !prescribes_motion {
+                        d.warning(&subject, "nothing loads the model in this step");
+                    }
+                    if !self.contacts.is_empty() {
+                        d.warning(
+                            &subject,
+                            format!("{CONTACT_LINEAR_STEP_HINT}: change step `{}`'s procedure (one increment is enough for small sliding)", s.name),
+                        );
+                    }
+                }
+                Procedure::Buckle { .. } => {
+                    if s.loads.is_empty() && !prescribes_motion {
+                        d.warning(&subject, "nothing loads the model in this step");
+                    }
+                    if !self.contacts.is_empty() {
+                        d.warning(
+                            &subject,
+                            "this model has contacts, which buckling steps do not carry: solve a nonlinear static or explicit dynamic step, or remove the contacts",
+                        );
+                    }
+                }
+                Procedure::NonlinearStatic(n) => {
+                    if s.loads.is_empty() && !prescribes_motion && n.continues_from.is_none() {
                         d.warning(&subject, "nothing loads the model in this step");
                     }
                 }
                 Procedure::Frequency { .. } => {
                     if !s.loads.is_empty() {
                         d.warning(&subject, "loads have no effect on natural frequencies");
+                    }
+                    if !self.contacts.is_empty() {
+                        d.warning(
+                            &subject,
+                            "this model has contacts, which frequency steps do not carry: solve a nonlinear static or explicit dynamic step, or remove the contacts",
+                        );
+                    }
+                }
+                // The loads drive the response; the boundary conditions hold at zero.
+                Procedure::Harmonic(_) => {
+                    if s.loads.is_empty() {
+                        d.warning(&subject, "nothing loads the model in this step, so its response is zero");
+                    }
+                    if prescribes_motion {
+                        d.error(
+                            &subject,
+                            "a harmonic step holds its boundary conditions at zero: a prescribed motion (base excitation) is not supported yet",
+                        );
                     }
                 }
                 // A cavity's walls are its perfect conductors; loads and the other conditions do
@@ -698,12 +844,44 @@ impl Model {
                     for b in s.boundary_conditions.iter().filter(|b| self.boundary_conditions.get(*b).is_some_and(|c| !c.is_electromagnetic())) {
                         d.warning(&subject, format!("boundary condition `{b}` holds no electric field, so it has no effect in a cavity step"));
                     }
+                    // A closed cavity has nothing to absorb: its open faces are magnetic walls.
+                    for b in s.boundary_conditions.iter().filter(|b| {
+                        matches!(self.boundary_conditions.get(*b), Some(BoundaryCondition::Absorbing { .. } | BoundaryCondition::MatchedLayer { .. }))
+                    }) {
+                        d.warning(&subject, format!("boundary condition `{b}` absorbs a driven step's waves; a cavity step ignores it"));
+                    }
                     continue;
                 }
-                // The ports drive the field; loads and the conditions that hold no field do not act.
+                Procedure::Magnetostatic {} => {
+                    let bcs = s.boundary_conditions.iter().filter_map(|b| self.boundary_conditions.get(b));
+                    if !bcs.clone().any(BoundaryCondition::is_magnetostatic) {
+                        d.warning(&subject, "no magnetic-potential boundary condition is active, so the magnetic potential is undetermined");
+                    }
+                    for b in s
+                        .boundary_conditions
+                        .iter()
+                        .filter(|b| self.boundary_conditions.get(*b).is_some_and(|c| !(c.is_magnetostatic() || c.is_electromagnetic())))
+                    {
+                        d.warning(
+                            &subject,
+                            format!("boundary condition `{b}` holds no magnetic potential, so it has no effect in a magnetostatic step"),
+                        );
+                    }
+                    let driven = bcs.clone().any(|b| b.is_magnetostatic() && b.drives())
+                        || s.loads.iter().any(|l| self.loads.get(l).is_some_and(Load::is_magnetostatic))
+                        || self.sections.values().any(|sec| {
+                            self.materials.get(&sec.material).and_then(|m| m.electromagnetic.as_ref()).is_some_and(|e| e.magnetization != [0.0, 0.0])
+                        });
+                    if !driven {
+                        d.warning(&subject, "no current density, magnetization or non-zero magnetic potential is active, so the field is zero");
+                    }
+                    continue;
+                }
+                // Its ports or its sources drive the field; other loads and the conditions that
+                // hold no field do not act.
                 Procedure::Driven { .. } => {
-                    if !s.loads.is_empty() {
-                        d.warning(&subject, "loads have no effect on a driven electromagnetic step; its ports drive it");
+                    for l in s.loads.iter().filter(|l| self.loads.get(*l).is_some_and(|l| !l.is_electromagnetic())) {
+                        d.warning(&subject, format!("load `{l}` is no electromagnetic source, so it has no effect in a driven step"));
                     }
                     for b in s.boundary_conditions.iter().filter(|b| self.boundary_conditions.get(*b).is_some_and(|c| !c.is_electromagnetic())) {
                         d.warning(&subject, format!("boundary condition `{b}` holds no electric field, so it has no effect in a driven step"));
@@ -713,15 +891,33 @@ impl Model {
                         .iter()
                         .filter(|b| matches!(self.boundary_conditions.get(*b), Some(BoundaryCondition::WaveguidePort { .. })))
                         .count();
-                    if ports == 0 {
-                        d.error(&subject, "a driven step needs a waveguide port (a waveguide_port boundary condition) to drive it");
+                    let sources = s.loads.iter().any(|l| self.loads.get(l).is_some_and(Load::is_electromagnetic));
+                    if ports == 0 && !sources {
+                        d.error(
+                            &subject,
+                            "a driven step needs a waveguide port (a waveguide_port boundary condition) or a source (a dipole or plane_wave load) to drive it",
+                        );
+                    } else if ports > 0 && sources {
+                        d.error(&subject, "a driven step is driven by its waveguide ports or by its sources, not both (not supported yet)");
                     }
                     continue;
                 }
+                // The fluid region holds its own conditions: nothing structural applies to it.
+                Procedure::FluidFv(_) => continue,
                 Procedure::ExplicitDynamic(e) => {
                     let moves = e.initial_velocities.iter().any(|v| v.velocity.iter().any(|c| *c != 0.0));
                     if s.loads.is_empty() && !prescribes_motion && !moves {
                         d.warning(&subject, "nothing loads or moves the model in this step");
+                    }
+                }
+                // The loads act from the start; the boundary conditions hold at zero.
+                Procedure::ImplicitDynamic(i) => {
+                    let moves = i.initial_velocities.iter().any(|v| v.velocity.iter().any(|c| *c != 0.0));
+                    if s.loads.is_empty() && !moves {
+                        d.warning(&subject, "nothing loads or moves the model in this step");
+                    }
+                    if prescribes_motion {
+                        d.error(&subject, "an implicit dynamic step holds its boundary conditions at zero: a prescribed motion is not supported yet");
                     }
                 }
                 // The fluid domain holds its own conditions; nothing structural applies but the
@@ -748,13 +944,55 @@ impl Model {
             for l in s.loads.iter().filter(|l| self.loads.get(*l).is_some_and(|l| l.is_thermal() && !s.procedure.is_thermal())) {
                 d.warning(&subject, format!("heat load `{l}` has no effect in a {} step", s.procedure.name()));
             }
+            for l in s.loads.iter().filter(|l| self.loads.get(*l).is_some_and(|l| l.is_magnetostatic() && !s.procedure.is_magnetostatic())) {
+                d.warning(&subject, format!("current-density load `{l}` has no effect in a {} step", s.procedure.name()));
+            }
             // A free body is a natural case of transient dynamics (flight, impact); heat transfer
-            // has no rigid motion.
+            // has no rigid motion. Grounded rigid connectors or full 6-DOF grounded bushings
+            // also hold rigid body motion without a separate boundary condition, provided every
+            // structural component is connected to one.
             if s.procedure.is_structural()
                 && s.boundary_conditions.iter().filter_map(|b| self.boundary_conditions.get(b)).all(BoundaryCondition::is_thermal)
                 && !s.procedure.is_dynamic()
+                && !*all_grounded.get_or_init(|| self.all_components_grounded(&resolved))
             {
                 d.warning(&subject, "no boundary condition is active, so the model is free to move as a rigid body");
+            }
+        }
+        // Amplitudes are functions of the step time ([`crate::amplitudes`]): a step that applies
+        // its loads and prescribed values without a time refuses them rather than guess one.
+        for s in &self.steps {
+            let timeless = match &s.procedure {
+                Procedure::Static {}
+                | Procedure::NonlinearStatic(_)
+                | Procedure::Harmonic(_)
+                | Procedure::ImplicitDynamic(_)
+                | Procedure::Buckle { .. }
+                | Procedure::HeatTransfer { transient: None }
+                | Procedure::CoupledTemperatureDisplacement {}
+                | Procedure::Magnetostatic {} => true,
+                // Timed, or loads and prescribed values do not act.
+                Procedure::ExplicitDynamic(_)
+                | Procedure::HeatTransfer { transient: Some(_) }
+                | Procedure::Frequency { .. }
+                | Procedure::Cavity { .. }
+                | Procedure::Driven { .. }
+                | Procedure::Fluid { .. }
+                | Procedure::FluidFv(_) => false,
+            };
+            if !timeless {
+                continue;
+            }
+            let kind = if matches!(s.procedure, Procedure::HeatTransfer { .. }) { "steady heat_transfer" } else { s.procedure.name() };
+            let loads = s.loads.iter().filter_map(|l| self.load_amplitude(l).map(|a| ("load", l, a)));
+            let bcs = s.boundary_conditions.iter().filter_map(|b| self.boundary_condition_amplitude(b).map(|a| ("boundary condition", b, a)));
+            for (what, name, amplitude) in loads.chain(bcs) {
+                d.error(
+                    format!("step `{}`", s.name),
+                    format!(
+                        "{what} `{name}` follows amplitude `{amplitude}`, but a {kind} step has no time to evaluate it at: amplitudes act in explicit dynamic and transient heat transfer steps (leave the amplitude out here, or give a nonlinear step a load path)"
+                    ),
+                );
             }
         }
         let active_bcs: BTreeSet<&String> = self.steps.iter().flat_map(|s| &s.boundary_conditions).collect();
@@ -767,24 +1005,25 @@ impl Model {
         }
 
         resolved.nodal_loads = nodal_loads;
-        resolved.masses = masses;
-        resolved.springs = springs;
         let mut out = d.0;
         out.sort_by_key(|a| a.severity);
         (resolved, out)
     }
 
-    /// Point masses, springs and dashpots expanded to their nodes, reporting what cannot be
-    /// expanded.
+    /// Point masses, springs, dashpots and connectors expanded to their nodes, reporting what cannot
+    /// be expanded.
     fn resolve_discrete(
         &self,
         resolved: &Resolved,
         d: &mut Diagnostics,
         has_rotations: &dyn Fn(&Target) -> bool,
-    ) -> (Vec<crate::ResolvedMass>, Vec<crate::ResolvedSpring>) {
-        use crate::{Direction, ResolvedDirection, ResolvedMass, ResolvedSpring};
+        node_has_rotations: &dyn Fn(u32) -> bool,
+    ) -> (Vec<crate::ResolvedMass>, Vec<crate::ResolvedSpring>, Vec<crate::ResolvedConnector>) {
+        use crate::{ConnectorKind, Direction, ResolvedConnector, ResolvedDirection, ResolvedMass, ResolvedSpring};
+        let scale = self.coordinate_scale();
         let mut masses = Vec::new();
         let mut springs = Vec::new();
+        let mut connectors = Vec::new();
         let mut count = 0usize;
         let mut over = false;
         let mut take = |n: usize| {
@@ -891,14 +1130,122 @@ impl Model {
                 springs.push(ResolvedSpring { name: name.clone(), dashpot: s.is_dashpot(), first: a, second: b, direction, value: s.value() });
             }
         }
-        if over {
-            d.error("model", format!("point masses, springs and dashpots resolve to more than {} copies", crate::discrete::MAX_DISCRETE));
+        for (name, c) in &self.connectors {
+            let subject = format!("{} connector `{name}`", c.kind.label());
+            let first = resolved.target_nodes(&c.first);
+            if first.is_empty() {
+                d.error(&subject, format!("{} has no nodes", c.first));
+                continue;
+            }
+            let frame = match c.frame() {
+                Ok(f) => f,
+                Err(e) => {
+                    d.error(&subject, e.to_string());
+                    continue;
+                }
+            };
+            let stiffness = c.stiffness.unwrap_or([0.0; 6]);
+            let damping = c.damping.unwrap_or([0.0; 6]);
+            if resolved.is_planar() {
+                match c.kind {
+                    ConnectorKind::Cylindrical | ConnectorKind::Spherical | ConnectorKind::Planar => {
+                        d.error(
+                            &subject,
+                            format!("in a 2D model a {} connector requires 3D axes; use rigid, hinge, slider or bushing", c.kind.label()),
+                        );
+                    }
+                    ConnectorKind::Hinge if !axis_zero(frame[0][0]) || !axis_zero(frame[0][1]) => {
+                        d.error(&subject, "in a 2D model a hinge rotates about Z (set axis to [0, 0, 1])");
+                    }
+                    ConnectorKind::Slider if !axis_zero(frame[0][2]) => {
+                        d.error(&subject, "in a 2D model a slider's axis lies in the XY plane");
+                    }
+                    _ => {}
+                }
+                if frame.iter().any(|axis| !axis_zero(axis[2]) && (!axis_zero(axis[0]) || !axis_zero(axis[1]))) {
+                    d.error(&subject, "in a 2D model local axes stay in the XY plane or along Z");
+                }
+                for (i, axis) in frame.iter().enumerate() {
+                    if !resolved.twist && (stiffness[i] > 0.0 || damping[i] > 0.0) && !axis_zero(axis[2]) {
+                        d.error(&subject, "in a 2D model translational stiffness and damping lie in the XY plane");
+                        break;
+                    }
+                    if (stiffness[i + 3] > 0.0 || damping[i + 3] > 0.0) && (!axis_zero(axis[0]) || !axis_zero(axis[1])) {
+                        d.error(&subject, "in a 2D model rotational stiffness and damping act about Z");
+                        break;
+                    }
+                }
+            }
+            let pairs: Vec<(u32, Option<u32>)> = match &c.second {
+                None => first.iter().map(|n| (*n, None)).collect(),
+                Some(t) => {
+                    let second = resolved.target_nodes(t);
+                    if first.len() != 1 || second.len() != 1 {
+                        d.error(
+                            &subject,
+                            format!(
+                                "a two-point connector connects one node to one node; {} has {} and {t} has {} (use a vertex set or a reference point at each end)",
+                                c.first,
+                                first.len(),
+                                second.len()
+                            ),
+                        );
+                        continue;
+                    }
+                    match (first.first(), second.first()) {
+                        (Some(a), Some(b)) if a == b => {
+                            d.error(&subject, format!("both ends are node {a}"));
+                            continue;
+                        }
+                        (Some(a), Some(b)) => vec![(*a, Some(*b))],
+                        _ => continue,
+                    }
+                }
+            };
+            if c.needs_rotations() {
+                if let Some(missing) = pairs.iter().flat_map(|&(a, b)| std::iter::once(a).chain(b)).find(|&n| !node_has_rotations(n)) {
+                    d.error(&subject, format!("acts on rotations, and node {missing} has none; connect reference points (or shell and beam nodes)"));
+                    continue;
+                }
+            } else if c.kind == ConnectorKind::Spherical
+                && let Some(&(a, Some(b))) = pairs.first()
+                && !node_has_rotations(a)
+                && let (Some(xa), Some(xb)) = (self.label_xyz(a), self.label_xyz(b))
+                && !crate::connector::endpoints_coincide(xa, xb, scale)
+            {
+                d.error(
+                    &subject,
+                    "a non-coincident spherical connector needs rotations on `first`; connect a reference point (or beam or shell node) as `first`",
+                );
+            }
+            // The solver and the decks apply a bushing to the endpoint DOFs without a lever arm.
+            if c.kind == ConnectorKind::Bushing
+                && pairs.iter().any(|&(a, b)| {
+                    b.and_then(|b| Some((self.label_xyz(a)?, self.label_xyz(b)?)))
+                        .is_some_and(|(xa, xb)| !crate::connector::endpoints_coincide(xa, xb, scale))
+                })
+            {
+                d.error(
+                    &subject,
+                    "a two-point bushing acts on the endpoint DOFs without a lever arm and needs coincident endpoints (place both at the same point or ground it)",
+                );
+                continue;
+            }
+            if !take(pairs.len()) {
+                break;
+            }
+            for (a, b) in pairs {
+                connectors.push(ResolvedConnector { name: name.clone(), kind: c.kind, first: a, second: b, frame, stiffness, damping });
+            }
         }
-        (masses, springs)
+        if over {
+            d.error("model", format!("point masses, springs, dashpots and connectors resolve to more than {} copies", crate::discrete::MAX_DISCRETE));
+        }
+        (masses, springs, connectors)
     }
 
-    /// A force, moment or traction as nodal values (`None` for other loads), or why it cannot be
-    /// distributed.
+    /// A force, moment, traction, hydrostatic pressure, bearing load or remote load as nodal
+    /// values (`None` for other loads), or why it cannot be distributed.
     fn nodal_values(&self, load: &Load, r: &Resolved) -> std::result::Result<Option<Vec<(u32, [f64; 3])>>, String> {
         let scale = |v: [f64; 3], k: f64| v.map(|c| c * k);
         let (target, vector, distribution) = match load {
@@ -911,6 +1258,14 @@ impl Model {
                 }
                 let w = if faces.is_empty() { self.edge_weights(&edges, &r.planar) } else { self.surface_weights(faces) };
                 return Ok(Some(w.map_err(|e| e.to_string())?.into_iter().map(|(n, a)| (n, scale(*vector, a))).collect()));
+            }
+            Load::HydrostaticPressure { set, density, level, gravity, up } => {
+                return self.hydrostatic_values(set, *density, *level, *gravity, *up, r).map(Some);
+            }
+            Load::BearingLoad { set, origin, axis, force } => return self.bearing_values(set, *origin, *axis, *force, r).map(Some),
+            Load::RemoteLoad { set, point, force, moment } => {
+                let empty = ResolvedSet::default();
+                return self.remote_values(set, r.sets.get(set).unwrap_or(&empty), *point, *force, *moment).map(Some);
             }
             _ => return Ok(None),
         };
@@ -985,9 +1340,10 @@ impl Model {
         Ok(set.nodes.iter().map(|n| (*n, scale(share))).collect())
     }
 
-    /// The rules of a 2D model: one kind of 2D model (plane or axisymmetric) and nothing else but
-    /// trusses (plane models only), in the XY plane (x ≥ 0 when axisymmetric), elements numbered
-    /// counter-clockwise.
+    /// The rules of a 2D model: one kind of 2D model (plane or axisymmetric), nothing else but
+    /// trusses (plane models only) and the meridians of axisymmetric shells, in the XY plane (x ≥ 0
+    /// when axisymmetric), elements numbered counter-clockwise; a shell meridian has no area, so it
+    /// needs two distinct nodes, not both on the axis.
     fn check_planar(&self, r: &Resolved, d: &mut Diagnostics) {
         if !r.is_planar() {
             return;
@@ -996,12 +1352,17 @@ impl Model {
         // Trusses and beams join a plane model: its two in-plane translations per node, and the
         // rotation about Z at a beam's nodes.
         let line = |s: &crate::Section| matches!(s.kind, SectionKind::Rod { .. } | SectionKind::Beam { .. }) && !axisymmetric;
-        let others: Vec<&str> = self.sections.iter().filter(|(_, s)| !s.kind.is_planar() && !line(s)).map(|(n, _)| n.as_str()).collect();
+        let others: Vec<&str> = self
+            .sections
+            .iter()
+            .filter(|(_, s)| !s.kind.is_continuum_2d() && !line(s) && !matches!(s.kind, SectionKind::AxisymmetricShell { .. }))
+            .map(|(n, _)| n.as_str())
+            .collect();
         if !others.is_empty() {
             d.error(
                 "model",
                 format!(
-                    "2D sections (plane stress, plane strain, axisymmetric) and other sections ({}) cannot be mixed in one model yet",
+                    "2D sections (plane stress, plane strain, generalized plane strain, axisymmetric) and other sections ({}) cannot be mixed in one model yet",
                     others.join(", ")
                 ),
             );
@@ -1013,7 +1374,10 @@ impl Model {
         if twists(true) && twists(false) {
             d.error("model", "axisymmetric sections with and without twist cannot be mixed in one model");
         }
-        let (mut off_plane, mut negative_radius, mut clockwise) = (Vec::new(), Vec::new(), Vec::new());
+        if twists(true) && self.sections.values().any(|s| matches!(s.kind, SectionKind::AxisymmetricShell { .. })) {
+            d.error("model", "axisymmetric shells cannot be mixed with axisymmetric sections with twist yet (a shell node has no hoop displacement)");
+        }
+        let (mut off_plane, mut negative_radius, mut clockwise, mut on_axis): (Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>) = Default::default();
         for &label in r.planar.keys() {
             let Some(e) = self.elements.get(&label) else { continue };
             let xyz: Vec<[f64; 3]> = e.nodes.iter().filter_map(|n| self.nodes.get(n)).map(|n| n.xyz).collect();
@@ -1023,11 +1387,15 @@ impl Model {
             if axisymmetric && xyz.iter().any(|p| p[0] < 0.0) {
                 negative_radius.push(label);
             }
-            // Twice the signed area of the corner polygon (shoelace).
-            let corners = xyz.get(..e.kind.corner_count()).unwrap_or_default();
-            let area2: f64 = corners.iter().zip(corners.iter().cycle().skip(1)).map(|(a, b)| a[0] * b[1] - b[0] * a[1]).sum();
-            if !(area2 > 0.0) {
-                clockwise.push(label);
+            if e.kind.dimension() == 2 {
+                // Twice the signed area of the corner polygon (shoelace).
+                let corners = xyz.get(..e.kind.corner_count()).unwrap_or_default();
+                let area2: f64 = corners.iter().zip(corners.iter().cycle().skip(1)).map(|(a, b)| a[0] * b[1] - b[0] * a[1]).sum();
+                if !(area2 > 0.0) {
+                    clockwise.push(label);
+                }
+            } else if xyz.iter().all(|p| p[0] == 0.0) || xyz.first() == xyz.last() {
+                on_axis.push(label);
             }
         }
         for (name, sec) in self.sections.iter().filter(|(_, s)| line(s)) {
@@ -1075,12 +1443,34 @@ impl Model {
                 ),
             );
         }
+        if !on_axis.is_empty() {
+            d.error(
+                "model",
+                format!(
+                    "axisymmetric shell elements {} lie on the axis or have no length (a meridian element needs two different nodes, at most one of them at x = 0)",
+                    first_labels(&on_axis)
+                ),
+            );
+        }
     }
 
     /// A load in a 2D model: in the XY plane, and a rotation about the axis the model can carry.
     /// With twist the Z component of a force or traction is the hoop one (a ring force, a hoop
-    /// shear traction), and a moment is a torque about the Y axis.
-    fn check_planar_load(load: &Load, extent: Option<Extent>, twist: bool, subject: &str, d: &mut Diagnostics) {
+    /// shear traction), and a moment is a torque about the Y axis. `generalized`: the load acts
+    /// on a generalized plane strain section's reference point, which takes only the axial force
+    /// (Z) and moments about X and Y.
+    fn check_planar_load(load: &Load, extent: Option<Extent>, twist: bool, generalized: bool, subject: &str, d: &mut Diagnostics) {
+        if generalized {
+            let along = match load {
+                Load::Force { vector, .. } => vector[0] == 0.0 && vector[1] == 0.0,
+                Load::Moment { vector, .. } => vector[2] == 0.0,
+                _ => true,
+            };
+            if !along {
+                d.error(subject, "a generalized plane strain reference point takes an axial force along Z and moments about X and Y only");
+            }
+            return;
+        }
         let in_plane = match load {
             // With twist the Z component is the hoop one: a ring force or a hoop shear traction.
             Load::Force { vector, .. } | Load::Traction { vector, .. } => twist || vector[2] == 0.0,
@@ -1097,10 +1487,21 @@ impl Model {
                 true
             }
             Load::Pressure { .. } | Load::PressureField { .. } => true,
+            Load::HydrostaticPressure { .. } | Load::BearingLoad { .. } | Load::RemoteLoad { .. } => {
+                d.error(subject, format!("a {} is not supported in a 2D model yet", load.kind().replace('_', " ")));
+                true
+            }
             // A 2D model has no pipes, which the load's own check reports.
             Load::PipePressure { .. } => true,
+            // Electromagnetic steps refuse a 2D model on their own.
+            Load::Dipole { .. } | Load::PlaneWave { .. } => true,
             // Scalars.
-            Load::SurfaceFlux { .. } | Load::Convection { .. } | Load::Radiation { .. } | Load::HeatSource { .. } | Load::Temperature { .. } => true,
+            Load::SurfaceFlux { .. }
+            | Load::Convection { .. }
+            | Load::Radiation { .. }
+            | Load::HeatSource { .. }
+            | Load::CurrentDensity { .. }
+            | Load::Temperature { .. } => true,
             Load::Centrifugal { point, axis, .. } => {
                 let ok = if extent == Some(Extent::Revolved) {
                     axis[0] == 0.0 && axis[2] == 0.0 && point[0] == 0.0 && point[2] == 0.0
@@ -1121,22 +1522,139 @@ impl Model {
         }
     }
 
-    /// Whether a vector is parallel to the axis of a two-node element (or the element has no
-    /// length).
-    fn parallel_to_axis(&self, nodes: &[u32], v: [f64; 3]) -> bool {
-        let [Some(a), Some(b)] = [nodes.first(), nodes.get(1)].map(|n| n.and_then(|n| self.nodes.get(n))) else { return false };
-        let t = [b.xyz[0] - a.xyz[0], b.xyz[1] - a.xyz[1], b.xyz[2] - a.xyz[2]];
-        let c = [t[1] * v[2] - t[2] * v[1], t[2] * v[0] - t[0] * v[2], t[0] * v[1] - t[1] * v[0]];
-        let norm = |x: [f64; 3]| (x[0] * x[0] + x[1] * x[1] + x[2] * x[2]).sqrt();
-        !(norm(c) > PARALLEL * norm(t) * norm(v))
+    /// Whether a connector leaves no active rigid-body DOF free (in 3D, all 6 DOFs; in 2D planar,
+    /// both in-plane XY translations and rotation about Z, plus Z hoop translation when `twist`).
+    fn connector_restrains_all_dofs(c: &crate::ResolvedConnector, planar: bool, twist: bool) -> bool {
+        let locked = c.kind.locked_dofs();
+        if !planar {
+            return (0..6).all(|i| locked[i] || c.stiffness[i] > 0.0);
+        }
+        let mut xy_count = 0usize;
+        let mut z_rot_ok = false;
+        let mut z_tr_ok = !twist;
+        for (i, axis) in c.frame.iter().enumerate() {
+            if axis_zero(axis[2]) {
+                if locked[i] || c.stiffness[i] > 0.0 {
+                    xy_count += 1;
+                }
+            } else if axis_zero(axis[0]) && axis_zero(axis[1]) {
+                if locked[3 + i] || c.stiffness[3 + i] > 0.0 {
+                    z_rot_ok = true;
+                }
+                if twist && (locked[i] || c.stiffness[i] > 0.0) {
+                    z_tr_ok = true;
+                }
+            }
+        }
+        xy_count == 2 && z_rot_ok && z_tr_ok
     }
-}
 
-/// What an electromagnetic boundary condition is, for the check's messages.
-fn em_kind(b: &BoundaryCondition) -> &'static str {
-    match b {
-        BoundaryCondition::WaveguidePort { .. } => "waveguide port",
-        BoundaryCondition::PerfectConductor { .. } => "perfect conductor",
-        _ => "conductor",
+    /// Whether every structural component (elements, masses, springs, connectors, couplings, ties)
+    /// is connected via full rigid restraint to at least one fully grounded connector.
+    fn all_components_grounded(&self, resolved: &Resolved) -> bool {
+        let (planar, twist) = (resolved.is_planar(), resolved.twist);
+        let grounded: Vec<u32> = resolved
+            .connectors
+            .iter()
+            .filter(|c| c.second.is_none() && Self::connector_restrains_all_dofs(c, planar, twist))
+            .map(|c| c.first)
+            .collect();
+        if grounded.is_empty() {
+            return false;
+        }
+        let mut ids: BTreeMap<u32, usize> = BTreeMap::new();
+        let mut parent: Vec<usize> = Vec::new();
+        let id = |ids: &mut BTreeMap<u32, usize>, parent: &mut Vec<usize>, label: u32| -> usize {
+            *ids.entry(label).or_insert_with(|| {
+                let i = parent.len();
+                parent.push(i);
+                i
+            })
+        };
+        let find = |parent: &mut Vec<usize>, mut x: usize| -> usize {
+            while parent[x] != x {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            x
+        };
+        let union_pair = |ids: &mut BTreeMap<u32, usize>, parent: &mut Vec<usize>, a: u32, b: u32| {
+            let ia = id(ids, parent, a);
+            let ib = id(ids, parent, b);
+            let ra = find(parent, ia);
+            let rb = find(parent, ib);
+            parent[rb] = ra;
+        };
+        let union_all = |ids: &mut BTreeMap<u32, usize>, parent: &mut Vec<usize>, nodes: &[u32]| {
+            let Some(&first) = nodes.first() else { return };
+            let i0 = id(ids, parent, first);
+            let r0 = find(parent, i0);
+            for &n in &nodes[1..] {
+                let ik = id(ids, parent, n);
+                let rk = find(parent, ik);
+                parent[rk] = r0;
+            }
+        };
+        for el in self.elements.values() {
+            union_all(&mut ids, &mut parent, &el.nodes);
+        }
+        for m in &resolved.masses {
+            id(&mut ids, &mut parent, m.node);
+        }
+        for s in &resolved.springs {
+            id(&mut ids, &mut parent, s.first);
+            if let Some(b) = s.second {
+                id(&mut ids, &mut parent, b);
+            }
+        }
+        for c in &resolved.connectors {
+            id(&mut ids, &mut parent, c.first);
+            if let Some(b) = c.second {
+                id(&mut ids, &mut parent, b);
+                if Self::connector_restrains_all_dofs(c, planar, twist) {
+                    union_pair(&mut ids, &mut parent, c.first, b);
+                }
+            }
+        }
+        for c in self.couplings.values() {
+            if let (Some(&rp), Some(set)) = (resolved.reference_point_nodes.get(&c.reference_point), resolved.sets.get(&c.set))
+                && !set.nodes.is_empty()
+            {
+                let irp = id(&mut ids, &mut parent, rp);
+                let rp_id = find(&mut parent, irp);
+                for &n in &set.nodes {
+                    let in_id = id(&mut ids, &mut parent, n);
+                    let rn = find(&mut parent, in_id);
+                    parent[rn] = rp_id;
+                }
+            }
+        }
+        for t in self.ties.values() {
+            if let (Some(main), Some(sec)) = (resolved.sets.get(&t.main), resolved.sets.get(&t.secondary))
+                && let Some(&anchor) = main.nodes.first()
+                && !sec.nodes.is_empty()
+            {
+                union_all(&mut ids, &mut parent, &main.nodes);
+                let ia = id(&mut ids, &mut parent, anchor);
+                let r0 = find(&mut parent, ia);
+                for &n in &sec.nodes {
+                    let ik = id(&mut ids, &mut parent, n);
+                    let rk = find(&mut parent, ik);
+                    parent[rk] = r0;
+                }
+            }
+        }
+        if parent.is_empty() {
+            return false;
+        }
+        let grounded_roots: BTreeSet<usize> = grounded.into_iter().filter_map(|l| ids.get(&l).copied()).map(|i| find(&mut parent, i)).collect();
+        (0..parent.len()).all(|i| grounded_roots.contains(&find(&mut parent, i)))
+    }
+
+    /// What [`check_line_axis`](crate::check_line_axis) finds wrong with a line element's axis and
+    /// a section orientation along it: the same test the beam kernels make.
+    fn axis_problem(&self, nodes: &[u32], v: [f64; 3]) -> Option<crate::AxisProblem> {
+        let xyz = nodes.iter().map(|n| self.nodes.get(n).map(|n| n.xyz)).collect::<Option<Vec<_>>>()?;
+        crate::check_line_axis(&xyz, v).err()
     }
 }

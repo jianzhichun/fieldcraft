@@ -91,6 +91,7 @@ fn map(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => {
             let result = s.result(&step).ok_or_else(|| EngineError::invalid("step", format!("step `{}` has no current result", short(&step))))?;
+            result.on_mesh("model.initial_field.map")?;
             let StepResult::Implicit(result) = result.as_ref() else {
                 return Err(not_implicit(&step));
             };
@@ -221,6 +222,8 @@ fn values(r: &Implicit, stress: bool, frame: Option<usize>) -> Result<InitialFie
         (_, Implicit::Heat(_)) => Err(wrong("a heat transfer step")),
         (_, Implicit::Frequency(_) | Implicit::Buckling(_)) => Err(wrong("a frequency or buckling step")),
         (_, Implicit::Cavity(_)) => Err(wrong("a cavity step")),
+        (_, Implicit::Harmonic(_)) => Err(wrong("a harmonic step")),
+        (_, Implicit::Magnetostatic(_)) => Err(wrong("a magnetostatic step")),
     }
 }
 

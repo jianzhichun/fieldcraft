@@ -15,11 +15,13 @@
 //!    Everything after this works on these identities, never on coordinates.
 //! 2. **Interval assignment** over the edges of all cells together ([`super::interval`]): the
 //!    four edges along each direction of every cell are equal, so a count is the same on both
-//!    sides of every interface. Edges that run away from a curved face (radial lines off a hole,
-//!    the diagonal off a fillet) are then graded: the spacing at that end matches the spacing
-//!    along the curved face there and grows by at most [`GROWTH`] per element towards the target
-//!    size; their counts are reassigned with the grading's goals.
-//! 3. **Edges** are divided once, on the geometry, and their nodes belong to the edge.
+//!    sides of every interface, and an exact edge seed decides the count of its whole line of
+//!    edges ([`super::interval::Intervals::hold_tied`]). Edges that run away from a curved face
+//!    (radial lines off a hole, the diagonal off a fillet; not an arc of the hole itself, which
+//!    lies on the next cell's piece of it) are then graded: the spacing at that end matches the
+//!    spacing along the curved face there and grows by at most [`GROWTH`] per element towards the
+//!    target size; their counts are reassigned with the grading's goals.
+//! 3. **Edges** are divided once, along their exact curves, and their nodes belong to the edge.
 //! 4. **Faces** get one transfinite grid each (Gordon and Hall), from their four edges and
 //!    projected onto the face; an interface's grid is made once and both cells use its nodes.
 //! 5. **Cells** fill their interior by trivariate transfinite interpolation (Gordon and Thiel)
@@ -202,7 +204,7 @@ pub fn hex_mesh_swept_cells(cells: &[Cell], field: &dyn SizeField, opts: &HexOpt
             fieldcraft_model::progress::check()?;
             let prepared = match super::layered::prepare(&ctxs, setup) {
                 Ok(p) => p,
-                Err(e) if e.kind() == Some(crate::Kind::Limit) => return Err(e),
+                Err(e) if super::stops_dispatch(&e) => return Err(e),
                 Err(e) => {
                     last = Some(e);
                     continue;
@@ -218,7 +220,7 @@ pub fn hex_mesh_swept_cells(cells: &[Cell], field: &dyn SizeField, opts: &HexOpt
                         let interfaces = shared_faces(&mesh, &element_cell);
                         return Ok(CellsMesh { mesh, element_cell, blocks: Vec::new(), interfaces });
                     }
-                    Err(e) if e.kind() == Some(crate::Kind::Limit) => return Err(e),
+                    Err(e) if super::stops_dispatch(&e) => return Err(e),
                     Err(e) if e.kind() == Some(crate::Kind::Failed) => last = Some(e),
                     Err(e) => {
                         last = Some(e);
@@ -524,6 +526,7 @@ impl Topology {
                 }
             }
         }
+        ia.hold_tied();
         ia.solve()
     }
 
@@ -534,15 +537,17 @@ impl Topology {
         // The edges of every curved face, by the vertices they meet.
         let mut curved: Vec<[usize; 4]> = Vec::new();
         let mut curved_at: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        // The analytic surface of each curved face, and of the curved faces each edge lies on.
+        let mut surface: Vec<Option<Surface>> = Vec::new();
+        let mut lies_on: BTreeMap<usize, Vec<Surface>> = BTreeMap::new();
         for f in &self.faces {
             let Some(&(c, d, side)) = f.uses.first() else { continue };
-            let planar = cubes
-                .get(c)
-                .and_then(|q| q.faces.get(d))
-                .and_then(|r| r.get(side))
-                .and_then(|&bf| ctxs.get(c).and_then(|x| x.brep.faces.get(bf)))
-                .is_none_or(|bf| bf.plane.is_some());
-            if planar {
+            let Some(bf) =
+                cubes.get(c).and_then(|q| q.faces.get(d)).and_then(|r| r.get(side)).and_then(|&bf| ctxs.get(c).and_then(|x| x.brep.faces.get(bf)))
+            else {
+                continue;
+            };
+            if bf.plane.is_some() {
                 continue;
             }
             let mut es = [usize::MAX; 4];
@@ -554,8 +559,21 @@ impl Topology {
             for &v in &f.ring {
                 curved_at.entry(v).or_default().push(curved.len());
             }
+            if let Some(s) = bf.surface {
+                for &e in &es {
+                    lies_on.entry(e).or_default().push(s);
+                }
+            }
             curved.push(es);
+            surface.push(bf.surface);
         }
+        // A curved face that one of the edge's own meets smoothly at the vertex is the same
+        // surface going on in the next cell (the next piece of a hole): the edge lies on it.
+        let cos_smooth = libm::cos(super::brep::SMOOTH_ANGLE);
+        let continues = |e: usize, k: usize, x: P| -> bool {
+            let Some(n) = surface.get(k).copied().flatten().and_then(|s| s.normal(x)) else { return false };
+            lies_on.get(&e).is_some_and(|own| own.iter().any(|s| s.normal(x).is_some_and(|m| dot(m, n).abs() >= cos_smooth)))
+        };
         let spacing = |e: usize| -> f64 { self.edges.get(e).map_or(f64::INFINITY, |x| x.length / counts.get(e).copied().unwrap_or(1).max(1) as f64) };
         self.edges
             .iter()
@@ -563,8 +581,9 @@ impl Topology {
             .map(|(e, edge)| {
                 [edge.a, edge.b].map(|v| {
                     let mut best: Option<f64> = None;
-                    for face in curved_at.get(&v).map(Vec::as_slice).unwrap_or(&[]).iter().filter_map(|&k| curved.get(k)) {
-                        if face.contains(&e) {
+                    let x = self.vertices.get(v).copied();
+                    for (k, face) in curved_at.get(&v).map(Vec::as_slice).unwrap_or(&[]).iter().filter_map(|&k| Some((k, curved.get(k)?))) {
+                        if face.contains(&e) || x.is_some_and(|x| continues(e, k, x)) {
                             continue;
                         }
                         for &o in face {
@@ -580,11 +599,11 @@ impl Topology {
             .collect()
     }
 
-    /// The owner's polyline of an edge, from `a` to `b`.
+    /// The owner's polyline of an edge on its exact curve ([`Ctx::exact_edge_points`]), from `a` to `b`.
     fn polyline(&self, ctxs: &[Ctx], e: &Edge) -> Result<Vec<P>> {
         let (c, be, fwd) = e.owner;
         let ctx = ctxs.get(c).ok_or_else(|| Error::Failed("edge owner".into()))?;
-        let mut pts = ctx.brep.edge_points(be, fwd);
+        let mut pts = ctx.exact_edge_points(be, fwd);
         // The ends are the shared vertices.
         if let (Some(first), Some(a)) = (pts.first_mut(), self.vertices.get(e.a)) {
             *first = *a;
@@ -800,7 +819,7 @@ impl Builder<'_, '_, '_> {
             if shared == 1 { "" } else { "s" }
         )];
         let nodes = std::mem::take(&mut self.nodes);
-        Ok((Raw { nodes, hexes, description }, element_cell, blocks))
+        Ok((Raw { nodes, hexes, description, optimize_volume: true }, element_cell, blocks))
     }
 
     /// The nodes of edge `e` from vertex `u`.

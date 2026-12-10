@@ -54,20 +54,24 @@ pub struct HeatHistory {
     pub power: Vec<f64>,
 }
 
-/// A fan's or porous zone's flow and pressure over time (model units).
+/// A fan's, porous zone's or actuator disk's flow and pressure over time (model units).
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ZoneHistory {
     pub name: String,
-    /// Whether it is a fan (else a porous zone: a vent, grille, filter or plate).
+    /// Whether it is a fan (else a porous zone or actuator disk).
     pub fan: bool,
+    /// Whether it is an actuator disk (else a fan when `fan` is true, or a porous zone).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub actuator_disk: bool,
     /// One value per [`FluidResult::history_times`]: the volume flow through it (along its axis;
-    /// a fan's along its direction).
+    /// a fan's or actuator disk's along its thrust direction).
     pub flow: Vec<f64>,
     /// The static-pressure difference between the fluid cell layers just outside it (so it
     /// includes the wall friction over its thickness plus one cell): the drop across a porous
-    /// zone, the rise across a fan.
+    /// zone, the rise across a fan or actuator disk.
     pub pressure: Vec<f64>,
-    /// A fan's pressure rise from its curve at that time (empty for a porous zone).
+    /// A fan's pressure rise from its curve or an actuator disk's imposed pressure rise
+    /// `Δp = T / A_eff` at that time (empty for a porous zone).
     pub fan_rise: Vec<f64>,
     /// Its share of one zone of the whole model: ½ per symmetry plane it reaches, else 1.
     #[serde(default = "whole", skip_serializing_if = "is_whole")]
@@ -526,7 +530,15 @@ fn run_checkpointed(
     let mut zones: Vec<ZoneHistory> = setup
         .zones
         .iter()
-        .map(|z| ZoneHistory { name: z.name.clone(), fan: z.is_fan(), flow: Vec::new(), pressure: Vec::new(), fan_rise: Vec::new(), share: z.share })
+        .map(|z| ZoneHistory {
+            name: z.name.clone(),
+            fan: z.is_fan(),
+            actuator_disk: z.is_actuator_disk(),
+            flow: Vec::new(),
+            pressure: Vec::new(),
+            fan_rise: Vec::new(),
+            share: z.share,
+        })
         .collect();
     let (qs, ps) = (setup.volume_flow_scale(), setup.pressure_scale());
     let mut surface: Option<SurfaceHistory> = setup.surface.as_ref().map(|_| SurfaceHistory::default());
@@ -553,6 +565,13 @@ fn run_checkpointed(
         let initial = flow.forces()?;
         m.sample_observed(setup, flow, 0, Some(&mut validity), &initial)?;
     }
+    let live_time = |k: u64| k as f64 * setup.time_step;
+    fieldcraft_model::progress::live_set(|l| {
+        (l.time, l.end_time, l.steps, l.total_steps, l.cells) = (0.0, live_time(total), 0, total, flow.fluid_cells() as u64);
+        l.device = flow.name();
+    });
+    // Validity samples already reported as `max_mach`.
+    let mut mach_reported = 0usize;
     let mut sound = true;
     let mut k = 0u64;
     let mut last_event = 0;
@@ -628,20 +647,24 @@ fn run_checkpointed(
         }
         if k.is_multiple_of(64) || k == total {
             fieldcraft_model::progress::count(k as f64);
+            fieldcraft_model::progress::live_set(|l| (l.steps, l.time) = (k, live_time(k)));
         }
         let sampled = if force_sample { Some(two_step_forces(before, flow.forces()?)?) } else { None };
         if k.is_multiple_of(every) || k == total {
             history_times.push(k as f64 * setup.time_step);
             // The force sample of this step (read with the chunk: `force_sample` holds at every history sample).
             let wall_forces = sampled.as_deref().ok_or_else(|| Error::Invalid("a history sample without its wall forces".into()))?;
-            for (h, f) in forces.iter_mut().zip(wall_forces) {
+            for ((h, f), g) in forces.iter_mut().zip(wall_forces).zip(flow.groups()) {
                 h.push(f.map(|c| c * fs));
+                let id = g.body.as_ref().map_or_else(|| format!("force:{}", g.name), |b| format!("force:{b}/{}", g.name));
+                let magnitude = f.iter().map(|c| c * c).sum::<f64>().sqrt() * fs;
+                fieldcraft_model::progress::live_point(&id, &format!("Force on {}", g.name), Some("force"), live_time(k), magnitude);
             }
             if !zones.is_empty() {
                 for (h, z) in zones.iter_mut().zip(flow.zones()?) {
                     h.flow.push(z.flow * qs);
                     h.pressure.push(z.pressure * ps);
-                    if h.fan {
+                    if h.fan || h.actuator_disk {
                         h.fan_rise.push(z.fan_rise * ps);
                     }
                 }
@@ -662,6 +685,10 @@ fn run_checkpointed(
             out_frames.push(frame(setup, flow, k, &mut validity)?);
             next_frame += 1;
         }
+        for sample in validity.samples.iter().skip(mach_reported).filter(|s| !s.invalid) {
+            fieldcraft_model::progress::live_point("max_mach", "Largest local Mach number", None, live_time(sample.step), sample.mach_max);
+        }
+        mach_reported = validity.samples.len();
         if let Some(m) = monitor.as_mut()
             && m.samples_at(k)
         {
@@ -832,6 +859,15 @@ fn run_checkpointed(
     if validity.invalid_field_samples > 0 {
         warnings.push("some sampled fields were unusable; the numerical validity envelope is unassessed (see the backend guard or steady monitor for divergence)".into());
     }
+    for w in &warnings {
+        fieldcraft_model::progress::live_warn(live_time(k), w);
+    }
+    let reason = match steady.as_ref().map(|r| &r.reason) {
+        Some(StopReason::Steady) => "steady",
+        Some(StopReason::Diverged) => "diverged",
+        Some(StopReason::MaxTime) | None => "completed",
+    };
+    fieldcraft_model::progress::live_stop(reason, live_time(k), None);
     Ok(FluidResult {
         baffles: Box::new(flow.baffles()),
         port_properties: Some(crate::PortProperties { density: setup.density, specific_heat: setup.thermal.as_ref().map(|t| t.specific_heat) }),

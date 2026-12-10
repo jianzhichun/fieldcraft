@@ -1559,7 +1559,7 @@ pub fn read_limited(text: &str, preset: Preset, limits: Limits) -> Result<Read> 
             }
         };
         // sections, couplings and boundary conditions are named as their sets (each kind its own namespace)
-        out.model.add_section(&section, Section { set, material, kind, formulation }).map_err(|e| error(line, e.to_string()))?;
+        out.model.add_section(&section, Section { set, material, kind, formulation, reference_point: None }).map_err(|e| error(line, e.to_string()))?;
     }
 
     // The case control's named sets of grids (`$HMSET` type 18).

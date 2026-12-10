@@ -12,16 +12,27 @@
 //! T. W. Sederberg, *Computer Aided Geometric Design*, course notes, January 10, 2012,
 //! on Bernstein polynomials and their convex-hull property (author-hosted BYU copy:
 //! https://scholarsarchive.byu.edu/facpub/1/).
+//! Each interval cell is also tested with the interval Krawczyk operator, which excludes a
+//! cell whose Newton image misses it; this is what proves a point outside a straight or mildly
+//! curved element. R. Krawczyk, Newton-Algorithmen zur Bestimmung von Nullstellen mit
+//! Fehlerschranken, *Computing* 4 (1969) 187--201; R. E. Moore, R. B. Kearfott, M. J. Cloud,
+//! *Introduction to Interval Analysis*, SIAM 2009, chapter 8.
 //! All enclosure arithmetic rounds outward; subdivision is bounded in depth and work.
 //! Accepted points have a locally admissible Jacobian (except the pyramid's singular apex
 //! chart). This query check is not a proof of global element injectivity; mesh validity
 //! remains the model/mesher's responsibility.
 
-use crate::{Basis, Error, Result, dense::positive_inverse, shape::Shape};
+use crate::{
+    Basis, Error, Result,
+    dense::{inverse3, positive_inverse},
+    shape::Shape,
+};
 use fieldcraft_model::ElementKind;
 
 const RESIDUAL: f64 = 64.0 * f64::EPSILON;
-const INSIDE: f64 = 256.0 * f64::EPSILON;
+/// How far outside its reference element, in natural (or barycentric) coordinates, a point may
+/// be rounded and still count as inside.
+pub const INSIDE: f64 = 256.0 * f64::EPSILON;
 const ITERATIONS: usize = 32;
 const LINE_SEARCH: usize = 12;
 const EXCLUSION_BOXES: usize = 2048;
@@ -146,6 +157,19 @@ pub fn bounds(kind: ElementKind, xyz: &[[f64; 3]]) -> Result<Bounds> {
             }
             10
         }
+        ElementKind::Pyramid13 => {
+            // Enclose the complete collapsed cube. The signed quadratic weights can
+            // extend beyond every node, so the nodal bounding box is insufficient.
+            let weights = interval_weights(kind, [Interval { lo: -1.0, hi: 1.0 }, Interval { lo: -1.0, hi: 1.0 }, Interval { lo: 0.0, hi: 1.0 }]);
+            let mut position = [Interval::ZERO; 3];
+            for (node, weight) in local.iter().zip(weights) {
+                for axis in 0..3 {
+                    position[axis] = position[axis].add(node[axis].mul(weight));
+                }
+            }
+            controls[0] = position;
+            1
+        }
         ElementKind::Hex20 => {
             // At {-1,0,1}^3 every shape coefficient is an exactly represented dyadic.
             // Grid index is x + 3*y + 9*z. Convert each axis from values to controls.
@@ -226,7 +250,7 @@ pub fn locate(kind: ElementKind, xyz: &[[f64; 3]], point: [f64; 3], work: &mut W
         work.spend()?;
         let shape = basis.eval(natural);
         let (_, j) = geometry(&shape, coords);
-        if !(kind == ElementKind::Pyramid5 && natural[2] == 1.0) && positive_inverse(&j).is_none() {
+        if !(matches!(kind, ElementKind::Pyramid5 | ElementKind::Pyramid13) && natural[2] == 1.0) && positive_inverse(&j).is_none() {
             return Err(Error::Degenerate("path element has an invalid Jacobian at the queried node".into()));
         }
         return Ok(Some(Location { natural, shape }));
@@ -256,7 +280,7 @@ fn center(kind: ElementKind) -> [f64; 3] {
     match kind {
         ElementKind::Tet4 | ElementKind::Tet10 => [0.25; 3],
         ElementKind::Wedge6 => [1.0 / 3.0, 1.0 / 3.0, 0.0],
-        ElementKind::Pyramid5 => [0.0, 0.0, 0.25],
+        ElementKind::Pyramid5 | ElementKind::Pyramid13 => [0.0, 0.0, 0.25],
         _ => [0.0; 3],
     }
 }
@@ -266,7 +290,7 @@ fn inside(kind: ElementKind, xi: [f64; 3], tolerance: f64) -> bool {
     match kind {
         ElementKind::Tet4 | ElementKind::Tet10 => r >= -tolerance && s >= -tolerance && t >= -tolerance && r + s + t <= 1.0 + tolerance,
         ElementKind::Wedge6 => r >= -tolerance && s >= -tolerance && r + s <= 1.0 + tolerance && t.abs() <= 1.0 + tolerance,
-        ElementKind::Pyramid5 => t >= -tolerance && t <= 1.0 + tolerance && r.abs().max(s.abs()) <= 1.0 - t + tolerance,
+        ElementKind::Pyramid5 | ElementKind::Pyramid13 => t >= -tolerance && t <= 1.0 + tolerance && r.abs().max(s.abs()) <= 1.0 - t + tolerance,
         _ => xi.iter().all(|x| x.abs() <= 1.0 + tolerance),
     }
 }
@@ -421,6 +445,25 @@ fn interval_weights(kind: ElementKind, xi: [Interval; 3]) -> [Interval; 27] {
             }
             n[4] = t;
         }
+        ElementKind::Pyramid13 => {
+            let w = one.sub(t);
+            let base = [
+                one.sub(r.square()).mul(one.sub(s)).mul(w.square()).scale(0.5),
+                one.sub(s.square()).mul(one.add(r)).mul(w.square()).scale(0.5),
+                one.sub(r.square()).mul(one.add(s)).mul(w.square()).scale(0.5),
+                one.sub(s.square()).mul(one.sub(r)).mul(w.square()).scale(0.5),
+            ];
+            let mut apex = t;
+            for (i, corner) in crate::shape::HEX_CORNERS.iter().take(4).enumerate() {
+                let linear = one.add(r.scale(corner[0])).mul(one.add(s.scale(corner[1]))).mul(w).scale(0.25);
+                let side = linear.mul(t).scale(4.0);
+                n[5 + i] = base[i];
+                n[9 + i] = side;
+                n[i] = linear.sub(base[i].add(base[(i + 3) % 4]).add(side).scale(0.5));
+                apex = apex.sub(side.scale(0.5));
+            }
+            n[4] = apex;
+        }
         ElementKind::Hex8 | ElementKind::Hex20 => {
             for (i, node) in Basis::of(kind).nodes().iter().enumerate() {
                 let [a, b, c] = *node;
@@ -449,6 +492,265 @@ fn interval_weights(kind: ElementKind, xi: [Interval; 3]) -> [Interval; 27] {
     n
 }
 
+/// An interval with its derivatives in the three chart coordinates (forward mode).
+#[derive(Clone, Copy)]
+struct Dual {
+    v: Interval,
+    d: [Interval; 3],
+}
+
+impl Dual {
+    fn add(self, o: Dual) -> Dual {
+        Dual { v: self.v.add(o.v), d: [0, 1, 2].map(|a| self.d[a].add(o.d[a])) }
+    }
+
+    fn sub(self, o: Dual) -> Dual {
+        Dual { v: self.v.sub(o.v), d: [0, 1, 2].map(|a| self.d[a].sub(o.d[a])) }
+    }
+
+    fn mul(self, o: Dual) -> Dual {
+        Dual { v: self.v.mul(o.v), d: [0, 1, 2].map(|a| self.d[a].mul(o.v).add(self.v.mul(o.d[a]))) }
+    }
+
+    fn scale(self, f: f64) -> Dual {
+        Dual { v: self.v.scale(f), d: self.d.map(|x| x.scale(f)) }
+    }
+}
+
+/// Enclose both the world-relative position `F(xi) - origin` and the Jacobian `J[a][k] = dF_k/dxi_a`
+/// over the natural box `xi`. Higher-order elements (`Tet10`, `Hex20`) separate the linear/trilinear
+/// corner map from the mid-side edge-sagitta deviations so undistorted elements incur zero quadratic
+/// interval bloat.
+fn interval_map_and_jacobian(kind: ElementKind, coords: &[[Interval; 3]], xi: [Interval; 3]) -> ([Interval; 3], [[Interval; 3]; 3]) {
+    let [r, s, t] = xi;
+    let one = Interval::ONE;
+    let mut pos = [Interval::ZERO; 3];
+    let mut jac = [[Interval::ZERO; 3]; 3];
+    match kind {
+        ElementKind::Tet4 | ElementKind::Tet10 => {
+            const DL: [[f64; 3]; 4] = [[-1.0, -1.0, -1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+            let l = [one.sub(r).sub(s).sub(t), r, s, t];
+            for (x, li) in coords.iter().zip(l) {
+                for k in 0..3 {
+                    pos[k] = pos[k].add(x[k].mul(li));
+                }
+            }
+            if let Some(x0) = coords.first() {
+                for a in 0..3 {
+                    if let Some(xa) = coords.get(a + 1) {
+                        for k in 0..3 {
+                            jac[a][k] = xa[k].sub(x0[k]);
+                        }
+                    }
+                }
+            }
+            if kind == ElementKind::Tet10 {
+                for edge in kind.edges() {
+                    if let [a, b, m] = **edge
+                        && let (Some(xa), Some(xb), Some(xm)) = (coords.get(a), coords.get(b), coords.get(m))
+                    {
+                        let w = l[a].mul(l[b]).scale(4.0);
+                        let dw = [0, 1, 2].map(|c| l[b].scale(DL[a][c]).add(l[a].scale(DL[b][c])).scale(4.0));
+                        for k in 0..3 {
+                            let delta = xm[k].sub(xa[k].add(xb[k]).scale(0.5));
+                            pos[k] = pos[k].add(delta.mul(w));
+                            for c in 0..3 {
+                                jac[c][k] = jac[c][k].add(delta.mul(dw[c]));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ElementKind::Wedge6 => {
+            let l = [one.sub(r).sub(s), r, s];
+            let fm = one.sub(t).scale(0.5);
+            let fp = one.add(t).scale(0.5);
+            for (i, li) in l.iter().enumerate() {
+                if let (Some(bot), Some(top)) = (coords.get(i), coords.get(i + 3)) {
+                    for k in 0..3 {
+                        pos[k] = pos[k].add(bot[k].mul(*li).mul(fm)).add(top[k].mul(*li).mul(fp));
+                    }
+                }
+            }
+            if let [x0, x1, x2, x3, x4, x5, ..] = coords {
+                for k in 0..3 {
+                    let e01 = x1[k].sub(x0[k]);
+                    let e34 = x4[k].sub(x3[k]);
+                    let e02 = x2[k].sub(x0[k]);
+                    let e35 = x5[k].sub(x3[k]);
+                    let v0 = x3[k].sub(x0[k]);
+                    let v1 = x4[k].sub(x1[k]);
+                    let v2 = x5[k].sub(x2[k]);
+                    jac[0][k] = e01.add(e34).scale(0.5).add(e34.sub(e01).scale(0.5).mul(t));
+                    jac[1][k] = e02.add(e35).scale(0.5).add(e35.sub(e02).scale(0.5).mul(t));
+                    jac[2][k] = v0.add(v1.sub(v0).mul(r)).add(v2.sub(v0).mul(s)).scale(0.5);
+                }
+            }
+        }
+        ElementKind::Pyramid5 => {
+            let weights = interval_weights(kind, xi);
+            for (x, n) in coords.iter().zip(weights).take(5) {
+                for k in 0..3 {
+                    pos[k] = pos[k].add(x[k].mul(n));
+                }
+            }
+            let omt = one.sub(t);
+            for (x, corner) in coords.iter().zip(crate::shape::HEX_CORNERS.iter().take(4)) {
+                let fr = one.add(r.scale(corner[0]));
+                let fs = one.add(s.scale(corner[1]));
+                let dr = fs.mul(omt).scale(0.25 * corner[0]);
+                let ds = fr.mul(omt).scale(0.25 * corner[1]);
+                let dt = fr.mul(fs).scale(0.25);
+                for k in 0..3 {
+                    jac[0][k] = jac[0][k].add(x[k].mul(dr));
+                    jac[1][k] = jac[1][k].add(x[k].mul(ds));
+                    jac[2][k] = jac[2][k].sub(x[k].mul(dt));
+                }
+            }
+            if let Some(apex) = coords.get(4) {
+                for k in 0..3 {
+                    jac[2][k] = jac[2][k].add(apex[k]);
+                }
+            }
+        }
+        ElementKind::Pyramid13 => {
+            // The collapsed-chart weights with their derivatives (the basis of `interval_weights`).
+            let c = |v: Interval| Dual { v, d: [Interval::ZERO; 3] };
+            let (rr, ss, tt) = (
+                Dual { v: r, d: [one, Interval::ZERO, Interval::ZERO] },
+                Dual { v: s, d: [Interval::ZERO, one, Interval::ZERO] },
+                Dual { v: t, d: [Interval::ZERO, Interval::ZERO, one] },
+            );
+            let w = c(one).sub(tt);
+            let w2 = w.mul(w);
+            let (r2, s2) = (rr.mul(rr), ss.mul(ss));
+            let base = [
+                c(one).sub(r2).mul(c(one).sub(ss)).mul(w2).scale(0.5),
+                c(one).sub(s2).mul(c(one).add(rr)).mul(w2).scale(0.5),
+                c(one).sub(r2).mul(c(one).add(ss)).mul(w2).scale(0.5),
+                c(one).sub(s2).mul(c(one).sub(rr)).mul(w2).scale(0.5),
+            ];
+            let mut weights = [c(Interval::ZERO); 13];
+            let mut apex = tt;
+            for (i, corner) in crate::shape::HEX_CORNERS.iter().take(4).enumerate() {
+                let linear = c(one).add(rr.scale(corner[0])).mul(c(one).add(ss.scale(corner[1]))).mul(w).scale(0.25);
+                let side = linear.mul(tt).scale(4.0);
+                weights[5 + i] = base[i];
+                weights[9 + i] = side;
+                weights[i] = linear.sub(base[i].add(base[(i + 3) % 4]).add(side).scale(0.5));
+                apex = apex.sub(side.scale(0.5));
+            }
+            weights[4] = apex;
+            for (x, n) in coords.iter().zip(weights) {
+                for k in 0..3 {
+                    pos[k] = pos[k].add(x[k].mul(n.v));
+                    for a in 0..3 {
+                        jac[a][k] = jac[a][k].add(x[k].mul(n.d[a]));
+                    }
+                }
+            }
+        }
+        ElementKind::Hex8 | ElementKind::Hex20 => {
+            for (x, c) in coords.iter().zip(crate::shape::HEX_CORNERS) {
+                let w = one.add(r.scale(c[0])).mul(one.add(s.scale(c[1]))).mul(one.add(t.scale(c[2]))).scale(0.125);
+                for k in 0..3 {
+                    pos[k] = pos[k].add(x[k].mul(w));
+                }
+            }
+            if let [x0, x1, x2, x3, x4, x5, x6, x7, ..] = coords {
+                let axis = |d: [Interval; 4], u: Interval, v: Interval| {
+                    let c0 = d[0].add(d[1]).add(d[2]).add(d[3]).scale(0.125);
+                    let cu = d[1].sub(d[0]).add(d[3]).sub(d[2]).scale(0.125);
+                    let cv = d[2].sub(d[0]).add(d[3]).sub(d[1]).scale(0.125);
+                    let cuv = d[0].sub(d[1]).sub(d[2]).add(d[3]).scale(0.125);
+                    c0.add(cu.mul(u)).add(cv.mul(v)).add(cuv.mul(u.mul(v)))
+                };
+                for k in 0..3 {
+                    jac[0][k] = axis([x1[k].sub(x0[k]), x2[k].sub(x3[k]), x5[k].sub(x4[k]), x6[k].sub(x7[k])], s, t);
+                    jac[1][k] = axis([x3[k].sub(x0[k]), x2[k].sub(x1[k]), x7[k].sub(x4[k]), x6[k].sub(x5[k])], r, t);
+                    jac[2][k] = axis([x4[k].sub(x0[k]), x5[k].sub(x1[k]), x7[k].sub(x3[k]), x6[k].sub(x2[k])], r, s);
+                }
+            }
+            if kind == ElementKind::Hex20 {
+                for edge in kind.edges() {
+                    let [a, b, m] = **edge else { continue };
+                    let (Some(xa), Some(xb), Some(xm)) = (coords.get(a), coords.get(b), coords.get(m)) else { continue };
+                    let c = [0, 1, 2].map(|k| (crate::shape::HEX_CORNERS[a][k] + crate::shape::HEX_CORNERS[b][k]) * 0.5);
+                    let along = if c[0] == 0.0 {
+                        0
+                    } else if c[1] == 0.0 {
+                        1
+                    } else {
+                        2
+                    };
+                    let (p, q) = ((along + 1) % 3, (along + 2) % 3);
+                    let tv = xi[along];
+                    let fp = one.add(xi[p].scale(c[p]));
+                    let fq = one.add(xi[q].scale(c[q]));
+                    let omt2 = one.sub(tv.square());
+                    let w = omt2.mul(fp).mul(fq).scale(0.25);
+                    let mut dw = [Interval::ZERO; 3];
+                    dw[along] = tv.scale(-0.5).mul(fp).mul(fq);
+                    dw[p] = omt2.mul(fq).scale(0.25 * c[p]);
+                    dw[q] = omt2.mul(fp).scale(0.25 * c[q]);
+                    for k in 0..3 {
+                        let delta = xm[k].sub(xa[k].add(xb[k]).scale(0.5));
+                        pos[k] = pos[k].add(delta.mul(w));
+                        for d in 0..3 {
+                            jac[d][k] = jac[d][k].add(delta.mul(dw[d]));
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    (pos, jac)
+}
+
+/// Rigorous interval Krawczyk test on `cell`: returns `true` when any solution `F(xi) = target`
+/// inside `cell` would lie outside `cell` (or outside the simplex sum bound).
+fn krawczyk_excludes(kind: ElementKind, coords: &[[Interval; 3]], target: &[Interval; 3], cell: &[Interval; 3], jac: &[[Interval; 3]; 3]) -> bool {
+    let m = [0, 1, 2].map(|a| cell[a].lo + 0.5 * (cell[a].hi - cell[a].lo));
+    let m_int = m.map(Interval::point);
+    let (fm, jm) = interval_map_and_jacobian(kind, coords, m_int);
+    let j_mid = [0, 1, 2].map(|a| [0, 1, 2].map(|k| 0.5 * (jm[a][k].lo + jm[a][k].hi)));
+    let scale = j_mid.iter().flatten().map(|v| v.abs()).fold(0.0, f64::max);
+    if !(scale > 0.0 && scale.is_finite()) {
+        return false;
+    }
+    let scaled = j_mid.map(|row| row.map(|v| v / scale));
+    let Some((inv, _)) = inverse3(&scaled) else { return false };
+    let inv = inv.map(|row| row.map(|v| v / scale));
+    if inv.iter().flatten().any(|v| !v.is_finite()) {
+        return false;
+    }
+    let diff = [0, 1, 2].map(|k| target[k].sub(fm[k]));
+    let dcell = [0, 1, 2].map(|b| cell[b].sub(m_int[b]));
+    let mut k_box = m_int;
+    for a in 0..3 {
+        for k in 0..3 {
+            k_box[a] = k_box[a].add(diff[k].scale(inv[k][a]));
+        }
+        for b in 0..3 {
+            let mut m_ab = Interval::ZERO;
+            for k in 0..3 {
+                m_ab = m_ab.add(jac[b][k].scale(inv[k][a]));
+            }
+            let e_ab = m_ab.sub(if a == b { Interval::ONE } else { Interval::ZERO });
+            k_box[a] = k_box[a].sub(e_ab.mul(dcell[b]));
+        }
+    }
+    if (0..3).any(|a| k_box[a].hi < cell[a].lo || k_box[a].lo > cell[a].hi) {
+        return true;
+    }
+    if matches!(kind, ElementKind::Tet4 | ElementKind::Tet10) && k_box[0].add(k_box[1]).add(k_box[2]).lo > 1.0 {
+        return true;
+    }
+    kind == ElementKind::Wedge6 && k_box[0].add(k_box[1]).lo > 1.0
+}
+
 fn exclude(kind: ElementKind, xyz: &[[f64; 3]], point: [f64; 3], work: &mut Work) -> Result<bool> {
     let origin = xyz.first().copied().ok_or_else(|| Error::Invalid("empty path element".into()))?;
     let mut coords = [[Interval::ZERO; 3]; 27];
@@ -459,9 +761,12 @@ fn exclude(kind: ElementKind, xyz: &[[f64; 3]], point: [f64; 3], work: &mut Work
     let initial = match kind {
         ElementKind::Tet4 | ElementKind::Tet10 => [Interval { lo: 0.0, hi: 1.0 }; 3],
         ElementKind::Wedge6 => [Interval { lo: 0.0, hi: 1.0 }, Interval { lo: 0.0, hi: 1.0 }, Interval { lo: -1.0, hi: 1.0 }],
-        ElementKind::Pyramid5 => [Interval { lo: -1.0, hi: 1.0 }, Interval { lo: -1.0, hi: 1.0 }, Interval { lo: 0.0, hi: 1.0 }],
+        ElementKind::Pyramid5 | ElementKind::Pyramid13 => {
+            [Interval { lo: -1.0, hi: 1.0 }, Interval { lo: -1.0, hi: 1.0 }, Interval { lo: 0.0, hi: 1.0 }]
+        }
         _ => [Interval { lo: -1.0, hi: 1.0 }; 3],
     };
+    let rel = coords.get(..xyz.len()).unwrap_or(&coords);
     // Depth-first traversal needs at most depth+1 pending siblings, not an unbounded tree.
     let mut stack = Vec::with_capacity(EXCLUSION_DEPTH + 1);
     stack.push((initial, 0));
@@ -474,14 +779,11 @@ fn exclude(kind: ElementKind, xyz: &[[f64; 3]], point: [f64; 3], work: &mut Work
         {
             continue;
         }
-        let weights = interval_weights(kind, cell);
-        let mut mapped = [Interval::ZERO; 3];
-        for (x, n) in coords.iter().zip(weights).take(xyz.len()) {
-            for k in 0..3 {
-                mapped[k] = mapped[k].add(x[k].mul(n));
-            }
-        }
+        let (mapped, jac) = interval_map_and_jacobian(kind, rel, cell);
         if (0..3).any(|k| target[k].lo > mapped[k].hi || target[k].hi < mapped[k].lo) {
+            continue;
+        }
+        if krawczyk_excludes(kind, rel, &target, &cell, &jac) {
             continue;
         }
         if depth >= EXCLUSION_DEPTH {

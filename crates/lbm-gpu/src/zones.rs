@@ -23,7 +23,7 @@ use fieldcraft_lbm::{Error, Flow, Result, ZoneKind};
 pub(super) const WORDS: usize = fieldcraft_lbm::memory::DEVICE_ZONE_WORDS;
 
 /// Cells per workgroup (`WG` in lbm.wgsl).
-pub(super) const WG: usize = 256;
+pub(super) const WG: usize = fieldcraft_lbm::memory::DEVICE_WORKGROUP_SIZE as usize;
 
 /// A padding entry of a fan's cell list.
 pub(super) const NONE: u32 = u32::MAX;
@@ -127,6 +127,12 @@ pub(super) fn append(flow: &Flow, flags: &mut Vec<u32>) -> Result<Layout> {
                     previous = Some(at);
                     flags.extend([x, y]);
                 }
+            }
+            ZoneKind::ActuatorDisk { .. } => {
+                return Err(Error::Invalid(format!(
+                    "zone `{}`: actuator disks are not supported on the GPU yet: solve on the CPU (`backend: \"cpu\"`)",
+                    zone.name
+                )));
             }
         }
     }

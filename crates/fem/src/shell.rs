@@ -288,6 +288,24 @@ impl ShellSection {
         self.shear
     }
 
+    /// The thickness-averaged plane stress matrix A / t: a homogeneous section's Q (what the
+    /// axisymmetric shell, [`crate::axishell::AxiShell`], takes its moduli from).
+    pub(crate) fn plane_stress(&self) -> [[f64; 3]; 3] {
+        let t = self.thickness;
+        std::array::from_fn(|i| std::array::from_fn(|j| self.abd[i][j] / t))
+    }
+
+    /// The in-plane Poisson's ratio A₁₂ / A₁₁: a homogeneous isotropic section's ν.
+    pub(crate) fn poisson(&self) -> f64 {
+        self.abd[0][1] / self.abd[0][0]
+    }
+
+    /// The transverse shear stiffness k G t of an isotropic section (the mean of H_xx and H_yy,
+    /// which are equal for one).
+    pub(crate) fn shear(&self) -> f64 {
+        (self.shear[0] + self.shear[1]) / 2.0
+    }
+
     /// The plane stress at height `z` above the reference surface for membrane strains `e` and
     /// curvatures `k`, from the ply there (the outermost ply outside the section).
     fn stress_at(&self, z: f64, e: [f64; 3], k: [f64; 3]) -> [f64; 3] {

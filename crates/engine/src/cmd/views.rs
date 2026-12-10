@@ -20,7 +20,7 @@ use crate::{CommandKind, CommandSpec, EngineError, Result, Session};
 pub const SAVE: CommandSpec = CommandSpec {
     id: "view.save",
     label: "Save View",
-    params: r#"{"name": "Cutaway", "camera"?: {"yaw": -70, "pitch": 18, "distance"?: 300, "target"?: [x, y, z] | {"center_of": "mass" | "bbox", "bodies"?}, "fit"?: true, "fov"?: 0}, "results"?: true} — keeps the camera (ui.camera's parameters; by default the one last aimed in this session: the app's viewport, or the last MCP picture's) and what the results display shows (`results: false` the camera only) as a named view, saved with the model and shown when it opens (it becomes the current view; a view of that name is replaced). Each part is stored in the parameter shape of the command that sets it (results.deformed, results.modes, results.frame, results.contour, results.slice, results.surface, results.streamlines), with `units` naming the system its bare numbers are in; view state, outside the definition and its results' hash"#,
+    params: r#"{"name": "Cutaway", "camera"?: {"yaw": -70, "pitch": 18, "distance"?: 300, "target"?: [x, y, z] | {"center_of": "mass" | "bbox", "bodies"?}, "fit"?: true, "box"?: {"min": [x, y, z], "max": [x, y, z]}, "fov"?: 0, "roll"?: 0}, "results"?: true} — keeps the camera (ui.camera's parameters, and `box`: the direction of view fitted to that box in model units, centred on it, in place of `target` and `distance`; by default the one last aimed in this session: the app's viewport, or the last MCP picture's) and what the results display shows (`results: false` the camera only) as a named view, saved with the model and shown when it opens (it becomes the current view; a view of that name is replaced). Each part is stored in the parameter shape of the command that sets it (results.deformed, results.modes, results.frame, results.contour, results.slice, results.surface, results.streamlines), with `units` naming the system its bare numbers are in; view state, outside the definition and its results' hash"#,
     form: Some(super::forms::VIEW_SAVE),
     kind: CommandKind::Session,
     requires: &[],
@@ -161,6 +161,8 @@ fn aim_in(aim: &Aim, from: &DisplaySystem, to: &DisplaySystem) -> Aim {
     if let Some(Target::Point(p)) = &aim.target {
         out.target = Some(Target::Point(fieldcraft_render::Vec3::new(length(p.x), length(p.y), length(p.z))));
     }
+    let point = |p: fieldcraft_render::Vec3| fieldcraft_render::Vec3::new(length(p.x), length(p.y), length(p.z));
+    out.fit_box = aim.fit_box.map(|b| fieldcraft_render::Aabb3 { min: point(b.min), max: point(b.max) });
     out
 }
 
@@ -174,11 +176,19 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     let name = view_name(p)?;
     let camera = camera_param(s, p)?.or_else(|| s.camera.clone());
     let with_results = super::opt::<bool>(p, "results")?.unwrap_or(true);
-    let results = if with_results { s.results_view.as_ref().and_then(|v| capture_results(s, v)) } else { None };
+    let external_shown = crate::external_view::visible(s).is_some();
+    let results = if with_results && !external_shown { s.results_view.as_ref().and_then(|v| capture_results(s, v)) } else { None };
     if camera.is_none() && results.is_none() {
         return Err(EngineError::Params("nothing to keep: give a `camera`, or show a result first".into()));
     }
-    let view = SavedView { name: name.clone(), units: s.units().clone(), camera: camera.and_then(|a| a.json().as_object().cloned()), results };
+    let external_camera = camera.is_some() && external_shown;
+    let view = SavedView {
+        name: name.clone(),
+        units: s.units().clone(),
+        camera: camera.and_then(|a| a.json().as_object().cloned()),
+        external_camera,
+        results,
+    };
     let replaced = match s.view.views.iter_mut().find(|v| v.name == name) {
         Some(v) => {
             *v = view.clone();
@@ -201,6 +211,21 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
 /// camera asked of the hosts. What no longer applies comes back as warnings; `pending` when its
 /// step has no result yet.
 pub(crate) fn show(s: &mut Session, name: &str) -> Result<Value> {
+    apply_saved(s, name, true)
+}
+
+/// Rebuild the native display state behind an imported grid when opening a project.
+/// A saved camera for the analysis mesh may not frame the independent imported grid.
+pub(super) fn show_on_open(s: &mut Session, name: &str) -> Result<Value> {
+    let external = s.external_view.take();
+    let external_shown = external.as_ref().is_some_and(|v| v.show);
+    let restore_camera = s.view.saved(name).is_some_and(|view| view.external_camera == external_shown);
+    let result = apply_saved(s, name, restore_camera);
+    s.external_view = external;
+    result
+}
+
+fn apply_saved(s: &mut Session, name: &str, restore_camera: bool) -> Result<Value> {
     let view = s.view.saved(name).cloned().ok_or_else(|| {
         let names: Vec<&str> = s.view.views.iter().map(|v| v.name.as_str()).collect();
         EngineError::Params(format!(
@@ -225,7 +250,7 @@ pub(crate) fn show(s: &mut Session, name: &str) -> Result<Value> {
         }
     }
     let mut camera = Value::Null;
-    if let Some(c) = &view.camera {
+    if restore_camera && let Some(c) = &view.camera {
         match crate::view::camera(&Value::Object(c.clone())) {
             Ok(aim) => {
                 let aim = aim_in(&aim, &view.units, s.units());

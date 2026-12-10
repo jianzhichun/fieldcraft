@@ -93,8 +93,8 @@ dependencies = [
  "accesskit_consumer",
  "hashbrown 0.17.2",
  "static_assertions",
- "windows",
- "windows-core",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
 ]
 
 [[package]]
@@ -179,6 +179,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "54dae3d1d7b8956f3506c4e999a74e77f932a59153ccf38ab8cf96db74bb9dc0"
 dependencies = [
  "cfg-if",
+ "const-random",
  "getrandom 0.4.3",
  "once_cell",
  "serde",
@@ -257,7 +258,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "parking_lot",
  "percent-encoding",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
  "wl-clipboard-rs",
  "x11rb",
 ]
@@ -338,6 +339,26 @@ dependencies = [
  "futures-lite",
  "pin-project-lite",
  "slab",
+]
+
+[[package]]
+name = "async-hid"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9f70c6f427f9dc3942b5863b2677a34dfcdd5ec46fe3c21a57883c50403269c5"
+dependencies = [
+ "async-io",
+ "atomic-waker",
+ "block2 0.6.2",
+ "crossbeam-queue",
+ "dispatch2",
+ "futures-lite",
+ "log",
+ "nix 0.29.0",
+ "objc2-core-foundation",
+ "objc2-io-kit",
+ "static_assertions",
+ "windows 0.61.3",
 ]
 
 [[package]]
@@ -494,7 +515,7 @@ dependencies = [
  "miniz_oxide 0.9.1",
  "object",
  "rustc-demangle",
- "windows-link",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -712,6 +733,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
+name = "cad-values"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "cadmpeg-codec-freecad"
 version = "0.6.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -757,7 +786,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1 0.11.0",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "tempfile",
 ]
 
@@ -832,7 +861,7 @@ dependencies = [
  "serde",
  "serde-value",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "thiserror 2.0.21",
 ]
 
@@ -949,6 +978,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "castaway"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dec551ab6e7578819132c713a93c022a05d60159dc86e7a7050223577484c55a"
+dependencies = [
+ "rustversion",
+]
+
+[[package]]
 name = "cavalier_contours"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1023,7 +1061,7 @@ dependencies = [
  "js-sys",
  "num-traits",
  "wasm-bindgen",
- "windows-link",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -1114,6 +1152,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "compact_str"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "79fcda08c33bb58b97008b2cdada6622500e949e060f5913361763121abd2416"
+dependencies = [
+ "castaway",
+ "cfg-if",
+ "itoa",
+ "static_assertions",
+ "zmij",
+]
+
+[[package]]
 name = "concurrent-queue"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1133,6 +1184,25 @@ name = "const-oid"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
+
+[[package]]
+name = "const-random"
+version = "0.1.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d38d4bb3e79c716fd0330d8da84171b0135e59e01076e99f22b75a64c56e952c"
+dependencies = [
+ "const-random-macro",
+]
+
+[[package]]
+name = "const-random-macro"
+version = "0.1.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d66bb491e9fc48cb3fed9d57df886880a751d540d645ebc86b6d9d35b8fa8457"
+dependencies = [
+ "getrandom 0.4.3",
+ "tiny-keccak",
+]
 
 [[package]]
 name = "constant_time_eq"
@@ -1238,8 +1308,8 @@ dependencies = [
 
 [[package]]
 name = "craft-plugin"
-version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-4#fa04d930ad002539b6407ab341ebdab6674ec768"
+version = "0.57.0"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
 dependencies = [
  "image",
  "naga",
@@ -1249,6 +1319,16 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "url",
+]
+
+[[package]]
+name = "craft-script"
+version = "0.57.0"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
+dependencies = [
+ "rhai",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1290,6 +1370,15 @@ name = "crossbeam-epoch"
 version = "0.9.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dc74980687109a3b14c72fd458107bf0baa1da1a1a805e178d15501ba9b86d9d"
+dependencies = [
+ "crossbeam-utils",
+]
+
+[[package]]
+name = "crossbeam-queue"
+version = "0.3.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "03e8bd762f7479489c70ed6c768ddca99d7296857de437a68dcb2a94365b3fae"
 dependencies = [
  "crossbeam-utils",
 ]
@@ -1661,7 +1750,7 @@ dependencies = [
 [[package]]
 name = "ecolor"
 version = "0.37.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-4#fa04d930ad002539b6407ab341ebdab6674ec768"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
 dependencies = [
  "bytemuck",
  "emath",
@@ -1696,7 +1785,7 @@ dependencies = [
 [[package]]
 name = "eframe"
 version = "0.37.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-4#fa04d930ad002539b6407ab341ebdab6674ec768"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -1731,7 +1820,7 @@ dependencies = [
 [[package]]
 name = "egui"
 version = "0.37.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-4#fa04d930ad002539b6407ab341ebdab6674ec768"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
 dependencies = [
  "accesskit",
  "ahash",
@@ -1751,7 +1840,7 @@ dependencies = [
 [[package]]
 name = "egui-wgpu"
 version = "0.37.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-4#fa04d930ad002539b6407ab341ebdab6674ec768"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -1770,7 +1859,7 @@ dependencies = [
 [[package]]
 name = "egui-winit"
 version = "0.37.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-4#fa04d930ad002539b6407ab341ebdab6674ec768"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
 dependencies = [
  "accesskit_winit",
  "arboard",
@@ -1795,7 +1884,7 @@ dependencies = [
 [[package]]
 name = "egui_glow"
 version = "0.37.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-4#fa04d930ad002539b6407ab341ebdab6674ec768"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
 dependencies = [
  "bytemuck",
  "egui",
@@ -1839,7 +1928,7 @@ dependencies = [
 [[package]]
 name = "emath"
 version = "0.37.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-4#fa04d930ad002539b6407ab341ebdab6674ec768"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
 dependencies = [
  "bytemuck",
  "serde",
@@ -1914,7 +2003,7 @@ dependencies = [
 [[package]]
 name = "epaint"
 version = "0.37.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-4#fa04d930ad002539b6407ab341ebdab6674ec768"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -1940,7 +2029,7 @@ dependencies = [
 [[package]]
 name = "epaint_default_fonts"
 version = "0.37.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-4#fa04d930ad002539b6407ab341ebdab6674ec768"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
 
 [[package]]
 name = "equivalent"
@@ -1955,7 +2044,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2039,12 +2128,13 @@ checksum = "28dea519a9695b9977216879a3ebfddf92f1c08c05d984f8996aecd6ecdc811d"
 
 [[package]]
 name = "fieldcraft"
-version = "0.9.1"
+version = "0.10.1"
 dependencies = [
  "eframe",
  "egui",
  "embed-resource",
  "fieldcraft-engine",
+ "fieldcraft-fv-gpu",
  "fieldcraft-io",
  "fieldcraft-lbm-gpu",
  "fieldcraft-mesh-gpu",
@@ -2059,14 +2149,15 @@ dependencies = [
  "serde_json",
  "signal-hook",
  "ureq",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
 name = "fieldcraft-cli"
-version = "0.9.1"
+version = "0.10.1"
 dependencies = [
  "fieldcraft-engine",
+ "fieldcraft-fv-gpu",
  "fieldcraft-gpu",
  "fieldcraft-io",
  "fieldcraft-lbm-gpu",
@@ -2080,7 +2171,7 @@ dependencies = [
 
 [[package]]
 name = "fieldcraft-decks"
-version = "0.9.1"
+version = "0.10.1"
 dependencies = [
  "fieldcraft-model",
  "libm",
@@ -2090,11 +2181,14 @@ dependencies = [
 
 [[package]]
 name = "fieldcraft-engine"
-version = "0.9.1"
+version = "0.10.1"
 dependencies = [
  "fieldcraft-decks",
  "fieldcraft-explicit",
+ "fieldcraft-fcm",
+ "fieldcraft-fcm-step",
  "fieldcraft-fem",
+ "fieldcraft-fv",
  "fieldcraft-geometry",
  "fieldcraft-io",
  "fieldcraft-lbm",
@@ -2103,6 +2197,7 @@ dependencies = [
  "fieldcraft-parallel",
  "fieldcraft-render",
  "fieldcraft-solver",
+ "fieldcraft-spacemouse",
  "fieldcraft-update",
  "libm",
  "log",
@@ -2111,27 +2206,30 @@ dependencies = [
  "serde_json",
  "sysinfo",
  "thiserror 2.0.21",
+ "web-time",
  "zip",
 ]
 
 [[package]]
 name = "fieldcraft-explicit"
-version = "0.9.1"
+version = "0.10.1"
 dependencies = [
  "fieldcraft-fem",
  "fieldcraft-model",
  "fieldcraft-parallel",
+ "libm",
  "serde",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "fieldcraft-fcm"
-version = "0.9.1"
+version = "0.10.1"
 dependencies = [
  "fieldcraft-fem",
  "fieldcraft-geometry",
  "fieldcraft-mesh",
+ "fieldcraft-model",
  "fieldcraft-parallel",
  "fieldcraft-solver",
  "libm",
@@ -2139,25 +2237,64 @@ dependencies = [
 ]
 
 [[package]]
+name = "fieldcraft-fcm-step"
+version = "0.10.1"
+dependencies = [
+ "fieldcraft-fcm",
+ "fieldcraft-fem",
+ "fieldcraft-mesh",
+ "fieldcraft-model",
+ "fieldcraft-parallel",
+ "fieldcraft-solver",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "fieldcraft-fem"
-version = "0.9.1"
+version = "0.10.1"
 dependencies = [
  "fieldcraft-model",
+ "libm",
+ "num-complex",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "fieldcraft-fv"
+version = "0.10.1"
+dependencies = [
+ "fieldcraft-mesh",
+ "fieldcraft-model",
+ "fieldcraft-parallel",
+ "fieldcraft-solver",
  "libm",
  "serde",
  "thiserror 2.0.21",
 ]
 
 [[package]]
+name = "fieldcraft-fv-gpu"
+version = "0.10.1"
+dependencies = [
+ "fieldcraft-fv",
+ "fieldcraft-gpu",
+ "fieldcraft-mesh",
+ "fieldcraft-model",
+ "libm",
+ "thiserror 2.0.21",
+ "wgpu",
+]
+
+[[package]]
 name = "fieldcraft-geometry"
-version = "0.9.1"
+version = "0.10.1"
 dependencies = [
  "fieldcraft-model",
  "log",
  "quick-xml 0.42.0",
  "serde",
  "serde_json",
- "solidcore-ops",
  "solidcore-record",
  "solidcore-tess",
  "solidcraft-doc",
@@ -2171,7 +2308,7 @@ dependencies = [
 
 [[package]]
 name = "fieldcraft-gpu"
-version = "0.9.1"
+version = "0.10.1"
 dependencies = [
  "fieldcraft-render",
  "log",
@@ -2183,23 +2320,30 @@ dependencies = [
 
 [[package]]
 name = "fieldcraft-io"
-version = "0.9.1"
+version = "0.10.1"
 dependencies = [
+ "base64 0.23.1",
  "fieldcraft-explicit",
+ "fieldcraft-fv",
  "fieldcraft-lbm",
+ "fieldcraft-mesh",
  "fieldcraft-model",
  "fieldcraft-solver",
+ "flate2",
  "log",
+ "quick-xml 0.42.0",
+ "roxmltree",
+ "ruzstd",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "thiserror 2.0.21",
  "zip",
 ]
 
 [[package]]
 name = "fieldcraft-lbm"
-version = "0.9.1"
+version = "0.10.1"
 dependencies = [
  "fieldcraft-mesh",
  "fieldcraft-model",
@@ -2212,7 +2356,7 @@ dependencies = [
 
 [[package]]
 name = "fieldcraft-lbm-gpu"
-version = "0.9.1"
+version = "0.10.1"
 dependencies = [
  "fieldcraft-gpu",
  "fieldcraft-lbm",
@@ -2227,7 +2371,7 @@ dependencies = [
 
 [[package]]
 name = "fieldcraft-mcp"
-version = "0.9.1"
+version = "0.10.1"
 dependencies = [
  "fieldcraft-engine",
  "fieldcraft-geometry",
@@ -2240,7 +2384,7 @@ dependencies = [
 
 [[package]]
 name = "fieldcraft-mesh"
-version = "0.9.1"
+version = "0.10.1"
 dependencies = [
  "fieldcraft-model",
  "fieldcraft-parallel",
@@ -2254,7 +2398,7 @@ dependencies = [
 
 [[package]]
 name = "fieldcraft-mesh-gpu"
-version = "0.9.1"
+version = "0.10.1"
 dependencies = [
  "fieldcraft-gpu",
  "fieldcraft-mesh",
@@ -2264,7 +2408,7 @@ dependencies = [
 
 [[package]]
 name = "fieldcraft-model"
-version = "0.9.1"
+version = "0.10.1"
 dependencies = [
  "libm",
  "serde",
@@ -2274,14 +2418,14 @@ dependencies = [
 
 [[package]]
 name = "fieldcraft-parallel"
-version = "0.9.1"
+version = "0.10.1"
 dependencies = [
  "rayon",
 ]
 
 [[package]]
 name = "fieldcraft-render"
-version = "0.9.1"
+version = "0.10.1"
 dependencies = [
  "fieldcraft-model",
  "png",
@@ -2291,7 +2435,7 @@ dependencies = [
 
 [[package]]
 name = "fieldcraft-solver"
-version = "0.9.1"
+version = "0.10.1"
 dependencies = [
  "fieldcraft-fem",
  "fieldcraft-mesh",
@@ -2304,8 +2448,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "fieldcraft-spacemouse"
+version = "0.10.1"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "fieldcraft-spacemouse-hid"
+version = "0.10.1"
+dependencies = [
+ "async-hid",
+ "futures-lite",
+ "log",
+ "serde_json",
+ "solidcraft-ui-kit",
+]
+
+[[package]]
 name = "fieldcraft-testkit"
-version = "0.9.1"
+version = "0.10.1"
 dependencies = [
  "fieldcraft-engine",
  "fieldcraft-geometry",
@@ -2317,7 +2480,7 @@ dependencies = [
 
 [[package]]
 name = "fieldcraft-ui-egui"
-version = "0.9.1"
+version = "0.10.1"
 dependencies = [
  "egui",
  "egui-wgpu",
@@ -2328,6 +2491,8 @@ dependencies = [
  "fieldcraft-gpu",
  "fieldcraft-model",
  "fieldcraft-render",
+ "fieldcraft-spacemouse",
+ "fieldcraft-spacemouse-hid",
  "fieldcraft-update",
  "fontdb",
  "log",
@@ -2346,7 +2511,7 @@ dependencies = [
 
 [[package]]
 name = "fieldcraft-update"
-version = "0.9.1"
+version = "0.10.1"
 dependencies = [
  "flate2",
  "log",
@@ -2354,7 +2519,7 @@ dependencies = [
  "minisign-verify",
  "rustls",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "tar",
  "thiserror 2.0.21",
  "ureq",
@@ -2363,7 +2528,7 @@ dependencies = [
 
 [[package]]
 name = "fieldcraft-web"
-version = "0.9.1"
+version = "0.10.1"
 dependencies = [
  "base64 0.23.1",
  "eframe",
@@ -2378,27 +2543,6 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
-]
-
-[[package]]
-name = "fieldz-render-server"
-version = "0.9.1"
-dependencies = [
- "egui",
- "egui-wgpu",
- "fieldcraft-engine",
- "fieldcraft-gpu",
- "fieldcraft-render",
- "fieldcraft-ui-egui",
- "image",
- "log",
- "pollster 1.0.3",
- "rayon",
- "serde",
- "serde_json",
- "solidcraft-ui-text",
- "thiserror 2.0.21",
- "wgpu",
 ]
 
 [[package]]
@@ -2535,9 +2679,9 @@ checksum = "53c0fa8157de1303bfffdaa1cc2a673bfffb60102f76b0ef4441659124373fed"
 
 [[package]]
 name = "futures-lite"
-version = "2.6.1"
+version = "2.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f78e10609fe0e0b3f4157ffab1876319b5b0db102a2c60dc4626306dc46b44ad"
+checksum = "28aadd44bf60a243dd4f49b467a5ff30fee9e4dbaed326795d433ffa8a561730"
 dependencies = [
  "fastrand",
  "futures-core",
@@ -2623,7 +2767,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1bd49230192a3797a9a4d6abe9b3eed6f7fa4c8a8a4947977c6f80025f92cbd8"
 dependencies = [
  "rustix 1.1.6",
- "windows-link",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -2832,7 +2976,7 @@ dependencies = [
  "log",
  "presser",
  "thiserror 2.0.21",
- "windows",
+ "windows 0.62.2",
 ]
 
 [[package]]
@@ -2981,7 +3125,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core",
+ "windows-core 0.62.2",
 ]
 
 [[package]]
@@ -3186,7 +3330,7 @@ dependencies = [
  "portable-atomic",
  "portable-atomic-util",
  "serde_core",
- "windows-link",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -3224,7 +3368,7 @@ dependencies = [
  "simd_cesu8",
  "thiserror 2.0.21",
  "walkdir",
- "windows-link",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -3380,7 +3524,7 @@ version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 dependencies = [
- "spin",
+ "spin 0.9.9",
 ]
 
 [[package]]
@@ -3396,7 +3540,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
 dependencies = [
  "cfg-if",
- "windows-link",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -3638,6 +3782,19 @@ dependencies = [
 
 [[package]]
 name = "nix"
+version = "0.29.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "71e2746dc3a24dd78b3cfcb7be93368c6de9963d30f43a6a73998a9cf4b17b46"
+dependencies = [
+ "bitflags 2.13.2",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+ "memoffset",
+]
+
+[[package]]
+name = "nix"
 version = "0.32.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
@@ -3646,6 +3803,15 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+]
+
+[[package]]
+name = "no-std-compat"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b93853da6d84c2e3c7d730d6473e8817692dd89be387eb01b94d7f108ecb5b8c"
+dependencies = [
+ "spin 0.5.2",
 ]
 
 [[package]]
@@ -3868,7 +4034,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2a180dd8642fa45cdb7dd721cd4c11b1cadd4929ce112ebd8b9f5803cc79d536"
 dependencies = [
  "bitflags 2.13.2",
+ "block2 0.6.2",
  "dispatch2",
+ "libc",
  "objc2 0.6.5",
 ]
 
@@ -3946,7 +4114,11 @@ version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "33fafba39597d6dc1fb709123dfa8289d39406734be322956a69f0931c73bb15"
 dependencies = [
+ "bitflags 2.13.2",
+ "block2 0.6.2",
+ "dispatch2",
  "libc",
+ "objc2 0.6.5",
  "objc2-core-foundation",
 ]
 
@@ -4117,6 +4289,9 @@ name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
+dependencies = [
+ "portable-atomic",
+]
 
 [[package]]
 name = "opaque-debug"
@@ -4175,7 +4350,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d8fae84b431384b68627d0f9b3b1245fcf9f46f6c0e3dc902e9dce64edd1967"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -4242,7 +4417,7 @@ dependencies = [
  "libc",
  "redox_syscall 0.5.18",
  "smallvec",
- "windows-link",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -4931,6 +5106,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "rhai"
+version = "1.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3925b784c0bee6542637e425ed7511a63257bf11b7ecf51ffd845e2d24d9163"
+dependencies = [
+ "ahash",
+ "bitflags 2.13.2",
+ "compact_str",
+ "no-std-compat",
+ "num-traits",
+ "once_cell",
+ "rhai_codegen",
+ "smallvec",
+ "smartstring",
+ "thin-vec",
+ "web-time",
+]
+
+[[package]]
+name = "rhai_codegen"
+version = "3.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d9661edb4a4b8145b017582d634c5eb88ff1a5284a5aa701f83a28f0657a826"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "ring"
 version = "0.17.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5059,7 +5264,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5116,7 +5321,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5351,9 +5556,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -5459,9 +5664,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.2"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b0e5c7d67bc53f435386b2130fdc900488c5703770f6d8a4633060e34288a27"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
@@ -5586,6 +5791,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "smartstring"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3fb72c633efbaa2dd666986505016c32c3044395ceaf881518399d2f4127ee29"
+dependencies = [
+ "autocfg",
+ "static_assertions",
+ "version_check",
+]
+
+[[package]]
 name = "smithay-client-toolkit"
 version = "0.19.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5681,17 +5897,27 @@ dependencies = [
 [[package]]
 name = "solidcore"
 version = "1.0.1"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-4#fa04d930ad002539b6407ab341ebdab6674ec768"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
 dependencies = [
- "serde",
- "spade",
- "thiserror 2.0.21",
+ "solidcore-blend",
+ "solidcore-kernel",
+ "solidcore-offset",
+ "solidcore-sweep",
+]
+
+[[package]]
+name = "solidcore-blend"
+version = "1.0.1"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
+dependencies = [
+ "solidcore-kernel",
+ "solidcore-sweep",
 ]
 
 [[package]]
 name = "solidcore-cadir"
 version = "0.1.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-4#fa04d930ad002539b6407ab341ebdab6674ec768"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
 dependencies = [
  "cadmpeg-ir",
  "solidcore",
@@ -5703,16 +5929,36 @@ dependencies = [
 [[package]]
 name = "solidcore-convert"
 version = "0.1.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-4#fa04d930ad002539b6407ab341ebdab6674ec768"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
 dependencies = [
  "solidcore",
  "solidcore-record",
 ]
 
 [[package]]
+name = "solidcore-kernel"
+version = "1.0.1"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
+dependencies = [
+ "serde",
+ "spade",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solidcore-offset"
+version = "1.0.1"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
+dependencies = [
+ "solidcore-blend",
+ "solidcore-kernel",
+ "solidcore-sweep",
+]
+
+[[package]]
 name = "solidcore-ops"
 version = "0.1.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-4#fa04d930ad002539b6407ab341ebdab6674ec768"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
 dependencies = [
  "serde",
  "solidcore",
@@ -5723,8 +5969,9 @@ dependencies = [
 [[package]]
 name = "solidcore-record"
 version = "0.1.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-4#fa04d930ad002539b6407ab341ebdab6674ec768"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
 dependencies = [
+ "cad-values",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -5733,7 +5980,7 @@ dependencies = [
 [[package]]
 name = "solidcore-step"
 version = "0.1.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-4#fa04d930ad002539b6407ab341ebdab6674ec768"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
 dependencies = [
  "solidcore",
  "solidcore-convert",
@@ -5742,9 +5989,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcore-sweep"
+version = "1.0.1"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
+dependencies = [
+ "solidcore-kernel",
+]
+
+[[package]]
 name = "solidcore-tess"
 version = "0.1.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-4#fa04d930ad002539b6407ab341ebdab6674ec768"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
 dependencies = [
  "rayon",
  "serde",
@@ -5756,14 +6011,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcraft-bookmarks"
+version = "0.57.0"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
+dependencies = [
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "solidcraft-cadmpeg"
+version = "0.57.0"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
+dependencies = [
+ "cadmpeg-core",
+ "cadmpeg-ir",
+ "cadmpeg-registry",
+ "serde_json",
+ "solidcore-cadir",
+ "solidcraft-color",
+ "solidcraft-doc",
+ "solidcraft-geom",
+ "solidcraft-kernel",
+ "solidcraft-profile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "solidcraft-color"
-version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-4#fa04d930ad002539b6407ab341ebdab6674ec768"
+version = "0.57.0"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
 
 [[package]]
 name = "solidcraft-control"
-version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-4#fa04d930ad002539b6407ab341ebdab6674ec768"
+version = "0.57.0"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
 dependencies = [
  "getrandom 0.3.4",
  "serde",
@@ -5772,8 +6053,8 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-derive"
-version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-4#fa04d930ad002539b6407ab341ebdab6674ec768"
+version = "0.57.0"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5781,19 +6062,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "solidcraft-develop"
-version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-4#fa04d930ad002539b6407ab341ebdab6674ec768"
-dependencies = [
- "solidcore-record",
- "solidcraft-kernel",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "solidcraft-doc"
-version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-4#fa04d930ad002539b6407ab341ebdab6674ec768"
+version = "0.57.0"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
 dependencies = [
  "log",
  "serde",
@@ -5802,7 +6073,17 @@ dependencies = [
  "solidcore-record",
  "solidcraft-color",
  "solidcraft-derive",
- "solidcraft-develop",
+ "solidcraft-feature-cam",
+ "solidcraft-feature-cell-grid",
+ "solidcraft-feature-drawing",
+ "solidcraft-feature-fabrication",
+ "solidcraft-feature-frames",
+ "solidcraft-feature-holes",
+ "solidcraft-feature-mesh-fit",
+ "solidcraft-feature-plastic",
+ "solidcraft-feature-shaft-spline",
+ "solidcraft-feature-sheet-metal",
+ "solidcraft-feature-weld",
  "solidcraft-format",
  "solidcraft-geom",
  "solidcraft-kernel",
@@ -5816,22 +6097,23 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-dynamics"
-version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-4#fa04d930ad002539b6407ab341ebdab6674ec768"
+version = "0.57.0"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
 dependencies = [
  "serde",
- "solidcore-record",
  "solidcraft-geom",
+ "solidcraft-kernel-api",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "solidcraft-engine"
-version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-4#fa04d930ad002539b6407ab341ebdab6674ec768"
+version = "0.57.0"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
 dependencies = [
  "backtrace",
  "craft-plugin",
+ "craft-script",
  "crc32fast",
  "flate2",
  "image",
@@ -5847,10 +6129,22 @@ dependencies = [
  "serde_path_to_error",
  "sha2 0.10.9",
  "solidcore-record",
+ "solidcraft-bookmarks",
  "solidcraft-color",
  "solidcraft-control",
  "solidcraft-doc",
  "solidcraft-dynamics",
+ "solidcraft-feature-cam",
+ "solidcraft-feature-cell-grid",
+ "solidcraft-feature-drawing",
+ "solidcraft-feature-fabrication",
+ "solidcraft-feature-frames",
+ "solidcraft-feature-holes",
+ "solidcraft-feature-mesh-fit",
+ "solidcraft-feature-plastic",
+ "solidcraft-feature-route",
+ "solidcraft-feature-shaft-spline",
+ "solidcraft-feature-weld",
  "solidcraft-geom",
  "solidcraft-icon-svg",
  "solidcraft-io",
@@ -5864,15 +6158,172 @@ dependencies = [
  "solidcraft-views",
  "thiserror 2.0.21",
  "tiny-skia",
+ "toml",
  "toml_edit",
  "ureq",
  "web-time",
 ]
 
 [[package]]
+name = "solidcraft-feature-cam"
+version = "0.57.0"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solidcraft-feature-cell-grid"
+version = "0.57.0"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
+dependencies = [
+ "cad-values",
+ "serde",
+ "solidcraft-geom",
+ "solidcraft-kernel",
+ "solidcraft-kernel-api",
+ "solidcraft-math",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solidcraft-feature-drawing"
+version = "0.57.0"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
+dependencies = [
+ "cad-values",
+ "solidcraft-geom",
+ "solidcraft-math",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solidcraft-feature-fabrication"
+version = "0.57.0"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
+dependencies = [
+ "cad-values",
+ "serde",
+ "solidcore-record",
+ "solidcraft-feature-holes",
+ "solidcraft-kernel",
+ "solidcraft-kernel-api",
+ "solidcraft-math",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solidcraft-feature-frames"
+version = "0.57.0"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
+dependencies = [
+ "cad-values",
+ "serde",
+ "solidcraft-kernel",
+ "solidcraft-kernel-api",
+ "solidcraft-math",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solidcraft-feature-holes"
+version = "0.57.0"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
+dependencies = [
+ "cad-values",
+ "serde",
+ "solidcore-record",
+ "solidcraft-geom",
+ "solidcraft-kernel",
+ "solidcraft-math",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solidcraft-feature-mesh-fit"
+version = "0.57.0"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
+dependencies = [
+ "cad-values",
+ "rayon",
+ "serde",
+ "solidcore",
+ "solidcore-convert",
+ "solidcore-ops",
+ "solidcore-record",
+ "solidcraft-kernel",
+ "solidcraft-kernel-api",
+ "solidcraft-math",
+ "spade",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solidcraft-feature-plastic"
+version = "0.57.0"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
+dependencies = [
+ "cad-values",
+ "solidcore-record",
+ "solidcraft-feature-sheet-metal",
+ "solidcraft-geom",
+ "solidcraft-kernel",
+ "solidcraft-math",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solidcraft-feature-route"
+version = "0.57.0"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
+dependencies = [
+ "cad-values",
+ "solidcraft-math",
+]
+
+[[package]]
+name = "solidcraft-feature-shaft-spline"
+version = "0.57.0"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
+dependencies = [
+ "cad-values",
+ "serde",
+ "solidcore-record",
+ "solidcraft-kernel",
+ "solidcraft-kernel-api",
+ "solidcraft-math",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solidcraft-feature-sheet-metal"
+version = "0.57.0"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
+dependencies = [
+ "cad-values",
+ "serde",
+ "solidcore-record",
+ "solidcraft-kernel",
+ "solidcraft-math",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solidcraft-feature-weld"
+version = "0.57.0"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
+dependencies = [
+ "cad-values",
+ "serde",
+ "solidcraft-geom",
+ "solidcraft-math",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "solidcraft-format"
-version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-4#fa04d930ad002539b6407ab341ebdab6674ec768"
+version = "0.57.0"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
 dependencies = [
  "crc32fast",
  "serde_json",
@@ -5882,33 +6333,31 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-geom"
-version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-4#fa04d930ad002539b6407ab341ebdab6674ec768"
+version = "0.57.0"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
 dependencies = [
  "serde",
  "solidcore-record",
  "solidcore-tess",
  "solidcraft-kernel-services",
+ "solidcraft-math",
  "thiserror 2.0.21",
  "unicode-general-category",
 ]
 
 [[package]]
 name = "solidcraft-icon-svg"
-version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-4#fa04d930ad002539b6407ab341ebdab6674ec768"
+version = "0.57.0"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
 dependencies = [
  "tiny-skia",
 ]
 
 [[package]]
 name = "solidcraft-io"
-version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-4#fa04d930ad002539b6407ab341ebdab6674ec768"
+version = "0.57.0"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
 dependencies = [
- "cadmpeg-core",
- "cadmpeg-ir",
- "cadmpeg-registry",
  "cavalier_contours",
  "chardetng",
  "ciborium",
@@ -5931,9 +6380,11 @@ dependencies = [
  "serde_bytes",
  "serde_json",
  "sha2 0.10.9",
- "solidcore-record",
+ "solidcraft-cadmpeg",
  "solidcraft-color",
  "solidcraft-doc",
+ "solidcraft-feature-holes",
+ "solidcraft-feature-weld",
  "solidcraft-format",
  "solidcraft-geom",
  "solidcraft-kernel",
@@ -5950,16 +6401,14 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-kernel"
-version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-4#fa04d930ad002539b6407ab341ebdab6674ec768"
+version = "0.57.0"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
 dependencies = [
- "cadmpeg-ir",
  "log",
  "rayon",
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "solidcore-cadir",
  "solidcore-ops",
  "solidcore-record",
  "solidcore-step",
@@ -5977,10 +6426,10 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-kernel-api"
-version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-4#fa04d930ad002539b6407ab341ebdab6674ec768"
+version = "0.57.0"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
 dependencies = [
- "cadmpeg-ir",
+ "cad-values",
  "serde",
  "solidcore-record",
  "thiserror 2.0.21",
@@ -5988,16 +6437,16 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-kernel-services"
-version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-4#fa04d930ad002539b6407ab341ebdab6674ec768"
+version = "0.57.0"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
 dependencies = [
  "solidcore-ops",
 ]
 
 [[package]]
 name = "solidcraft-look"
-version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-4#fa04d930ad002539b6407ab341ebdab6674ec768"
+version = "0.57.0"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
 dependencies = [
  "egui",
  "log",
@@ -6008,9 +6457,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcraft-math"
+version = "0.57.0"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
+dependencies = [
+ "cad-values",
+ "serde",
+]
+
+[[package]]
 name = "solidcraft-panel-layout"
-version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-4#fa04d930ad002539b6407ab341ebdab6674ec768"
+version = "0.57.0"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
 dependencies = [
  "schemars",
  "serde",
@@ -6020,8 +6478,8 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-profile"
-version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-4#fa04d930ad002539b6407ab341ebdab6674ec768"
+version = "0.57.0"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
 dependencies = [
  "serde_json",
  "web-time",
@@ -6029,8 +6487,8 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-render"
-version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-4#fa04d930ad002539b6407ab341ebdab6674ec768"
+version = "0.57.0"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
 dependencies = [
  "image",
  "moxcms",
@@ -6039,9 +6497,9 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "solidcore-record",
  "solidcraft-color",
  "solidcraft-geom",
+ "solidcraft-kernel-api",
  "solidcraft-viewport",
  "sysinfo",
  "web-time",
@@ -6050,13 +6508,12 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-sketch"
-version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-4#fa04d930ad002539b6407ab341ebdab6674ec768"
+version = "0.57.0"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
 dependencies = [
  "harfrust",
  "serde",
  "sha2 0.10.9",
- "solidcore-record",
  "solidcraft-geom",
  "solidcraft-kernel",
  "thiserror 2.0.21",
@@ -6067,8 +6524,8 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-smlib"
-version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-4#fa04d930ad002539b6407ab341ebdab6674ec768"
+version = "0.57.0"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
 dependencies = [
  "log",
  "serde_json",
@@ -6081,16 +6538,16 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-space-mouse"
-version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-4#fa04d930ad002539b6407ab341ebdab6674ec768"
+version = "0.57.0"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "solidcraft-theme"
-version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-4#fa04d930ad002539b6407ab341ebdab6674ec768"
+version = "0.57.0"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
 dependencies = [
  "egui",
  "serde",
@@ -6100,8 +6557,8 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-ui-kit"
-version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-4#fa04d930ad002539b6407ab341ebdab6674ec768"
+version = "0.57.0"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
 dependencies = [
  "arboard",
  "egui",
@@ -6126,16 +6583,16 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-ui-registry"
-version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-4#fa04d930ad002539b6407ab341ebdab6674ec768"
+version = "0.57.0"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
 dependencies = [
  "egui",
 ]
 
 [[package]]
 name = "solidcraft-ui-text"
-version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-4#fa04d930ad002539b6407ab341ebdab6674ec768"
+version = "0.57.0"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
 dependencies = [
  "flate2",
  "log",
@@ -6146,21 +6603,21 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-viewport"
-version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-4#fa04d930ad002539b6407ab341ebdab6674ec768"
+version = "0.57.0"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
 dependencies = [
+ "cad-values",
  "image",
  "serde",
  "serde_json",
- "solidcore-record",
  "solidcore-tess",
  "solidcraft-color",
 ]
 
 [[package]]
 name = "solidcraft-viewport-egui"
-version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-4#fa04d930ad002539b6407ab341ebdab6674ec768"
+version = "0.57.0"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
 dependencies = [
  "egui",
  "egui-wgpu",
@@ -6171,13 +6628,13 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-viewport-gpu"
-version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-4#fa04d930ad002539b6407ab341ebdab6674ec768"
+version = "0.57.0"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
 dependencies = [
+ "cad-values",
  "log",
  "pollster 0.4.0",
  "serde",
- "solidcore-record",
  "solidcore-tess",
  "solidcraft-color",
  "solidcraft-viewport",
@@ -6187,8 +6644,8 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-views"
-version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-4#fa04d930ad002539b6407ab341ebdab6674ec768"
+version = "0.57.0"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
 dependencies = [
  "schemars",
  "serde",
@@ -6198,8 +6655,8 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-window-gpu"
-version = "0.53.0"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-4#fa04d930ad002539b6407ab341ebdab6674ec768"
+version = "0.57.0"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
 dependencies = [
  "egui",
  "egui-wgpu",
@@ -6223,6 +6680,12 @@ dependencies = [
  "robust",
  "smallvec",
 ]
+
+[[package]]
+name = "spin"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e63cff320ae2c57904679ba7cb63280a3dc4613885beafb148ee7bf9aa9042d"
 
 [[package]]
 name = "spin"
@@ -6366,16 +6829,16 @@ dependencies = [
 
 [[package]]
 name = "sysinfo"
-version = "0.40.4"
+version = "0.40.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e80749408e2d8bec0ffa303012cf4e1b3b355f4a09087b4fdf7473680f6a2de"
+checksum = "0ebe31c61260d7bc4bfc204a2d096c428a4c9ef59ca48bfa693d17fec4f129ad"
 dependencies = [
  "libc",
  "memchr",
  "ntapi",
  "objc2-core-foundation",
  "objc2-io-kit",
- "windows",
+ "windows 0.62.2",
 ]
 
 [[package]]
@@ -6404,7 +6867,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -6415,6 +6878,12 @@ checksum = "06794f8f6c5c898b3275aebefa6b8a1cb24cd2c6c79397ab15774837a0bc5755"
 dependencies = [
  "winapi-util",
 ]
+
+[[package]]
+name = "thin-vec"
+version = "0.2.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d6a4b9ba8738cb4a4f399d37e266becfd475e75eb73425b87a05a2f2039ba63e"
 
 [[package]]
 name = "thiserror"
@@ -6468,6 +6937,15 @@ dependencies = [
  "quick-error",
  "weezl",
  "zune-jpeg",
+]
+
+[[package]]
+name = "tiny-keccak"
+version = "2.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2c9d3793400a45f954c52e73d068316d76b6f4e36977e3fcebb13a2721e80237"
+dependencies = [
+ "crunchy",
 ]
 
 [[package]]
@@ -6620,8 +7098,8 @@ dependencies = [
  "percent-encoding",
  "scopeguard",
  "urlencoding",
- "windows",
- "windows-core",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
 ]
 
 [[package]]
@@ -7323,9 +7801,9 @@ dependencies = [
  "web-sys",
  "wgpu-naga-bridge",
  "wgpu-types",
- "windows",
- "windows-core",
- "windows-result",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
+ "windows-result 0.4.1",
 ]
 
 [[package]]
@@ -7376,7 +7854,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -7387,14 +7865,36 @@ checksum = "712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f"
 
 [[package]]
 name = "windows"
+version = "0.61.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9babd3a767a4c1aef6900409f85f5d53ce2544ccdfaa86dad48c91782c6d6893"
+dependencies = [
+ "windows-collections 0.2.0",
+ "windows-core 0.61.2",
+ "windows-future 0.2.1",
+ "windows-link 0.1.3",
+ "windows-numerics 0.2.0",
+]
+
+[[package]]
+name = "windows"
 version = "0.62.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "527fadee13e0c05939a6a05d5bd6eec6cd2e3dbd648b9f8e447c6518133d8580"
 dependencies = [
- "windows-collections",
- "windows-core",
- "windows-future",
- "windows-numerics",
+ "windows-collections 0.3.2",
+ "windows-core 0.62.2",
+ "windows-future 0.3.2",
+ "windows-numerics 0.3.1",
+]
+
+[[package]]
+name = "windows-collections"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3beeceb5e5cfd9eb1d76b381630e82c4241ccd0d27f1a39ed41b2760b255c5e8"
+dependencies = [
+ "windows-core 0.61.2",
 ]
 
 [[package]]
@@ -7403,7 +7903,20 @@ version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23b2d95af1a8a14a3c7367e1ed4fc9c20e0a26e79551b1454d72583c97cc6610"
 dependencies = [
- "windows-core",
+ "windows-core 0.62.2",
+]
+
+[[package]]
+name = "windows-core"
+version = "0.61.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c0fdd3ddb90610c7638aa2b3a3ab2904fb9e5cdbecc643ddb3647212781c4ae3"
+dependencies = [
+ "windows-implement",
+ "windows-interface",
+ "windows-link 0.1.3",
+ "windows-result 0.3.4",
+ "windows-strings 0.4.2",
 ]
 
 [[package]]
@@ -7414,9 +7927,20 @@ checksum = "b8e83a14d34d0623b51dce9581199302a221863196a1dde71a7663a4c2be9deb"
 dependencies = [
  "windows-implement",
  "windows-interface",
- "windows-link",
- "windows-result",
- "windows-strings",
+ "windows-link 0.2.1",
+ "windows-result 0.4.1",
+ "windows-strings 0.5.1",
+]
+
+[[package]]
+name = "windows-future"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fc6a41e98427b19fe4b73c550f060b59fa592d7d686537eebf9385621bfbad8e"
+dependencies = [
+ "windows-core 0.61.2",
+ "windows-link 0.1.3",
+ "windows-threading 0.1.0",
 ]
 
 [[package]]
@@ -7425,9 +7949,9 @@ version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e1d6f90251fe18a279739e78025bd6ddc52a7e22f921070ccdc67dde84c605cb"
 dependencies = [
- "windows-core",
- "windows-link",
- "windows-threading",
+ "windows-core 0.62.2",
+ "windows-link 0.2.1",
+ "windows-threading 0.2.1",
 ]
 
 [[package]]
@@ -7454,9 +7978,31 @@ dependencies = [
 
 [[package]]
 name = "windows-link"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5e6ad25900d524eaabdbbb96d20b4311e1e7ae1699af4fb28c17ae66c80d798a"
+
+[[package]]
+name = "windows-link"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
+
+[[package]]
+name = "windows-link"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4"
+
+[[package]]
+name = "windows-numerics"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9150af68066c4c5c07ddc0ce30421554771e528bde427614c61038bc2c92c2b1"
+dependencies = [
+ "windows-core 0.61.2",
+ "windows-link 0.1.3",
+]
 
 [[package]]
 name = "windows-numerics"
@@ -7464,8 +8010,17 @@ version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6e2e40844ac143cdb44aead537bbf727de9b044e107a0f1220392177d15b0f26"
 dependencies = [
- "windows-core",
- "windows-link",
+ "windows-core 0.62.2",
+ "windows-link 0.2.1",
+]
+
+[[package]]
+name = "windows-result"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "56f42bd332cc6c8eac5af113fc0c1fd6a8fd2aa08a0119358686e5160d0586c6"
+dependencies = [
+ "windows-link 0.1.3",
 ]
 
 [[package]]
@@ -7474,7 +8029,16 @@ version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7781fa89eaf60850ac3d2da7af8e5242a5ea78d1a11c49bf2910bb5a73853eb5"
 dependencies = [
- "windows-link",
+ "windows-link 0.2.1",
+]
+
+[[package]]
+name = "windows-strings"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "56e6c93f3a0c3b36176cb1327a4958a0353d5d166c2a35cb268ace15e91d3b57"
+dependencies = [
+ "windows-link 0.1.3",
 ]
 
 [[package]]
@@ -7483,7 +8047,7 @@ version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7837d08f69c77cf6b07689544538e017c1bfcf57e34b4c0ff58e6c2cd3b37091"
 dependencies = [
- "windows-link",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -7510,7 +8074,16 @@ version = "0.61.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
- "windows-link",
+ "windows-link 0.2.1",
+]
+
+[[package]]
+name = "windows-sys"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eed2df9f5f458664c87437f6758f0d93085b06433bf66b2b84c23c19f3d2012c"
+dependencies = [
+ "windows-link 0.101.0",
 ]
 
 [[package]]
@@ -7531,11 +8104,20 @@ dependencies = [
 
 [[package]]
 name = "windows-threading"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b66463ad2e0ea3bbf808b7f1d371311c80e115c0b71d60efc142cafbcfb057a6"
+dependencies = [
+ "windows-link 0.1.3",
+]
+
+[[package]]
+name = "windows-threading"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3949bd5b99cafdf1c7ca86b43ca564028dfe27d66958f2470940f73d86d75b37"
 dependencies = [
- "windows-link",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -7589,7 +8171,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 [[package]]
 name = "winit"
 version = "0.30.13"
-source = "git+https://github.com/jianzhichun/solidcraft?tag=fieldz-kernel-v0.53.0-4#fa04d930ad002539b6407ab341ebdab6674ec768"
+source = "git+https://github.com/tangency-labs/solidcraft?tag=v0.57.0#7e2995b7b28dc8bde00ff9159c191839a95634f6"
 dependencies = [
  "ahash",
  "android-activity",
@@ -7652,7 +8234,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d6f32a0ff4a9f6f01231eb2059cc85479330739333e0e58cadf03b6af2cca10"
 dependencies = [
  "cfg-if",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -7771,7 +8353,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "0.9.1"
+version = "0.10.1"
 dependencies = [
  "proc-macro2",
  "serde_json",
@@ -8003,9 +8585,9 @@ dependencies = [
 
 [[package]]
 name = "zip"
-version = "9.8.2"
+version = "9.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d8dbe089cf6b0448b78f5fc50139ab5aaa40d08ac07cdc1baf2c13add35fcce"
+checksum = "07db37dec4a7c468df4723fba4cadb4822d1d0f10dbea367100b6a6881b2a9c9"
 dependencies = [
  "constant_time_eq",
  "crc32fast",
@@ -8014,7 +8596,7 @@ dependencies = [
  "indexmap",
  "libc",
  "memchr",
- "nix",
+ "nix 0.32.0",
  "typed-path",
  "windows-sys 0.61.2",
  "zeroize",

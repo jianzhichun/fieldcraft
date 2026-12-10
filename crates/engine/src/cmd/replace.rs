@@ -125,18 +125,13 @@ fn clear_meshes(s: &mut Session, p: &Value) -> Result<Value> {
 /// its element count. Other bodies the design lacks (mirror images, imported surfaces, blocks)
 /// are not stale.
 pub(crate) fn stale(model: &Model, design: &fieldcraft_geometry::Design) -> Vec<(String, usize)> {
-    let cell = |name: &str| -> bool {
-        let Some(source) = design.source_of(name) else { return false };
-        let rest = name.get(source.len()..).unwrap_or_default();
-        rest.split('/').skip(1).all(|seg| seg.strip_prefix(['a', 'b']).is_some_and(|k| k.bytes().all(|c| c.is_ascii_digit())))
-    };
     model
         .classification()
         .entities()
         .iter()
         .filter(|g| matches!(g.entity, fieldcraft_model::geometry::Entity::Body))
         .map(|g| g.body.as_str())
-        .filter(|b| design.body(b).is_none() && cell(b))
+        .filter(|b| design.body(b).is_none() && super::names::partition_source(design, b).is_some())
         .filter_map(|b| {
             let n = model.body_elements(b).len();
             (n > 0).then(|| (b.to_string(), n))
@@ -159,6 +154,7 @@ pub static MESHERS: &[(&str, Targets)] = &[
     ("mesh.cells", listed_or_all),
     ("mesh.plan.apply", super::plan::plan_bodies),
     ("mesh.planar", super::mesh::planar_body),
+    ("mesh.shell", body_or_all),
     ("mesh.shell.faces", super::shell_faces::shell_body),
     ("mesh.hex.extrude", super::extrude::extrude_body),
     ("mesh.mirror", super::mirror::image_names),
@@ -166,7 +162,7 @@ pub static MESHERS: &[(&str, Targets)] = &[
 
 /// `body`, or every body of the open design (the volume meshers' retired `surface` is refused,
 /// [`super::hex::refuse_surface`]).
-fn body_or_all(s: &Session, p: &Value) -> Result<Vec<String>> {
+pub(super) fn body_or_all(s: &Session, p: &Value) -> Result<Vec<String>> {
     if p.get("surface").is_some() {
         return Err(super::hex::refuse_surface(s, p));
     }
@@ -364,6 +360,7 @@ mod tests {
             ),
             ("mesh.hex.extrude", vec![tet_other.clone()], extrude, "Box.1", "Box.2"),
             ("mesh.planar", vec![tet_other.clone()], json!({"polygon": square, "size": 2.5, "name": "Box.1"}), "Box.1", "Box.2"),
+            ("mesh.shell", vec![tet_other.clone()], json!({"body": "Box.1", "size": 2.5}), "Box.1", "Box.2"),
             ("mesh.shell.faces", vec![tet_other.clone()], json!({"body": "Box.1", "size": 2.5}), "Box.1", "Box.2"),
             // The image's tets (meshed before) are replaced by the mirrored hexahedra.
             (

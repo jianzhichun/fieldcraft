@@ -7,15 +7,19 @@
 //! translations for solids, six for shells and beams, Ux and Uy for 2D elements (and Uz, the hoop
 //! displacement, with twist), Ux, Uy and Rz for the beams of a 2D model), nodes by label, then six
 //! per coupled reference point (points by
-//! name): translations along X, Y, Z and rotations about them.
+//! name): translations along X, Y, Z and rotations about them. A generalized plane strain
+//! section's reference point is one of them, its Uz, Rx and Ry the bounding planes' relative
+//! motion (`fieldcraft_fem::plane`).
 
+use fieldcraft_fem::axishell::AxiShell;
 use fieldcraft_fem::beam::{Beam, BeamSection};
+use fieldcraft_fem::beam3::Beam3;
 use fieldcraft_fem::constitutive::MaterialModel;
 use fieldcraft_fem::dense::Matrix;
 use fieldcraft_fem::element::{Formulation, Solid, ThermalStrain};
 use fieldcraft_fem::finite::{Kinematics, Temperature};
 use fieldcraft_fem::pipe::PipePressure;
-use fieldcraft_fem::plane::{Plane, Theory};
+use fieldcraft_fem::plane::{GENERALIZED_KINDS, Plane, Theory};
 use fieldcraft_fem::plasticity::J2;
 use fieldcraft_fem::shell::{Lamina, Shell, ShellSection};
 use fieldcraft_fem::truss::{Truss, young_modulus};
@@ -45,6 +49,9 @@ pub struct Elem {
     pub theory: Option<Theory>,
     /// An axisymmetric element with twist: its nodes carry the hoop displacement too.
     pub twist: bool,
+    /// The layout slot of a generalized plane strain element's reference point, whose
+    /// [`GENERALIZED_KINDS`] follow the nodes' unknowns in the element's matrices.
+    pub reference: Option<usize>,
     /// The expansion coefficients along X, Y, Z and the reference temperature, when the
     /// material expands.
     pub expansion: Option<([f64; 3], f64)>,
@@ -127,17 +134,20 @@ impl Kernel<'_> {
     }
 
     /// Integration-point stresses as [`Self::stresses_with`], from an initial stress given at
-    /// the nodes when there is one (solid elements only so far).
+    /// the nodes when there is one (solid elements only so far), and with a generalized plane
+    /// strain element's reference motion (w, θx, θy) in `reference` (empty for the others).
     pub fn stresses_from(
         &self,
         d: &Elasticity,
         u: &[[f64; 3]],
+        reference: &[f64],
         thermal: Option<&ThermalStrain>,
         initial: Option<&[[f64; 6]]>,
     ) -> fieldcraft_fem::Result<Vec<PointStress>> {
         match (self, initial) {
+            (Kernel::Plane(p), None) => p.stresses_with_reference(d, &u.iter().map(|v| [v[0], v[1]]).collect::<Vec<_>>(), reference, thermal),
             (Kernel::Solid(s), _) => s.stresses_from(d, u, thermal, initial),
-            (Kernel::Plane(_) | Kernel::Twist(_), None) => self.stresses_with(d, u, thermal),
+            (Kernel::Twist(_), None) => self.stresses_with(d, u, thermal),
             (Kernel::Plane(_) | Kernel::Twist(_), Some(_)) => Err(fieldcraft_fem::Error::NotSupported("an initial stress in 2D elements".into())),
         }
     }
@@ -151,23 +161,27 @@ impl Kernel<'_> {
     }
 
     /// The equivalent nodal forces of a thermal strain, as 3-vectors (Z zero for 2D, and the
-    /// hoop component is zero for twist: an expansion has no shear).
-    pub fn thermal_load(&self, d: &Elasticity, thermal: &ThermalStrain) -> fieldcraft_fem::Result<Vec<[f64; 3]>> {
+    /// hoop component is zero for twist: an expansion has no shear), and a generalized plane
+    /// strain element's forces on its reference point's (w, θx, θy) (empty for the others).
+    pub fn thermal_load(&self, d: &Elasticity, thermal: &ThermalStrain) -> fieldcraft_fem::Result<(Vec<[f64; 3]>, Vec<f64>)> {
+        let in_plane = |(nodes, reference): (Vec<[f64; 2]>, Vec<f64>)| (nodes.into_iter().map(|v| [v[0], v[1], 0.0]).collect(), reference);
         match self {
-            Kernel::Solid(s) => s.thermal_load(d, thermal),
-            Kernel::Plane(p) => Ok(p.thermal_load(d, thermal)?.into_iter().map(|v| [v[0], v[1], 0.0]).collect()),
-            Kernel::Twist(t) => Ok(t.plane().thermal_load(d, thermal)?.into_iter().map(|v| [v[0], v[1], 0.0]).collect()),
+            Kernel::Solid(s) => Ok((s.thermal_load(d, thermal)?, Vec::new())),
+            Kernel::Plane(p) => p.thermal_load(d, thermal).map(in_plane),
+            Kernel::Twist(t) => t.plane().thermal_load(d, thermal).map(in_plane),
         }
     }
 
     /// Nonlinear internal forces and tangent ([`fieldcraft_fem::finite`]) for the element's
     /// displacements `u` (its degrees of freedom in order: 3 per node, or 2 for 2D elements),
-    /// total Lagrangian or with small strain.
+    /// total Lagrangian or with small strain. `reference` is a generalized plane strain
+    /// element's (w, θx, θy), empty for the others.
     #[allow(clippy::too_many_arguments)]
     pub fn nonlinear(
         &self,
         m: &MaterialModel,
         u: &[f64],
+        reference: &[f64],
         kin: Kinematics,
         thermal: Option<&Temperature>,
         committed: &[f64],
@@ -175,8 +189,9 @@ impl Kernel<'_> {
         tangent: bool,
     ) -> fieldcraft_fem::Result<fieldcraft_fem::finite::Finite> {
         match self {
-            Kernel::Solid(s) => s.nonlinear(m, u.as_chunks::<3>().0, kin, thermal, committed, updated, tangent),
-            Kernel::Plane(p) => p.nonlinear(m, u.as_chunks::<2>().0, kin, thermal, committed, updated, tangent),
+            Kernel::Solid(s) if reference.is_empty() => s.nonlinear(m, u.as_chunks::<3>().0, kin, thermal, committed, updated, tangent),
+            Kernel::Solid(_) => Err(fieldcraft_fem::Error::Invalid("reference node unknowns on a solid element".into())),
+            Kernel::Plane(p) => p.nonlinear_with_reference(m, u.as_chunks::<2>().0, reference, kin, thermal, committed, updated, tangent),
             Kernel::Twist(_) => Err(twist_unsupported()),
         }
     }
@@ -202,13 +217,15 @@ impl Kernel<'_> {
         &self,
         m: &MaterialModel,
         u: &[f64],
+        reference: &[f64],
         kin: Kinematics,
         thermal: Option<&Temperature>,
         committed: &[f64],
     ) -> fieldcraft_fem::Result<Vec<PointStress>> {
         match self {
-            Kernel::Solid(s) => s.nonlinear_stresses(m, u.as_chunks::<3>().0, kin, thermal, committed),
-            Kernel::Plane(p) => p.nonlinear_stresses(m, u.as_chunks::<2>().0, kin, thermal, committed),
+            Kernel::Solid(s) if reference.is_empty() => s.nonlinear_stresses(m, u.as_chunks::<3>().0, kin, thermal, committed),
+            Kernel::Solid(_) => Err(fieldcraft_fem::Error::Invalid("reference node unknowns on a solid element".into())),
+            Kernel::Plane(p) => p.nonlinear_stresses_with_reference(m, u.as_chunks::<2>().0, reference, kin, thermal, committed),
             Kernel::Twist(_) => Err(twist_unsupported()),
         }
     }
@@ -244,7 +261,52 @@ fn twist_unsupported() -> fieldcraft_fem::Error {
     fieldcraft_fem::Error::NotSupported("axisymmetric elements with twist in nonlinear and buckling steps".into())
 }
 
+/// The 2D theory of a section (`None` for the other kinds), with its reference point's position
+/// in generalized plane strain.
+fn section_theory(model: &Model, name: &str, section: &fieldcraft_model::Section) -> Result<Option<Theory>> {
+    // The model refuses a generalized plane strain section without its reference point.
+    let reference = match &section.reference_point {
+        Some(point) => {
+            let p = model.reference_point(point).ok_or_else(|| Error::Invalid(format!("section `{name}`: reference point `{point}` is missing")))?;
+            [p.xyz[0], p.xyz[1]]
+        }
+        None => [0.0; 2],
+    };
+    Ok(Theory::from_section(&section.kind, reference))
+}
+
 impl Elem {
+    /// The layout slots of the element's matrices: its nodes, then its reference point.
+    pub fn slots(&self) -> std::borrow::Cow<'_, [usize]> {
+        match self.reference {
+            Some(r) => std::borrow::Cow::Owned(self.nodes.iter().copied().chain([r]).collect()),
+            None => std::borrow::Cow::Borrowed(&self.nodes),
+        }
+    }
+
+    /// The global unknowns of the element's matrices: `kinds` at every node, then its
+    /// reference point's [`GENERALIZED_KINDS`].
+    pub fn dofs(&self, layout: &DofLayout, kinds: DofSet) -> Result<Vec<usize>> {
+        let mut dofs =
+            layout.element_dofs(&self.nodes, kinds).ok_or_else(|| Error::Internal(format!("element {} degrees of freedom", self.label)))?;
+        dofs.extend(self.reference_dofs(layout)?.into_iter().flatten());
+        Ok(dofs)
+    }
+
+    /// The global unknowns of the element's reference point ([`GENERALIZED_KINDS`]), if it has
+    /// one.
+    pub fn reference_dofs(&self, layout: &DofLayout) -> Result<Option<[usize; 3]>> {
+        let Some(r) = self.reference else { return Ok(None) };
+        let dof = |k| layout.dof(r, k).ok_or_else(|| Error::Internal(format!("element {} reference point unknowns", self.label)));
+        Ok(Some([dof(GENERALIZED_KINDS[0])?, dof(GENERALIZED_KINDS[1])?, dof(GENERALIZED_KINDS[2])?]))
+    }
+
+    /// The element's reference point motion (w, θx, θy) in the full vector `u` (empty without
+    /// one).
+    pub fn reference_motion(&self, layout: &DofLayout, u: &[f64]) -> Result<Vec<f64>> {
+        Ok(self.reference_dofs(layout)?.into_iter().flatten().map(|d| u.get(d).copied().unwrap_or(0.0)).collect())
+    }
+
     pub fn kernel(&self) -> Result<Kernel<'_>> {
         let k = match self.theory {
             None => Solid::new(self.kind, &self.xyz, self.formulation).map(Kernel::Solid),
@@ -320,6 +382,8 @@ struct SolidEntry {
     density: Option<f64>,
     theory: Option<Theory>,
     twist: bool,
+    /// The generalized plane strain reference point's name.
+    reference: Option<String>,
     dofs: ElementDofs,
     expansion: Option<([f64; 3], f64)>,
     hyperelastic: Option<Hyperelastic>,
@@ -343,6 +407,9 @@ pub enum Section {
         section: BeamSection,
         orientation: [f64; 3],
     },
+    /// The meridian of an axisymmetric shell ([`AxiShell`]), its mid-surface at the nodes (boxed
+    /// like [`Section::Shell`]: a section's stiffness matrices outweigh the other variants).
+    AxiShell(Box<ShellSection>),
 }
 
 /// A shell or beam element ready for its kernel: six degrees of freedom per node.
@@ -362,6 +429,9 @@ pub struct Structural {
 pub enum StructuralKernel {
     Shell(Box<Shell>),
     Beam(Beam),
+    AxiShell(AxiShell),
+    /// Boxed: its geometry at five points outweighs the other kernels.
+    Beam3(Box<Beam3>),
 }
 
 impl Structural {
@@ -371,7 +441,11 @@ impl Structural {
             Section::Layered { plies, offset, axis, rotation } => {
                 Shell::layered(self.kind, &self.xyz, plies, *offset, *axis, *rotation).map(|s| StructuralKernel::Shell(Box::new(s)))
             }
+            Section::Beam { section, orientation } if self.kind == ElementKind::Beam3 => {
+                Beam3::new(&self.xyz, *orientation, *section).map(|b| StructuralKernel::Beam3(Box::new(b)))
+            }
             Section::Beam { section, orientation } => Beam::new(&self.xyz, *orientation, *section).map(StructuralKernel::Beam),
+            Section::AxiShell(s) => AxiShell::new(&self.xyz, (**s).clone()).map(StructuralKernel::AxiShell),
         };
         k.map_err(|e| Error::element(self.label, e))
     }
@@ -382,6 +456,8 @@ impl StructuralKernel {
         match self {
             StructuralKernel::Shell(s) => s.stiffness(),
             StructuralKernel::Beam(b) => Ok(b.stiffness()),
+            StructuralKernel::AxiShell(a) => a.stiffness(),
+            StructuralKernel::Beam3(b) => Ok(b.stiffness()),
         }
     }
 
@@ -389,16 +465,13 @@ impl StructuralKernel {
     pub fn mass(&self, density: f64, kind: MassKind) -> fieldcraft_fem::Result<Matrix> {
         Ok(match (self, kind) {
             (StructuralKernel::Shell(s), MassKind::Consistent) => s.mass(density)?,
-            (StructuralKernel::Shell(s), MassKind::Lumped) => {
-                let diagonal = s.lumped_mass(density)?;
-                let mut m = Matrix::zeros(diagonal.len());
-                for (i, v) in diagonal.iter().enumerate() {
-                    m.add(i, i, *v);
-                }
-                m
-            }
+            (StructuralKernel::Shell(s), MassKind::Lumped) => diagonal(&s.lumped_mass(density)?),
             (StructuralKernel::Beam(b), MassKind::Consistent) => b.mass(density),
             (StructuralKernel::Beam(b), MassKind::Lumped) => b.lumped_mass(density),
+            (StructuralKernel::AxiShell(a), MassKind::Consistent) => a.mass(density)?,
+            (StructuralKernel::AxiShell(a), MassKind::Lumped) => diagonal(&a.lumped_mass(density)?),
+            (StructuralKernel::Beam3(b), MassKind::Consistent) => b.mass(density),
+            (StructuralKernel::Beam3(b), MassKind::Lumped) => b.lumped_mass(density)?,
         })
     }
 
@@ -407,7 +480,27 @@ impl StructuralKernel {
         match self {
             StructuralKernel::Shell(s) => s.body_force(b),
             StructuralKernel::Beam(beam) => Ok(beam.body_force(b)),
+            StructuralKernel::AxiShell(a) => a.body_force(b),
+            StructuralKernel::Beam3(beam) => Ok(beam.body_force(b)),
         }
+    }
+}
+
+/// The matrix with `values` on its diagonal.
+fn diagonal(values: &[f64]) -> Matrix {
+    let mut m = Matrix::zeros(values.len());
+    for (i, v) in values.iter().enumerate() {
+        m.add(i, i, *v);
+    }
+    m
+}
+
+/// The 2D theory a section puts its model in: its own for 2D continua, axisymmetric for the
+/// meridians of axisymmetric shells.
+fn model_theory(model: &Model, name: &str, section: &fieldcraft_model::Section) -> Result<Option<Theory>> {
+    match section.kind {
+        SectionKind::AxisymmetricShell { .. } => Ok(Some(Theory::Axisymmetric)),
+        _ => section_theory(model, name, section),
     }
 }
 
@@ -501,6 +594,11 @@ pub struct Mesh {
     /// nodes of a rigid link), sorted: they have a shell node's six degrees of freedom, each
     /// existing only where a constraint uses it, like a reference point's.
     pub constraint_nodes: Vec<usize>,
+    /// The generalized plane strain reference points' unknowns ([`GENERALIZED_KINDS`]).
+    pub generalized: Vec<usize>,
+    /// The model's largest coordinate magnitude ([`fieldcraft_model::Model::coordinate_scale`]),
+    /// the scale coincidence of endpoints is judged against.
+    pub coordinate_scale: f64,
 }
 
 impl Mesh {
@@ -580,7 +678,7 @@ impl Mesh {
         let mut structural = Vec::new();
         let mut warnings = Vec::new();
         // A model is 2D as a whole (the model check refuses a mix).
-        let planar = model.sections().values().find_map(|s| Theory::from_section(&s.kind));
+        let planar = model.sections().iter().map(|(name, s)| model_theory(model, name, s)).find_map(Result::transpose).transpose()?;
         if matches!(planar, Some(Theory::Axisymmetric))
             && let Some(what) = model
                 .sections()
@@ -590,12 +688,15 @@ impl Mesh {
                     SectionKind::Beam { .. } => Some("beams"),
                     _ => None,
                 })
-                .or_else(|| (!model.masses().is_empty() || !model.springs().is_empty()).then_some("point masses, springs and dashpots"))
+                .or_else(|| {
+                    (!model.masses().is_empty() || !model.springs().is_empty() || !model.connectors().is_empty())
+                        .then_some("point masses, springs, dashpots and connectors")
+                })
         {
             return Err(Error::NotSupported(format!("{what} in axisymmetric models")));
         }
         for (name, section) in model.sections() {
-            let theory = Theory::from_section(&section.kind);
+            let theory = section_theory(model, name, section)?;
             let rod = match section.kind {
                 SectionKind::Rod { area } => Some(area),
                 _ => None,
@@ -606,13 +707,7 @@ impl Mesh {
             if shell && planar.is_some() {
                 return Err(Error::NotSupported(format!("{} sections in 2D models (section `{name}`)", section.kind.name())));
             }
-            if !matches!(section.kind, SectionKind::Solid {}) && theory.is_none() && rod.is_none() && !shell && !beam {
-                return Err(Error::NotSupported(format!(
-                    "{} sections (section `{name}`); the solver has solid, 2D (plane stress, plane strain, axisymmetric) and truss elements so far",
-                    section.kind.name()
-                )));
-            }
-            if theory.is_some() != planar.is_some() && rod.is_none() && !beam {
+            if section.kind.extent().is_some() != planar.is_some() && rod.is_none() && !beam {
                 return Err(Error::NotSupported("2D and solid sections in one model".into()));
             }
             if let SectionKind::Composite { plies, offset, orientation } = &section.kind {
@@ -684,6 +779,9 @@ impl Mesh {
                         orientation: *orientation,
                     })
                 }
+                SectionKind::AxisymmetricShell { thickness } => {
+                    Some(Section::AxiShell(Box::new(ShellSection::new(*thickness, 0.0, elastic).map_err(bad)?)))
+                }
                 _ => None,
             };
             if let Some(body) = shared {
@@ -729,6 +827,7 @@ impl Mesh {
                     density: material.density,
                     theory,
                     twist: section.kind.twist(),
+                    reference: section.reference_point.clone(),
                     dofs,
                     expansion,
                     hyperelastic: material.hyperelastic,
@@ -771,6 +870,7 @@ impl Mesh {
         coupled.extend(model.equations().values().flat_map(|e| e.reference_points()));
         let discrete_labels: BTreeSet<u32> = needs.iter().map(|n| n.0).collect();
         coupled.extend(model.reference_points().iter().filter(|(_, p)| discrete_labels.contains(&p.label)).map(|(n, _)| n.as_str()));
+        coupled.extend(elements.iter().filter_map(|e| e.reference.as_deref()));
         let points: Vec<Point> = coupled
             .into_iter()
             .map(|name| {
@@ -819,11 +919,21 @@ impl Mesh {
             warnings,
             discrete: crate::discrete::Discrete::default(),
             constraint_nodes: Vec::new(),
+            generalized: Vec::new(),
+            coordinate_scale: model.coordinate_scale(),
         };
         mesh.constraint_nodes = constraint_labels.iter().filter_map(|l| mesh.node(*l)).collect();
         for e in elements {
             let idx: Vec<usize> = e.nodes.iter().filter_map(|n| mesh.node(*n)).collect();
             let exyz: Vec<[f64; 3]> = idx.iter().filter_map(|i| mesh.xyz.get(*i).copied()).collect();
+            let reference = match e.reference.as_deref() {
+                Some(name) => Some(
+                    mesh.point(name)
+                        .map(|k| mesh.layout.point_slot(k))
+                        .ok_or_else(|| Error::Internal(format!("reference point `{name}` has no slot")))?,
+                ),
+                None => None,
+            };
             mesh.elements.push(Elem {
                 label: e.label,
                 kind: e.kind,
@@ -834,6 +944,7 @@ impl Mesh {
                 density: e.density,
                 theory: e.theory,
                 twist: e.twist,
+                reference,
                 expansion: e.expansion,
                 hyperelastic: e.hyperelastic,
                 plastic: e.plastic,
@@ -850,6 +961,11 @@ impl Mesh {
             mesh.structural.push(Structural { label, kind, nodes: idx, xyz: exyz, density, section });
         }
         mesh.discrete = crate::discrete::Discrete::new(&mesh, resolved)?;
+        let mut generalized = BTreeSet::new();
+        for e in &mesh.elements {
+            generalized.extend(e.reference_dofs(&mesh.layout)?.into_iter().flatten());
+        }
+        mesh.generalized = generalized.into_iter().collect();
         Ok(mesh)
     }
 
@@ -859,16 +975,19 @@ impl Mesh {
         self.constraint_nodes.iter().flat_map(|&n| self.layout.kinds(n).iter().filter_map(move |k| self.layout.dof(n, k))).collect()
     }
 
+    /// The reference point unknowns that exist without a constraint row: those discrete
+    /// elements act on and the generalized plane strain ones.
+    pub fn extra_dofs(&self) -> impl Iterator<Item = usize> + '_ {
+        self.discrete.dofs().chain(self.generalized.iter().copied())
+    }
+
     /// The layout slots (mesh nodes, reference points) every element and discrete element
     /// couples, for the matrix pattern.
     pub fn blocks(&self) -> impl Iterator<Item = std::borrow::Cow<'_, [usize]>> {
-        let elements = self
-            .elements
-            .iter()
-            .map(|e| e.nodes.as_slice())
-            .chain(self.trusses.iter().map(|t| t.nodes.as_slice()))
-            .chain(self.structural.iter().map(|s| s.nodes.as_slice()));
-        elements.map(std::borrow::Cow::Borrowed).chain(self.discrete.couplings().map(|dofs| {
+        let elements = self.elements.iter().map(Elem::slots).chain(
+            self.trusses.iter().map(|t| t.nodes.as_slice()).chain(self.structural.iter().map(|s| s.nodes.as_slice())).map(std::borrow::Cow::Borrowed),
+        );
+        elements.chain(self.discrete.couplings().map(|dofs| {
             let mut slots: Vec<usize> = dofs.iter().filter_map(|d| self.layout.locate(*d).map(|(slot, _)| slot)).collect();
             slots.dedup();
             std::borrow::Cow::Owned(slots)
@@ -876,9 +995,14 @@ impl Mesh {
     }
 
     /// The slots of the matrix pattern: the mesh nodes, and the reference points too when a
-    /// discrete element acts on them (couplings tie points through constraints, not the matrix).
+    /// discrete or generalized plane strain element acts on them (couplings tie points through
+    /// constraints, not the matrix).
     pub fn block_count(&self) -> usize {
-        if self.discrete.couplings().flatten().any(|d| d >= self.mesh_dofs()) { self.layout.slots() } else { self.labels.len() }
+        if !self.generalized.is_empty() || self.discrete.couplings().flatten().any(|d| d >= self.mesh_dofs()) {
+            self.layout.slots()
+        } else {
+            self.labels.len()
+        }
     }
 }
 
@@ -896,11 +1020,26 @@ pub(crate) fn balance_scale(applied: &[f64; 3], total: &[f64; 3], reaction: &[[f
 /// Refuse contact in an analysis that cannot take it (linear static, frequency, buckling): a
 /// model's contacts apply to all its steps.
 pub fn refuse_contact(model: &Model, analysis: &str) -> Result<()> {
-    match model.contacts().keys().next() {
-        Some(name) => Err(Error::NotSupported(format!(
+    refuse_contact_in(model, None, analysis)
+}
+
+/// [`refuse_contact`], naming the step when it is a linear static step that can be switched to
+/// nonlinear static.
+pub fn refuse_contact_in_step(model: &Model, step: &Step, analysis: &str) -> Result<()> {
+    let linear_step = matches!(step.procedure, fieldcraft_model::Procedure::Static {}).then_some(step.name.as_str());
+    refuse_contact_in(model, linear_step, analysis)
+}
+
+fn refuse_contact_in(model: &Model, linear_step: Option<&str>, analysis: &str) -> Result<()> {
+    match (model.contacts().keys().next(), linear_step) {
+        (Some(name), Some(step)) => Err(Error::NotSupported(format!(
+            "contact (`{name}`) in {analysis} steps: {}: change step `{step}`'s procedure (one increment is enough for small sliding)",
+            fieldcraft_model::check::CONTACT_LINEAR_STEP_HINT
+        ))),
+        (Some(name), None) => Err(Error::NotSupported(format!(
             "contact (`{name}`) in {analysis} steps: a model's contacts apply to all its steps, so solve its nonlinear static or explicit dynamic steps, or remove the contacts to solve this one"
         ))),
-        None => Ok(()),
+        (None, _) => Ok(()),
     }
 }
 
@@ -925,7 +1064,7 @@ pub fn prescribed(
             && mesh.point(rp).is_none()
         {
             warnings.push(format!(
-                "boundary condition `{name}` acts on reference point `{rp}`, which no coupling ties to the mesh and no spring or point mass uses; it holds nothing"
+                "boundary condition `{name}` acts on reference point `{rp}`, which no coupling ties to the mesh and no spring, connector or point mass uses; it holds nothing"
             ));
             continue;
         }
@@ -1024,20 +1163,26 @@ pub(crate) fn translations(mesh: &Mesh, node: usize) -> Result<Vec<usize>> {
     Ok(dofs.into_iter().flatten().collect())
 }
 
-/// The load vector of a static step: nodal forces and tractions as the model distributes them,
-/// forces and moments on coupled reference points, consistent pressure loads, gravity and body
-/// forces.
+/// The load vector of a static step: nodal forces and tractions as the model distributes them
+/// (hydrostatic, bearing and remote loads too), forces and moments on coupled reference points,
+/// consistent pressure loads, gravity and body forces.
 pub fn loads(model: &Model, resolved: &Resolved, mesh: &Mesh, step: &Step, active: &[bool]) -> Result<Vec<f64>> {
     let mut f = vec![0.0; mesh.dofs()];
     for name in &step.loads {
         let load = model.load(name).ok_or_else(|| Error::Invalid(format!("load `{name}` is missing")))?;
         match load {
-            Load::Force { .. } | Load::Moment { .. } | Load::Traction { .. } => {
+            // Hydrostatic, bearing and remote loads are resolved to nodal forces like a traction.
+            Load::Force { .. }
+            | Load::Moment { .. }
+            | Load::Traction { .. }
+            | Load::HydrostaticPressure { .. }
+            | Load::BearingLoad { .. }
+            | Load::RemoteLoad { .. } => {
                 if let Some(rp) = load.reference_point()
                     && mesh.point(rp).is_none()
                 {
                     return Err(Error::Invalid(format!(
-                        "load `{name}` acts on reference point `{rp}`, which no coupling ties to the mesh and no spring or point mass uses"
+                        "load `{name}` acts on reference point `{rp}`, which no coupling ties to the mesh and no spring, connector or point mass uses"
                     )));
                 }
                 // Moments act on the rotations, which reference points and the nodes of shells
@@ -1102,14 +1247,17 @@ pub fn loads(model: &Model, resolved: &Resolved, mesh: &Mesh, step: &Step, activ
                     )));
                 }
                 for g in resolved.planar_edges(set) {
-                    let e = mesh.element(g.element).ok_or_else(|| Error::Invalid(format!("load `{name}`: element {} is missing", g.element)))?;
+                    let extent = resolved
+                        .planar
+                        .get(&g.element)
+                        .copied()
+                        .ok_or_else(|| Error::Invalid(format!("load `{name}`: element {} is missing", g.element)))?;
                     let labels = model
                         .edge_nodes(g)
                         .ok_or_else(|| Error::Invalid(format!("load `{name}`: element {} edge {} is missing", g.element, g.edge)))?;
                     let idx: Vec<usize> = labels.iter().filter_map(|l| mesh.node(*l)).collect();
                     let xyz: Vec<[f64; 3]> = idx.iter().filter_map(|i| mesh.xyz.get(*i).copied()).collect();
-                    let theory = e.theory.ok_or_else(|| Error::Internal("2D element without a theory".into()))?;
-                    let forces = edge_pressure(&xyz, theory.extent(), *magnitude)
+                    let forces = edge_pressure(&xyz, extent, *magnitude)
                         .map_err(|err| Error::element(g.element, fieldcraft_fem::Error::Invalid(err.to_string())))?;
                     for (i, v) in idx.iter().zip(forces) {
                         add(&mut f, &translations(mesh, *i)?, v);
@@ -1160,7 +1308,12 @@ pub fn loads(model: &Model, resolved: &Resolved, mesh: &Mesh, step: &Step, activ
             }
             // Heat loads act in heat transfer; temperature fields through their thermal strain
             // (add_thermal_loads).
-            Load::SurfaceFlux { .. } | Load::Convection { .. } | Load::Radiation { .. } | Load::HeatSource { .. } | Load::Temperature { .. } => {}
+            Load::SurfaceFlux { .. }
+            | Load::Convection { .. }
+            | Load::Radiation { .. }
+            | Load::HeatSource { .. }
+            | Load::CurrentDensity { .. }
+            | Load::Temperature { .. } => {}
             Load::BodyForce { set, vector } => {
                 for label in resolved.sets.get(set).map(|r| r.elements.as_slice()).unwrap_or_default() {
                     if let Some(t) = mesh.truss(*label) {
@@ -1174,6 +1327,9 @@ pub fn loads(model: &Model, resolved: &Resolved, mesh: &Mesh, step: &Step, activ
                     let e = mesh.element(*label).ok_or_else(|| Error::Invalid(format!("load `{name}`: element {label} is not a solid element")))?;
                     body(&mut f, mesh, e, *vector)?;
                 }
+            }
+            Load::Dipole { .. } | Load::PlaneWave { .. } => {
+                return Err(Error::Invalid(format!("load `{name}` is an electromagnetic source; it drives driven steps only")));
             }
             Load::PipePressure { set, internal, external } => {
                 if mesh.theory.is_some() {
@@ -1298,9 +1454,14 @@ pub fn add_element_thermal_loads(
 ) -> Result<()> {
     for (_, e) in mesh.elements.iter().enumerate().filter(|(i, _)| keep(*i)) {
         let Some(th) = e.thermal_strain(field, initial) else { continue };
-        let forces = e.kernel()?.thermal_load(&e.d, &th).map_err(|err| Error::element(e.label, err))?;
+        let (forces, reference) = e.kernel()?.thermal_load(&e.d, &th).map_err(|err| Error::element(e.label, err))?;
         for (node, v) in e.nodes.iter().zip(forces) {
             add(f, &translations(mesh, *node)?, v);
+        }
+        for (dof, v) in e.reference_dofs(&mesh.layout)?.into_iter().flatten().zip(reference) {
+            if let Some(x) = f.get_mut(dof) {
+                *x += v;
+            }
         }
     }
     Ok(())

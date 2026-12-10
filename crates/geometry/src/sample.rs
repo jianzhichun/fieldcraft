@@ -65,6 +65,7 @@ fn extrude(sketch: u64, distance: &str, operation: Operation) -> FeatureKind {
             to2: None,
             to_offset2: None,
             from_level: false,
+            pick_clamped: false,
             from_curved_level: false,
             to_body_apart: false,
             // Picks no object to end at or start from, so no other component's placement.
@@ -73,6 +74,7 @@ fn extrude(sketch: u64, distance: &str, operation: Operation) -> FeatureKind {
             to_ref: None,
             from_ref: None,
             extend_to_face: false,
+            to_snapped_face: false,
         },
         operation,
         targets: vec![],

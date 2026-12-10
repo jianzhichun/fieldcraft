@@ -71,15 +71,23 @@
 //!   interpolated population; at rest it is the same as the others'. Under the wall model a wall also
 //!   takes the momentum each reconstruction of its wall cells removes ([`crate::wall`]); under
 //!   the on-node bounce, the momentum its boundary nodes take from the fluid and the body force of their half cells ([`crate::bounce`]).
-//! - **Fans and porous zones:** a porous zone (a vent, grille, filter or perforated plate) adds
-//!   the Darcy–Forchheimer force per volume `−ρ (α u + β |u| u)` (α = ν/K, β = C₂/2) to its
-//!   cells through Guo's term; because it depends on the velocity it defines, the velocity comes
-//!   from the exact root of that quadratic (Z. Guo, T. S. Zhao, *Lattice Boltzmann model for
-//!   incompressible flows through porous media*, PRE 66:036304, 2002). A fan pushes its cells
-//!   along its direction with `Δp / t` (t its thickness): before every step its volume flow `Q`
-//!   (the mean over its cell layers of `Σ u_axis`) is read, and its pressure rise moves toward
-//!   its curve's `Δp(Q)` by its relaxation factor, so the operating point is where the curve
-//!   meets the system's resistance. Zones stay off the inlet and outlet layers.
+//! - **Fans, porous zones and actuator disks:** a porous zone (a vent, grille, filter or
+//!   perforated plate) adds the Darcy–Forchheimer force per volume `−ρ (α u + β |u| u)`
+//!   (α = ν/K, β = C₂/2) to its cells through Guo's term; because it depends on the velocity it
+//!   defines, the velocity comes from the exact root of that quadratic (Z. Guo, T. S. Zhao,
+//!   *Lattice Boltzmann model for incompressible flows through porous media*, PRE 66:036304,
+//!   2002). A fan pushes its cells along its direction with `Δp / t` (t its thickness): before
+//!   every step its volume flow `Q` (the mean over its cell layers of `Σ u_axis`) is read, and
+//!   its pressure rise moves toward its curve's `Δp(Q)` by its relaxation factor, so the
+//!   operating point is where the curve meets the system's resistance. A cylindrical actuator disk
+//!   (W. J. M. Rankine 1865; R. E. Froude 1889; J. G. Leishman, *Principles of Helicopter
+//!   Aerodynamics*, 2nd ed., 2006, ch. 2) applies a uniform axial thrust force density
+//!   `T / V_disk` along its axis and an optional radial-linear swirl torque force density
+//!   `(Q / I_disk) (n̂ × r_⊥)` (`r_⊥` from the centroid of its fluid cells, so the swirl is a pure
+//!   couple; the radial law is a modelling choice, see `fieldcraft_model::fluid_zones`) through
+//!   Guo's forcing term so the discrete sums over its fluid cells conserve total thrust `T` and
+//!   torque `Q` exactly. Zones stay off the inlet and outlet
+//!   layers.
 //!
 //! # Heat
 //! With thermal settings a second lattice carries the temperature: D3Q7 (the rest direction and
@@ -158,7 +166,7 @@ use crate::lattice::{C, Q, W, c, equilibrium, moving_wall, opposite};
 use crate::outlet::{Action, Outlets, Populations};
 use crate::rheology::{Clamp, Clamps, Rheology};
 use crate::sa::{SaField, SaInput, Side};
-use crate::setup::{MAX_LATTICE_SPEED, Obstacle, PhaseSetup, Setup, ZoneKind, ZoneSetup};
+use crate::setup::{GHOST_LAYERS, MAX_LATTICE_ACCELERATION, MAX_LATTICE_SPEED, Obstacle, PhaseSetup, Setup, ZoneKind, ZoneSetup};
 use crate::surface::{Kind, Surface, SurfaceReport};
 use crate::voxel::{Grid, TriangleTree, voxelise};
 use crate::wall::Walls;
@@ -343,7 +351,8 @@ pub struct ZoneSample {
     /// The static-pressure difference between the fluid cell layers just outside it (so it
     /// includes the wall friction over its thickness plus one cell): the drop
     /// `p_upstream − p_downstream` for a porous zone (upstream by the flow's sign), the rise
-    /// `p_downstream − p_upstream` along a fan's direction.
+    /// `p_downstream − p_upstream` along a fan's or actuator disk's direction (NaN for a disk with
+    /// no fluid cell on one side to read it from).
     pub pressure: f64,
     /// A fan's imposed pressure rise this step (zero for a porous zone).
     pub fan_rise: f64,
@@ -362,7 +371,7 @@ struct CellState {
 
 /// The density and momentum of populations `fq` (summed in direction order).
 #[inline(always)]
-fn density_momentum(fq: &[f64; Q]) -> (f64, [f64; 3]) {
+pub(crate) fn density_momentum(fq: &[f64; Q]) -> (f64, [f64; 3]) {
     let (mut rho, mut j) = (0.0, [0.0; 3]);
     for (q, v) in fq.iter().enumerate() {
         let cq = C[q];
@@ -627,17 +636,30 @@ fn remove_density_mode(post: &mut [f64; Q], rho: f64, uu: f64, uf: f64) {
     }
 }
 
+/// A cell's zone action: the zone's uniform action plus any per-cell actuator-disk force density.
+#[inline(always)]
+fn zone_action_for(cell: usize, zone_of: &[u32], actions: &[ZoneAction], zone_push: &[[f64; 3]]) -> Option<ZoneAction> {
+    let z = *zone_of.get(cell)?;
+    let mut action = *actions.get(z as usize)?;
+    if let Some(&push) = zone_push.get(cell) {
+        action.push[0] += push[0];
+        action.push[1] += push[1];
+        action.push[2] += push[2];
+    }
+    Some(action)
+}
+
 /// A cell's action: its zone's, with the resistance of its liquid fraction `liquid` (with a phase
 /// change) added where it is not wholly liquid.
 #[inline(always)]
-fn cell_action(zone: Option<&ZoneAction>, liquid: Option<f64>) -> Option<ZoneAction> {
+fn cell_action(zone: Option<ZoneAction>, liquid: Option<f64>) -> Option<ZoneAction> {
     let r = liquid.map_or(0.0, Phase::resistance);
     if r > 0.0 {
-        let mut z = zone.copied().unwrap_or_default();
+        let mut z = zone.unwrap_or_default();
         z.alpha += r;
         Some(z)
     } else {
-        zone.copied()
+        zone
     }
 }
 
@@ -830,6 +852,31 @@ impl ThermalState {
     }
 }
 
+/// Cell-inclusion tolerance for cylindrical actuator-disk membership (fraction of a lattice cell,
+/// absorbing floating-point round-off when a cell centre lies on the disk boundary).
+const DISK_TOL: f64 = 1e-9; // unit-factors: fraction of a lattice cell
+
+/// How far outside a tilted disk's faces its pressure is read, in cells: the one layer a lattice-aligned
+/// disk reads on each side. A cell's centre lies within this of the disk's cells, so the search box
+/// grows by its ceiling.
+const READ_OFFSET: f64 = 1.0;
+
+/// Direction-cosine tolerance for treating a unit actuator-disk axis as aligned with a lattice axis
+/// (`|direction[a]| >= 1 - ALIGN_TOL`).
+const ALIGN_TOL: f64 = 1e-9; // unit-factors: dimensionless direction-cosine tolerance
+
+/// Precomputed discrete geometry of an actuator-disk zone (computed once at setup after verifying
+/// the disk holds at least one fluid cell).
+#[derive(Clone, Copy, Debug)]
+struct DiskMetrics {
+    /// Effective discrete axial thickness in lattice cells (`> 0`).
+    t_eff: f64,
+    /// Effective discrete cross-sectional area in lattice cells² (`cells / t_eff`, `> 0`).
+    area_eff: f64,
+    /// For an axis-aligned disk: `(axis, lo_layer, hi_layer)` of its captured fluid cells.
+    axis_span: Option<(usize, usize, usize)>,
+}
+
 /// The flow state.
 #[derive(Debug, Clone)]
 pub struct Flow {
@@ -882,6 +929,10 @@ pub struct Flow {
     /// With it, the cells that collide: the fluid cells less the boundary nodes (empty
     /// otherwise: every fluid cell collides).
     bulk: Vec<bool>,
+    /// In a refined run, the cells this level owns (empty: all): not its ghost layers inside the interface faces, which
+    /// the level above fills, nor the cells a finer level covers, which that level refills. Ghost and covered cells
+    /// collide and stream like any other; they are left out of the mass, the cell count and the wall forces.
+    owned: Vec<bool>,
     /// A shear-dependent fluid: each cell's relaxation time from its own shear rate.
     rheology: Option<Rheology>,
     /// With one: the cells whose relaxation time was clamped, low and high, in the last
@@ -927,11 +978,15 @@ pub struct Flow {
     sigma_stats: Option<(f64, f64)>,
     /// Whether each axis is periodic (its faces' neighbours are the periodic images).
     pub(crate) periodic: [bool; 3],
-    /// The fans and porous zones (porous first), their fluid cells, and per cell its zone
-    /// (`NONE` outside them; empty without zones).
+    /// The fans, porous zones and actuator disks, their fluid cells, precomputed disk geometry,
+    /// and per cell its zone (`NONE` outside them; empty without zones).
     zones: Vec<ZoneSetup>,
     zone_cells: Vec<Vec<u32>>,
+    disk_metrics: Vec<Option<DiskMetrics>>,
     zone_of: Vec<u32>,
+    /// Per-cell body force density (lattice force per cell volume) for actuator-disk cells;
+    /// empty when the domain has no actuator disks.
+    zone_push: Vec<[f64; 3]>,
     /// Each zone's action this step.
     actions: Vec<ZoneAction>,
     /// Each fan's pressure rise (lattice units; zero for porous zones), relaxed toward its curve.
@@ -967,6 +1022,19 @@ struct SaState {
     substeps: Option<u32>,
     /// Whether the model's sources act ([`Flow::set_sa_model`]; off: ν̃'s transport alone).
     model: bool,
+    /// ν̃ held at this field after every step's transport and wall law ([`Flow::hold_sa_nu_tilde`]).
+    held: Option<Vec<f64>>,
+    /// With the first link on ([`Flow::set_sa_first_link`]): each wall node's second node, in the nodes' order.
+    first_link: Option<Vec<usize>>,
+    first_link_report: SaFirstLinkReport,
+}
+
+/// How often the first link's rule ([`crate::sa_layer`]) set a first node's viscosity, and how often a node kept the
+/// model's own because the rule had no positive answer there ([`Flow::sa_first_link_report`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SaFirstLinkReport {
+    pub applied: u64,
+    pub kept: u64,
 }
 
 /// Cells per parallel block of the collision and the streaming: about a 256th of the grid, so a
@@ -1317,12 +1385,31 @@ impl Flow {
 
         // The links that do not stream from the neighbour the shifted copies read.
         let mut links: Vec<Link> = Vec::new();
+        let refined_interface = setup.level.map_or([false; 6], |l| l.interface);
+        let owned = match setup.level {
+            None => Vec::new(),
+            Some(level) => {
+                let mut owned = filled(n, true, "owned cells")?;
+                let cells = grid.cells;
+                for cell in 0..n {
+                    let ijk = grid.coords(cell);
+                    let ghost = (0..3).any(|a| {
+                        (level.interface[2 * a] && ijk[a] < GHOST_LAYERS) || (level.interface[2 * a + 1] && ijk[a] + GHOST_LAYERS >= cells[a])
+                    });
+                    let covered = level.covered.is_some_and(|(lo, hi)| (0..3).all(|a| lo[a] <= ijk[a] && ijk[a] <= hi[a]));
+                    if let (true, Some(o)) = (ghost || covered, owned.get_mut(cell)) {
+                        *o = false;
+                    }
+                }
+                owned
+            }
+        };
         let mut fluid_cells = 0;
         for cell in 0..n {
             if !fluid[cell] {
                 continue;
             }
-            if !is_node(cell) {
+            if !is_node(cell) && owned.get(cell).copied().unwrap_or(true) {
                 fluid_cells += 1;
             }
             let ijk = grid.coords(cell);
@@ -1397,7 +1484,10 @@ impl Flow {
                                 _ => Rule::Bounce { group: face.index() as u32, du: 0.0 },
                             }
                         };
-                        if let Some(face) = crossed_faces().find(|f| wall_velocity(*f).is_some()) {
+                        if crossed_faces().any(|f| refined_interface.get(f.index()).copied().unwrap_or(false)) {
+                            // Beyond a refinement interface: the placeholder of `Rule::Open`, which the fill of the level above replaces.
+                            Rule::Open
+                        } else if let Some(face) = crossed_faces().find(|f| wall_velocity(*f).is_some()) {
                             if is_node(cell) {
                                 // From outside the box into a boundary node: not needed, eq. 14
                                 // overwrites it (a placeholder, no force).
@@ -1477,19 +1567,136 @@ impl Flow {
             }
         }
 
-        // Fans and porous zones: their fluid cells (the first zone that contains a cell owns it),
-        // kept off the inlet and outlet layers, whose boundary rule knows only the body force.
+        // Fans, porous zones and actuator disks: their fluid cells (the first zone that contains
+        // a cell owns it), kept off the inlet and outlet layers, whose boundary rule knows only
+        // the body force.
+        let has_disks = setup.zones.iter().any(ZoneSetup::is_actuator_disk);
         let mut zone_of = if setup.zones.is_empty() { Vec::new() } else { filled(n, NONE, "zone cells")? };
+        let mut zone_push = if has_disks { filled(n, [0.0; 3], "actuator disk force")? } else { Vec::new() };
         let mut zone_cells = Vec::with_capacity(setup.zones.len());
+        let mut disk_metrics = Vec::with_capacity(setup.zones.len());
         for (z, zone) in setup.zones.iter().enumerate() {
             let mut cells = Vec::new();
-            for k in zone.lo[2]..=zone.hi[2] {
-                for j in zone.lo[1]..=zone.hi[1] {
-                    for i in zone.lo[0]..=zone.hi[0] {
-                        let cell = grid.index([i, j, k]);
-                        if fluid.get(cell).copied().unwrap_or(false) && !is_node(cell) && zone_of.get(cell) == Some(&NONE) {
-                            zone_of[cell] = z as u32;
-                            cells.push(cell as u32);
+            let mut metrics = None;
+            match zone.kind {
+                ZoneKind::Porous { .. } | ZoneKind::Fan { .. } => {
+                    for k in zone.lo[2]..=zone.hi[2] {
+                        for j in zone.lo[1]..=zone.hi[1] {
+                            for i in zone.lo[0]..=zone.hi[0] {
+                                let cell = grid.index([i, j, k]);
+                                if fluid.get(cell).copied().unwrap_or(false) && !is_node(cell) && zone_of.get(cell) == Some(&NONE) {
+                                    zone_of[cell] = z as u32;
+                                    cells.push(cell as u32);
+                                }
+                            }
+                        }
+                    }
+                }
+                ZoneKind::ActuatorDisk { center, direction, radius, hub_radius, thickness, thrust, torque } => {
+                    let half_t = 0.5 * thickness;
+                    for k in zone.lo[2]..=zone.hi[2] {
+                        for j in zone.lo[1]..=zone.hi[1] {
+                            for i in zone.lo[0]..=zone.hi[0] {
+                                let p = [i as f64 + 0.5, j as f64 + 0.5, k as f64 + 0.5];
+                                let d = [p[0] - center[0], p[1] - center[1], p[2] - center[2]];
+                                let s = d[0] * direction[0] + d[1] * direction[1] + d[2] * direction[2];
+                                if s.abs() > half_t + DISK_TOL {
+                                    continue;
+                                }
+                                let r_vec = [d[0] - s * direction[0], d[1] - s * direction[1], d[2] - s * direction[2]];
+                                let r = (r_vec[0] * r_vec[0] + r_vec[1] * r_vec[1] + r_vec[2] * r_vec[2]).sqrt();
+                                if r > radius + DISK_TOL || (hub_radius > 0.0 && r < hub_radius - DISK_TOL) {
+                                    continue;
+                                }
+                                let cell = grid.index([i, j, k]);
+                                if fluid.get(cell).copied().unwrap_or(false) && !is_node(cell) && zone_of.get(cell) == Some(&NONE) {
+                                    zone_of[cell] = z as u32;
+                                    cells.push(cell as u32);
+                                }
+                            }
+                        }
+                    }
+                    if cells.is_empty() {
+                        return Err(Error::Invalid(format!(
+                            "actuator disk `{}` has no fluid cell: check its center, radius, thickness and obstacles",
+                            zone.name
+                        )));
+                    }
+                    let (t_eff, axis_span) = if let Some(a) = (0..3).find(|&ax| (direction[ax].abs() - 1.0).abs() <= ALIGN_TOL) {
+                        let (mut lo_a, mut hi_a) = (usize::MAX, 0usize);
+                        for &c_idx in &cells {
+                            let coord = grid.coords(c_idx as usize)[a];
+                            lo_a = lo_a.min(coord);
+                            hi_a = hi_a.max(coord);
+                        }
+                        ((hi_a.saturating_sub(lo_a) + 1) as f64, Some((a, lo_a, hi_a)))
+                    } else {
+                        let geom_area = std::f64::consts::PI * (radius * radius - hub_radius * hub_radius);
+                        let t = cells.len() as f64 / geom_area;
+                        if !(geom_area > 0.0 && t > 0.0 && t.is_finite()) {
+                            return Err(Error::Invalid(format!(
+                                "actuator disk `{}` has degenerate annular area (radius {radius}, hub_radius {hub_radius})",
+                                zone.name
+                            )));
+                        }
+                        (t, None)
+                    };
+                    let area_eff = cells.len() as f64 / t_eff;
+                    metrics = Some(DiskMetrics { t_eff, area_eff, axis_span });
+                    let inv_vol = 1.0 / cells.len() as f64;
+                    let f_axial = direction.map(|c| c * thrust * inv_vol);
+                    // The swirl acts about the axis through the centroid of the captured cells' cross-section, so
+                    // its force density sums to zero (a pure couple): about the nominal centre, cells missing from
+                    // an obstacle or an off-lattice centre would leave a net side force.
+                    let perp = |c_idx: u32| {
+                        let [i, j, k] = grid.coords(c_idx as usize);
+                        let d = [i as f64 + 0.5 - center[0], j as f64 + 0.5 - center[1], k as f64 + 0.5 - center[2]];
+                        let s = d[0] * direction[0] + d[1] * direction[1] + d[2] * direction[2];
+                        [d[0] - s * direction[0], d[1] - s * direction[1], d[2] - s * direction[2]]
+                    };
+                    let mut centroid = [0.0; 3];
+                    for &c_idx in &cells {
+                        let r_vec = perp(c_idx);
+                        for a in 0..3 {
+                            centroid[a] += r_vec[a] * inv_vol;
+                        }
+                    }
+                    let about_centroid = |c_idx: u32| {
+                        let r_vec = perp(c_idx);
+                        [0, 1, 2].map(|a| r_vec[a] - centroid[a])
+                    };
+                    let mut i_polar = 0.0;
+                    if torque != 0.0 {
+                        for &c_idx in &cells {
+                            let r_vec = about_centroid(c_idx);
+                            i_polar += r_vec[0] * r_vec[0] + r_vec[1] * r_vec[1] + r_vec[2] * r_vec[2];
+                        }
+                        if !(i_polar > 0.0 && i_polar.is_finite()) {
+                            return Err(Error::Invalid(format!(
+                                "actuator disk `{}`: swirl torque needs fluid cells off the disk axis (increase radius or refine spacing)",
+                                zone.name
+                            )));
+                        }
+                    }
+                    let alpha_swirl = if torque != 0.0 { torque / i_polar } else { 0.0 };
+                    for &c_idx in &cells {
+                        let r_vec = about_centroid(c_idx);
+                        // Right-hand tangential vector `n̂ × r_⊥`, magnitude `r`.
+                        let tang = [
+                            direction[1] * r_vec[2] - direction[2] * r_vec[1],
+                            direction[2] * r_vec[0] - direction[0] * r_vec[2],
+                            direction[0] * r_vec[1] - direction[1] * r_vec[0],
+                        ];
+                        let f_cell = [0, 1, 2].map(|a| f_axial[a] + alpha_swirl * tang[a]);
+                        let f_mag = (f_cell[0] * f_cell[0] + f_cell[1] * f_cell[1] + f_cell[2] * f_cell[2]).sqrt();
+                        if !f_mag.is_finite() || f_mag > MAX_LATTICE_ACCELERATION {
+                            return Err(Error::Invalid(format!(
+                                "actuator disk `{}`: lattice force density {f_mag:.3e} exceeds {MAX_LATTICE_ACCELERATION}; lower the time step, increase thickness, or reduce thrust/torque",
+                                zone.name
+                            )));
+                        }
+                        if let Some(slot) = zone_push.get_mut(c_idx as usize) {
+                            *slot = f_cell;
                         }
                     }
                 }
@@ -1498,11 +1705,12 @@ impl Flow {
                 return Err(Error::Invalid(format!("`{}` has no fluid cell: it lies inside obstacles or another zone", zone.name)));
             }
             zone_cells.push(cells);
+            disk_metrics.push(metrics);
         }
         if let Some(oc) = open.iter().find(|oc| zone_of.get(oc.cell as usize).is_some_and(|z| *z != NONE)) {
             let name = zone_of.get(oc.cell as usize).and_then(|z| setup.zones.get(*z as usize)).map_or("", |z| z.name.as_str());
             return Err(Error::Invalid(format!(
-                "`{name}` reaches the inlet or outlet layer of box face {}: keep fans and porous zones at least one cell inside it",
+                "`{name}` reaches the inlet or outlet layer of box face {}: keep fans, porous zones and actuator disks at least one cell inside it",
                 BoxFace::of(oc.axis, oc.inward < 0.0).name()
             )));
         }
@@ -1511,7 +1719,7 @@ impl Flow {
             .iter()
             .map(|z| match z.kind {
                 ZoneKind::Porous { alpha, beta } => ZoneAction { push: [0.0; 3], alpha, beta },
-                ZoneKind::Fan { .. } => ZoneAction::default(),
+                ZoneKind::Fan { .. } | ZoneKind::ActuatorDisk { .. } => ZoneAction::default(),
             })
             .collect();
 
@@ -1719,7 +1927,16 @@ impl Flow {
                 let distance = crate::distance::WallDistance::new(&grid, mask, &surface, periodic, &setup.limits)?;
                 let inflow = sa.inflow_ratio * nu;
                 let field = SaField::new(sides, mask.to_vec(), inflow, inflow)?;
-                Some(SaState { field, distance, vorticity: filled(n, 0.0, "vorticities")?, substeps: None, model: true })
+                Some(SaState {
+                    field,
+                    distance,
+                    vorticity: filled(n, 0.0, "vorticities")?,
+                    substeps: None,
+                    model: true,
+                    held: None,
+                    first_link: None,
+                    first_link_report: SaFirstLinkReport::default(),
+                })
             }
         };
         open.shrink_to_fit();
@@ -1753,6 +1970,7 @@ impl Flow {
             trace_bulk_one: setup.trace_bulk_one,
             nodes: on_node.then(|| WallNodes::new(node_list, nu, node_law, rows, grid.len(), layer_cells)),
             bulk,
+            owned,
             rheology: setup.rheology.clone(),
             clamps: Clamps::default(),
             acceleration: setup.acceleration,
@@ -1782,7 +2000,9 @@ impl Flow {
             fan_rise: vec![0.0; setup.zones.len()],
             zones: setup.zones.clone(),
             zone_cells,
+            disk_metrics,
             zone_of,
+            zone_push,
             actions,
             outlets: Outlets::default(),
             block: block_cells(n),
@@ -1843,11 +2063,16 @@ impl Flow {
 
     /// The action of a cell's zone, if it is in one.
     #[inline(always)]
-    fn action_at(&self, cell: usize) -> Option<&ZoneAction> {
-        self.zone_of.get(cell).and_then(|z| self.actions.get(*z as usize))
+    fn action_at(&self, cell: usize) -> Option<ZoneAction> {
+        zone_action_for(cell, &self.zone_of, &self.actions, &self.zone_push)
     }
 
-    /// The fans and porous zones (porous first).
+    /// Whether the flow has any actuator-disk zones.
+    pub fn has_actuator_disks(&self) -> bool {
+        self.zones.iter().any(ZoneSetup::is_actuator_disk)
+    }
+
+    /// The fans, porous zones and actuator disks.
     pub fn zones(&self) -> &[ZoneSetup] {
         &self.zones
     }
@@ -1857,14 +2082,44 @@ impl Flow {
         &self.zone_cells
     }
 
-    /// The volume flow through zone `z` along its axis, signed along a fan's direction: the
-    /// mean over its layers of the flux through each, `Σ u_axis / layers`.
+    /// The force zone `z` pushes its cells with, summed over them, and the sum of the cells' push
+    /// magnitudes (lattice units): a pure couple's total is far below the sum of magnitudes.
+    pub fn zone_push_total(&self, z: usize) -> ([f64; 3], f64) {
+        let Some(cells) = self.zone_cells.get(z) else { return ([0.0; 3], 0.0) };
+        cells.iter().filter_map(|c| self.action_at(*c as usize)).fold(([0.0; 3], 0.0), |(mut total, mut magnitude), a| {
+            for k in 0..3 {
+                total[k] += a.push[k];
+            }
+            magnitude += (a.push[0] * a.push[0] + a.push[1] * a.push[1] + a.push[2] * a.push[2]).sqrt();
+            (total, magnitude)
+        })
+    }
+
+    /// The volume flow through zone `z` along its axis, signed along a fan's or actuator disk's
+    /// direction: the mean over its layers of the flux through each, `Σ (u · n̂) / layers`.
     fn zone_flow(&self, z: usize) -> f64 {
         let (Some(zone), Some(cells)) = (self.zones.get(z), self.zone_cells.get(z)) else { return 0.0 };
-        let axis = zone.axis.min(2);
-        let sum: f64 = cells.iter().filter_map(|c| self.moments(*c as usize)).map(|(_, u)| u[axis]).sum();
-        let sign = if let ZoneKind::Fan { sign, .. } = zone.kind { sign } else { 1.0 };
-        sign * sum / zone.layers() as f64
+        match zone.kind {
+            ZoneKind::ActuatorDisk { direction, .. } => {
+                let Some(metrics) = self.disk_metrics.get(z).copied().flatten() else { return 0.0 };
+                let sum: f64 = cells
+                    .iter()
+                    .filter_map(|c| self.moments(*c as usize))
+                    .map(|(_, u)| u[0] * direction[0] + u[1] * direction[1] + u[2] * direction[2])
+                    .sum();
+                sum / metrics.t_eff
+            }
+            ZoneKind::Fan { sign, .. } => {
+                let axis = zone.axis.min(2);
+                let sum: f64 = cells.iter().filter_map(|c| self.moments(*c as usize)).map(|(_, u)| u[axis]).sum();
+                sign * sum / zone.layers() as f64
+            }
+            ZoneKind::Porous { .. } => {
+                let axis = zone.axis.min(2);
+                let sum: f64 = cells.iter().filter_map(|c| self.moments(*c as usize)).map(|(_, u)| u[axis]).sum();
+                sum / zone.layers() as f64
+            }
+        }
     }
 
     /// Before a step: every fan's flow, its pressure rise moved toward its curve's value, and
@@ -1892,6 +2147,77 @@ impl Flow {
     fn zone_sample(&self, z: usize) -> ZoneSample {
         let Some(zone) = self.zones.get(z) else { return ZoneSample::default() };
         let flow = self.zone_flow(z);
+        if let ZoneKind::ActuatorDisk { center, direction, radius, hub_radius, thickness, thrust, .. } = zone.kind {
+            let Some(metrics) = self.disk_metrics.get(z).copied().flatten() else { return ZoneSample::default() };
+            let imposed_rise = thrust / metrics.area_eff;
+            let (mut up_sum, mut up_cnt, mut dn_sum, mut dn_cnt) = (0.0, 0usize, 0.0, 0usize);
+            if let Some((a, lo_a, hi_a)) = metrics.axis_span {
+                let sgn = direction[a].signum();
+                // The layers just outside the disk; none where the box ends (nothing to read there).
+                let low_layer = lo_a.checked_sub(1);
+                let high_layer = (hi_a + 1 < self.grid.cells[a]).then_some(hi_a + 1);
+                let (up_layer, dn_layer) = if sgn >= 0.0 { (low_layer, high_layer) } else { (high_layer, low_layer) };
+                let (t1, t2) = ((a + 1) % 3, (a + 2) % 3);
+                for b in zone.lo[t2]..=zone.hi[t2] {
+                    for u in zone.lo[t1]..=zone.hi[t1] {
+                        let d1 = u as f64 + 0.5 - center[t1];
+                        let d2 = b as f64 + 0.5 - center[t2];
+                        let r = (d1 * d1 + d2 * d2).sqrt();
+                        if r > radius + DISK_TOL || (hub_radius > 0.0 && r < hub_radius - DISK_TOL) {
+                            continue;
+                        }
+                        let read = |layer: Option<usize>| {
+                            let mut ijk = [0usize; 3];
+                            ijk[a] = layer?;
+                            ijk[t1] = u;
+                            ijk[t2] = b;
+                            self.moments(self.grid.index(ijk)).map(|(rho, _)| rho)
+                        };
+                        if let Some(rho) = read(up_layer) {
+                            up_sum += rho;
+                            up_cnt += 1;
+                        }
+                        if let Some(rho) = read(dn_layer) {
+                            dn_sum += rho;
+                            dn_cnt += 1;
+                        }
+                    }
+                }
+            } else {
+                let pad = READ_OFFSET.ceil() as usize;
+                let lo = [0, 1, 2].map(|ax| zone.lo[ax].saturating_sub(pad));
+                let hi = [0, 1, 2].map(|ax| (zone.hi[ax] + pad).min(self.grid.cells[ax].saturating_sub(1)));
+                let half_t = 0.5 * thickness;
+                for k in lo[2]..=hi[2] {
+                    for j in lo[1]..=hi[1] {
+                        for i in lo[0]..=hi[0] {
+                            let d = [i as f64 + 0.5 - center[0], j as f64 + 0.5 - center[1], k as f64 + 0.5 - center[2]];
+                            let s = d[0] * direction[0] + d[1] * direction[1] + d[2] * direction[2];
+                            let r_vec = [d[0] - s * direction[0], d[1] - s * direction[1], d[2] - s * direction[2]];
+                            let r = (r_vec[0] * r_vec[0] + r_vec[1] * r_vec[1] + r_vec[2] * r_vec[2]).sqrt();
+                            if r > radius + DISK_TOL || (hub_radius > 0.0 && r < hub_radius - DISK_TOL) {
+                                continue;
+                            }
+                            if s >= -(half_t + READ_OFFSET) && s < -(half_t + DISK_TOL) {
+                                if let Some((rho, _)) = self.moments(self.grid.index([i, j, k])) {
+                                    up_sum += rho;
+                                    up_cnt += 1;
+                                }
+                            } else if s > half_t + DISK_TOL
+                                && s <= half_t + READ_OFFSET
+                                && let Some((rho, _)) = self.moments(self.grid.index([i, j, k]))
+                            {
+                                dn_sum += rho;
+                                dn_cnt += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            // A side with no fluid cell to read (obstacles, the box's end) leaves the pressure unmeasured.
+            let pressure = if up_cnt > 0 && dn_cnt > 0 { crate::lattice::CS2 * (dn_sum / dn_cnt as f64 - up_sum / up_cnt as f64) } else { f64::NAN };
+            return ZoneSample { flow, pressure, fan_rise: imposed_rise };
+        }
         let axis = zone.axis.min(2);
         // The mean density of the layer `layer` along the axis over the zone's footprint.
         let layer_density = |layer: usize| {
@@ -1921,6 +2247,7 @@ impl Flow {
                 ZoneSample { flow, pressure: -sign * up_minus_down, fan_rise: self.fan_rise.get(z).copied().unwrap_or(0.0) }
             }
             ZoneKind::Porous { .. } => ZoneSample { flow, pressure: if flow < 0.0 { -up_minus_down } else { up_minus_down }, fan_rise: 0.0 },
+            ZoneKind::ActuatorDisk { .. } => ZoneSample::default(),
         }
     }
 
@@ -2019,8 +2346,11 @@ impl Flow {
             + bytes(&self.cell_u)
             + bytes(&self.cell_nu_t)
             + bytes(&self.gradient_u)
-            + self.sa.as_ref().map_or(0, |s| s.field.heap_bytes() + bytes(&s.vorticity) + size_of_val(s.distance.as_slice()) as u64)
+            + self.sa.as_ref().map_or(0, |s| {
+                s.field.heap_bytes() + bytes(&s.vorticity) + s.held.as_ref().map_or(0, bytes) + size_of_val(s.distance.as_slice()) as u64
+            })
             + bytes(&self.zone_of)
+            + bytes(&self.zone_push)
             + bytes(&self.open_scratch)
             + bytes(&self.characteristic)
             + bytes(&self.baffles)
@@ -2069,6 +2399,12 @@ impl Flow {
     /// not: it is the wall).
     pub fn is_fluid(&self, cell: usize) -> bool {
         self.collides().get(cell).copied().unwrap_or(false)
+    }
+
+    /// Whether this level owns `cell` (every cell of a run without levels): not a ghost layer inside an interface, nor
+    /// a cell a finer level covers.
+    pub fn is_owned(&self, cell: usize) -> bool {
+        self.owned.get(cell).copied().unwrap_or(true)
     }
 
     /// The cells that collide: the fluid cells, less the boundary nodes of the on-node
@@ -2271,6 +2607,97 @@ impl Flow {
         }
     }
 
+    /// With the Spalart–Allmaras model: hold ν̃ at `values` (lattice units, one finite value per cell, 0 kept outside
+    /// the fluid) after every step's transport and wall law. Refused in a checkpoint and on the GPU.
+    #[doc(hidden)]
+    pub fn hold_sa_nu_tilde(&mut self, mut values: Vec<f64>) -> Result<()> {
+        let Some(sa) = &mut self.sa else {
+            return Err(Error::Invalid("the flow has no Spalart–Allmaras model".into()));
+        };
+        sa.field.set_nu_tilde(&values)?;
+        values.copy_from_slice(sa.field.nu_tilde());
+        sa.held = Some(values);
+        Ok(())
+    }
+
+    /// Whether ν̃ is held at a given field ([`Flow::hold_sa_nu_tilde`]).
+    #[doc(hidden)]
+    pub fn sa_nu_tilde_held(&self) -> bool {
+        self.sa.as_ref().is_some_and(|s| s.held.is_some())
+    }
+
+    /// Turn the first link of the Spalart–Allmaras wall law on or off ([`crate::sa_layer`]): on, each first fluid node
+    /// of the on-node wall relaxes with the viscosity that steps the velocity to the second node by the law's own
+    /// layer; off (the default), with the model's ν + ν_t, bit for bit. Refused unless the flow has Han's on-node wall
+    /// with the model's own law (`spalart_allmaras_bounce`) and the regularized collision, the rule's premises, and
+    /// every wall's second node is a fluid node of no wall (N ≥ 2 cells per wall). Not part of a checkpoint (one with
+    /// it on is refused); the GPU backend refuses the flow.
+    pub fn set_sa_first_link(&mut self, on: bool) -> Result<()> {
+        let Some(sa) = &mut self.sa else {
+            return Err(Error::Invalid("the first link needs the Spalart–Allmaras model".into()));
+        };
+        if !on {
+            sa.first_link = None;
+            sa.field.set_nu_t_override(Vec::new());
+            return Ok(());
+        }
+        let seconds = self.first_link_seconds()?;
+        if let Some(sa) = &mut self.sa {
+            sa.first_link = Some(seconds);
+        }
+        Ok(())
+    }
+
+    /// Each wall node's second node for the first link, in the nodes' order, or why the first link is refused
+    /// ([`Flow::set_sa_first_link`]).
+    fn first_link_seconds(&self) -> Result<Vec<usize>> {
+        let Some(nodes) = self.nodes.as_ref().filter(|n| n.law() == NodeLaw::SpalartAllmaras) else {
+            return Err(Error::Invalid("the first link needs Han's on-node wall with the Spalart–Allmaras law (`spalart_allmaras_bounce`)".into()));
+        };
+        if self.collision != Collision::Regularized {
+            return Err(Error::Invalid(format!(
+                "not supported yet: the first link with the {:?} collision; its link identity is derived for the regularized collision",
+                self.collision
+            )));
+        }
+        let node_cells: Vec<usize> = nodes.nodes().iter().map(|w| w.cell as usize).collect();
+        let mut firsts: Vec<usize> = nodes.nodes().iter().map(|w| w.interior as usize).collect();
+        let mut seconds = Vec::with_capacity(firsts.len());
+        for w in nodes.nodes() {
+            let axis = usize::from(w.axis);
+            let mut p = self.grid.coords(w.interior as usize);
+            let next = p.get(axis).and_then(|&c| c.checked_add_signed(isize::from(w.inward)));
+            let second = next.filter(|&c| c < self.grid.cells.get(axis).copied().unwrap_or(0)).map(|c| {
+                p[axis] = c;
+                self.grid.index(p)
+            });
+            match second.filter(|&c| self.is_fluid(c) && !node_cells.contains(&c) && !firsts.contains(&c)) {
+                Some(c) => seconds.push(c),
+                None => {
+                    return Err(Error::Invalid(
+                        "not supported yet: the first link where a wall's second node is a wall's node or first node (fewer than 2 cells per wall)"
+                            .into(),
+                    ));
+                }
+            }
+        }
+        firsts.sort_unstable();
+        if firsts.windows(2).any(|w| w[0] == w[1]) {
+            return Err(Error::Invalid("not supported yet: the first link where two walls share a first node".into()));
+        }
+        Ok(seconds)
+    }
+
+    /// Whether the first link's rule is on ([`Flow::set_sa_first_link`]).
+    pub fn sa_first_link(&self) -> bool {
+        self.sa.as_ref().is_some_and(|s| s.first_link.is_some())
+    }
+
+    /// The first link's counts since the flow was built ([`SaFirstLinkReport`]).
+    pub fn sa_first_link_report(&self) -> SaFirstLinkReport {
+        self.sa.as_ref().map(|s| s.first_link_report).unwrap_or_default()
+    }
+
     /// The body acceleration in lattice units.
     pub fn acceleration(&self) -> [f64; 3] {
         self.acceleration
@@ -2340,7 +2767,7 @@ impl Flow {
         let n = self.n;
         let s = self.stride;
         let mut m = 0.0;
-        for cell in (0..n).filter(|c| self.is_fluid(*c)) {
+        for cell in (0..n).filter(|c| self.is_fluid(*c) && self.is_owned(*c)) {
             for q in 0..Q {
                 m += self.f[q * s + cell];
             }
@@ -2945,7 +3372,7 @@ impl Flow {
         let (f, s, block) = (&self.f, self.stride, self.block);
         let fluid = populated_mask(&self.fluid, &self.bulk, self.surface.as_ref());
         let (cell_force, constant) = (&self.cell_force, self.acceleration);
-        let (zone_of, actions) = (&self.zone_of, &self.actions);
+        let (zone_of, actions, zone_push) = (&self.zone_of, &self.actions, &self.zone_push);
         let walls = if self.wall_model { self.walls.as_ref() } else { None };
         // field by field: the pass borrows other fields mutably
         let liquid = self.thermal.as_ref().and_then(|t| t.phase.as_ref()).map(|p| &p.liquid[..]);
@@ -2961,7 +3388,7 @@ impl Flow {
                     *x = f.get(q * s + cell).copied().unwrap_or(0.0);
                 }
                 let a = cell_force.get(cell).copied().unwrap_or(constant);
-                let zone = zone_of.get(cell).and_then(|z| actions.get(*z as usize));
+                let zone = zone_action_for(cell, zone_of, actions, zone_push);
                 let action = cell_action(zone, liquid.and_then(|l| l.get(cell)).copied());
                 if let Some(state) = cell_state(&mut fq, cell, a, walls, action.as_ref()) {
                     *slot = state.u;
@@ -3016,6 +3443,26 @@ impl Flow {
                 .collect::<Result<_>>()?;
             sa.field.impose(&fixed)?;
         }
+        if let Some(values) = &sa.held {
+            sa.field.set_nu_tilde(values)?;
+        }
+        // The first link (crate::sa_layer): each first node's viscosity from the wall's friction, the body force along
+        // its stress and the second node's ν + ν_t.
+        if let (Some(seconds), Some(nodes)) = (&sa.first_link, &self.nodes) {
+            let mut over = Vec::with_capacity(seconds.len());
+            for (w, &second) in nodes.nodes().iter().zip(seconds) {
+                let tau = w.stress.iter().map(|s| s * s).sum::<f64>().sqrt();
+                let along = if tau > 0.0 { (0..3).map(|d| self.acceleration[d] * w.stress[d] / tau).sum() } else { 0.0 };
+                match crate::sa_layer::first_node_viscosity(w.friction, along, nu, nu + sa.field.nu_t(second, nu)) {
+                    Some(v) => {
+                        over.push((w.interior as usize, v - nu));
+                        sa.first_link_report.applied += 1;
+                    }
+                    None => sa.first_link_report.kept += 1,
+                }
+            }
+            sa.field.set_nu_t_override(over);
+        }
         Ok(())
     }
 
@@ -3063,7 +3510,7 @@ impl Flow {
         // The boundary nodes of the on-node wall-function bounce run eq. 14 instead; the gas
         // cells of a free surface hold no populations.
         let fluid = populated_mask(&self.fluid, &self.bulk, self.surface.as_ref());
-        let (zone_of, actions) = (&self.zone_of, &self.actions);
+        let (zone_of, actions, zone_push) = (&self.zone_of, &self.actions, &self.zone_push);
         let mut blocks = cell_blocks(&mut self.f, self.stride, n, block);
         let mut maxima = vec![0.0f64; blocks.len()];
         // The largest eddy viscosity per block (lattice units).
@@ -3125,7 +3572,7 @@ impl Flow {
                     *x = f.get(q).and_then(|d| d.get(i)).copied().unwrap_or(0.0);
                 }
                 let a = cell_force.get(b * block + i).copied().unwrap_or(constant);
-                let zone = zone_of.get(b * block + i).and_then(|z| actions.get(*z as usize));
+                let zone = zone_action_for(b * block + i, zone_of, actions, zone_push);
                 let action = cell_action(zone, liquid.and_then(|l| l.get(b * block + i)).copied());
                 let Some(CellState { rho, u, force, wall }) = cell_state(&mut fq, b * block + i, a, model_walls, action.as_ref()) else {
                     **block_max = f64::NAN;
@@ -3177,7 +3624,8 @@ impl Flow {
                     (_, Some(field)) => field.nu_t(b * block + i, nu0),
                     _ => 0.0,
                 };
-                let explicit = (nu_explicit > 0.0).then(|| 1.0 / (1.0 / wp + 3.0 * nu_explicit));
+                // Only the first link's override (ν + ν_t > 0) is ever below 0.
+                let explicit = (nu_explicit != 0.0).then(|| 1.0 / (1.0 / wp + 3.0 * nu_explicit));
                 // Smagorinsky's implicit rate of the cell's own flux (Hou et al.).
                 let flux = || crate::turbulence::flux(&fq, rho, u, force, forced);
                 let implicit = || crate::turbulence::omega(&flux(), rho, wp, cell_c);
@@ -3357,13 +3805,18 @@ impl Flow {
         // loop over the links did this on one thread, a fixed part of every step), each batch's
         // shares then summed per group in link order, as that loop summed them.
         self.forces.fill([0.0; 3]);
-        let (f, g, wall_velocity, forces) = (&self.f, &self.g, &self.wall_velocity, &mut self.forces);
+        let (f, g, wall_velocity, forces, owned) = (&self.f, &self.g, &self.wall_velocity, &mut self.forces, &self.owned);
         for batch in self.links.chunks(LINK_BATCH) {
             let Some(terms) = self.link_terms.get_mut(..batch.len()) else { continue };
             parallel::chunks_mut(terms, LINK_BLOCK, |k, terms| {
                 for (term, link) in terms.iter_mut().zip(batch.get(k * LINK_BLOCK..).unwrap_or_default()) {
                     let (cell, q) = (link.cell as usize, link.q as usize);
                     let cq = c(q);
+                    // A ghost or covered cell's wall link carries no force: the level that owns the cell accounts for it.
+                    if !owned.get(cell).copied().unwrap_or(true) {
+                        *term = [0.0; 3];
+                        continue;
+                    }
                     *term = match link.rule {
                         // c_out f* − c_in f' with c_out = −c_q (subtracted below).
                         Rule::Bounce { du, .. } => {
@@ -3685,6 +4138,12 @@ impl crate::backend::Backend for Flow {
         if !self.characteristic.is_empty() {
             return Err(Error::Invalid("not supported yet: a checkpoint of a characteristic outlet".into()));
         }
+        if self.sa_nu_tilde_held() {
+            return Err(Error::Invalid("not supported yet: a checkpoint with ν̃ held at a given field".into()));
+        }
+        if self.sa_first_link() {
+            return Err(Error::Invalid("not supported yet: a checkpoint with the Spalart–Allmaras first link on".into()));
+        }
         // Streaming targets are allocated once, not cloned into a separate snapshot.
         self.targets()?;
         // Every field is named here, without `..`: a new field does not compile until it is
@@ -3716,6 +4175,7 @@ impl crate::backend::Backend for Flow {
             trace_bulk_one,
             nodes,
             bulk: _,
+            owned: _,
             rheology,
             clamps,
             acceleration,
@@ -3748,7 +4208,9 @@ impl crate::backend::Backend for Flow {
             periodic,
             zones,
             zone_cells: _,
+            disk_metrics: _,
             zone_of: _,
+            zone_push: _,
             actions,
             fan_rise,
             outlets,
@@ -3953,7 +4415,9 @@ impl crate::backend::Backend for Flow {
             return Err(Error::Invalid(format!("axis {axis} is not x, y or z")));
         }
         // In cell order, so the sum is the same on every thread count.
-        let sum: f64 = (0..self.n).filter_map(|c| self.moments(c)).map(|(_, u)| u.get(axis).copied().unwrap_or(0.0)).sum();
+        // Over the owned cells, as `fluid_cells` counts them: a refined level's ghost and covered cells are not its flow.
+        let sum: f64 =
+            (0..self.n).filter(|&c| self.is_owned(c)).filter_map(|c| self.moments(c)).map(|(_, u)| u.get(axis).copied().unwrap_or(0.0)).sum();
         Ok(sum / self.fluid_cells.max(1) as f64)
     }
 
@@ -4169,9 +4633,11 @@ mod tests {
             thermal: None,
             porous: vec![],
             fans: vec![],
+            actuator_disks: vec![],
             baffles: vec![],
             free_surface: None,
             layers: Vec::new(),
+            refinement: Vec::new(),
         };
         let mut m = Model::default();
         m.add_material("Fluid", Material { density: Some(1.0), fluid: Some(Fluid::Newtonian { viscosity: 0.1 }), ..Material::default() }).unwrap();
@@ -4265,9 +4731,11 @@ mod tests {
             thermal: None,
             porous: vec![],
             fans: vec![],
+            actuator_disks: vec![],
             baffles: vec![],
             free_surface: None,
             layers: Vec::new(),
+            refinement: Vec::new(),
         };
         let mut m = Model::default();
         m.add_material("Fluid", Material { density: Some(1.0), fluid: Some(Fluid::Newtonian { viscosity: 0.1 }), ..Material::default() }).unwrap();

@@ -35,8 +35,8 @@
 //!
 //! **Depth.** Symbols are lines, depth-tested against the model with the small bias toward the
 //! eye that keeps lines on the face they lie on: they show on their own surface and hide behind
-//! other parts of the model. A concentrated load (at a reference point or a single node) and a
-//! reference point's cross are [`Scene::on_top`], visible from any side.
+//! other parts of the model. A concentrated load (at a reference point or a single node), a
+//! dipole source and a reference point's cross are [`Scene::on_top`], visible from any side.
 //!
 //! **Colour** is per kind ([`GlyphColors`], from the theme's tokens); the symbols of the
 //! definition selected in the browser ([`GlyphView::highlight`]) are drawn in the highlight
@@ -304,6 +304,11 @@ enum Mark {
     Free {
         base: Vec3,
         slot: usize,
+        dir: Vec3,
+    },
+    /// A point source (a dipole): an arrow along `dir` centred on `at`.
+    Source {
+        at: Vec3,
         dir: Vec3,
     },
     /// An initial velocity: an arrow along `dir` ending short of a set centred at `centre`
@@ -677,6 +682,35 @@ impl Builder<'_> {
             Load::HeatSource { set, .. } => self.thermal(owner, &Target::Set(set.clone()), Shape::Thermal),
             // Inside the wall of line elements: no glyph yet.
             Load::PipePressure { .. } => {}
+            Load::HydrostaticPressure { set, .. } => {
+                let (faces, total) = self.faces(set);
+                self.group(owner, Shape::Pressure { onto: true }, Vec::new(), faces, total, 1.8);
+            }
+            Load::BearingLoad { set, force, .. } => {
+                let Some(dir) = Vec3::from(*force).normalized() else { return };
+                let (faces, total) = self.faces(set);
+                self.group(owner, Shape::Traction(dir), Vec::new(), faces, total, 1.8);
+            }
+            Load::RemoteLoad { set, force, moment, .. } => {
+                let (shape, cell) = match (Vec3::from(*force).normalized(), Vec3::from(*moment).normalized()) {
+                    (Some(dir), _) => (Shape::Force(dir), 2.8),
+                    (None, Some(dir)) => (Shape::Moment(dir), 3.5),
+                    (None, None) => return,
+                };
+                let (spots, total) = self.spots(&Target::Set(set.clone()));
+                self.group(owner, shape, spots, Vec::new(), total, cell);
+            }
+            // A dipole at its point along its moment; a plane wave, which has no place, along its
+            // travel over the model.
+            Load::Dipole { point, moment } => {
+                let (at, dir) = (Vec3::from(*point), Vec3::from(*moment).normalized());
+                if let (Some(dir), true) = (dir, at.is_finite()) {
+                    self.marks.push((owner, Mark::Source { at, dir }));
+                }
+            }
+            Load::PlaneWave { direction, .. } => self.free_arrow(owner, Vec3::from(*direction)),
+            // Uniform J_z in plane elements: no glyph yet.
+            Load::CurrentDensity { .. } => {}
         }
     }
 
@@ -876,6 +910,12 @@ impl Glyphs {
                     let middle = *base + Vec3::new(2.5 * *slot as f64, -4.0, 2.0) * u;
                     // The arrow's middle sits at the spot, whichever way it points.
                     d.arrow(middle - *dir * (2.5 * u), *dir, 5.0 * u, 1.2 * u);
+                }
+                // A source inside the part, drawn over it as a concentrated load is.
+                Mark::Source { at, dir } => {
+                    d.on_top = true;
+                    d.arrow(*at - *dir * (2.5 * u), *dir, 5.0 * u, 1.2 * u);
+                    d.on_top = false;
                 }
                 Mark::Velocity { centre, reach, dir } => d.arrow(*centre - *dir * (reach + 6.0 * u), *dir, 5.0 * u, 1.2 * u),
                 Mark::Spin { centre: c, axis, half_length } => {
@@ -1699,6 +1739,21 @@ mod tests {
         // Selecting the step highlights both.
         let v = GlyphView { highlight: Some((Definition::Step, "Impact")), ..view(GlyphShow::ALL, g.model_unit()) };
         assert!(drawn_at(&g, &m, &v).0.lines.iter().all(|l| l.color == COLORS.highlight));
+    }
+
+    /// A dipole's arrow is centred on its point, along its moment.
+    #[test]
+    fn a_dipole_is_drawn_at_its_point() {
+        let mut m = bar(4);
+        let point = Vec3::new(3.2, 0.5, 0.5);
+        m.add_load("D", Load::Dipole { point: [point.x, point.y, point.z], moment: [0.0, 0.0, 2e-3] }).unwrap();
+        let g = Glyphs::from_model(&m);
+        let s = drawn(&g, &m, GlyphShow { loads: true, interactions: false });
+        // Inside the bar, so drawn over it.
+        assert!(s.lines.is_empty(), "{:?}", s.lines);
+        let shaft = s.on_top.first().unwrap();
+        assert!(((shaft.a + shaft.b) * 0.5).dist(point) < 1e-9, "{shaft:?}");
+        assert!(shaft.b.z > shaft.a.z && (shaft.a.x - point.x).abs() < 1e-9, "{shaft:?}");
     }
 
     #[test]

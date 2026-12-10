@@ -295,7 +295,9 @@ pub fn show(app: &mut ModelApp, ctx: &egui::Context) {
             .actions("", crate::words::ts("Close"), Some(crate::words::ts("Delete All")))
             .apply_enabled(!reports.is_empty())
             .show(ctx, true, |ui| {
-                // The kit's crash report list, as SolidCraft's Crash Reports window shows its own.
+                // The kit's crash report cards, as SolidCraft's Crash Reports window shows its own: a
+                // summary row with Delete and Report…, opening to the version, the command, the
+                // folder and the message, with Copy Path.
                 let k = solidcraft_theme::Tokens::get();
                 ui.spacing_mut().item_spacing.y = k.space_10;
                 kit::text(
@@ -307,8 +309,6 @@ pub fn show(app: &mut ModelApp, ctx: &egui::Context) {
                     kit::empty_box(ui, "none", crate::words::ts("No crash reports are saved on this computer."));
                     return;
                 }
-                // A card per report, as SolidCraft's Crash Reports window lists its own: what
-                // happened and when, opening to its version, command, folder and message.
                 let output = egui::ScrollArea::vertical()
                     .id_salt(("report_list", "reports"))
                     .content_margin(egui::Margin::ZERO)

@@ -46,8 +46,11 @@ const ANALYSES: &[(&str, &str)] = &[
     ("frequency", "solve.frequency"),
     ("buckle", "solve.buckle"),
     ("explicit", "solve.explicit"),
+    ("implicit_dynamic", "solve.implicit_dynamic"),
     ("fluid", "solve.fluid"),
     ("heat", "solve.heat"),
+    ("cavity", "solve.cavity"),
+    ("magnetostatic", "solve.magnetostatic"),
 ];
 
 const VIEWS: &[&str] = &["iso", "home", "fit", "front", "back", "top", "bottom", "left", "right"];
@@ -338,6 +341,7 @@ pub fn tool_definitions() -> Vec<Value> {
                             },
                             "fit": {"type": "boolean", "description": "Choose the distance so the targeted bodies (or the model) fill the frame from this direction"},
                             "fov": {"type": "number", "description": "Vertical field of view in degrees, 0 (orthographic, the default headless) to 150"},
+                            "roll": {"type": "number", "description": "Turn of the picture about the line of sight in degrees (0, the default, upright)"},
                         },
                         "required": ["yaw", "pitch"],
                     },

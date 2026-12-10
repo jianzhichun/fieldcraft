@@ -8,11 +8,11 @@ use fieldcraft_mesh::surface::{BoundarySurface, SurfaceOptions};
 use fieldcraft_mesh::tet::geometry::AnalyticSurface;
 use fieldcraft_model::FluidDomain;
 use fieldcraft_model::units::Quantity;
-use fieldcraft_model::{BoxFace, DisplaySystem};
+use fieldcraft_model::{BoxFace, DisplaySystem, Procedure};
 use fieldcraft_parallel as parallel;
 use fieldcraft_solver::{
-    FrequencyOptions, Limits, Location, MassKind, StaticResult, StepResult as ImplicitResult, solve_buckle, solve_cavity, solve_frequency,
-    solve_heat, solve_nonlinear, solve_static, solve_statics,
+    FrequencyOptions, HarmonicOptions, Limits, Location, MassKind, StaticResult, StepResult as ImplicitResult, solve_buckle, solve_cavity,
+    solve_frequency, solve_harmonic, solve_heat, solve_magnetostatic, solve_nonlinear_chain, solve_static, solve_statics,
 };
 use serde_json::{Value, json};
 
@@ -23,7 +23,7 @@ use crate::{CommandKind, CommandSpec, EngineError, Result, Session, StepResult};
 pub const RUN: CommandSpec = CommandSpec {
     id: "solve.run",
     label: "Solve All Steps",
-    params: r#"{} — solves every step in order with its procedure's solver (solve.static, solve.frequency, solve.explicit, solve.fluid with their default caps) and keeps the results; stops at the first step that fails, naming it"#,
+    params: r#"{} — solves every step in order with its procedure's solver (solve.static, solve.frequency, solve.harmonic, solve.explicit, solve.fluid with their default caps) and keeps the results; stops at the first step that fails, naming it"#,
     form: Some(&[]),
     kind: CommandKind::Model,
     requires: &[Requirement::Analysable, Requirement::ElementMaterial, Requirement::ElementSection, Requirement::Step, Requirement::ActiveStep],
@@ -63,11 +63,31 @@ pub const HEAT: CommandSpec = CommandSpec {
 pub const FREQUENCY: CommandSpec = CommandSpec {
     id: "solve.frequency",
     label: "Solve Frequency Step",
-    params: r#"{"step": "Modes", "mass": "consistent|lumped", "shift": 0.0, "max_dofs": 6000000, "max_factor_entries": 400000000, "max_iterations": 3000, "threads": 8} — natural frequencies and mode shapes of a frequency step (its modes and range); `max_iterations` caps the Lanczos vectors; the result stays in the session; `max_factor_entries` and `threads` as for solve.static"#,
+    params: r#"{"step": "Modes", "mass": "consistent|lumped", "shift": 0.0, "max_dofs": 6000000, "max_factor_entries": 400000000, "max_iterations": 3000, "threads": 8} — natural frequencies, mode shapes, 6-DOF participation factors (X..RZ; √mass for the translations, √mass·length for the rotations), translational and rotational effective modal masses, centre of mass, total inertia, and cumulative mass fractions (%) of a frequency step (its modes and range); `max_iterations` caps the Lanczos vectors; the result stays in the session; `max_factor_entries` and `threads` as for solve.static"#,
     form: Some(super::forms::SOLVE_FREQUENCY),
     kind: CommandKind::Model,
     requires: &[Requirement::Analysable, Requirement::ElementMaterial, Requirement::ElementSection, Requirement::Step],
     run: run_frequency,
+};
+
+pub const HARMONIC: CommandSpec = CommandSpec {
+    id: "solve.harmonic",
+    label: "Solve Harmonic Step",
+    params: r#"{"step": "Shake", "mass": "consistent|lumped", "max_dofs": 6000000, "max_factor_entries": 400000000, "max_result_values": 50000000, "threads": 8} — the steady-state response of a harmonic step (the only one when `step` is left out) at every frequency of its sweep: each load of the step acts as F cos(ωt + φ) (φ its phase in the step's `phases`, else 0), and (K(1 + iη) + iω(αM + βK + C) − ω²M) U = Σ F e^{iφ} is solved directly at each frequency with the step's Rayleigh (α, β) and structural (η) damping and the model's dashpots (C), on one symbolic factorization of the complex-symmetric LDLᵀ; the boundary conditions hold at zero (a prescribed motion is refused: base excitation is not supported yet). Keeps a frame per frequency in the session (the real part X of U, the response at phase 0, as the displacements; the imaginary part, amplitude and phase as the harmonic contour fields; results.frame picks the frequency, results.xy plots a node's response against frequency) and replies with the frequencies and the largest displacement amplitude (`peak`: its node, frequency and amplitude). An undamped model (no α, β or η in the step and no dashpots) warns that its response near a natural frequency is unbounded; a frequency within round-off of one is refused, naming it. `max_result_values` may only be lowered (the real and imaginary parts at every node and frequency); `max_factor_entries` counts each complex factor entry twice (16 bytes); `max_dofs` and `threads` as for solve.static"#,
+    form: Some(super::forms::SOLVE_HARMONIC),
+    kind: CommandKind::Model,
+    requires: &[Requirement::Analysable, Requirement::ElementMaterial, Requirement::ElementSection, Requirement::Step],
+    run: run_harmonic,
+};
+
+pub const MAGNETOSTATIC: CommandSpec = CommandSpec {
+    id: "solve.magnetostatic",
+    label: "Solve Magnetostatic Step",
+    params: r#"{"step": "Motor", "max_dofs": 6000000, "max_factor_entries": 400000000, "threads": 8} — linear 2D magnetostatics of a magnetostatic step (the only one when `step` is left out): nodal A_z, B and Maxwell-stress force and torque per unit depth on named element sets, kept in the session; `max_dofs` may only be lowered; `max_factor_entries` and `threads` as for solve.static"#,
+    form: Some(super::forms::SOLVE_STATIC),
+    kind: CommandKind::Model,
+    requires: &[Requirement::Analysable, Requirement::ElementMaterial, Requirement::ElementSection, Requirement::Step],
+    run: run_magnetostatic,
 };
 
 pub const CAVITY: CommandSpec = CommandSpec {
@@ -78,6 +98,16 @@ pub const CAVITY: CommandSpec = CommandSpec {
     kind: CommandKind::Model,
     requires: &[Requirement::Analysable, Requirement::ElementMaterial, Requirement::ElementSection, Requirement::Step],
     run: run_cavity,
+};
+
+pub const DRIVEN: CommandSpec = CommandSpec {
+    id: "solve.driven",
+    label: "Solve Driven Step",
+    params: r#"{"step": "Sweep", "far_field": {"min": [x, y, z], "max": [x, y, z], "panels": [4, 4, 4], "points": 4, "angles": [[theta, phi], …] (degrees)}, "max_dofs": 6000000, "max_factor_entries": 400000000, "threads": 8} — a driven electromagnetic step driven by its sources (dipole and plane_wave loads) radiates through its absorbing boundaries and matched layer: with `far_field`, the reply gives per frequency `far_field` with the `power` out through the Huygens box (min to max, round the sources and scatterers and clear of the layer) and per direction `e_theta`, `e_phi` (r e^{jkr} E, [re, im], V), `directivity` and, for one plane wave, the bistatic `cross_section`; otherwise the S-matrix of a driven electromagnetic step's waveguide ports over its frequency sweep, on Nédélec edge elements of its tetrahedra: each port driven in turn in its TE₁₀ mode with the others matched, perfect_conductor faces held and conductor faces by their surface impedance; the reply gives each port's mode (`width`, `height`, `cutoff`, `next_cutoff`) and per frequency `s` (S[q][p] as [re, im], the wave leaving port q when port p is driven, normalised to unit power, reference planes at the ports), each port's propagation constant `beta` ([re, im], 1/m) and `absorbed` (the share of each driven port's power the model absorbs, over the propagating ports; null when the driven port's mode is below cutoff); ports are rectangles in a coordinate plane with one medium behind them, for now, a square port and a frequency at a cutoff are refused, and the reply warns below cutoff and above the next mode's; the result is not stored yet; `max_factor_entries` and `threads` as for solve.static"#,
+    form: Some(super::forms::SOLVE_DRIVEN),
+    kind: CommandKind::Model,
+    requires: &[Requirement::Analysable, Requirement::ElementMaterial, Requirement::ElementSection, Requirement::Step],
+    run: run_driven,
 };
 
 pub const BUCKLE: CommandSpec = CommandSpec {
@@ -113,7 +143,7 @@ pub const SETTINGS: CommandSpec = CommandSpec {
 pub const HISTORY: CommandSpec = CommandSpec {
     id: "solve.history",
     label: "Result Histories",
-    params: r#"{"step": "Impact", "every": 1, "sets": ["top"], "node": 21} — the time histories of a solved explicit step: time, increment, energies, momentum, constraint force, the normal force across each contact (in `contacts` order) and the history nodes' displacement and velocity; or the frame histories of a nonlinear static step (one frame per converged increment, from load factor 0): `frames` (indices for results.frame), `load_factor` and, per set of `sets` (default the sets of the step's boundary conditions), the mean displacement of its nodes and the sum of their reactions per frame (a force–travel curve), with `node` that node's displacement too; `every` keeps one sample in so many (by default enough to return at most 10000)"#,
+    params: r#"{"step": "Impact", "every": 1, "sets": ["top"], "node": 21} — the time histories of a solved explicit step: time, increment, energies, momentum, constraint force, the normal force across each contact (in `contacts` order) and the history nodes' displacement and velocity; or the frame histories of a nonlinear static step (one frame per converged increment, from load factor 0): `frames` (indices for results.frame), `load_factor` and, per set of `sets` (default the sets of the step's boundary conditions), the mean displacement of its nodes and the sum of their reactions per frame (a force–travel curve), `reference_points` (each point's displacement and reaction per frame), with `node` that node's displacement too; `every` keeps one sample in so many (by default enough to return at most 10000)"#,
     form: Some(super::forms::SOLVE_HISTORY),
     kind: CommandKind::Model,
     requires: &[Requirement::Result],
@@ -165,17 +195,17 @@ fn outlet_reflection(_: &mut Session, p: &Value) -> Result<Value> {
 pub const FLUID: CommandSpec = CommandSpec {
     id: "solve.fluid",
     label: "Solve Fluid Step",
-    params: r#"{"step": "Flow", "backend": "cpu", "max_cells": 16000000, "max_steps": 10000000, "max_cell_updates": 1e12, "max_frame_bytes": 2e9, "threads": 8, "estimate": false} — runs a fluid step with the lattice Boltzmann solver (the only fluid step when `step` is left out): obstacles are triangulated from the open design or taken from imported surfaces; returns `execution` (`completed` or `diverged`), the time step, relaxation time, Mach number (`mach`: an estimate from the characteristic velocity), `max_mach` and `max_lattice_speed` (the true largest local Mach number and lattice speed over every fluid cell at the sampled steps, open layers included; a run above Mach 0.1 warns; `mach_basis` is `lattice` for these), mass, `validity` (density ratios and local Mach extrema including open layers, measured on the field reads the run makes anyway (frames, steady-monitor samples, the final field), at most one per `field_every_steps`, with the caps; force peak/jump ratios; the proposed 0.02 density-departure and 0.2 Mach envelope is a study diagnostic, never validation; excursions between samples are unknown), the largest speed of all frames (`max_speed`, at `max_speed_time`) and of the last frame (`final_max_speed`), over interior fluid cells (the open-boundary layers are excluded, convective outlets too, because a wake reaching a uniform pressure outlet distorts the last layer), the final force on every wall and, with heat, the thermal relaxation time, the fluid's temperature range and the heat into every wall, and per conducting solid (`solids`) its temperature range and mean, its power, the heat its faces give the fluid, its `peak` temperature (at `peak_time`: the steady value when the run reached steady state, else the highest over the frames), its `limit`, the `margin` (limit less peak; negative over it) and `ok`, and over them `components_ok` (null when no solid has a limit); `ports` reports each open box face's separate inflow and outflow: volume flow, reference-density mass flow, flow-weighted temperature and static gauge pressure, and advective sensible heat relative to its stated temperature reference (not a complete energy balance); the same ports follow the displayed frame in results.* replies and Results > Inlets and outlets; with fans and porous zones, each one's volume flow and its pressure rise (a fan's operating point: `pressure_rise` from its curve, and `measured_pressure_rise`) or `pressure_drop`; the measured values are the static-pressure difference between the fluid cell layers just outside the zone, so they include the wall friction over its thickness plus one cell (final and mean over the last quarter of the run); with a free surface, `free_surface`: the liquid's `initial_mass`, its `mass` at the end, what the inlets `injected` and the `mass_error` of that balance (round-off when all is well), the `fill` share of the fluid cells that is liquid and the counts of liquid, interface and gas cells; with a steady rule, `stop`: why and when the run stopped, its monitors' history (in the display units, `units`) and, with averaging, `averages`: per quantity its mean, its root mean square about the mean (`rms`, a difference: a temperature's in `rms_unit`, without the scale's offset) and its extremes over the samples averaged from `from` on; `backend` is `cpu` (the default: double precision, the same result on every machine) or `gpu` (the step on the GPU `FIELDCRAFT_GPU` picks, single precision, within the backend's stated tolerance of the CPU; an error when the build has none); left out, it is FIELDCRAFT_SOLVE_BACKEND's when that is set, else the step's saved preference (solve.settings), which on a machine with no suitable GPU falls back as it says, with a `notice` (the reply's `backend_choice` says what chose it), else the CPU; `max_steps` may only be lowered; `max_cells` (16000000 by default), `max_cell_updates` (1e12) and `max_frame_bytes` (2e9) may be raised up to what the machine's memory bound holds (half its physical memory), and a run with a raised `max_cells` or `max_frame_bytes` must fit in that bound; the reply's `memory` gives the run's estimate (`flow_bytes`, `frame_bytes` at about 16 bytes per cell per frame, 20 with heat, `total_bytes`) against `bound_bytes`, the `frames_that_fit` and each cap's `ceilings`, and on the GPU the population buffer against the device's limit per buffer; `"estimate": true` returns only that, without solving; a run over a cap is refused before it starts, saying what to change; `checkpoint` is an explicit native CPU restart path; `checkpoint_every` is required with a checkpoint path (including on resume) and saves every N steps and at a sound final stop; choose its interval for the run size and storage cost; `resume: true` restores it with matching model, triangulated geometry and solver settings; thread count and checkpoint cadence may change; checkpoints are kept after success/cancellation, use atomic replacement and report last_checkpoint/resumed_from; GPU/browser/other solvers and automatic discovery are not supported yet; `threads` as for solve.static"#,
+    params: r#"{"step": "Flow", "backend": "cpu", "max_cells": 16000000, "max_steps": 10000000, "max_cell_updates": 1e12, "max_frame_bytes": 2e9, "threads": 8, "estimate": false} — runs a fluid step with the lattice Boltzmann solver (the only fluid step when `step` is left out): obstacles are triangulated from the open design or taken from imported surfaces; returns `execution` (`completed` or `diverged`), the time step, relaxation time, Mach number (`mach`: an estimate from the characteristic velocity), `max_mach` and `max_lattice_speed` (the true largest local Mach number and lattice speed over every fluid cell at the sampled steps, open layers included; a run above Mach 0.1 warns; `mach_basis` is `lattice` for these), mass, `validity` (density ratios and local Mach extrema including open layers, measured on the field reads the run makes anyway (frames, steady-monitor samples, the final field), at most one per `field_every_steps`, with the caps; force peak/jump ratios; the proposed 0.02 density-departure and 0.2 Mach envelope is a study diagnostic, never validation; excursions between samples are unknown), the largest speed of all frames (`max_speed`, at `max_speed_time`) and of the last frame (`final_max_speed`), over interior fluid cells (the open-boundary layers are excluded, convective outlets too, because a wake reaching a uniform pressure outlet distorts the last layer), the final force on every wall and, with heat, the thermal relaxation time, the fluid's temperature range and the heat into every wall, and per conducting solid (`solids`) its temperature range and mean, its power, the heat its faces give the fluid, its `peak` temperature (at `peak_time`: the steady value when the run reached steady state, else the highest over the frames), its `limit`, the `margin` (limit less peak; negative over it) and `ok`, and over them `components_ok` (null when no solid has a limit); `ports` reports each open box face's separate inflow and outflow: volume flow, reference-density mass flow, flow-weighted temperature and static gauge pressure, and advective sensible heat relative to its stated temperature reference (not a complete energy balance); the same ports follow the displayed frame in results.* replies and Results > Inlets and outlets; with fans, porous zones and actuator disks, each one's volume flow and its pressure rise (a fan's operating point: `pressure_rise` from its curve, and `measured_pressure_rise`; an actuator disk's `pressure_rise` is its imposed thrust over its effective area) or `pressure_drop`; the measured values are the static-pressure difference between the fluid cell layers just outside the zone, so they include the wall friction over its thickness plus one cell (final and mean over the last quarter of the run); an actuator disk with no fluid cell on one side to read (an obstacle or the box's end) has a null `measured_pressure_rise`: not measured; with a free surface, `free_surface`: the liquid's `initial_mass`, its `mass` at the end, what the inlets `injected` and the `mass_error` of that balance (round-off when all is well), the `fill` share of the fluid cells that is liquid and the counts of liquid, interface and gas cells; with a steady rule, `stop`: why and when the run stopped, its monitors' history (in the display units, `units`) and, with averaging, `averages`: per quantity its mean, its root mean square about the mean (`rms`, a difference: a temperature's in `rms_unit`, without the scale's offset) and its extremes over the samples averaged from `from` on; `backend` is `cpu` (the default: double precision, the same result on every machine) or `gpu` (the step on the GPU `FIELDCRAFT_GPU` picks, single precision, within the backend's stated tolerance of the CPU; an error when the build has none); left out, it is FIELDCRAFT_SOLVE_BACKEND's when that is set, else the step's saved preference (solve.settings), which on a machine with no suitable GPU falls back as it says, with a `notice` (the reply's `backend_choice` says what chose it), else the CPU; `max_steps` may only be lowered; `max_cells` (16000000 by default), `max_cell_updates` (1e12) and `max_frame_bytes` (2e9) may be raised up to what the machine's memory bound holds (half its physical memory), and a run with a raised `max_cells` or `max_frame_bytes` must fit in that bound; the reply's `memory` gives the run's estimate (`flow_bytes`, `frame_bytes` at about 16 bytes per cell per frame, 20 with heat, `total_bytes`) against `bound_bytes`, the `frames_that_fit` and each cap's `ceilings`, and on the GPU the population buffer against the device's limit per buffer; `"estimate": true` returns only that, without solving; a run over a cap is refused before it starts, saying what to change; `checkpoint` is an explicit native CPU restart path; `checkpoint_every` is required with a checkpoint path (including on resume) and saves every N steps and at a sound final stop; choose its interval for the run size and storage cost; `resume: true` restores it with matching model, triangulated geometry and solver settings; thread count and checkpoint cadence may change; checkpoints are kept after success/cancellation, use atomic replacement and report last_checkpoint/resumed_from; GPU/browser/other solvers and automatic discovery are not supported yet; `threads` as for solve.static"#,
     form: Some(super::forms::SOLVE_FLUID),
     kind: CommandKind::Model,
-    requires: &[Requirement::FluidDomain, Requirement::Step],
+    requires: &[Requirement::FluidAnalysis, Requirement::Step],
     run: run_fluid,
 };
 
 pub const PROBE: CommandSpec = CommandSpec {
     id: "solve.probe",
     label: "Probe Results",
-    params: r#"{"step": "Load", "nodes": [1, 2] (or "set": "fillet", a set's nodes), "mode": 1, "frame": 0} — the stored result at nodes (with `max_von_mises`, the largest among them, for static steps): displacement, rotation, reaction, reaction moment, stress, principal stresses (the values, largest first, without their directions) and von Mises (static, with `elements` each element's results: solid, 2D and truss nodal stresses (and, in a nonlinear step, the equivalent plastic strain at the integration points of a plastic element), shell section forces (N, M, Q per length in the element's axes) and bottom, middle and top stresses, beam end forces (N, V_y, V_z, T, M_y, M_z in its axes; a pipe under a pipe pressure also gives `pipe`: the wall's `radial` and `hoop` stresses at the bore and at the outside, and its `axial` stress N/A at the two ends)), the shape of mode `mode` with its rotations (frequency, from 1), or displacement and velocity in field frame `frame` (explicit, from 0; the last by default) at `nodes` (or at the nodes nearest to points: "at": [[x, y, z], ...], lowest label on a tie, each entry then giving its `xyz` and `distance`) and, with `elements` (explicit), each element's stress, von Mises stress, strain, equivalent plastic strain, damage, temperature and whether it has eroded; a coupled reference point's label gives its six displacements (translations, rotations) and reactions (forces, moments). Heat transfer steps: `frame` selects temperature and heat_flux together (from 0, the last by default); reaction is included only in the last frame, including the sole frame of a steady step. Fluid steps: {"step": "Flow", "points": [[x, y, z]], "frame": 10 (default the last)} gives velocity, pressure and (with heat) temperature in the cells at the points; {"step": "Flow", "forces": ["x_min", "F2:top", "Body1/F2:top"]} gives those walls' force histories and {"step": "Flow", "heat": ["y_min"]} the heat into them over time (power, positive into the wall); {"step": "Flow", "line": {"from": [x, y, z], "to": [x, y, z], "count": 65 (default one point per cell spacing), "field": "velocity_x|velocity_y|velocity_z|speed|pressure|temperature|fill|wall_heat_flux", "face": "x_min" (wall_heat_flux: the box wall the line lies on)}, "frame": 10} gives the field at `count` points evenly along the line (`xyz`; trilinear between the cell centres, null outside the fluid; within half a cell of a box face the nearest cell centre's value, so a temperature line run onto a held wall reads the first cell, not the wall) and its `max` and `min` with their `xyz`, located between the samples by the parabola through the extreme sample and its neighbours; `wall_heat_flux` is the heat per area into a box wall (positive into the wall): at a held temperature from the second-order one-sided difference through the wall and the two cell layers beside it, at a flux face its flux, at an adiabatic face zero; `fill` is a free surface's fill level, 1 liquid to 0 gas; {"step": "Flow", "front": {"axis": "x", "end": "max", "at": [[x, y, z], …]}} gives a free surface's liquid front: the liquid's extent along the axis at every history time (the `max` (default) or `min` face of the cells at least half full) and its `volume`, and per point in `at` the time the extent first reached the point's coordinate along the axis, coming or going (`arrivals`; between two samples by linear interpolation; null when it never did); {"step": "Flow", "depth": {"axis": "z", "at": [[x, y, z], …]}, "frame": 10} gives, per point, the liquid in the column of cells through it along the axis in that frame (the fill levels summed times the spacing: a wave gauge's depth, a collapsing column's height at its wall)"#,
+    params: r#"{"step": "Load", "nodes": [1, 2] (or "set": "fillet", a set's nodes), "mode": 1, "frame": 0} — the stored result at nodes (with `max_von_mises`, the largest among them, for static steps): displacement, rotation, reaction, reaction moment, stress, principal stresses (the values, largest first, without their directions) and von Mises (static, with `elements` each element's results: solid, 2D and truss nodal stresses (and, in a nonlinear step, the equivalent plastic strain at the integration points of a plastic element), shell section forces (N, M, Q per length in the element's axes) and bottom, middle and top stresses, beam end forces (`ends`: N, V_y, V_z, T, M_y, M_z at each end in that end's `axes`, which differ along a curved beam3; a pipe under a pipe pressure also gives `pipe`: the wall's `radial` and `hoop` stresses at the bore and at the outside, and its `axial` stress N/A at the two ends)), the shape of mode `mode` with its rotations (frequency, from 1), a harmonic step's response at frame `frame` (one per frequency of its sweep, from 0, the last by default; the reply's `frequency`): the real (`displacement`) and imaginary (`displacement_imag`) parts and each component's `amplitude` and `phase` (radians; u = amplitude cos(ωt + phase)), or displacement and velocity in field frame `frame` (explicit, from 0; the last by default) at `nodes` (or at the nodes nearest to points: "at": [[x, y, z], ...], lowest label on a tie, each entry then giving its `xyz` and `distance`) and, with `elements` (explicit), each element's stress, von Mises stress, strain, equivalent plastic strain, damage, temperature and whether it has eroded; a coupled reference point's label gives its six displacements (translations, rotations) and reactions (forces, moments). Heat transfer steps: `frame` selects temperature and heat_flux together (from 0, the last by default); reaction is included only in the last frame, including the sole frame of a steady step. Fluid steps: {"step": "Flow", "points": [[x, y, z]], "frame": 10 (default the last)} gives velocity, pressure and (with heat) temperature in the cells at the points; {"step": "Flow", "forces": ["x_min", "F2:top", "Body1/F2:top"]} gives those walls' force histories and {"step": "Flow", "heat": ["y_min"]} the heat into them over time (power, positive into the wall); {"step": "Flow", "line": {"from": [x, y, z], "to": [x, y, z], "count": 65 (default one point per cell spacing), "field": "velocity_x|velocity_y|velocity_z|speed|pressure|temperature|fill|wall_heat_flux", "face": "x_min" (wall_heat_flux: the box wall the line lies on)}, "frame": 10} gives the field at `count` points evenly along the line (`xyz`; trilinear between the cell centres, null outside the fluid; within half a cell of a box face the nearest cell centre's value, so a temperature line run onto a held wall reads the first cell, not the wall) and its `max` and `min` with their `xyz`, located between the samples by the parabola through the extreme sample and its neighbours; `wall_heat_flux` is the heat per area into a box wall (positive into the wall): at a held temperature from the second-order one-sided difference through the wall and the two cell layers beside it, at a flux face its flux, at an adiabatic face zero; `fill` is a free surface's fill level, 1 liquid to 0 gas; {"step": "Flow", "front": {"axis": "x", "end": "max", "at": [[x, y, z], …]}} gives a free surface's liquid front: the liquid's extent along the axis at every history time (the `max` (default) or `min` face of the cells at least half full) and its `volume`, and per point in `at` the time the extent first reached the point's coordinate along the axis, coming or going (`arrivals`; between two samples by linear interpolation; null when it never did); {"step": "Flow", "depth": {"axis": "z", "at": [[x, y, z], …]}, "frame": 10} gives, per point, the liquid in the column of cells through it along the axis in that frame (the fill levels summed times the spacing: a wave gauge's depth, a collapsing column's height at its wall). Grid steps (solve.static.grid): the result at the points it is sampled at on the body's surface, those nearest the points of `at` or those of `nodes` (labels its replies give), each with its `face`; `set` and `elements` are refused. Finite-volume steps: {"step": "Flow", "points": [[x, y, z]], "frame": 10 (default the last)} gives per point the cell with the nearest centre (the mean of its nodes) with its label, `xyz` and `distance`, and its velocity, speed, pressure and vorticity"#,
     form: Some(super::forms::SOLVE_PROBE),
     kind: CommandKind::Model,
     requires: &[Requirement::Result],
@@ -201,7 +231,7 @@ fn whole(v: &Value) -> Option<u64> {
 }
 
 /// An optional cap that may only lower the default.
-fn cap<T: Copy + TryInto<u64> + TryFrom<u64> + std::fmt::Display>(p: &Value, key: &str, default: T) -> Result<T> {
+pub(super) fn cap<T: Copy + TryInto<u64> + TryFrom<u64> + std::fmt::Display>(p: &Value, key: &str, default: T) -> Result<T> {
     let most: u64 = default.try_into().unwrap_or(u64::MAX);
     match p.get(key) {
         None => Ok(default),
@@ -213,7 +243,7 @@ fn cap<T: Copy + TryInto<u64> + TryFrom<u64> + std::fmt::Display>(p: &Value, key
 }
 
 /// The `threads` parameter: 1 to [`parallel::MAX_THREADS`], by default the session's.
-fn threads(s: &Session, p: &Value) -> Result<usize> {
+pub(super) fn threads(s: &Session, p: &Value) -> Result<usize> {
     match p.get("threads") {
         None => Ok(s.limits.threads.clamp(1, parallel::MAX_THREADS)),
         Some(v) => v
@@ -224,7 +254,7 @@ fn threads(s: &Session, p: &Value) -> Result<usize> {
     }
 }
 
-fn limits(p: &Value) -> Result<Limits> {
+pub(super) fn limits(p: &Value) -> Result<Limits> {
     Ok(Limits {
         max_dofs: cap(p, "max_dofs", Limits::MAX_DOFS)?,
         max_factor_entries: if p.get("max_factor_entries").is_none() {
@@ -234,6 +264,7 @@ fn limits(p: &Value) -> Result<Limits> {
         },
         max_lanczos_vectors: cap(p, "max_iterations", Limits::MAX_LANCZOS_VECTORS)?,
         max_newton_iterations: cap(p, "max_newton_iterations", Limits::MAX_NEWTON_ITERATIONS)?,
+        max_result_values: cap(p, "max_result_values", Limits::MAX_RESULT_VALUES)?,
     })
 }
 
@@ -246,7 +277,7 @@ fn extreme(values: impl Iterator<Item = (u32, f64)>, better: fn(f64, f64) -> boo
 }
 
 /// [`parallel::with_threads`], the caller's progress reporter carried onto the pool's thread.
-fn with_threads<R: Send>(threads: usize, f: impl FnOnce() -> R + Send) -> R {
+pub(super) fn with_threads<R: Send>(threads: usize, f: impl FnOnce() -> R + Send) -> R {
     let progress = fieldcraft_model::progress::current();
     parallel::with_threads(threads, move || fieldcraft_model::progress::scoped(progress, f))
 }
@@ -272,11 +303,14 @@ fn run_all(s: &mut Session, _: &Value) -> Result<Value> {
                 Procedure::Static {} | Procedure::CoupledTemperatureDisplacement {} => (run_static, "solve.static"),
                 Procedure::HeatTransfer { .. } => (run_heat, "solve.heat"),
                 Procedure::Frequency { .. } => (run_frequency, "solve.frequency"),
+                Procedure::Harmonic(_) => (run_harmonic, "solve.harmonic"),
                 Procedure::Buckle { .. } => (run_buckle, "solve.buckle"),
                 Procedure::ExplicitDynamic(_) => (run_explicit, "solve.explicit"),
-                Procedure::Fluid { .. } => (run_fluid, "solve.fluid"),
+                Procedure::ImplicitDynamic(_) => (super::implicit_dynamic::run, "solve.implicit_dynamic"),
+                Procedure::Fluid { .. } | Procedure::FluidFv(_) => (run_fluid, "solve.fluid"),
                 Procedure::NonlinearStatic(_) => (run_nonlinear, "solve.nonlinear"),
                 Procedure::Cavity { .. } => (run_cavity, "solve.cavity"),
+                Procedure::Magnetostatic {} => (run_magnetostatic, "solve.magnetostatic"),
                 Procedure::Driven { .. } => (run_driven, "solve.driven"),
             };
             (st.name.clone(), st.procedure.name(), solve, id)
@@ -347,7 +381,7 @@ fn run_all(s: &mut Session, _: &Value) -> Result<Value> {
 }
 
 /// A sum's component below this fraction of its terms' magnitudes is round-off.
-const CANCELLED: f64 = 1e-9; // unit-factors: relative to the terms' magnitudes
+pub(super) const CANCELLED: f64 = 1e-9; // unit-factors: relative to the terms' magnitudes
 
 /// A sum of nodal values with its round-off set to 0: a component below a billionth of the sum
 /// of the terms' magnitudes is what cancelling left (a balanced load sums to ~1e-11, not 0).
@@ -446,43 +480,82 @@ fn static_summary(s: &mut Session, mut r: StaticResult) -> Value {
 fn run_nonlinear(s: &mut Session, p: &Value) -> Result<Value> {
     let limits = limits(p)?;
     let step = opt::<String>(p, "step")?;
+    let chosen = s.model.select_step(step.as_deref(), |p| matches!(p, Procedure::NonlinearStatic(_)), "nonlinear static")?.name.clone();
+    // The nearest ancestor with a current result starts the chain; the result is shared, not copied.
+    let mut visited = 0usize;
+    let mut cursor = Some(chosen.as_str());
+    let mut predecessor: Option<std::sync::Arc<StepResult>> = None;
+    while let Some(name) = cursor {
+        let Some(st) = s.model.step(name) else { break };
+        let Procedure::NonlinearStatic(ns) = &st.procedure else { break };
+        if visited > 0
+            && let Some(cached) = s.result(name)
+            && matches!(cached.as_ref(), StepResult::Implicit(ImplicitResult::Static(_)))
+        {
+            predecessor = Some(cached.clone());
+            break;
+        }
+        visited += 1;
+        if visited > s.model.steps().len() {
+            break;
+        }
+        cursor = ns.continues_from.as_deref();
+    }
+    let first_pred = match predecessor.as_deref() {
+        Some(StepResult::Implicit(ImplicitResult::Static(r))) => Some(r),
+        _ => None,
+    };
     let model = &s.model;
-    let r = with_threads(threads(s, p)?, || solve_nonlinear(model, step.as_deref(), &limits))?;
-    let history = r.nonlinear.as_ref();
-    let summary = json!({
-        "step": r.step,
-        "dofs": r.stats.dofs,
-        "equations": r.stats.equations,
-        "factor_entries": r.stats.factor_entries,
-        "increments": history.map(|h| &h.increments),
-        "iterations": history.map(|h| h.iterations),
-        "frames": history.map(|h| h.load_factors()),
-        "load_factor": history.and_then(|h| h.frames.last()).map(|f| f.load_factor),
-        "critical_points": history.map(|h| &h.critical_points),
-        "contacts": r.contacts.iter().map(|c| json!({
-            "name": c.name,
-            "normal_force": c.normal_force,
-            "force": c.force,
-            "max_pressure": largest(c.nodes.iter().copied().zip(c.pressure.iter().copied())),
-            "closed_nodes": c.closed(),
-            "slipping_nodes": c.status.iter().filter(|s| **s == fieldcraft_solver::contact::Status::Slip).count(),
-            "penetration": c.penetration,
-            "augmentations": c.augmentations,
-        })).collect::<Vec<_>>(),
-        "max_displacement": largest(r.nodes.iter().zip(&r.displacement).map(|(l, u)| (*l, crate::results::magnitude(*u)))),
-        "max_von_mises": largest(r.nodes.iter().zip(&r.von_mises).map(|(l, v)| (*l, *v))),
-        "max_plastic_strain": largest(r.elements.iter().flat_map(|e| e.plastic_strain.iter().map(|v| (e.label, *v)))),
-        "applied_total": settled(r.applied_total, &r.reaction),
-        "reaction_total": settled(r.reaction_total, &r.reaction),
-        "reference_points": r.reference_points.iter().map(|p| json!({
-            "name": p.name,
-            "label": p.label,
-            "displacement": p.displacement,
-            "reaction": p.reaction,
-        })).collect::<Vec<_>>(),
-        "warnings": warnings_with(&r.warnings, &r.table_ranges, s.units(), "the step's heat conduction: "),
-    });
-    s.store_result(StepResult::Implicit(ImplicitResult::Static(r)));
+    let solved = with_threads(threads(s, p)?, || solve_nonlinear_chain(model, Some(chosen.as_str()), &limits, first_pred))?;
+    drop(predecessor);
+    // The results view, when none is shown yet, follows the step asked for, not the first
+    // ancestor stored.
+    let view_was_empty = s.results_view.is_none();
+    let total = solved.len();
+    let mut summary = Value::Null;
+    for (idx, r) in solved.into_iter().enumerate() {
+        if idx + 1 == total {
+            let history = r.nonlinear.as_ref();
+            summary = json!({
+                "step": r.step,
+                "dofs": r.stats.dofs,
+                "equations": r.stats.equations,
+                "factor_entries": r.stats.factor_entries,
+                "increments": history.map(|h| &h.increments),
+                "iterations": history.map(|h| h.iterations),
+                "frames": history.map(|h| h.load_factors()),
+                "load_factor": history.and_then(|h| h.frames.last()).map(|f| f.load_factor),
+                "critical_points": history.map(|h| &h.critical_points),
+                "contacts": r.contacts.iter().map(|c| json!({
+                    "name": c.name,
+                    "normal_force": c.normal_force,
+                    "force": c.force,
+                    "max_pressure": largest(c.nodes.iter().copied().zip(c.pressure.iter().copied())),
+                    "closed_nodes": c.closed(),
+                    "slipping_nodes": c.status.iter().filter(|s| **s == fieldcraft_solver::contact::Status::Slip).count(),
+                    "penetration": c.penetration,
+                    "augmentations": c.augmentations,
+                })).collect::<Vec<_>>(),
+                "max_displacement": largest(r.nodes.iter().zip(&r.displacement).map(|(l, u)| (*l, crate::results::magnitude(*u)))),
+                "max_von_mises": largest(r.nodes.iter().zip(&r.von_mises).map(|(l, v)| (*l, *v))),
+                "max_plastic_strain": largest(r.elements.iter().flat_map(|e| e.plastic_strain.iter().map(|v| (e.label, *v)))),
+                "applied_total": settled(r.applied_total, &r.reaction),
+                "reaction_total": settled(r.reaction_total, &r.reaction),
+                "reference_points": r.reference_points.iter().map(|p| json!({
+                    "name": p.name,
+                    "label": p.label,
+                    "displacement": p.displacement,
+                    "reaction": p.reaction,
+                })).collect::<Vec<_>>(),
+                "warnings": warnings_with(&r.warnings, &r.table_ranges, s.units(), "the step's heat conduction: "),
+            });
+        }
+        s.store_result(StepResult::Implicit(ImplicitResult::Static(r)));
+    }
+    if view_was_empty && let Some(asked) = s.result(&chosen) {
+        let view = crate::results::ResultsView::for_result(asked, &s.model);
+        s.results_view = Some(view);
+    }
     Ok(summary)
 }
 
@@ -517,21 +590,60 @@ fn run_frequency(s: &mut Session, p: &Value) -> Result<Value> {
     let shift = opt::<f64>(p, "shift")?;
     let model = &s.model;
     let r = with_threads(threads(s, p)?, || solve_frequency(model, step.as_deref(), &FrequencyOptions { mass, shift }, &limits))?;
+    let cumulative = r.cumulative_mass_fraction();
+    let total_cumulative = r.total_cumulative_mass_fraction();
     let summary = json!({
         "step": r.step,
         "dofs": r.stats.dofs,
         "equations": r.stats.equations,
         "lanczos_vectors": r.stats.lanczos_vectors,
         "total_mass": r.total_mass,
+        "total_mass_axis": r.total_mass_axis,
+        "center_of_mass": r.center_of_mass,
+        "total_inertia": r.total_inertia,
+        "cumulative_mass_fraction": total_cumulative,
         "modes": r.modes.iter().enumerate().map(|(i, m)| json!({
             "mode": i + 1,
             "frequency": m.frequency,
             "eigenvalue": m.eigenvalue,
+            "participation": m.participation_6dof(),
             "effective_mass": m.effective_mass,
+            "rotation_effective_mass": m.rotation_effective_mass,
+            "effective_mass_fraction": r.mode_mass_fraction(m),
+            "cumulative_mass_fraction": cumulative.get(i).copied().unwrap_or([0.0; 6]),
         })).collect::<Vec<_>>(),
         "warnings": r.warnings,
     });
     s.store_result(StepResult::Implicit(ImplicitResult::Frequency(r)));
+    Ok(summary)
+}
+
+fn run_harmonic(s: &mut Session, p: &Value) -> Result<Value> {
+    let limits = limits(p)?;
+    let step = opt::<String>(p, "step")?;
+    let mass = opt::<MassKind>(p, "mass")?.unwrap_or_default();
+    let model = &s.model;
+    let r = with_threads(threads(s, p)?, || solve_harmonic(model, step.as_deref(), &HarmonicOptions { mass }, &limits))?;
+    // The largest displacement amplitude over the sweep, √(Σ |U_j|²), with its node and frequency.
+    let mut peak: Option<(u32, f64, f64)> = None;
+    for f in &r.frames {
+        for ((label, re), im) in r.nodes.iter().zip(&f.displacement).zip(&f.displacement_imag) {
+            let amplitude = (0..3).map(|c| re[c] * re[c] + im[c] * im[c]).sum::<f64>().sqrt();
+            if amplitude.is_finite() && peak.is_none_or(|(_, _, a)| amplitude > a) {
+                peak = Some((*label, f.frequency, amplitude));
+            }
+        }
+    }
+    let summary = json!({
+        "step": r.step,
+        "dofs": r.stats.dofs,
+        "equations": r.stats.equations,
+        "factor_entries": r.stats.factor_entries,
+        "frequencies": r.frequencies(),
+        "peak": peak.map(|(node, frequency, amplitude)| json!({"node": node, "frequency": frequency, "amplitude": amplitude})),
+        "warnings": r.warnings,
+    });
+    s.store_result(StepResult::Implicit(ImplicitResult::Harmonic(r)));
     Ok(summary)
 }
 
@@ -565,10 +677,57 @@ fn run_cavity(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(summary)
 }
 
-/// A driven step is defined and checked, and not solved yet: its solver follows (docs/rfc/0001-phase3-driven.md).
-fn run_driven(_: &mut Session, p: &Value) -> Result<Value> {
-    let step = opt::<String>(p, "step")?.unwrap_or_default();
-    Err(EngineError::Params(format!("step `{step}`: driven steps cannot be solved yet; their solver is the next part of phase 3")))
+fn run_magnetostatic(s: &mut Session, p: &Value) -> Result<Value> {
+    let limits = limits(p)?;
+    let step = opt::<String>(p, "step")?;
+    let model = &s.model;
+    let r = with_threads(threads(s, p)?, || solve_magnetostatic(model, step.as_deref(), &limits))?;
+    let b_mag = r.b.iter().map(|b| crate::results::magnitude(*b));
+    let summary = json!({
+        "step": r.step,
+        "dofs": r.stats.dofs,
+        "equations": r.stats.equations,
+        "factor_entries": r.stats.factor_entries,
+        "max_b": largest(r.nodes.iter().copied().zip(b_mag)),
+        "bodies": r.bodies.iter().map(|b| json!({
+            "name": b.name,
+            "force": b.force,
+            "torque": b.torque,
+        })).collect::<Vec<_>>(),
+        "warnings": r.warnings,
+    });
+    s.store_result(StepResult::Implicit(ImplicitResult::Magnetostatic(r)));
+    Ok(summary)
+}
+
+fn run_driven(s: &mut Session, p: &Value) -> Result<Value> {
+    let limits = limits(p)?;
+    let step = opt::<String>(p, "step")?;
+    // The directions come in degrees (their field's fixed unit) and go back as they came.
+    let mut far = opt::<fieldcraft_solver::FarFieldRequest>(p, "far_field")?;
+    let degrees = far.as_ref().map(|f| f.angles.clone()).unwrap_or_default();
+    if let Some(f) = &mut far {
+        for a in &mut f.angles {
+            *a = a.map(f64::to_radians);
+        }
+    }
+    let model = &s.model;
+    let mut r = with_threads(threads(s, p)?, || fieldcraft_solver::solve_driven_with(model, step.as_deref(), &limits, far.as_ref()))?;
+    for pattern in r.points.iter_mut().filter_map(|p| p.far_field.as_mut()) {
+        for (point, [theta, phi]) in pattern.pattern.iter_mut().zip(&degrees) {
+            (point.theta, point.phi) = (*theta, *phi);
+        }
+    }
+    Ok(json!({
+        "step": r.step,
+        "order": r.order,
+        "dofs": r.stats.dofs,
+        "equations": r.stats.equations,
+        "factor_entries": r.stats.factor_entries,
+        "ports": r.ports,
+        "points": r.points,
+        "warnings": r.warnings,
+    }))
 }
 
 fn run_buckle(s: &mut Session, p: &Value) -> Result<Value> {
@@ -599,16 +758,18 @@ fn run_explicit(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let step = opt::<String>(p, "step")?;
     let model = &s.model;
+    let planar = model.sections().values().any(|sec| sec.kind.is_continuum_2d());
     let r = with_threads(threads(s, p)?, || solve_explicit(model, step.as_deref(), &limits))?;
-    let summary = explicit_summary(&r);
+    let summary = explicit_summary(&r, planar);
     s.store_result(StepResult::Explicit(r));
     Ok(summary)
 }
 
-fn explicit_summary(r: &ExplicitResult) -> Value {
+fn explicit_summary(r: &ExplicitResult, planar: bool) -> Value {
+    let dofs_per_node = if planar { 2 } else { 3 };
     json!({
         "step": r.step,
-        "dofs": 3 * r.nodes.len(),
+        "dofs": dofs_per_node * r.nodes.len(),
         "elements": r.elements.len(),
         "increments": r.increments,
         "time": r.time,
@@ -675,8 +836,8 @@ fn history(s: &mut Session, p: &Value) -> Result<Value> {
     }))
 }
 
-/// solve.history of a nonlinear static step: per frame the load factor and, per set, the mean
-/// displacement of its nodes and their reaction sum.
+/// solve.history of a nonlinear static step: per frame the load factor, per set the mean
+/// displacement of its nodes and their reaction sum, and per reference point its displacement and reaction.
 fn nonlinear_history(s: &Session, step: &str, r: &fieldcraft_solver::StaticResult, p: &Value) -> Result<Value> {
     let frames = r.nonlinear.as_ref().map(|h| h.frames.as_slice()).unwrap_or_default();
     let every = match opt::<u64>(p, "every")? {
@@ -717,12 +878,27 @@ fn nonlinear_history(s: &Session, step: &str, r: &fieldcraft_solver::StaticResul
         }
         sets.push(json!({"set": name, "nodes": at.len(), "displacement": displacement, "reaction": reaction}));
     }
+    let points: Vec<Value> = r
+        .reference_points
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let at = |k: usize| frames.get(k).and_then(|f| f.reference_points.get(i));
+            json!({
+                "name": p.name,
+                "label": p.label,
+                "displacement": picked.iter().map(|k| at(*k).map(|q| q.displacement)).collect::<Vec<_>>(),
+                "reaction": picked.iter().map(|k| at(*k).map(|q| q.reaction)).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
     let mut out = json!({
         "step": step,
         "every": every,
         "frames": picked,
         "load_factor": picked.iter().map(|k| frames.get(*k).map(|f| f.load_factor)).collect::<Vec<_>>(),
         "sets": sets,
+        "reference_points": points,
     });
     if let Some((label, i)) = node {
         out["node"] =
@@ -1030,6 +1206,17 @@ pub fn fluid_estimate(s: &Session, p: &Value) -> Result<FluidEstimate> {
 }
 
 fn run_fluid(s: &mut Session, p: &Value) -> Result<Value> {
+    // A finite-volume step (one named, or the only fluid step) goes to its own solver.
+    let named = opt::<String>(p, "step")?;
+    let fv = s
+        .model
+        .select_step(named.as_deref(), |pr| pr.is_fluid(), "fluid")
+        .ok()
+        .filter(|st| st.procedure.fluid_region().is_some())
+        .map(|st| st.name.clone());
+    if let Some(step) = fv {
+        return run_fluid_fv(s, p, &step);
+    }
     let checkpoint_path = opt::<String>(p, "checkpoint")?;
     if checkpoint_path.as_ref().is_some_and(|p| p.trim().is_empty()) {
         return Err(EngineError::Params("checkpoint must name a nonempty native restart file".into()));
@@ -1238,14 +1425,14 @@ fn fluid_summary(r: &FluidResult, display: &DisplaySystem) -> Value {
         .map(|z| {
             let mut v = json!({
                 "name": z.name,
-                "kind": if z.fan { "fan" } else { "porous" },
+                "kind": if z.actuator_disk { "actuator_disk" } else if z.fan { "fan" } else { "porous" },
                 "flow": {"final": z.flow.last(), "mean": tail_mean(&z.flow)},
             });
             // A zone that reaches a symmetry plane is part of one zone of the whole model.
             if z.share < 1.0 {
                 v["share"] = json!(z.share);
             }
-            if z.fan {
+            if z.fan || z.actuator_disk {
                 v["pressure_rise"] = json!({"final": z.fan_rise.last(), "mean": tail_mean(&z.fan_rise)});
                 v["measured_pressure_rise"] = json!({"final": z.pressure.last(), "mean": tail_mean(&z.pressure)});
             } else {
@@ -1638,6 +1825,30 @@ fn probe_line(model: &fieldcraft_model::Model, r: &FluidResult, frame: usize, ti
     }}))
 }
 
+/// The nodes a structural probe reads: `nodes`, a node `set`, or the nodes nearest the points `at` (with where each was found).
+/// An explicit step may name none (only `elements`).
+#[allow(clippy::type_complexity)]
+fn probe_targets(model: &fieldcraft_model::Model, result: &StepResult, p: &Value) -> Result<(Vec<u32>, Option<Vec<(u32, [f64; 3], f64)>>)> {
+    match (p.get("nodes"), p.get("at")) {
+        (Some(_), None) => Ok((labels(p, "nodes", MAX_PROBE)?, None)),
+        (None, None) if p.get("set").is_some() => {
+            let name = opt::<String>(p, "set")?.unwrap_or_default();
+            let set = model.resolve_set(&name)?;
+            if set.nodes.len() > MAX_PROBE {
+                return Err(EngineError::Params(format!("set `{name}` has {} nodes; a probe takes at most {MAX_PROBE}", set.nodes.len())));
+            }
+            Ok((set.nodes, None))
+        }
+        (None, Some(_)) => {
+            let at = points(p, "at", MAX_PROBE)?;
+            let found = nearest_nodes(model, result.nodes(), &at)?;
+            Ok((found.iter().map(|(l, _, _)| *l).collect(), Some(found)))
+        }
+        (None, None) if matches!(result, StepResult::Explicit(_)) || p.get("elements").is_some() => Ok((Vec::new(), None)),
+        _ => Err(EngineError::Params("give one of `nodes`, `at` or `set`".into())),
+    }
+}
+
 pub(crate) fn probe(s: &mut Session, p: &Value) -> Result<Value> {
     let step = opt::<String>(p, "step")?.ok_or_else(|| EngineError::param("step", ProblemKind::Required))?;
     let result = s.result(&step).ok_or_else(|| {
@@ -1647,37 +1858,34 @@ pub(crate) fn probe(s: &mut Session, p: &Value) -> Result<Value> {
             format!("step `{step}` has no result; solve it first")
         })
     })?;
-    if let StepResult::Fluid(r) = result.as_ref() {
-        let mut out = probe_fluid(&s.model, r, p)?;
-        let display = s.units().clone();
-        show_probe(&mut out, result, &display);
-        return Ok(out);
-    }
-    let (nodes, located) = match (p.get("nodes"), p.get("at")) {
-        (Some(_), None) => (labels(p, "nodes", MAX_PROBE)?, None),
-        (None, None) if p.get("set").is_some() => {
-            let name = opt::<String>(p, "set")?.unwrap_or_default();
-            let set = s.model.resolve_set(&name)?;
-            if set.nodes.len() > MAX_PROBE {
-                return Err(EngineError::Params(format!("set `{name}` has {} nodes; a probe takes at most {MAX_PROBE}", set.nodes.len())));
-            }
-            (set.nodes, None)
-        }
-        (None, Some(_)) => {
-            let at = points(p, "at", MAX_PROBE)?;
-            let found = nearest_nodes(&s.model, result.nodes(), &at)?;
-            (found.iter().map(|(l, _, _)| *l).collect(), Some(found))
-        }
-        (None, None) if matches!(result.as_ref(), StepResult::Explicit(_)) || p.get("elements").is_some() => (Vec::new(), None),
-        _ => return Err(EngineError::Params("give one of `nodes`, `at` or `set`".into())),
-    };
+    let mut located = None;
     let mut out = match result.as_ref() {
+        StepResult::Fluid(r) => probe_fluid(&s.model, r, p)?,
+        StepResult::Grid(grid) => probe_grid(grid, &step, p)?,
+        StepResult::FluidFv(r) => {
+            // `points`, or the mesh nodes a click picks (`nodes`): the cell nearest each.
+            let at = match (p.get("points"), p.get("nodes")) {
+                (Some(_), Some(_)) => return Err(EngineError::Params("give `points` or `nodes`, not both".into())),
+                (None, Some(_)) => labels(p, "nodes", MAX_PROBE)?
+                    .into_iter()
+                    .map(|l| s.model.node(l).map(|n| n.xyz).ok_or_else(|| EngineError::Params(format!("node {l} does not exist"))))
+                    .collect::<Result<Vec<_>>>()?,
+                _ => points(p, "points", MAX_PROBE)?,
+            };
+            let frame = opt::<usize>(p, "frame")?;
+            crate::fv::fields::probe(&s.model, r, &at, crate::results::Pick { mode: 1, frame })?
+        }
         StepResult::Explicit(r) => {
+            let nodes;
+            (nodes, located) = probe_targets(&s.model, result, p)?;
             let elements = if p.get("elements").is_some() { labels(p, "elements", MAX_PROBE)? } else { Vec::new() };
             probe_frame(r, &step, &nodes, &elements, p)?
         }
-        StepResult::Implicit(r) => probe_implicit(&s.model, r, &step, &nodes, p)?,
-        StepResult::Fluid(r) => probe_fluid(&s.model, r, p)?,
+        StepResult::Implicit(r) => {
+            let nodes;
+            (nodes, located) = probe_targets(&s.model, result, p)?;
+            probe_implicit(&s.model, r, &step, &nodes, p)?
+        }
     };
     // The largest von Mises stress among the probed nodes (static results).
     let peak = out.get("nodes").and_then(Value::as_array).and_then(|entries| {
@@ -1708,10 +1916,21 @@ fn probe_quantity(r: &StepResult, display: &fieldcraft_model::DisplaySystem, key
     use crate::units::Show;
     use fieldcraft_model::units::Quantity as Q;
     let heat = matches!(r.kind(), crate::results::Kind::Heat(_));
+    let magnetostatic = matches!(r.kind(), crate::results::Kind::Magnetostatic(_));
     let (translation, rotation) = crate::results::mode_scale(r, display);
     let q = match key {
+        // A magnetostatic step's body forces are per unit depth, its torques about the origin per unit depth.
+        "force" if magnetostatic => Q::ForcePerLength,
+        "torque" if magnetostatic => Q::Force,
+        "potential" if magnetostatic => Q::MagneticVectorPotential,
+        "magnetic_field" | "b" if magnetostatic => Q::MagneticFluxDensity,
         // A natural mode, mass-normalised: translations (and a reference point's rotations).
         "shape" => return Some(Show::Factor(if index < 3 { translation } else { rotation })),
+        // A harmonic step's frequency, and its response's phases (radians).
+        "frequency" => Q::Frequency,
+        "phase" | "rotation_imag" => Q::Angle,
+        "displacement_imag" | "amplitude" if len == 6 && index >= 3 => Q::Angle,
+        "displacement_imag" | "amplitude" => Q::Length,
         "rotation" if r.kind().modal().is_some() => return Some(Show::Factor(rotation)),
         "displacement" if len == 6 && index >= 3 => Q::Angle,
         "displacement" | "xyz" | "distance" | "gap" | "slip" | "point" | "at" | "max_penetration" => Q::Length,
@@ -1742,7 +1961,8 @@ fn probe_quantity(r: &StepResult, display: &fieldcraft_model::DisplaySystem, key
         "temperature" => Q::Temperature,
         "density" => Q::Density,
         "heat_flux" => Q::HeatFlux,
-        "velocity" => Q::Velocity,
+        "velocity" | "speed" => Q::Velocity,
+        "vorticity" => Q::StrainRate,
         "extent" | "depth" => Q::Length,
         "volume" => Q::Volume,
         "time" | "times" => Q::Time,
@@ -1761,18 +1981,88 @@ fn show_probe(out: &mut Value, r: &StepResult, display: &fieldcraft_model::Displ
     }
 }
 
+/// [`probe`] of a grid solve's result, at the sampled points: those nearest the points of `at`
+/// (each with where it is, how far and on which face), or those of `nodes` (labels the result
+/// gave, such as a contour's extremes). A point in no cell that holds material has no values.
+fn probe_grid(grid: &crate::results::GridResult, step: &str, p: &Value) -> Result<Value> {
+    let r = &grid.result;
+    if p.get("set").is_some() || p.get("elements").is_some() {
+        return Err(EngineError::Params(format!(
+            "step `{step}` was solved on a grid, with no mesh: probe its result `at` points, or at the `nodes` its replies name"
+        )));
+    }
+    let point = |i: usize| grid.display.nodes.get(i).map_or((0, [f64::NAN; 3]), |n| (n.label, [n.p.x, n.p.y, n.p.z]));
+    let found: Vec<(u32, [f64; 3], Option<f64>)> = match (p.get("nodes"), p.get("at")) {
+        (Some(_), None) => super::labels_to(p, "nodes", MAX_PROBE, u32::MAX)?
+            .into_iter()
+            .map(|label| {
+                let i = grid.index(label).ok_or_else(|| {
+                    EngineError::Params(format!("step `{step}` was solved on a grid: {label} is no point its result is sampled at"))
+                })?;
+                Ok((label, point(i).1, None))
+            })
+            .collect::<Result<_>>()?,
+        (None, Some(_)) => {
+            let at = points(p, "at", MAX_PROBE)?;
+            nearest(grid.display.nodes.len(), point, &at)?.into_iter().map(|(label, xyz, distance)| (label, xyz, Some(distance))).collect()
+        }
+        _ => return Err(EngineError::Params("give one of `nodes` or `at`".into())),
+    };
+    let entries: Vec<Value> = found
+        .iter()
+        .map(|(label, xyz, distance)| {
+            let i = grid.index(*label);
+            let stress = i.and_then(|i| r.stress.get(i)).filter(|t| t.iter().all(|v| v.is_finite()));
+            let mut entry = json!({
+                "node": label,
+                "face": grid.face_of(*label),
+                "xyz": xyz,
+                "displacement": i.and_then(|i| r.displacement.get(i)).filter(|u| u.iter().all(|v| v.is_finite())),
+                "stress": stress,
+                "principal": stress.map(fieldcraft_fem::principal),
+                "von_mises": i.and_then(|i| r.von_mises.get(i)).filter(|v| v.is_finite()),
+            });
+            if let Some(distance) = distance {
+                entry["distance"] = json!(distance);
+            }
+            entry
+        })
+        .collect();
+    let mut out = json!({"step": step, "nodes": entries});
+    add_peak(&mut out);
+    Ok(out)
+}
+
+/// The largest von Mises stress among a probe's entries, as its `max_von_mises`.
+fn add_peak(out: &mut Value) {
+    let peak = out.get("nodes").and_then(Value::as_array).and_then(|entries| {
+        entries
+            .iter()
+            .filter_map(|e| Some((e.get("node")?.as_u64()?, e.get("von_mises")?.as_f64()?)))
+            .fold(None, |best: Option<(u64, f64)>, (n, v)| if best.is_none_or(|b| v > b.1) { Some((n, v)) } else { best })
+    });
+    if let (Some((node, value)), Some(obj)) = (peak, out.as_object_mut()) {
+        obj.insert("max_von_mises".into(), json!({"node": node, "value": value}));
+    }
+}
+
+/// Of the `count` candidates (`candidate(i)`: its label and where it is), the one nearest each
+/// point of `at` (the first of those equally near), where it is and how far. The points are
+/// searched by the threads, each on its own.
+fn nearest(count: usize, candidate: impl Fn(usize) -> (u32, [f64; 3]) + Sync + Send, at: &[[f64; 3]]) -> Result<Vec<(u32, [f64; 3], f64)>> {
+    let found = fieldcraft_parallel::map(at.len(), |k| {
+        let p = at.get(k)?;
+        let squared = |x: [f64; 3]| (x[0] - p[0]).powi(2) + (x[1] - p[1]).powi(2) + (x[2] - p[2]).powi(2);
+        let (label, x, d) = (0..count).map(&candidate).map(|(l, x)| (l, x, squared(x))).min_by(|a, b| a.2.total_cmp(&b.2))?;
+        Some((label, x, d.sqrt()))
+    });
+    found.into_iter().map(|f| f.ok_or_else(|| EngineError::Params("the result has no nodes to probe".into()))).collect()
+}
+
 /// The node with a result nearest to each point (lowest label on a tie), where it is and how far.
 fn nearest_nodes(model: &fieldcraft_model::Model, with_result: &[u32], at: &[[f64; 3]]) -> Result<Vec<(u32, [f64; 3], f64)>> {
     let candidates: Vec<(u32, [f64; 3])> = with_result.iter().filter_map(|&l| Some((l, model.node(l)?.xyz))).collect();
-    at.iter()
-        .map(|p| {
-            candidates
-                .iter()
-                .map(|&(l, x)| (l, x, ((x[0] - p[0]).powi(2) + (x[1] - p[1]).powi(2) + (x[2] - p[2]).powi(2)).sqrt()))
-                .min_by(|a, b| a.2.total_cmp(&b.2))
-                .ok_or_else(|| EngineError::Params("the result has no nodes to probe".into()))
-        })
-        .collect()
+    nearest(candidates.len(), |i| candidates.get(i).copied().unwrap_or((0, [f64::NAN; 3])), at)
 }
 
 /// The modes and coupled reference points of a frequency or buckling result (none for another).
@@ -1780,7 +2070,11 @@ fn modal_parts(r: &ImplicitResult) -> (&[fieldcraft_solver::Mode], &[(String, u3
     match r {
         ImplicitResult::Frequency(f) => (&f.modes, &f.reference_points),
         ImplicitResult::Buckling(b) => (&b.modes, &b.reference_points),
-        ImplicitResult::Static(_) | ImplicitResult::Heat(_) | ImplicitResult::Cavity(_) => (&[], &[]),
+        ImplicitResult::Static(_)
+        | ImplicitResult::Heat(_)
+        | ImplicitResult::Cavity(_)
+        | ImplicitResult::Harmonic(_)
+        | ImplicitResult::Magnetostatic(_) => (&[], &[]),
     }
 }
 
@@ -1872,6 +2166,39 @@ fn probe_implicit(model: &fieldcraft_model::Model, result: &ImplicitResult, step
                 })
                 .collect::<Result<_>>()?
         }
+        ImplicitResult::Harmonic(r) => {
+            if !elements.is_empty() {
+                return Err(EngineError::Params("element results are kept for static and explicit steps".into()));
+            }
+            let pick = crate::results::Pick { mode: 1, frame: opt::<usize>(p, "frame")? };
+            let f = crate::results::harmonic::frame(r, pick)?;
+            let phases = |re: &[f64], im: &[f64]| -> (Vec<f64>, Vec<f64>) {
+                re.iter().zip(im).map(|(a, b)| fieldcraft_solver::harmonic::amplitude_and_phase(*a, *b)).unzip()
+            };
+            let out = nodes
+                .iter()
+                .map(|&l| {
+                    Ok(match locate(l)? {
+                        Location::Point(k) => {
+                            let (re, im) = (f.point_motion.get(k), f.point_motion_imag.get(k));
+                            let (amplitude, phase) = phases(re.map_or(&[][..], |v| &v[..]), im.map_or(&[][..], |v| &v[..]));
+                            json!({"node": l, "reference_point": r.reference_points.get(k).map(|p| &p.0), "displacement": re, "displacement_imag": im, "amplitude": amplitude, "phase": phase})
+                        }
+                        Location::Node(i) => {
+                            let (re, im) = (f.displacement.get(i), f.displacement_imag.get(i));
+                            let (amplitude, phase) = phases(re.map_or(&[][..], |v| &v[..]), im.map_or(&[][..], |v| &v[..]));
+                            let mut v = json!({"node": l, "displacement": re, "displacement_imag": im, "amplitude": amplitude, "phase": phase});
+                            if let (Some(rot), Some(rot_im)) = (f.rotation.get(i), f.rotation_imag.get(i)) {
+                                v["rotation"] = json!(rot);
+                                v["rotation_imag"] = json!(rot_im);
+                            }
+                            v
+                        }
+                    })
+                })
+                .collect::<Result<Vec<Value>>>()?;
+            return Ok(json!({"step": step, "frequency": f.frequency, "nodes": out}));
+        }
         ImplicitResult::Heat(r) => {
             let frame = opt::<usize>(p, "frame")?.unwrap_or(r.frames.len().saturating_sub(1));
             let (time, t) = crate::results::heat_frame(r, crate::results::Pick { mode: 1, frame: Some(frame) })?;
@@ -1889,6 +2216,33 @@ fn probe_implicit(model: &fieldcraft_model::Model, result: &ImplicitResult, step
                 })
                 .collect::<Result<Vec<Value>>>()?;
             return Ok(json!({"step": step, "time": time, "nodes": out}));
+        }
+        ImplicitResult::Magnetostatic(r) => {
+            let out = nodes
+                .iter()
+                .map(|&l| {
+                    let i = r
+                        .nodes
+                        .binary_search(&l)
+                        .map_err(|_| EngineError::Params(format!("node {l} has no magnetic potential (it belongs to no plane element)")))?;
+                    Ok(json!({"node": l, "potential": r.potential.get(i), "magnetic_field": r.b.get(i)}))
+                })
+                .collect::<Result<Vec<Value>>>()?;
+            let mut response = json!({"step": step, "nodes": out, "bodies": r.bodies});
+            if !elements.is_empty() {
+                let found: Vec<Value> = elements
+                    .iter()
+                    .map(|&l| {
+                        r.elements
+                            .iter()
+                            .find(|e| e.label == l)
+                            .map(|e| json!({"element": l, "kind": e.kind.name(), "b": e.points.iter().map(|p| p.b).collect::<Vec<_>>()}))
+                            .ok_or_else(|| EngineError::Params(format!("element {l} has no result in step `{step}`")))
+                    })
+                    .collect::<Result<_>>()?;
+                response["elements"] = Value::Array(found);
+            }
+            return Ok(response);
         }
     };
     let mut response = json!({"step": step, "nodes": out});
@@ -1978,8 +2332,92 @@ fn probe_frame(r: &ExplicitResult, step: &str, nodes: &[u32], elements: &[u32], 
     Ok(json!({"step": step, "frame": k, "time": f.time, "nodes": out, "elements": element_values}))
 }
 
+/// `solve.fluid` of a finite-volume step: its case solved on the GPU when one takes it, else the CPU
+/// ([`crate::fv::run`]); the reply summarises the run.
+fn run_fluid_fv(s: &mut Session, p: &Value, step: &str) -> Result<Value> {
+    use fieldcraft_fv::backend::Choice;
+    let backend = match opt::<String>(p, "backend")? {
+        None => None,
+        Some(b) => Some(
+            Choice::parse(b.trim())
+                .ok_or_else(|| EngineError::Params(format!("`backend` must be `cpu` or `gpu`, not `{}`", b.chars().take(40).collect::<String>())))?,
+        ),
+    };
+    let max_steps = match p.get("max_steps") {
+        None => None,
+        Some(v) => Some(whole(v).filter(|n| *n >= 1).ok_or_else(|| EngineError::Params("`max_steps` must be a whole number of at least 1".into()))?),
+    };
+    let options = crate::fv::run::Options { backend, max_steps };
+    let thread_count = threads(s, p)?;
+    let model = &s.model;
+    let run = with_threads(thread_count, || crate::fv::run::solve(model, step, &options))?;
+    let r = &run.result;
+    let mut summary = json!({
+        "step": step,
+        "solver": "finite_volume",
+        "backend": r.stats.backend,
+        "cells": r.stats.cells,
+        "steps": r.stats.steps,
+        "time_step": r.stats.dt,
+        "sound_speed": r.stats.sound_speed,
+        "mach": r.stats.mach,
+        "frames": r.frames.len(),
+        // As the lattice step's `stop`: why the run ended, and what the solver said when it was not completed.
+        "stop": {
+            "reason": r.stop.name(),
+            "detail": match &r.stop {
+                fieldcraft_fv::result::StopReason::Unstable { detail, .. } | fieldcraft_fv::result::StopReason::Limit { detail } => Some(detail.as_str()),
+                _ => None,
+            },
+        },
+    });
+    let forces: Vec<Value> = r
+        .history
+        .groups
+        .iter()
+        .map(|g| {
+            let last = g.forces.last().copied();
+            let c = last.and_then(|f| r.coefficients(f));
+            json!({"wall": g.name, "force": last, "c_d": c.map(|c| c.0), "c_l": c.map(|c| c.1)})
+        })
+        .collect();
+    summary["forces"] = json!(forces);
+    summary["seconds"] = json!(run.seconds);
+    summary["ns_per_cell_step"] = json!(run.ns_per_cell_step);
+    summary["warnings"] = json!(r.warnings);
+    summary["strouhal"] = json!(r.monitors.iter().find(|m| m.id == "strouhal").and_then(|m| m.values.last()));
+    summary["monitors"] = json!(r.monitors.iter().map(|m| m.id.as_str()).collect::<Vec<_>>());
+    if let Some(n) = &run.notice {
+        summary["notice"] = json!(n);
+    }
+    s.store_result(StepResult::FluidFv(Box::new(run.result)));
+    Ok(summary)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
+    /// A finite-volume probe given both `points` and `nodes` is refused.
+    #[test]
+    fn a_finite_volume_probe_takes_points_or_nodes_not_both() {
+        let mut s = crate::fv::case::tests::channel([8, 4, 1]);
+        s.execute("solve.fluid", &json!({"step": "Flow", "backend": "cpu"})).unwrap();
+        let e = s.execute("solve.probe", &json!({"step": "Flow", "points": [[0.5, 0.5, 0.05]], "nodes": [1]})).unwrap_err();
+        assert!(e.to_string().contains("not both"), "{e}");
+    }
+
+    /// A finite-volume step probed at `nodes` (what a viewport click sends) gives the velocity, pressure and vorticity there;
+    /// a node not in the result is refused.
+    #[test]
+    fn a_finite_volume_step_is_probed_at_nodes() {
+        let mut s = crate::fv::case::tests::channel([8, 4, 1]);
+        s.execute("solve.fluid", &json!({"step": "Flow", "backend": "cpu"})).unwrap();
+        let node = *s.model.nodes().keys().next().unwrap();
+        let r = s.execute("solve.probe", &json!({"step": "Flow", "nodes": [node]})).unwrap();
+        let p = &r["points"][0];
+        assert!(p["velocity"].is_array() && p["pressure"].is_number() && p["vorticity"].is_number(), "{r}");
+        assert!(s.execute("solve.probe", &json!({"step": "Flow", "nodes": [999_999_999]})).is_err());
+    }
+
     /// `file.sample` opens the cantilever with nothing to save; `solve.run` solves both its steps
     /// in order and the results view comes up on the first.
     #[test]
@@ -2121,7 +2559,7 @@ pub(crate) mod tests {
         ] {
             assert!(limits(&params).is_err(), "{params}");
         }
-        for id in ["solve.static", "solve.nonlinear", "solve.heat", "solve.frequency", "solve.buckle"] {
+        for id in ["solve.static", "solve.nonlinear", "solve.heat", "solve.magnetostatic", "solve.frequency", "solve.buckle"] {
             let schema = crate::schema::json_schema(crate::find_command(id).unwrap().form.unwrap());
             let factor = &schema["properties"]["max_factor_entries"];
             assert_eq!(factor["minimum"], 1, "{id}: {factor}");
@@ -3811,6 +4249,70 @@ pub(crate) mod tests {
         assert_eq!(s.solved_steps().collect::<Vec<_>>(), ["Impact"]);
     }
 
+    /// 2D plane continuum explicit dynamics (`PlaneStress` Quad4) through commands: active DOF count,
+    /// `solve.probe`, `solve.history`, and `results.contour` work end-to-end.
+    #[test]
+    fn explicit_plane_continuum_through_commands() {
+        let mut s = Session::default();
+        let script = json!([
+            {"command": "mesh.node.add", "params": {"label": 1, "xyz": [0.0, 0.0, 0.0]}},
+            {"command": "mesh.node.add", "params": {"label": 2, "xyz": [10.0, 0.0, 0.0]}},
+            {"command": "mesh.node.add", "params": {"label": 3, "xyz": [10.0, 10.0, 0.0]}},
+            {"command": "mesh.node.add", "params": {"label": 4, "xyz": [0.0, 10.0, 0.0]}},
+            {"command": "mesh.element.add", "params": {"label": 1, "kind": "quad4", "nodes": [1, 2, 3, 4]}},
+            {"command": "model.material.create", "params": {
+                "name": "Steel", "elastic": {"type": "isotropic", "young": 210_000.0, "poisson": 0.3}, "density": 7.85e-9
+            }},
+            {"command": "model.set.create", "params": {"name": "all", "elements": [1]}},
+            {"command": "model.set.create", "params": {"name": "left", "nodes": [1, 4]}},
+            {"command": "model.set.create", "params": {"name": "bottom", "nodes": [1, 2]}},
+            {"command": "model.set.create", "params": {"name": "right", "nodes": [2, 3]}},
+            {"command": "model.section.create", "params": {
+                "name": "Plate", "set": "all", "material": "Steel",
+                "kind": {"type": "plane_stress", "thickness": 2.0},
+                "formulation": {"integration": "reduced"}
+            }},
+            {"command": "model.boundary_condition.create", "params": {
+                "name": "fix_x", "type": "displacement", "target": {"set": "left"}, "values": [0, null, null, null, null, null]
+            }},
+            {"command": "model.boundary_condition.create", "params": {
+                "name": "fix_y", "type": "displacement", "target": {"set": "bottom"}, "values": [null, 0, null, null, null, null]
+            }},
+            {"command": "model.amplitude.create", "params": {
+                "name": "ramp", "type": "smooth_step", "start_time": 0.0, "start_value": 0.0, "end_time": 1.0e-5, "end_value": 1.0
+            }},
+            {"command": "model.load.create", "params": {
+                "name": "pull", "type": "force", "target": {"set": "right"}, "vector": [100.0, 0.0, 0.0], "amplitude": "ramp"
+            }},
+            {"command": "model.step.create", "params": {
+                "name": "Wave",
+                "procedure": {"type": "explicit_dynamic", "end_time": 2.0e-5, "dt_scale": 0.5, "output_interval": 5.0e-6, "history_interval": 1.0e-6, "history_nodes": "right"},
+                "boundary_conditions": ["fix_x", "fix_y"],
+                "loads": ["pull"]
+            }}
+        ]);
+        s.run_script(&script).unwrap();
+        let r = s.execute("solve.explicit", &json!({"step": "Wave"})).unwrap();
+        assert_eq!(r["completed"].as_bool(), Some(true), "{r}");
+        assert_eq!(r["dofs"].as_u64(), Some(8), "4 nodes * 2 active DOFs: {r}");
+        assert!(r["energy_balance"].as_f64().unwrap() < 0.05, "{r}");
+        let probe = s.execute("solve.probe", &json!({"step": "Wave", "nodes": [2], "elements": [1]})).unwrap();
+        assert!(probe["nodes"][0]["displacement"][0].as_f64().unwrap() > 0.0, "{probe}");
+        assert_eq!(probe["nodes"][0]["displacement"][2].as_f64(), Some(0.0), "{probe}");
+        assert_eq!(probe["elements"][0]["stress"][2].as_f64(), Some(0.0), "plane stress sigma_zz = 0: {probe}");
+        let hist = s.execute("solve.history", &json!({"step": "Wave", "every": 1})).unwrap();
+        assert!(!hist["time"].as_array().unwrap().is_empty(), "{hist}");
+        let contour = s.execute("results.contour", &json!({"step": "Wave", "field": "von_mises"})).unwrap();
+        assert_eq!(contour["contour"]["field"], "von_mises", "{contour}");
+        assert!(contour["contour"]["range"]["max"]["value"].as_f64().unwrap() > 0.0, "{contour}");
+
+        // Hostile parameter: max_dofs below the 8 active DOFs (4 nodes * 2) is refused and preserves the stored result.
+        let err = s.execute("solve.explicit", &json!({"step": "Wave", "max_dofs": 7})).unwrap_err().to_string();
+        assert!(err.contains("8 degrees of freedom") && err.contains("7"), "expected planar DOF-limit error, got: {err}");
+        let probe_after = s.execute("solve.probe", &json!({"step": "Wave", "nodes": [2], "elements": [1]})).unwrap();
+        assert_eq!(probe_after, probe);
+    }
+
     /// A mass on a spring and a dashpot, defined, solved and written through commands; editing
     /// and deleting them goes through the same checks as every definition.
     #[test]
@@ -4154,6 +4656,115 @@ pub(crate) mod tests {
         assert_eq!(all["steps"].as_array().map(Vec::len), Some(3), "{all}");
     }
 
+    /// A plastic 10×1×1 bar: step `Preload` pulls 0.05 at one end, step `Service` continues from it with a
+    /// pull of 0.02.
+    fn chained_bar(s: &mut Session) {
+        s.run_script(&json!([
+            {"command": "mesh.block", "params": {"body": "Bar", "kind": "hex8", "corners": [[0, 0, 0], [10, 0, 0], [10, 1, 0], [0, 1, 0], [0, 0, 1], [10, 0, 1], [10, 1, 1], [0, 1, 1]], "divisions": [2, 1, 1], "faces": {"6": "x0", "3": "y0", "1": "z0", "4": "x10"}}},
+            {"command": "model.set.create", "params": {"name": "all", "geometry": [{"body": "Bar"}]}},
+            {"command": "model.set.create", "params": {"name": "x0", "geometry": [{"body": "Bar", "face": "x0"}]}},
+            {"command": "model.set.create", "params": {"name": "y0", "geometry": [{"body": "Bar", "face": "y0"}]}},
+            {"command": "model.set.create", "params": {"name": "z0", "geometry": [{"body": "Bar", "face": "z0"}]}},
+            {"command": "model.set.create", "params": {"name": "x10", "geometry": [{"body": "Bar", "face": "x10"}]}},
+            {"command": "model.material.create", "params": {"name": "Steel", "elastic": {"type": "isotropic", "young": 200000, "poisson": 0.3}, "plastic": {"type": "bilinear", "yield_stress": 200, "hardening_modulus": 2000, "hardening": "isotropic"}}},
+            {"command": "model.section.create", "params": {"name": "bar", "set": "all", "material": "Steel", "kind": {"type": "solid"}}},
+            {"command": "model.boundary_condition.create", "params": {"name": "sx", "type": "symmetry", "target": {"set": "x0"}, "plane": "x"}},
+            {"command": "model.boundary_condition.create", "params": {"name": "sy", "type": "symmetry", "target": {"set": "y0"}, "plane": "y"}},
+            {"command": "model.boundary_condition.create", "params": {"name": "sz", "type": "symmetry", "target": {"set": "z0"}, "plane": "z"}},
+            {"command": "model.boundary_condition.create", "params": {"name": "pull1", "type": "displacement", "target": {"set": "x10"}, "values": [0.05, null, null, null, null, null]}},
+            {"command": "model.boundary_condition.create", "params": {"name": "pull2", "type": "displacement", "target": {"set": "x10"}, "values": [0.02, null, null, null, null, null]}},
+            {"command": "model.step.create", "params": {"name": "Preload", "procedure": {"type": "nonlinear_static", "nonlinear_geometry": false, "initial_increment": 0.1, "max_increment": 0.1}, "boundary_conditions": ["sx", "sy", "sz", "pull1"], "loads": []}},
+            {"command": "model.step.create", "params": {"name": "Service", "procedure": {"type": "nonlinear_static", "nonlinear_geometry": false, "continues_from": "Preload", "initial_increment": 0.1, "max_increment": 0.1}, "boundary_conditions": ["sx", "sy", "sz", "pull2"], "loads": []}},
+        ])).unwrap();
+    }
+
+    /// Solving a continued nonlinear static step through `solve.nonlinear` (with or without the
+    /// predecessor solved first) reproduces the `#1304` 10×1×1 bar benchmark.
+    #[test]
+    fn chained_nonlinear_steps_run_and_match_load_path() {
+        let mut s = Session::default();
+        chained_bar(&mut s);
+        // Solving Service directly solves Preload too and stores both current.
+        let r2 = s.execute("solve.nonlinear", &json!({"step": "Service"})).unwrap();
+        assert!(s.result("Preload").is_some() && s.result("Service").is_some());
+        let ep1 =
+            s.execute("solve.probe", &json!({"step": "Preload", "elements": [1]})).unwrap()["elements"][0]["plastic_strain"][0].as_f64().unwrap();
+        let ep2 = r2["max_plastic_strain"]["value"].as_f64().unwrap();
+        assert!((ep1 - 0.0039604).abs() < 1e-6, "{ep1}");
+        assert!((ep2 - 0.0048721).abs() < 1e-6, "{ep2}");
+        let hist = s.execute("solve.history", &json!({"step": "Service", "sets": ["x10"]})).unwrap();
+        let rx_sum = hist["sets"][0]["reaction"].as_array().unwrap().last().unwrap()[0].as_f64().unwrap();
+        assert!((rx_sum + 209.744).abs() < 1e-2, "{rx_sum}");
+    }
+
+    /// Solving a continued step first, with no results shown, shows that step, not the ancestor
+    /// solved on the way; a view already shown stays.
+    #[test]
+    fn solving_a_continued_step_shows_the_step_asked_for() {
+        let mut s = Session::default();
+        chained_bar(&mut s);
+        s.execute("solve.nonlinear", &json!({"step": "Service"})).unwrap();
+        assert!(s.result("Preload").is_some());
+        assert_eq!(s.results_view.as_ref().map(|v| v.step.as_str()), Some("Service"));
+        let mut kept = Session::default();
+        chained_bar(&mut kept);
+        kept.execute("solve.nonlinear", &json!({"step": "Preload"})).unwrap();
+        kept.execute("solve.nonlinear", &json!({"step": "Service"})).unwrap();
+        assert_eq!(kept.results_view.as_ref().map(|v| v.step.as_str()), Some("Preload"));
+    }
+
+    /// solve.history of a nonlinear step lists each reference point's motion and reaction per frame.
+    #[test]
+    fn nonlinear_history_follows_the_reference_points() {
+        let mut s = Session::default();
+        s.run_script(&json!([
+            {"command": "mesh.block", "params": {"body": "Strip", "kind": "quad8", "corners": [[0, 0, 0], [10.0, 0, 0], [10.0, 5.0, 0], [0, 5.0, 0]], "divisions": [2, 1], "edges": [{"corners": [1, 2], "name": "y0"}, {"corners": [4, 1], "name": "x0"}]}},
+            {"command": "model.set.create", "params": {"name": "all", "geometry": [{"body": "Strip", "face": "area"}]}},
+            {"command": "model.set.create", "params": {"name": "x0", "geometry": [{"body": "Strip", "edge": "x0"}]}},
+            {"command": "model.set.create", "params": {"name": "y0", "geometry": [{"body": "Strip", "edge": "y0"}]}},
+            {"command": "model.material.create", "params": {"name": "Rubber", "elastic": {"type": "isotropic", "young": 10.0, "poisson": 0.3}, "hyperelastic": {"type": "neo_hookean"}}},
+            {"command": "model.reference_point.create", "params": {"name": "RP", "xyz": [0, 0, 0]}},
+            {"command": "model.section.create", "params": {"name": "strip", "set": "all", "material": "Rubber", "kind": {"type": "generalized_plane_strain", "thickness": 2.0}, "reference_point": "RP"}},
+            {"command": "model.boundary_condition.create", "params": {"name": "sx", "type": "symmetry", "target": {"set": "x0"}, "plane": "x"}},
+            {"command": "model.boundary_condition.create", "params": {"name": "sy", "type": "symmetry", "target": {"set": "y0"}, "plane": "y"}},
+            {"command": "model.boundary_condition.create", "params": {"name": "pull", "type": "displacement", "target": {"reference_point": "RP"}, "values": [null, null, 2.0, 0.0, 0.0, null]}},
+            {"command": "model.step.create", "params": {"name": "Stretch", "procedure": {"type": "nonlinear_static"}, "boundary_conditions": ["sx", "sy", "pull"], "loads": []}},
+        ])).unwrap();
+        let r = s.execute("solve.nonlinear", &json!({"step": "Stretch"})).unwrap();
+        let h = s.execute("solve.history", &json!({"step": "Stretch"})).unwrap();
+        let points = h["reference_points"].as_array().unwrap();
+        assert_eq!(points.len(), 1, "{h}");
+        assert_eq!(points[0]["name"], "RP", "{h}");
+        let frames = h["frames"].as_array().unwrap().len();
+        for key in ["displacement", "reaction"] {
+            let series = points[0][key].as_array().unwrap();
+            assert_eq!(series.len(), frames, "{key}");
+            assert!(series.iter().all(|v| v.as_array().is_some_and(|c| c.len() == 6)), "{key}");
+        }
+        assert!(points[0]["displacement"][0].as_array().unwrap().iter().all(|v| v.as_f64() == Some(0.0)), "{h}");
+        assert!(points[0]["reaction"][0].as_array().unwrap().iter().all(|v| v.as_f64() == Some(0.0)), "{h}");
+        let last = frames - 1;
+        let end = &r["reference_points"][0];
+        assert_eq!(points[0]["displacement"][last][2], end["displacement"][2], "{h}");
+        assert_eq!(points[0]["reaction"][last][2], end["reaction"][2], "{h}");
+        let axial: Vec<f64> = points[0]["reaction"].as_array().unwrap().iter().map(|q| q[2].as_f64().unwrap()).collect();
+        assert!(axial.windows(2).all(|w| w[1] > w[0]), "{axial:?}");
+
+        let mut plain = Session::default();
+        cantilever(&mut plain);
+        plain
+            .run_script(&json!([
+                {"command": "model.section.edit", "params": {"name": "bar", "set": "all", "material": "Mat", "kind": {"type": "solid"}, "formulation": {}}},
+                {"command": "model.step.create", "params": {"name": "Large", "procedure": {"type": "nonlinear_static", "initial_increment": 0.25},
+                    "boundary_conditions": ["clamp"], "loads": ["push"]}},
+                {"command": "model.load.edit", "params": {"name": "push", "type": "force", "target": {"set": "tip"}, "vector": [0, 0, -15]}},
+            ]))
+            .unwrap();
+        plain.execute("solve.nonlinear", &json!({"step": "Large"})).unwrap();
+        let none = plain.execute("solve.history", &json!({"step": "Large"})).unwrap();
+        assert_eq!(none["reference_points"], json!([]), "{none}");
+    }
+
     /// Two blocks pressed together across a contact pair, as commands.
     pub(crate) fn pressed_blocks(s: &mut Session) {
         let script = json!([
@@ -4205,8 +4816,32 @@ pub(crate) mod tests {
             &json!({"name": "Linear", "procedure": {"type": "static"}, "boundary_conditions": ["base", "push"], "loads": []}),
         )
         .unwrap();
+        let check = s.execute("model.check", &json!({})).unwrap();
+        let diags = check["diagnostics"].as_array().unwrap();
+        assert!(
+            diags.iter().any(|d| d["severity"] == "warning"
+                && d["subject"] == "step `Linear`"
+                && d["message"]
+                    == "contact needs a nonlinear static step: change step `Linear`'s procedure (one increment is enough for small sliding)"),
+            "{check}"
+        );
         let e = s.execute("solve.static", &json!({"step": "Linear"})).unwrap_err().to_string();
-        assert!(e.contains("interface"), "{e}");
+        assert!(
+            e.contains("interface")
+                && e.contains("contact needs a nonlinear static step: change step `Linear`'s procedure (one increment is enough for small sliding)"),
+            "{e}"
+        );
+        // Switching the linear static step to small-sliding, one-increment nonlinear static clears
+        // the warning and lets it solve in one increment.
+        s.execute(
+            "model.step.edit",
+            &json!({"name": "Linear", "procedure": {"type": "nonlinear_static", "nonlinear_geometry": false, "initial_increment": 1.0}}),
+        )
+        .unwrap();
+        let check_after = s.execute("model.check", &json!({})).unwrap();
+        assert!(!check_after["diagnostics"].as_array().unwrap().iter().any(|d| d["subject"] == "step `Linear`"), "{check_after}");
+        let solved_linear = s.execute("solve.nonlinear", &json!({"step": "Linear"})).unwrap();
+        assert_eq!(solved_linear["increments"].as_array().unwrap().len(), 1, "{solved_linear}");
     }
 
     #[test]
@@ -4427,6 +5062,45 @@ pub(crate) mod tests {
         }
     }
 
+    /// A conductor's conductivity goes through the units: a bare number is S/m in every
+    /// preset, as it was before the quantity existed; a value with its unit converts; an override
+    /// of the display unit applies to bare numbers and to what a form shows; the model keeps S/m.
+    #[test]
+    fn a_conductivity_is_typed_in_its_unit_and_stored_in_siemens_per_metre() {
+        use fieldcraft_model::BoundaryCondition;
+        let mut s = Session::default();
+        cavity_box(&mut s, "tet4", [2, 1, 2]);
+        let edit = |s: &mut Session, conductivity: Value| {
+            s.execute(
+                "model.boundary_condition.edit",
+                &json!({"name": "pec", "type": "conductor", "target": {"set": "walls"}, "conductivity": conductivity}),
+            )
+        };
+        let stored = |s: &Session| match s.model.boundary_condition("pec") {
+            Some(BoundaryCondition::Conductor { conductivity, .. }) => Some(*conductivity),
+            _ => None,
+        };
+        for system in ["mm-t-s-N-MPa", "m-kg-s-N-Pa", "mm-kg-ms-kN-GPa", "mm-g-ms-N-MPa", "in-lbf-s-psi"] {
+            s.execute("model.units", &json!({"system": system})).unwrap();
+            for typed in [json!(5.8e7), json!("58 MS/m"), json!("5.8e4 S/mm"), json!({"value": 58, "unit": "MS/m"})] {
+                edit(&mut s, typed.clone()).unwrap_or_else(|e| panic!("{system} {typed}: {e}"));
+                assert_eq!(stored(&s), Some(5.8e7), "{system} {typed}");
+            }
+        }
+        // A conductivity of another dimension, or a conductance, is refused and changes nothing.
+        for bad in [json!("15 W/(m*K)"), json!("5.8e7 S"), json!("copper")] {
+            assert!(edit(&mut s, bad.clone()).is_err(), "{bad}");
+            assert_eq!(stored(&s), Some(5.8e7), "{bad}");
+        }
+        // Shown in MS/m: a bare 38 is aluminium's 3.8e7 S/m, and a form is filled with 38.
+        s.execute("model.units", &json!({"system": "mm-t-s-N-MPa", "overrides": {"electrical_conductivity": "MS/m"}})).unwrap();
+        edit(&mut s, json!(38)).unwrap();
+        assert_eq!(stored(&s), Some(3.8e7));
+        let definition = json!({"name": "pec", "type": "conductor", "target": {"set": "walls"}, "conductivity": 3.8e7});
+        let shown = crate::units::shown_params("model.boundary_condition.create", &definition, s.units()).unwrap();
+        assert_eq!(shown["conductivity"], json!(38.0), "{shown}");
+    }
+
     /// A driven step and its waveguide ports through the commands: defined, checked, refused when
     /// they are wrong, and not solved yet.
     #[test]
@@ -4460,7 +5134,7 @@ pub(crate) mod tests {
         let check = s.execute("model.check", &json!({})).unwrap().to_string();
         assert!(check.contains("needs a waveguide port"), "{check}");
         let refused = s.execute("solve.run", &json!({})).unwrap_err().to_string();
-        assert!(refused.contains("waveguide port") || refused.contains("cannot be solved yet"), "{refused}");
+        assert!(refused.contains("waveguide port"), "{refused}");
         for bad in [
             json!({"name": "q", "type": "waveguide_port", "target": {"set": "in"}, "port": 0}),
             json!({"name": "q", "type": "waveguide_port", "target": {"set": "in"}, "port": 65}),
@@ -4476,6 +5150,229 @@ pub(crate) mod tests {
             json!({"type": "driven", "start_hz": 1e9, "stop_hz": 2e9, "points": 3, "order": 3}),
         ] {
             assert!(s.execute("model.step.create", &json!({"name": "Bad", "procedure": bad})).is_err(), "{bad}");
+        }
+    }
+
+    /// Open boundaries and sources through the commands: an absorbing boundary, a matched layer,
+    /// a dipole (its point in the session's millimetres, stored in metres) and a plane wave drive
+    /// a driven step; ports and sources together, a source in a cavity step and hostile values
+    /// are refused.
+    #[test]
+    fn open_boundaries_and_sources_are_defined_through_the_commands() {
+        let mut s = Session::default();
+        cavity_box(&mut s, "tet4", [2, 1, 2]);
+        for (cmd, params) in [
+            ("model.boundary_condition.create", json!({"name": "open", "type": "absorbing", "target": {"set": "walls"}})),
+            ("model.boundary_condition.create", json!({"name": "layer", "type": "matched_layer", "target": {"set": "all"}, "reflection": 1e-6})),
+            ("model.load.create", json!({"name": "feed", "type": "dipole", "point": [500, 250, 375], "moment": [0, 0, 1e-3]})),
+            ("model.load.create", json!({"name": "wave", "type": "plane_wave", "direction": [1, 0, 0], "field": [0, 0, 1]})),
+            (
+                "model.step.create",
+                json!({"name": "Radiate", "procedure": {"type": "driven", "start_hz": 2e8, "stop_hz": 2e8}, "boundary_conditions": ["open"], "loads": ["feed"]}),
+            ),
+        ] {
+            s.execute(cmd, &params).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+        }
+        assert_eq!(s.model.load("feed"), Some(&fieldcraft_model::Load::Dipole { point: [0.5, 0.25, 0.375], moment: [0.0, 0.0, 1e-3] }));
+        let check = s.execute("model.check", &json!({})).unwrap().to_string();
+        assert!(!check.contains("needs a waveguide port"), "{check}");
+        // A port beside the sources is refused by the check.
+        s.execute("model.set.create", &json!({"name": "in", "geometry": [{"body": "Box", "face": "z0"}]})).unwrap();
+        s.execute("model.boundary_condition.create", &json!({"name": "p1", "type": "waveguide_port", "target": {"set": "in"}, "port": 1})).unwrap();
+        s.execute("model.step.activate", &json!({"step": "Radiate", "boundary_conditions": ["p1"]})).unwrap();
+        let check = s.execute("model.check", &json!({})).unwrap().to_string();
+        assert!(check.contains("not both"), "{check}");
+        s.execute("model.step.activate", &json!({"step": "Radiate", "boundary_conditions": ["p1"], "active": false})).unwrap();
+        // A cavity step ignores sources and open boundaries, and says so; a static step cannot
+        // take a source.
+        s.execute("model.step.activate", &json!({"step": "Modes", "loads": ["wave"], "boundary_conditions": ["layer"]})).unwrap();
+        let check = s.execute("model.check", &json!({})).unwrap().to_string();
+        assert!(check.contains("loads have no effect on resonant modes") && check.contains("a cavity step ignores it"), "{check}");
+        s.execute("model.step.create", &json!({"name": "Load", "procedure": {"type": "static"}, "loads": ["feed"]})).unwrap();
+        let check = s.execute("model.check", &json!({})).unwrap().to_string();
+        assert!(check.contains("an electromagnetic source, which drives driven steps only"), "{check}");
+        for bad in [
+            json!({"name": "q", "type": "absorbing", "target": {"reference_point": "RP"}}),
+            json!({"name": "q", "type": "matched_layer", "target": {"set": "all"}, "reflection": 0}),
+            json!({"name": "q", "type": "matched_layer", "target": {"set": "all"}, "reflection": 1}),
+            json!({"name": "q", "type": "matched_layer", "target": {"set": "all"}, "reflection": "small"}),
+        ] {
+            assert!(s.execute("model.boundary_condition.create", &bad).is_err(), "{bad}");
+        }
+        for bad in [
+            json!({"name": "q", "type": "dipole", "point": [0, 0, 0], "moment": [0, 0, 0]}),
+            json!({"name": "q", "type": "dipole", "point": [0, 0, "far"], "moment": [0, 0, 1]}),
+            json!({"name": "q", "type": "plane_wave", "direction": [0, 0, 0], "field": [1, 0, 0]}),
+            json!({"name": "q", "type": "plane_wave", "direction": [1, 0, 0], "field": [1, 0, 0]}),
+            json!({"name": "q", "type": "plane_wave", "direction": [1, 0, 0]}),
+        ] {
+            assert!(s.execute("model.load.create", &bad).is_err(), "{bad}");
+        }
+    }
+
+    /// A dipole radiating through the commands: a block of tetrahedra in the session's
+    /// millimetres, an absorbing boundary on its faces, a dipole load, solve.driven with a far
+    /// field: the power and broadside directivity of Balanis §4.2 within the coarse mesh's error
+    /// (λ/5.3, order 2, an absorbing boundary 0.75 λ out: 9 % and 6 % high, bounded at 15 % and
+    /// 10 %; the solver's tests hold finer meshes to theory), the directions echoed in degrees;
+    /// hostile far fields are refused.
+    #[test]
+    fn a_dipole_radiates_through_the_commands() {
+        let mut s = Session::default();
+        let h = 750;
+        let corners = json!([[-h, -h, -h], [h, -h, -h], [h, h, -h], [-h, h, -h], [-h, -h, h], [h, -h, h], [h, h, h], [-h, h, h]]);
+        let faces = json!({"1": "z0", "2": "z1", "3": "y0", "4": "x1", "5": "y1", "6": "x0"});
+        let outside: Vec<Value> = ["x0", "x1", "y0", "y1", "z0", "z1"].iter().map(|f| json!({"body": "Box", "face": f})).collect();
+        let f = fieldcraft_solver::cavity::SPEED_OF_LIGHT;
+        for (cmd, params) in [
+            ("mesh.block", json!({"body": "Box", "kind": "tet4", "corners": corners, "divisions": [8, 8, 8], "faces": faces})),
+            ("model.set.create", json!({"name": "all", "geometry": [{"body": "Box"}]})),
+            ("model.set.create", json!({"name": "outside", "geometry": outside})),
+            ("model.material.create", json!({"name": "Air", "electromagnetic": {}})),
+            ("model.section.create", json!({"name": "air", "set": "all", "material": "Air", "kind": {"type": "solid"}})),
+            ("model.boundary_condition.create", json!({"name": "open", "type": "absorbing", "target": {"set": "outside"}})),
+            ("model.load.create", json!({"name": "feed", "type": "dipole", "point": [11, 7, 13], "moment": [0, 0, 1e-3]})),
+            (
+                "model.step.create",
+                json!({"name": "Radiate", "procedure": {"type": "driven", "start_hz": f, "stop_hz": f}, "boundary_conditions": ["open"], "loads": ["feed"]}),
+            ),
+        ] {
+            s.execute(cmd, &params).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+        }
+        let far = json!({"min": [-560, -560, -560], "max": [560, 560, 560], "angles": [[90, 0], [90, 90]]});
+        let reply = s.execute("solve.driven", &json!({"far_field": far})).unwrap();
+        let ff = &reply["points"][0]["far_field"];
+        let k = 2.0 * std::f64::consts::PI;
+        let balanis = fieldcraft_solver::radiation::FREE_SPACE_IMPEDANCE * (k * 1e-3f64).powi(2) / (12.0 * std::f64::consts::PI);
+        // The reply's power is in the session's unit (mW in N·mm/s).
+        let balanis = s.units().express(fieldcraft_model::units::Quantity::Power, balanis).unwrap();
+        let power = ff["power"].as_f64().unwrap_or_else(|| panic!("{reply}"));
+        assert!((power / balanis - 1.0).abs() < 0.15, "{power} {balanis}");
+        assert_eq!(ff["pattern"].as_array().map(Vec::len), Some(2), "both directions asked for: {ff}");
+        for (p, phi) in ff["pattern"].as_array().unwrap().iter().zip([0.0, 90.0]) {
+            assert_eq!((p["theta"].as_f64(), p["phi"].as_f64()), (Some(90.0), Some(phi)), "{p}");
+            let d = p["directivity"].as_f64().unwrap();
+            assert!((d / 1.5 - 1.0).abs() < 0.1, "{d}");
+            assert!(p["cross_section"].is_null(), "{p}");
+        }
+        for bad in [
+            json!({"min": [-560, -560, -560], "max": [560, 560, 560], "angles": [[90, "east"]]}),
+            json!({"min": [-560, -560, -560], "max": [560, 560, 560], "points": 0, "angles": [[90, 0]]}),
+            json!({"min": [-560, -560, -560], "max": [560, 560, 560], "panels": [0, 4, 4], "angles": [[90, 0]]}),
+            json!({"min": [-560, -560, -560], "max": [560, 560, 560], "panels": [-1, 4, 4], "angles": [[90, 0]]}),
+            json!({"min": [560, -560, -560], "max": [-560, 560, 560], "angles": [[90, 0]]}),
+            json!({"min": [-5600, -560, -560], "max": [560, 560, 560], "angles": [[90, 0]]}),
+            json!({"min": [-560, -560, -560], "max": [560, 560, 560]}),
+            json!({"min": [-560, -560, -560], "max": [560, 560, 560], "angles": [[90, 0]], "colour": "red"}),
+            // Sizes beyond any machine's: refused, never multiplied out.
+            json!({"min": [-560, -560, -560], "max": [560, 560, 560], "points": u64::MAX, "angles": [[90, 0]]}),
+            json!({"min": [-560, -560, -560], "max": [560, 560, 560], "panels": [u64::MAX, u64::MAX, u64::MAX], "angles": [[90, 0]]}),
+            json!({"min": [-560, -560, -560], "max": [560, 560, 560], "angles": vec![[90, 0]; 1_000_000]}),
+            // A box beside the dipole.
+            json!({"min": [100, 100, 100], "max": [200, 200, 200], "angles": [[90, 0]]}),
+        ] {
+            assert!(s.execute("solve.driven", &json!({"far_field": bad})).is_err(), "{bad}");
+        }
+    }
+
+    /// A straight guide through the commands: a block of tetrahedra, copper on its sides, a
+    /// waveguide port on each end and a driven step `Sweep` at 1.5 times the cutoff.
+    fn copper_guide(s: &mut Session) {
+        // In the session's millimetres: a 1 m × 0.5 m guide, 2 m long.
+        let corners = json!([[0, 0, 0], [1000, 0, 0], [1000, 500, 0], [0, 500, 0], [0, 0, 2000], [1000, 0, 2000], [1000, 500, 2000], [0, 500, 2000]]);
+        let faces = json!({"1": "z0", "2": "z1", "3": "y0", "4": "x1", "5": "y1", "6": "x0"});
+        let sides: Vec<Value> = ["x0", "x1", "y0", "y1"].iter().map(|f| json!({"body": "Box", "face": f})).collect();
+        let f = 1.5 * fieldcraft_solver::cavity::SPEED_OF_LIGHT / 2.0;
+        for (cmd, params) in [
+            ("mesh.block", json!({"body": "Box", "kind": "tet4", "corners": corners, "divisions": [3, 1, 6], "faces": faces})),
+            ("model.set.create", json!({"name": "all", "geometry": [{"body": "Box"}]})),
+            ("model.set.create", json!({"name": "sides", "geometry": sides})),
+            ("model.set.create", json!({"name": "in", "geometry": [{"body": "Box", "face": "z0"}]})),
+            ("model.set.create", json!({"name": "out", "geometry": [{"body": "Box", "face": "z1"}]})),
+            ("model.material.create", json!({"name": "Air", "electromagnetic": {}})),
+            ("model.section.create", json!({"name": "air", "set": "all", "material": "Air", "kind": {"type": "solid"}})),
+            ("model.boundary_condition.create", json!({"name": "copper", "type": "conductor", "target": {"set": "sides"}, "conductivity": 5.8e7})),
+            ("model.boundary_condition.create", json!({"name": "p1", "type": "waveguide_port", "target": {"set": "in"}, "port": 1})),
+            ("model.boundary_condition.create", json!({"name": "p2", "type": "waveguide_port", "target": {"set": "out"}, "port": 2})),
+            (
+                "model.step.create",
+                json!({"name": "Sweep", "procedure": {"type": "driven", "start_hz": f, "stop_hz": f, "order": 2}, "boundary_conditions": ["copper", "p1", "p2"]}),
+            ),
+        ] {
+            s.execute(cmd, &params).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+        }
+    }
+
+    /// The guide through solve.driven: nearly all of the mode passes.
+    #[test]
+    fn a_driven_step_gives_the_ports_s_matrix() {
+        let mut s = Session::default();
+        copper_guide(&mut s);
+        let reply = s.execute("solve.driven", &json!({})).unwrap();
+        assert_eq!(reply["ports"].as_array().map(Vec::len), Some(2), "{reply}");
+        let s21 = &reply["points"][0]["s"][1][0];
+        let magnitude = s21[0].as_f64().unwrap().hypot(s21[1].as_f64().unwrap());
+        // Copper over 2 m of a 1 m guide loses a few parts in 10⁵; the mesh reflects less than 10⁻³.
+        assert!(magnitude < 1.0 && magnitude > 0.999, "|S21| {magnitude}: {reply}");
+        // solve.run solves it too.
+        let all = s.execute("solve.run", &json!({})).unwrap();
+        assert_eq!(all["steps"][0]["procedure"], "driven", "{all}");
+        let absorbed = reply["points"][0]["absorbed"][0].as_f64().unwrap();
+        assert!(absorbed > 0.0 && absorbed < 1e-3, "{absorbed}");
+        // In the session's millimetres every length is in mm, β in 1/mm: TE₁₀'s β = k₀√(1 − (f_c/f)²)
+        // with f = 1.5 f_c, where k₀ = 2πf/c in 1/m.
+        assert_eq!((reply["units"]["length"].as_str(), reply["units"]["inverse_length"].as_str()), (Some("mm"), Some("1/mm")), "{reply}");
+        assert_eq!(reply["ports"][0]["width"].as_f64(), Some(1000.0), "{reply}");
+        let f = 1.5 * fieldcraft_solver::cavity::SPEED_OF_LIGHT / 2.0;
+        let exact = 2.0 * std::f64::consts::PI * f / fieldcraft_solver::cavity::SPEED_OF_LIGHT * (1.0 - 1.0 / 2.25_f64).sqrt() / 1000.0;
+        let beta = reply["points"][0]["beta"][0][0].as_f64().unwrap();
+        assert!((beta / exact - 1.0).abs() < 1e-2, "β {beta} 1/mm against {exact}");
+    }
+
+    #[test]
+    fn driven_hostile_params_never_panic() {
+        let mut s = Session::default();
+        copper_guide(&mut s);
+        // A stored result each refusal must leave as it is: solve.driven stores none of its own.
+        s.execute("model.step.create", &json!({"name": "Modes", "procedure": {"type": "cavity", "modes": 1}, "boundary_conditions": ["copper"]}))
+            .unwrap();
+        s.execute("solve.cavity", &json!({"step": "Modes"})).unwrap();
+        s.execute("solve.driven", &json!({"step": "Sweep"})).unwrap();
+        let refused = [
+            json!({"step": "Nope"}),
+            json!({"step": 7}),
+            json!({"max_dofs": 0}),
+            json!({"max_dofs": 3}),
+            json!({"max_dofs": 1e300}),
+            json!({"max_factor_entries": -1}),
+            json!({"max_factor_entries": 10}),
+            json!({"threads": -3}),
+            json!({"threads": 0}),
+            json!({"threads": 257}),
+            json!({"threads": 1e300}),
+            json!({"threads": "all"}),
+            json!({"threads": 2.5}),
+        ];
+        for p in &refused {
+            let mut t = s.clone();
+            let before = t.model.clone();
+            let results = t.results.clone();
+            assert_eq!(t.solved_steps().collect::<Vec<_>>(), ["Modes"]);
+            match t.execute("solve.driven", p) {
+                Err(_) => {
+                    assert_eq!(t.model, before, "{p}");
+                    assert_eq!(t.results, results, "{p}");
+                    assert_eq!(t.solved_steps().collect::<Vec<_>>(), ["Modes"], "{p}");
+                }
+                Ok(reply) => panic!("solve.driven {p} was accepted: {reply}"),
+            }
+        }
+        // No parameters at all, `null` or `{}`, are the defaults, as for the other solves.
+        for p in [json!(null), json!({})] {
+            let mut t = s.clone();
+            if let Err(e) = t.execute("solve.driven", &p) {
+                panic!("solve.driven {p} with the defaults: {e}");
+            }
         }
     }
 
@@ -4538,5 +5435,133 @@ pub(crate) mod tests {
         // The mid-side nodes inside the box have a field: more than the corners alone carry.
         let nonzero = field.iter().filter(|f| f.iter().any(|v| *v != 0.0)).count();
         assert!(nonzero > labels.len() / 2, "{nonzero} of {}", labels.len());
+    }
+
+    /// Finite-rotation kinematic couplings work end-to-end through commands (`model.coupling.create`,
+    /// `solve.nonlinear`, `solve.history`, `solve.probe`), persist through model serialization, and
+    /// refuse distributing couplings under `nonlinear_geometry: true`.
+    #[test]
+    fn a_finite_rotation_kinematic_coupling_step_runs_cleanly_through_commands() {
+        let mut s = Session::default();
+        explicit_cantilever(&mut s, 10.0, [10, 1]);
+        // E = 1000, nu = 0, b = h = 1 -> I = 1/12, L = 10 -> 90 deg tip moment M_y = E I (pi/2) / L.
+        let moment = 1000.0 * (1.0 / 12.0) * std::f64::consts::FRAC_PI_2 / 10.0;
+        let setup = json!([
+            {"command": "model.reference_point.create", "params": {"name": "Tip", "xyz": [10.0, 0.5, 0.5]}},
+            {"command": "model.coupling.create", "params": {"name": "end", "reference_point": "Tip", "set": "x10", "kind": "kinematic"}},
+            {"command": "model.load.create", "params": {"name": "bend", "type": "moment", "target": {"reference_point": "Tip"}, "vector": [0.0, moment, 0.0]}},
+            {"command": "model.step.create", "params": {
+                "name": "Roll",
+                "procedure": {"type": "nonlinear_static", "nonlinear_geometry": true, "initial_increment": 0.25},
+                "boundary_conditions": ["clamp"],
+                "loads": ["bend"]
+            }},
+        ]);
+        s.run_script(&setup).unwrap();
+        let reply = s.execute("solve.nonlinear", &json!({"step": "Roll"})).unwrap();
+        let warnings = reply["warnings"].as_array().unwrap();
+        assert!(
+            !warnings.iter().any(|w| w.as_str().is_some_and(|t| t.contains("small-rotation") || t.contains("small rotation"))),
+            "unexpected small-rotation warning: {warnings:?}"
+        );
+        let rp = &reply["reference_points"][0];
+        let ry = rp["displacement"][4].as_f64().unwrap();
+        assert!((ry - std::f64::consts::FRAC_PI_2).abs() < 0.02, "expected ~pi/2 rotation, got {ry}");
+
+        let hist = s.execute("solve.history", &json!({"step": "Roll"})).unwrap();
+        let rp_series = hist["reference_points"][0]["displacement"].as_array().unwrap();
+        assert!(rp_series.len() >= 4, "{hist}");
+
+        let probe = s.execute("solve.probe", &json!({"step": "Roll", "set": "x10"})).unwrap();
+        assert!(!probe["nodes"].as_array().unwrap().is_empty(), "{probe}");
+
+        // Saved / reloaded model reproduces the exact same finite-rotation result.
+        let saved = serde_json::to_string(&s.model).unwrap();
+        let mut reloaded = Session { default_units: s.default_units.clone(), model: serde_json::from_str(&saved).unwrap(), ..Session::default() };
+        let reply2 = reloaded.execute("solve.nonlinear", &json!({"step": "Roll"})).unwrap();
+        assert_eq!(reply["reference_points"], reply2["reference_points"]);
+
+        // Switching to a distributing coupling under nonlinear_geometry is refused explicitly.
+        s.execute("model.coupling.edit", &json!({"name": "end", "reference_point": "Tip", "set": "x10", "kind": "distributing"})).unwrap();
+        let err = s.execute("solve.nonlinear", &json!({"step": "Roll"})).unwrap_err().to_string();
+        assert!(err.contains("distributing"), "expected distributing refusal, got: {err}");
+    }
+
+    /// A 2D plate of quad4, air, uniform \(J_z\), \(A_z=0\) on the outer edges, a magnetostatic
+    /// step, solve.magnetostatic (and solve.run), the field's contours and a probe.
+    pub(crate) fn magnetostatic_plate(s: &mut Session) {
+        let corners = json!([[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0]]);
+        let edges = json!([
+            {"corners": [1, 2], "name": "south"},
+            {"corners": [2, 3], "name": "east"},
+            {"corners": [3, 4], "name": "north"},
+            {"corners": [4, 1], "name": "west"},
+        ]);
+        let outer: Vec<Value> = ["south", "east", "north", "west"].iter().map(|e| json!({"body": "Plate", "edge": e})).collect();
+        for (cmd, params) in [
+            ("mesh.block", json!({"body": "Plate", "kind": "quad4", "corners": corners, "divisions": [8, 8], "edges": edges})),
+            ("model.set.create", json!({"name": "all", "geometry": [{"body": "Plate", "face": "area"}]})),
+            ("model.set.create", json!({"name": "outer", "geometry": outer})),
+            ("model.material.create", json!({"name": "Air", "electromagnetic": {}})),
+            ("model.section.create", json!({"name": "air", "set": "all", "material": "Air", "kind": {"type": "plane_strain"}})),
+            ("model.boundary_condition.create", json!({"name": "far", "type": "magnetic_potential", "target": {"set": "outer"}, "value": 0.0})),
+            ("model.load.create", json!({"name": "coil", "type": "current_density", "set": "all", "density": 1.0})),
+            (
+                "model.step.create",
+                json!({"name": "Motor", "procedure": {"type": "magnetostatic"}, "boundary_conditions": ["far"], "loads": ["coil"]}),
+            ),
+        ] {
+            s.execute(cmd, &params).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+        }
+    }
+
+    #[test]
+    fn a_magnetostatic_plate_is_built_and_solved_through_the_commands() {
+        let mut s = Session::default();
+        magnetostatic_plate(&mut s);
+        let reply = s.execute("solve.magnetostatic", &json!({})).unwrap();
+        assert_eq!(reply["step"], "Motor", "{reply}");
+        assert!(reply["max_b"]["value"].as_f64().is_some_and(|b| b > 0.0 && b.is_finite()), "{reply}");
+        assert_eq!(reply["warnings"], json!([]), "{reply}");
+        let Some(crate::results::Kind::Magnetostatic(m)) = s.latest_result("Motor").map(|(r, _)| r.kind()) else { panic!("a magnetostatic result") };
+        let direct = fieldcraft_solver::solve_magnetostatic(&s.model, Some("Motor"), &fieldcraft_solver::Limits::default()).unwrap();
+        assert_eq!(direct.potential, m.potential);
+        let contour = s.execute("results.contour", &json!({"field": "magnetic_field"})).unwrap();
+        assert!(contour.to_string().contains("magnetic_field"), "{contour}");
+        let probe = s.execute("solve.probe", &json!({"step": "Motor", "nodes": [1]})).unwrap();
+        assert!(probe.to_string().contains("potential") && probe.to_string().contains("magnetic_field"), "{probe}");
+        assert!(s.execute("results.contour", &json!({"field": "von_mises"})).is_err());
+        let all = s.execute("solve.run", &json!({})).unwrap();
+        assert_eq!(all["steps"][0]["procedure"], "magnetostatic", "{all}");
+    }
+
+    #[test]
+    fn magnetostatic_hostile_params_never_panic() {
+        let mut s = Session::default();
+        magnetostatic_plate(&mut s);
+        s.execute("mesh.node.add", &json!({"label": 9999, "xyz": [5, 5, 5]})).unwrap();
+        s.execute("solve.magnetostatic", &json!({})).unwrap();
+        let refused = [
+            ("solve.magnetostatic", json!({"max_dofs": 0})),
+            ("solve.magnetostatic", json!({"max_dofs": 3})),
+            ("solve.magnetostatic", json!({"max_factor_entries": 10})),
+            ("solve.magnetostatic", json!({"step": "Nope"})),
+            ("solve.magnetostatic", json!({"step": 7})),
+            ("solve.magnetostatic", json!({"threads": -3})),
+            ("solve.magnetostatic", json!({"threads": 0})),
+            ("solve.probe", json!({"step": "Motor", "nodes": [9999]})),
+        ];
+        for (id, p) in refused {
+            let mut t = s.clone();
+            let before = t.model.clone();
+            let results = t.solved_steps().count();
+            match t.execute(id, &p) {
+                Err(_) => {
+                    assert_eq!(t.model, before, "{id} {p}");
+                    assert_eq!(t.solved_steps().count(), results, "{id} {p}");
+                }
+                Ok(reply) => panic!("{id} {p} was accepted: {reply}"),
+            }
+        }
     }
 }

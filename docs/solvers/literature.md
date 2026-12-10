@@ -1568,7 +1568,9 @@ update are written from (cited again in the module docs):
 - Verification (`crates/solver/tests/hybrid.rs`, analytic): a block in uniaxial strain at
   ν = 0.4999 (exact), Lamé's thick cylinder in plane strain at ν = 0.4999 (hex20 1e-5,
   tet10 1e-3, hex8 3e-3 relative error in the bore displacement, where the displacement hex8
-  is 80 % too stiff). Cook's membrane is a published benchmark, not part of the analytic gate.
+  is 80 % too stiff). Cook's membrane at finite strain, ν = 0.4999 (the benchmark case
+  `nl-cook-membrane`, J. Schröder et al., Arch. Comput. Methods Eng. 28:713–751, 2021, Table 9),
+  hybrid hex20 0.20 % from the reference on a 24 × 24 mesh.
 
 ## Part M: Nonlinear static analysis (finite strain), as implemented
 
@@ -1598,9 +1600,10 @@ update are written from (cited again in the module docs):
 - Symmetric eigen-decomposition for the logarithmic strain: G. H. Golub, C. F. Van Loan,
   *Matrix Computations*, 4th ed., Johns Hopkins 2013, §8.5 (cyclic Jacobi).
 - Verification references: the elastica, K. E. Bisshopp, D. C. Drucker, Q. Appl. Math.
-  3(3):272–275, 1945, with K. Mattiasson, IJNME 17(1):145–153, 1981; Cook's membrane (pending its
-  transcribed finite-strain values), R. D. Cook, J. Struct. Div. ASCE 100(ST9):1851–1863, 1974,
-  and J. C. Simo, F. Armero, IJNME 33:1413–1449, 1992; tube inflation, R. S. Rivlin, Phil. Trans. R. Soc. A
+  3(3):272–275, 1945, with K. Mattiasson, IJNME 17(1):145–153, 1981; Cook's membrane, R. D. Cook,
+  J. Struct. Div. ASCE 100(ST9):1851–1863, 1974, at finite strain after J. Schröder et al.,
+  Arch. Comput. Methods Eng. 28:713–751, 2021, §2.3 (reference values in Table 9), DOI
+  [10.1007/s11831-020-09477-3](https://doi.org/10.1007/s11831-020-09477-3); tube inflation, R. S. Rivlin, Phil. Trans. R. Soc. A
   242:173–195, 1949, and R. W. Ogden, *Non-Linear Elastic Deformations*, Dover 1997.
 
 ## Part N: Implicit plasticity (finite and small strain), as implemented
@@ -1801,7 +1804,8 @@ API, Crossref, Open Library).
 
 The sources `fieldcraft-fcm` and `fieldcraft_solver::ordering::element_dissection` are written
 from (cited again in the module docs); docs/architecture.md ("Finite cell solver") describes the
-pipeline. Every DOI below resolved at Crossref on 2026-11-27 and its first author, year, title
+pipeline. Every DOI below resolved at Crossref on 2026-11-27 (the eleven named at the end of
+the list on 2026-11-28) and its first author, year, title
 and venue were checked against the metadata there; the books have no DOI and are cited by title,
 edition and publisher.
 
@@ -1857,7 +1861,13 @@ edition and publisher.
   largest eigenvalue of the cell's traction matrix against its stiffness, computed and not
   chosen: A. Embar, J. Dolbow, I. Harari, *Imposing Dirichlet boundary conditions with Nitsche's
   method and spline-based finite elements*, Int. J. Numer. Meth. Engng 83(7):877–898, 2010,
-  DOI [10.1002/nme.2863](https://doi.org/10.1002/nme.2863); that it grows without bound in a
+  DOI [10.1002/nme.2863](https://doi.org/10.1002/nme.2863). The eigenvalue is found by power
+  iteration from a fixed start (its error from a random start: J. Kuczyński, H. Woźniakowski,
+  *Estimating the largest eigenvalue by the power and Lanczos algorithms with a random start*,
+  SIAM J. Matrix Anal. Appl. 13(4):1094–1122, 1992,
+  DOI [10.1137/0613066](https://doi.org/10.1137/0613066)), and that the parameter exceeds it is
+  checked for every cell by a Cholesky factorization (N. J. Higham, *Accuracy and Stability of
+  Numerical Algorithms*, 2nd ed., SIAM 2002, §10.1). That the parameter grows without bound in a
   cell that holds a sliver of the face, F. de Prenter, C. Lehrenfeld, A. Massing, *A note on the
   stability parameter in Nitsche's method for unfitted boundary value problems*, Comput. Math.
   Appl. 75(12):4322–4336, 2018,
@@ -1865,6 +1875,62 @@ edition and publisher.
   quadrature of a triangle: M. G. Duffy, *Quadrature over a pyramid or cube of integrands with a
   singularity at a vertex*, SIAM J. Numer. Anal. 19(6):1260–1262, 1982,
   DOI [10.1137/0719090](https://doi.org/10.1137/0719090).
+- **Cells of several levels.** The multi-level hp method: a divided cell stays, its children
+  are laid over it, and there are no hanging nodes to constrain. Here the cells are divided and
+  the degree is the same on every level. N. Zander, T. Bog,
+  S. Kollmannsberger, D. Schillinger, E. Rank, *Multi-level hp-adaptivity: high-order mesh
+  adaptivity without the difficulties of constraining hanging nodes*, Comput. Mech.
+  55(3):499–517, 2015, DOI [10.1007/s00466-014-1118-x](https://doi.org/10.1007/s00466-014-1118-x);
+  in three dimensions, N. Zander, T. Bog, M. Elhaddad, F. Frischmann, S. Kollmannsberger,
+  E. Rank, *The multi-level hp-method for three-dimensional problems: dynamically changing
+  high-order mesh refinement with arbitrary hanging nodes*, Comput. Methods Appl. Mech. Engrg.
+  310:252–277, 2016, DOI [10.1016/j.cma.2016.07.007](https://doi.org/10.1016/j.cma.2016.07.007);
+  the rules of which functions are unknowns, P. Kopp, E. Rank, V. M. Calo, S. Kollmannsberger,
+  *Efficient multi-level hp-finite elements in arbitrary dimensions*, Comput. Methods Appl.
+  Mech. Engrg. 401:115575, 2022,
+  DOI [10.1016/j.cma.2022.115575](https://doi.org/10.1016/j.cma.2022.115575); an earlier
+  unfitted hp-adaptive method, on hierarchical B-splines, D. Schillinger, E. Rank, *An unfitted
+  hp-adaptive finite element
+  method based on hierarchical B-splines for interface problems of complex geometry*, Comput.
+  Methods Appl. Mech. Engrg. 200(47–48):3358–3380, 2011,
+  DOI [10.1016/j.cma.2011.08.002](https://doi.org/10.1016/j.cma.2011.08.002).
+- **Rounds that follow the solution.** The indicator is the strain energy of what the functions
+  of the highest degree alone carry in a cell, the hierarchic indicator of the p-version (Szabó
+  & Babuška 1991). Here it is capped by the cell's whole strain energy, which bounds the same
+  thing (what is left of the solution in the cell when all its functions are dropped, not the
+  highest alone) and is the indicator at degree 1, where no degree lies below the highest; the
+  cap is this solver's own. The indicator chooses cells to divide, at one degree throughout.
+  The cells that carry a share of its sum are divided: W. Dörfler, *A
+  convergent adaptive algorithm for Poisson's equation*, SIAM J. Numer. Anal.
+  33(3):1106–1124, 1996, DOI [10.1137/0733054](https://doi.org/10.1137/0733054). The share is
+  one half, the largest for which optimal rates are reported as observed: C. Carstensen,
+  M. Feischl, M. Page, D. Praetorius, *Axioms of adaptivity*, Comput. Math. Appl.
+  67(6):1195–1253, 2014,
+  DOI [10.1016/j.camwa.2013.12.003](https://doi.org/10.1016/j.camwa.2013.12.003), as quoted by
+  L. Diening, C. Kreuzer, *On the threshold condition for Dörfler marking*,
+  [arXiv:2003.10940](https://arxiv.org/abs/2003.10940), 2020 (a preprint with no journal
+  reference on its arXiv page). What the rounds are held against (`tests/lame.rs`) is the rate
+  such a method is proved to reach, the best a mesh of as many cells has, N^(−p/d) in the
+  energy norm for a smooth solution in d dimensions: J. M. Cascón, C. Kreuzer, R. H. Nochetto,
+  K. G. Siebert, *Quasi-optimal convergence rate for an adaptive finite element method*, SIAM
+  J. Numer. Anal. 46(5):2524–2550, 2008,
+  DOI [10.1137/07069047X](https://doi.org/10.1137/07069047X) (proved for conforming meshes of
+  simplices and a residual estimator).
+- **Separate pieces of material in one cell.** The cell is laid over itself once per piece, each
+  copy integrated over its piece alone: A. Hansbo, P. Hansbo, *A finite element method for the
+  simulation of strong and weak discontinuities in solid mechanics*, Comput. Methods Appl. Mech.
+  Engrg. 193(33–35):3523–3540, 2004,
+  DOI [10.1016/j.cma.2003.12.041](https://doi.org/10.1016/j.cma.2003.12.041); the same space
+  as the phantom nodes of J.-H. Song, P. M. A. Areias, T. Belytschko, *A method for dynamic
+  crack and shear band propagation with phantom nodes*, Int. J. Numer. Meth. Engng
+  67(6):868–893, 2006, DOI [10.1002/nme.1652](https://doi.org/10.1002/nme.1652). The geometry
+  it needs: a segment against a triangle by T. Möller, B. Trumbore, *Fast, minimum storage
+  ray-triangle intersection*, J. Graphics Tools 2(1):21–28, 1997,
+  DOI [10.1080/10867651.1997.10487468](https://doi.org/10.1080/10867651.1997.10487468); the point
+  of a triangle closest to a point by C. Ericson, *Real-Time Collision Detection*, Morgan
+  Kaufmann 2005, section 5.1.5; a segment clipped to a rectangle by Y.-D. Liang, B. A. Barsky,
+  *A new concept and method for line clipping*, ACM Trans. Graph. 3(1):1–22, 1984,
+  DOI [10.1145/357332.357333](https://doi.org/10.1145/357332.357333).
 - **Ordering.** Nested dissection of the cells, the separator the unknowns two halves share:
   A. George, *Nested dissection of a regular finite element mesh*, SIAM J. Numer. Anal.
   10(2):345–363, 1973, DOI [10.1137/0710032](https://doi.org/10.1137/0710032); from the elements
@@ -1876,6 +1942,92 @@ edition and publisher.
   Math. 36(2):177–189, 1979, DOI [10.1137/0136016](https://doi.org/10.1137/0136016), and
   R. J. Lipton, D. J. Rose, R. E. Tarjan, *Generalized nested dissection*, SIAM J. Numer. Anal.
   16(2):346–358, 1979, DOI [10.1137/0716027](https://doi.org/10.1137/0716027).
+- **A system too large to factor** (`condense.rs`, `schwarz.rs`, `iterative.rs`). The unknowns
+  an element has to itself are eliminated first, exactly: R. J. Guyan, *Reduction of stiffness
+  and mass matrices*, AIAA J. 3(2):380, 1965,
+  DOI [10.2514/3.2874](https://doi.org/10.2514/3.2874); E. L. Wilson, *The static condensation
+  algorithm*, Int. J. Numer. Meth. Engng 8(1):198–203, 1974,
+  DOI [10.1002/nme.1620080115](https://doi.org/10.1002/nme.1620080115). The others are found
+  by conjugate gradients with an additive Schwarz preconditioner of two levels, the sum of
+  exact inverses on overlapping parts of the unknowns (A. Toselli, O. Widlund, *Domain
+  Decomposition Methods: Algorithms and Theory*, Springer 2005,
+  DOI [10.1007/b137868](https://doi.org/10.1007/b137868), chapters 2 and 3). The parts are those
+  of L. F. Pavarino, *Additive Schwarz methods for the p-version finite element method*,
+  Numer. Math. 66(1):493–515, 1993,
+  DOI [10.1007/BF01385709](https://doi.org/10.1007/BF01385709): the trilinear functions of the
+  grid as the coarse level and, for every vertex, the functions of the elements around it.
+  Its Theorem 1 bounds the condition number independently of the degree, of the number of
+  elements and of their size, for a scalar problem on a fitted mesh of squares, with the
+  extension to bricks in its section 4; for simplices, J. Schöberl, J. M. Melenk, C. Pechstein,
+  S. Zaglmayr, *Additive Schwarz preconditioning for p-version triangular and tetrahedral
+  finite elements*, IMA J. Numer. Anal. 28(1):1–24, 2008,
+  DOI [10.1093/imanum/drl046](https://doi.org/10.1093/imanum/drl046). No such bound is proved
+  for cut cells, for elasticity on them or for cells of several levels: there the choice of
+  the parts is carried over, and what holds is measured (`tests/iteration.rs`). For finite
+  cells the published preconditioners are supported by numerical experiment as well: blocks
+  by element without a coarse level, J. N. Jomo, F. de Prenter, M. Elhaddad, D. D'Angella,
+  C. V. Verhoosel, S. Kollmannsberger, J. S. Kirschke, V. Nübel, E. H. van Brummelen, E. Rank,
+  *Robust and parallel scalable iterative solutions for large-scale finite cell analyses*,
+  Finite Elem. Anal. Des. 163:14–30, 2019,
+  DOI [10.1016/j.finel.2019.01.009](https://doi.org/10.1016/j.finel.2019.01.009); a block for
+  every cut element, F. de Prenter, C. V. Verhoosel, E. H. van Brummelen, *Preconditioning
+  immersed isogeometric finite element methods with application to flow problems*, Comput.
+  Methods Appl. Mech. Engrg. 348:604–631, 2019,
+  DOI [10.1016/j.cma.2019.01.030](https://doi.org/10.1016/j.cma.2019.01.030); blocks around the
+  vertices as the smoother of a multigrid method, F. de Prenter, C. V. Verhoosel,
+  E. H. van Brummelen, J. A. Evans, C. Messe, J. Benzaken, K. Maute, *Multigrid solvers for
+  immersed finite element methods and immersed isogeometric analysis*, Comput. Mech.
+  65(3):807–838, 2020,
+  DOI [10.1007/s00466-019-01796-y](https://doi.org/10.1007/s00466-019-01796-y); and why a cut
+  cell that holds little material conditions the system badly, F. de Prenter, C. V. Verhoosel,
+  G. J. van Zwieten, E. H. van Brummelen, *Condition number analysis and preconditioning of
+  the finite cell method*, Comput. Methods Appl. Mech. Engrg. 316:297–327, 2017,
+  DOI [10.1016/j.cma.2016.07.006](https://doi.org/10.1016/j.cma.2016.07.006).
+  **The stop** is the criterion of M. Arioli, *A stopping criterion for the conjugate gradient
+  algorithm in a finite element method framework*, Numer. Math. 97(1):1–24, 2004,
+  DOI [10.1007/s00211-003-0500-y](https://doi.org/10.1007/s00211-003-0500-y) (read as the
+  report RAL-TR-2002-034): stop when the estimated energy norm of the error is no more than η
+  times that of the solution, η taken from the error of the discretisation. The estimate is
+  the sum ν of the last d terms γ (r, z) of the iteration, which is the squared energy norm of
+  the error d steps back less that of the last iterate: equation (4.4) of Z. Strakoš,
+  P. Tichý, *On error estimation in the conjugate gradient method and why it works in finite
+  precision computations*, Electron. Trans. Numer. Anal. 13:56–80, 2002 (no DOI; the journal
+  is open access), and with a preconditioner Z. Strakoš, P. Tichý, *Error estimation in
+  preconditioned conjugate gradients*, BIT Numer. Math. 45(4):789–817, 2005,
+  DOI [10.1007/s10543-005-0032-1](https://doi.org/10.1007/s10543-005-0032-1) (read as the
+  authors' preprint of 15 September 2004). In floating point the identity has, to the first
+  order in ε, two more terms, ‖x − x_j‖² − ‖x − x_{j+d}‖² = ν + ν E₁ + ‖x − x_j‖ E₂ in the
+  energy norm (Theorem 4.4 of that preprint; without a preconditioner, Theorem 10.1 of the
+  paper of 2002). The theorem assumes ε (n + c) κ(K) ≪ 1 and, for the preconditioner M,
+  ε n² κ(M) ≪ 1 (ε the rounding unit, n the unknowns, c = h √n for at most h entries in a
+  row of the matrix K, κ the condition number), and bounds |E₁| by
+  ε max(κ(K), κ(M) √κ(K)) and |E₂| by ε √κ(K) |K|^½ (|x| + max |x_i|), each times a
+  polynomial of small degree in n and d (|x| and |x_i| the Euclidean norms of the solution
+  and of the iterates, the largest of them taken, |K| the largest eigenvalue of K). The
+  signs of the two terms are not known, so in floating point ν is an estimate of the squared
+  error d steps back and not a bound of it, a good one where the d steps took most of that
+  error away and while its energy norm is much larger than |E₂|. The solver does not check
+  the two conditions, and the theorem is for a preconditioner applied through its
+  triangular factors, which the sum of solves used here is not. Arioli compares with the
+  energy of the solution as xᵀb; the paper of 2005 shows that form to be unreliable once
+  rounding has destroyed the orthogonality it rests on and gives the one used here, the sum
+  of all the terms. d = 10 is the value Arioli takes from
+  Golub and Meurant 1997 (section 3 of the report, which adds that a very ill conditioned
+  matrix with a solution that is only continuous needs a larger d). In exact arithmetic the
+  estimate is a lower bound of the squared error d steps back, and no bound of the error
+  that is left: the paper of 2005 (section 5.1) shows it poor where the iteration hardly
+  moves over d steps. η² is the fictitious stiffness α (of several bodies the smallest, and
+  the default one where that is larger): on a grid that does not match the boundary the
+  error that α adds in the energy norm is bounded by a constant
+  times √α (Dauge, Düster & Rank 2015, cited below under Verification: Theorem 4.1 of the
+  preprint hal-00850602, for the p-version on a fixed grid with exact integration and
+  displacements prescribed on the outer boundary); the constant is not known, so this sets
+  the scale of the tolerance and not a balance of two errors. The steps allowed are those
+  that cost the multiplications of factoring the same system, Σ c (c − 1) / 2 over the
+  columns of the factor with c entries each (a column takes that many to update the columns
+  after it), counted without factoring. The DOIs of this entry resolved at
+  Crossref on 2026-12-03, with their first author, year, title and venue checked against the
+  metadata there.
 - **Verification** (`crates/fcm/tests`). The orders of convergence the tests measure on Lamé's
   cylinder, h^(p+1) in the displacement and h^p in the stress, are those of halving the cells
   at a fixed degree p on a smooth solution (Szabó & Babuška 1991) and hold on cut cells: M. Dauge, A. Düster, E. Rank,
@@ -1885,4 +2037,264 @@ edition and publisher.
   methods using cut elements: II. A stabilized Nitsche method*, Appl. Numer. Math.
   62(4):328–341, 2012, DOI [10.1016/j.apnum.2011.01.008](https://doi.org/10.1016/j.apnum.2011.01.008).
   The targets of the standard problems are those of the oracle's cases (docs/verification.md):
-  Lamé's and Kirsch's closed forms, NAFEMS LE1, MacNeal–Harder.
+  Lamé's and Kirsch's closed forms, NAFEMS LE1, MacNeal–Harder. The cells a radius of curvature
+  needs are, by degree and basis, the coarsest at which the stress on the equator of a
+  spherical cavity in a body in tension is within 2 % of its closed form,
+  (27 − 15ν) / (2 (7 − 5ν)) times the pull (asserted for the tensor product at degrees 1 to 5
+  and for the trunk space at degrees 2 to 6; higher degrees take the limit of the highest of
+  those): J. N. Goodier, *Concentration of stress around spherical
+  and cylindrical inclusions and flaws*, J. Appl. Mech. 1(2):39–44, 1933,
+  DOI [10.1115/1.4012173](https://doi.org/10.1115/1.4012173), and checked at degrees 3 and 4 on
+  Lamé's tube and
+  hollow sphere under pressure (S. P. Timoshenko, J. N. Goodier, *Theory of Elasticity*, 3rd
+  ed., McGraw-Hill 1970). The eleven DOIs of the cells of several levels, the rounds, the
+  separate pieces and the cavity resolved at Crossref on 2026-11-28, and that of Cascón and
+  others on 2026-12-01, with their first author, year, title and venue checked against the
+  metadata there.
+- **Bodies bonded where they touch** (`bonds.rs`). Two bodies on grids of their own are joined
+  by Nitsche's method for an interface: A. Hansbo, P. Hansbo, *An unfitted finite element
+  method, based on Nitsche's method, for elliptic interface problems*, Comput. Methods Appl.
+  Mech. Engrg. 191(47–48):5537–5552, 2002,
+  DOI [10.1016/S0045-7825(02)00524-8](https://doi.org/10.1016/S0045-7825(02)00524-8). The
+  method takes the traction on the interface as a weighted average of the two sides', and the
+  choice of the weights is the subject of C. Annavarapu, M. Hautefeuille, J. E. Dolbow, *A
+  robust Nitsche's formulation for interface problems*, Comput. Methods Appl. Mech. Engrg.
+  225–228:44–54, 2012, DOI [10.1016/j.cma.2012.03.008](https://doi.org/10.1016/j.cma.2012.03.008).
+  Here all the weight is on one body, the one-sided form of P. Hansbo, *Nitsche's method for
+  interface problems in computational mechanics*, GAMM-Mitteilungen 28(2):183–206, 2005,
+  DOI [10.1002/gamm.201490018](https://doi.org/10.1002/gamm.201490018) (section 3, remark
+  3.1), and that body is the less rigid one, by its shear modulus: the rule of the master and
+  slave formulation of T. Gustafsson, R. Stenberg, J. Videman, *On Nitsche's method for elastic
+  contact problems*, SIAM J. Sci. Comput. 42(2):B425–B446, 2020,
+  DOI [10.1137/19M1246869](https://doi.org/10.1137/19M1246869) (section 3, equation 3.27), and
+  of method II of their *Error analysis of Nitsche's mortar method*, Numer. Math.
+  142(4):973–994, 2019,
+  DOI [10.1007/s00211-019-01039-5](https://doi.org/10.1007/s00211-019-01039-5). Weights that
+  follow the coefficients end there as the contrast grows: E. Burman, P. Zunino, *A domain
+  decomposition method based on weighted interior penalties for advection-diffusion-reaction
+  problems*, SIAM J. Numer. Anal. 44(4):1612–1638, 2006,
+  DOI [10.1137/050634736](https://doi.org/10.1137/050634736) (equation 2.22). The parameter
+  is twice the value taken for the largest eigenvalue of each cell's own problem, computed as
+  for a support. The
+  interface is cut into the polygons in which a piece of the one face meets a piece of the
+  other, as the segments of a mortar method are: M. A. Puso, T. A. Laursen, *A mortar
+  segment-to-segment contact method for large deformation solid mechanics*, Comput. Methods
+  Appl. Mech. Engrg. 193(6–8):601–629, 2004,
+  DOI [10.1016/j.cma.2003.10.010](https://doi.org/10.1016/j.cma.2003.10.010). The compound
+  cylinder the bond is checked on is in S. P. Timoshenko, J. N. Goodier, *Theory of
+  Elasticity*, 3rd ed., McGraw-Hill 1970. The first three DOIs resolved at Crossref on
+  2026-12-01 and the four on which body gives the traction on 2026-12-02, with their authors,
+  year, title and venue checked against the metadata there.
+- **Bodies that slide on each other** (`bonds.rs`, `Grip::Sliding`). The terms of the bond
+  with the traction and the jump of the displacement replaced by their parts along the
+  normal: the frictionless case, for bodies that do not part, of C. Annavarapu,
+  M. Hautefeuille, J. E. Dolbow, *A Nitsche stabilized finite element method for frictional
+  sliding on embedded interfaces. Part I: Single interface*, Comput. Methods Appl. Mech.
+  Engrg. 268:417–436, 2014,
+  DOI [10.1016/j.cma.2013.09.002](https://doi.org/10.1016/j.cma.2013.09.002) (resolved at
+  Crossref on 2026-12-01, with its authors, year, title and venue checked there). No
+  friction and no parting are in it: the solve stays linear. Where either of the two faces is
+  named with the cylinder, sphere, cone or torus it lies on, they are held across that
+  surface's normal, which is elementary geometry and has no source.
+- **Bodies left free to move** (`bonds/free.rs`, `free_motions`; `dense.rs`, `null_space`). The
+  rigid motions that no support and no joint resists are the null space of a positive
+  semi-definite matrix, found by the Cholesky decomposition with complete pivoting, which
+  N. J. Higham analyses in *Analysis of the Cholesky decomposition of a semi-definite matrix*,
+  in Reliable Numerical Computation, Oxford University Press 1990, pp. 161–186,
+  DOI [10.1093/oso/9780198535645.003.0010](https://doi.org/10.1093/oso/9780198535645.003.0010).
+  It stops at n ε times the largest diagonal entry, the cutoff `low_rank_factor` has on the same
+  factorization and twice what LAPACK's `DPSTRF` documents as its default (n times the rounding
+  unit, which is half of ε), widened by what the entries may be off by.
+  They are compensated sums (W. Kahan's), whose error does not grow with the number of terms:
+  D. Goldberg, *What every computer scientist should know about floating-point arithmetic*,
+  ACM Computing Surveys 23(1):5–48, 1991, theorem 8,
+  DOI [10.1145/103162.103163](https://doi.org/10.1145/103162.103163). The two DOIs resolved at
+  Crossref on 2026-12-02, with their authors, year, title and venue checked there.
+
+## Part U: Finite-volume flow and the zonal hybrid with the lattice (M26, #1325)
+
+The finite-volume solver `fieldcraft-fv` is the body-fitted wall zone of a zonal hybrid: a thin
+mesh of hexahedra and wedges on the body, coupled by overlap to the lattice Boltzmann solver in
+the bulk and the wake, and the core M26 builds on. This Part surveys what it is written from and
+what was weighed against it. Stage S1 is the solver alone; the coupling is S2 onwards. The DOIs
+were resolved at Crossref on 2026-12-02, their authors, year, title and venue checked there. The
+books have no DOI and are cited by title, edition and publisher. No CFD package's code was
+opened; OpenFOAM's (GPL) never is.
+
+**U1. Why a zone, and what it solves.**
+- The lattice resolves a wall layer only with cubic cells everywhere, so the cell count of a
+  resolved layer grows as the cube of the wall-normal resolution; a body-fitted zone stretches
+  its cells along the wall instead. An overlapping (overset) coupling of a finite-volume
+  Navier–Stokes solver to a lattice, unsteady and validated on aeroacoustic cases:
+  G. Suss, M. Mary, T. Le Garrec, S. Marié, *A hybrid lattice Boltzmann – Navier–Stokes method for
+  unsteady aerodynamic and aeroacoustic computations*, J. Comput. Phys. 485:112098, 2023,
+  DOI [10.1016/j.jcp.2023.112098](https://doi.org/10.1016/j.jcp.2023.112098); on curvilinear
+  overset grids, the same authors, AIAA paper 2023-3433,
+  DOI [10.2514/6.2023-3433](https://doi.org/10.2514/6.2023-3433). Their solver carries an energy
+  equation the athermal lattice lacks; the closure that mismatch needs leaves an interface
+  noise they name, and keeps their wake inside the finite-volume grid. FieldCraft's zone solves
+  the lattice's own equations instead: the isothermal, weakly compressible Navier–Stokes
+  equations with p = c_s²ρ, which the lattice recovers at second order (T. Krüger et al., *The
+  Lattice Boltzmann Method*, Springer 2017, §4.1,
+  DOI [10.1007/978-3-319-44649-3](https://doi.org/10.1007/978-3-319-44649-3); J. Latt, B. Chopard,
+  P. Albuquerque, *Spatial coupling of a lattice Boltzmann fluid model with a finite difference
+  Navier–Stokes solver*, arXiv physics/0511243, 2005, §2.3). The bulk viscosity is an input
+  set to the lattice collision's value, which depends on the collision (P. J. Dellar, *Bulk and
+  shear viscosities in lattice Boltzmann equations*, Phys. Rev. E 64:031203, 2001,
+  DOI [10.1103/physreve.64.031203](https://doi.org/10.1103/physreve.64.031203)), so sound is
+  damped alike on both sides.
+- Pressure-based rather than density-based: the pressure equation carries sound implicitly, so a
+  wall cell much thinner than a lattice cell runs at the lattice's time step; pressure as the
+  main variable stays valid down to the incompressible limit (R. I. Issa, *Solution of the
+  implicitly discretised fluid flow equations by operator-splitting*, J. Comput. Phys.
+  62(1):40–65, 1986, DOI [10.1016/0021-9991(86)90099-9](https://doi.org/10.1016/0021-9991(86)90099-9)),
+  which M26's incompressible solver is (c_s → ∞).
+- Weighed and refused: a finite-volume discretisation of the lattice Boltzmann equation itself
+  (X. Peng, H. Xi, C. Duncan, S.-H. Chou, Phys. Rev. E 59:4675–4682, 1999,
+  DOI [10.1103/physreve.59.4675](https://doi.org/10.1103/physreve.59.4675); G. Di Ilio et al.,
+  Phys. Rev. E 95:013309, 2017, DOI [10.1103/PhysRevE.95.013309](https://doi.org/10.1103/PhysRevE.95.013309)):
+  19 unknowns per cell and a time step tied to the smallest cell through the particle speed or
+  the relaxation time, tens to hundreds of sub-steps per lattice step in a wall cell.
+
+**U2. Arrangement and geometry.** Cell-centred, collocated (ρ and ρu at the cell centroids) on
+any linear solid cell through a face list (owner, neighbour or boundary patch, area vector,
+centroid), faces and cells split into triangles and tetrahedra about their vertex means for the
+area vectors, centroids and volumes; the face's area vector is computed once, so every cell's
+area vectors close exactly and a uniform stream is preserved on any mesh: J. H. Ferziger,
+M. Perić, R. L. Street, *Computational Methods for Fluid Dynamics*, 4th ed., Springer 2020,
+ch. 9, DOI [10.1007/978-3-319-99693-6](https://doi.org/10.1007/978-3-319-99693-6).
+
+**U3. Gradients.** Weighted least squares over the face neighbours, exact for linear fields on
+any cell shape, with inverse-square-distance weights, which keep the gradient accurate on the
+stretched cells of a wall layer: D. J. Mavriplis, *Revisiting the least-squares procedure for
+gradient reconstruction on unstructured meshes*, 16th AIAA CFD Conference, AIAA 2003-3986,
+DOI [10.2514/6.2003-3986](https://doi.org/10.2514/6.2003-3986). Face gradients for the viscous
+stress: the interpolated cell gradients with their component along the line of centres replaced
+by the two-point difference (Ferziger, Perić & Street 2020, §9.8).
+
+**U4. Convection.** Second-order central, no upwinding (an LES carries no numerical dissipation
+it can avoid): the momentum flux through a face is the face mass flux times the arithmetic mean
+of the two cells' velocities, the discrete form that conserves kinetic energy when the mass
+balance holds: Y. Morinishi, T. S. Lund, O. V. Vasilyev, P. Moin, *Fully conservative higher
+order finite difference schemes for incompressible flow*, J. Comput. Phys. 143(1):90–124, 1998,
+DOI [10.1006/jcph.1998.5962](https://doi.org/10.1006/jcph.1998.5962); on unstructured
+collocated meshes, K. Mahesh, G. Constantinescu, P. Moin, *A numerical method for large-eddy
+simulation in complex geometries*, J. Comput. Phys. 197(1):215–240, 2004,
+DOI [10.1016/j.jcp.2003.11.031](https://doi.org/10.1016/j.jcp.2003.11.031). The collocated
+arrangement leaves a residual kinetic-energy error from the pressure term: F. N. Felten,
+T. S. Lund, J. Comput. Phys. 215(2):465–484, 2006,
+DOI [10.1016/j.jcp.2005.11.009](https://doi.org/10.1016/j.jcp.2005.11.009); the inviscid
+Taylor–Green check measures it.
+
+**U5. Pressure–velocity coupling and time.** A fractional step: a momentum predictor with the
+old pressure gradient, then a pressure-increment equation, then the correction of cell momenta
+and face mass fluxes (J. Kim, P. Moin, *Application of a fractional-step method to
+incompressible Navier–Stokes equations*, J. Comput. Phys. 59(2):308–323, 1985,
+DOI [10.1016/0021-9991(85)90148-2](https://doi.org/10.1016/0021-9991(85)90148-2); the
+incremental form, J. van Kan, *A second-order accurate pressure-correction scheme for viscous
+incompressible flow*, SIAM J. Sci. Stat. Comput. 7(3):870–891, 1986,
+DOI [10.1137/0907059](https://doi.org/10.1137/0907059)). With p = c_s²ρ the mass balance turns
+the Poisson equation into a Helmholtz one, V δp/(c_s²Δt²) − ∇·∇δp = …, symmetric positive
+definite and constant on a fixed mesh at a fixed step, so it is solved by Chebyshev iteration
+with the line preconditioner of U5a, a count fixed at set-up; the sparse Cholesky of Part G is
+only the test oracle for it. Face mass fluxes are rebuilt each
+step from the interpolated predicted momentum with its pressure gradient replaced by the compact
+two-point difference, which removes the collocated checkerboard (C. M. Rhie, W. L. Chow, AIAA J.
+21(11):1525–1532, 1983, DOI [10.2514/3.8284](https://doi.org/10.2514/3.8284); Y. Zang,
+R. L. Street, J. R. Koseff, *A non-staggered grid, fractional step method for time-dependent
+incompressible Navier–Stokes equations in curvilinear coordinates*, J. Comput. Phys.
+114(1):18–33, 1994, DOI [10.1006/jcph.1994.1146](https://doi.org/10.1006/jcph.1994.1146); Mahesh
+et al. 2004). Rebuilt each step, they stay within Δt·O(h²) of the cell momentum (Δt·O(h⁴) on
+uniform grids), so the kinetic-energy error is first order in Δt, as for any time-step-dependent
+momentum interpolation (F. N. Felten, T. S. Lund 2006, above); carried from step to step, as the
+time-step-consistent form does (S. K. Choi, *Note on the use of momentum interpolation method for
+unsteady flows*, Numer. Heat Transf. A 36(5):545–550, 1999,
+DOI [10.1080/104077899274679](https://doi.org/10.1080/104077899274679)), the gap would grow with
+time. On skewed cells the difference of the two-point and the interpolated cell pressure gradients
+is not a diffusion of the density (it anti-diffuses some directions), so the face term is
+a(I − P)² of the face pressure differences, P the per-cell least-squares fit of those differences
+weighted by the two-point coefficients a: positive semi-definite on any mesh, and the Rhie–Chow
+term's symbol on a uniform grid. The explicit pressure is centred at pⁿ + ½δp of the first pass.
+This is the solver's own construction, from a von Neumann and matrix analysis of the scheme. The
+time scheme is second order and reads no data between steps: a Runge–Kutta scheme's stage data
+would have to be interpolated in time at the coupling interface, and Suss et al. 2023 show that
+interpolating in space and in time together makes spurious waves. The pressure–density coupling
+must itself be second order in time: a first-order (backward Euler) Helmholtz equation damps a
+ten-point sound wave by 6 % per step at the lattice's step. Crank–Nicolson couples pressure and
+density (Kim & Moin 1985); a predictor with Adams–Bashforth 2 for every explicit term is followed
+by a second pass from tⁿ whose convective term is the trapezoidal mean of the convection at tⁿ and
+of the predicted state, the same factor serving both passes. Adams–Bashforth 2 convection alone
+grows a sound wave carried by the flow by 4M sin⁴(φ/2) per step (φ the Crank–Nicolson phase per
+step, M the Mach number along the wave) at any Δt, which a wall cell at the lattice's step (an
+acoustic Courant number of 14–25) cannot afford; the trapezoidal weight removes that growth. The
+viscous term stays explicit in S1, its step refused above three quarters of the bound from the
+operator's largest eigenvalue (νΔt/h² < 1/12 on squares, 1/16 on cubes, with ν_b = 2ν/3): on the
+scalar model of the two passes every root stays in the unit circle up to three quarters at
+convective numbers up to ½, and leaves it at 0.9. It becomes implicit across the wall layer before
+S3. The dynamic viscosity is ρ_ref ν, constant, as an isothermal gas's is. The rebuilt face fluxes
+carry a sixth-difference density diffusion that loses 0.94 % of a sound wave per wavelength at 10
+points per wavelength at acoustic Courant number 1/√3 (0.10 % at 16); faces-primary schemes, whose cell velocities are
+reconstructed from carried face fluxes (B. Perot, *Conservation properties of unstructured
+staggered mesh schemes*, J. Comput. Phys. 159(1):58–89, 2000,
+DOI [10.1006/jcph.2000.6424](https://doi.org/10.1006/jcph.2000.6424)), are lossless and free of
+the drift, and are studied before the coupling.
+
+**U5a. Lines and the iteration count of the pressure equation** (`fieldcraft_fv::lines`, #1341). The
+pressure equation's preconditioner is block Jacobi over lines of cells walked from each wall face
+through the opposite face of each hexahedron or wedge, through the stretched layers where the
+equation is stiff: line-implicit relaxation on stretched unstructured meshes, D. J. Mavriplis,
+*Multigrid strategies for viscous flow solvers on anisotropic unstructured meshes*, J. Comput.
+Phys. 145(1):141–165, 1998, DOI [10.1006/jcph.1998.6036](https://doi.org/10.1006/jcph.1998.6036).
+With A = T + N (T the tridiagonal part inside lines with A's full diagonal, N the couplings between
+lines) and every coupling a_f > 0, the spectrum of T⁻¹A lies in [1 − ρ, 1 + ρ] with ρ = max_c
+n_c/(M_c + n_c), n_c the coupling of cell c to other lines and M_c its mass term: the mass term
+makes the bound local, independent of the mesh size and of the wall-normal aspect ratio. This bound
+is the solver's own (proof in `Lines::bound`). The GPU backend's lines are the walks trimmed to
+the links the bound needs: a link is cut when both its cells keep n_c/(M_c + n_c) ≤ ρ with its
+coupling counted, tried from each line's far end (`Lines::trimmed`). ρ and the count are
+unchanged; the CPU reference keeps the walks. Chebyshev iteration on that interval needs no inner
+product, so its count is fixed before the run: k = ⌈ln(2/τ)/ln(1/q)⌉, q = (√κ − 1)/(√κ + 1),
+κ = (1 + ρ)/(1 − ρ) (Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM 2003,
+§12.3, Algorithm 12.1).
+
+**U6. Boundaries and the receiver port.** No-slip walls (moving walls give Couette flow and the
+driven lid), periodic face pairs, velocity inflow and pressure outflow (the Schäfer–Turek
+channel). The zone's outer boundary is a receiver port: its two outermost cell layers are not
+computed but imposed each step, so the first computed cell's gradient stencil reads imposed
+values only; two layers on each side is Suss et al.'s overset arrangement (AIAA 2023-3433), and
+explicit interpolation with a donor never itself a receiver is G. Chesshire, W. D. Henshaw,
+*Composite overlapping meshes for the solution of partial differential equations*, J. Comput.
+Phys. 90(1):1–64, 1990, DOI [10.1016/0021-9991(90)90196-8](https://doi.org/10.1016/0021-9991(90)90196-8).
+In S1 the port is fed closed-form fields.
+
+**U7. Wall force.** The force on the body is the sum over its wall faces of the traction
+−p n + τ n, each face's pressure and viscous stress from the same face formulas the momentum
+equation uses (Ferziger, Perić & Street 2020, §9.6), split into pressure and friction; the annular
+Couette torque checks it.
+
+**U8. Verification** (closed forms and published benchmarks, docs/verification.md). A uniform
+stream on distorted hexahedra and wedges; Couette and Poiseuille flow; the Taylor–Green vortex,
+its viscous decay and, inviscid, its kinetic-energy drift with its order in Δt; a plane sound
+wave and Suss et al.'s Gaussian pulse at c_s with the viscous decay e^(−νk²t) that the lattice's
+bulk viscosity gives (ν_b = 2ν/3); their convected vortex, set up consistently for a weakly
+compressible flow after F. Wissocq, J.-F. Boussuge, P. Sagaut, Phys. Rev. E 101:043306, 2020,
+DOI [10.1103/PhysRevE.101.043306](https://doi.org/10.1103/PhysRevE.101.043306), and the same
+vortex through the receiver port; annular Couette torque; the lid-driven cavity against
+U. Ghia, K. N. Ghia, C. T. Shin, *High-Re solutions for incompressible flow using the
+Navier–Stokes equations and a multigrid method*, J. Comput. Phys. 48(3):387–411, 1982,
+DOI [10.1016/0021-9991(82)90058-4](https://doi.org/10.1016/0021-9991(82)90058-4); and the
+cylinder in a channel, 2D-1 and 2D-2, within the bands of M. Schäfer, S. Turek et al.,
+*Benchmark computations of laminar flow around a cylinder*, 1996,
+DOI [10.1007/978-3-322-89849-4_39](https://doi.org/10.1007/978-3-322-89849-4_39).
+
+**U9. The coupling (S2 onwards, not yet implemented).** Both ways by interpolation exact for
+quadratics, of ρ, u and the zone's velocity gradient, at the same time step and with no
+interpolation in time (Suss et al. 2023). Lattice populations at the fringe are rebuilt from
+(ρ, u, ∇u) through the regularised collision's own reconstruction (J. Latt, B. Chopard,
+*Lattice Boltzmann method with regularized pre-collision distribution functions*, Math.
+Comput. Simul. 72:165–168, 2006, DOI [10.1016/j.matcom.2006.05.017](https://doi.org/10.1016/j.matcom.2006.05.017);
+J. Jacob, O. Malaspinas, P. Sagaut, J. Turbul. 19:1051–1076, 2018,
+DOI [10.1080/14685248.2018.1540879](https://doi.org/10.1080/14685248.2018.1540879)). Linear
+interpolation is refused: in a lattice it adds a viscosity proportional to the spacing (X. He,
+*Error analysis for the interpolation-supplemented lattice-Boltzmann equation scheme*, Int. J. Mod. Phys. C
+8(4):737–745, 1997, DOI [10.1142/s012918319700062x](https://doi.org/10.1142/s012918319700062x)).

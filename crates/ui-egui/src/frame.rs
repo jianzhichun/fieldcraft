@@ -78,43 +78,7 @@ fn list<R>(
     (width, close): (f32, Close),
     add: impl FnOnce(&mut crate::ModelApp, &mut Ui) -> R,
 ) -> Option<egui::Rect> {
-    hang(app, ui, key, anchor, close, |app, ui| list_surface(ui, width, |ui| add(app, ui))).map(|r| r.response.rect)
-}
-
-/// A list menu's surface around `add`'s rows, `width` wide ([`menu_surface`]), rows top-down
-/// with no gap: what the kit's `Menu::show` drew (since SolidCraft 0.53 its own menus are lists
-/// of [`kit::Item`]s, and that helper is for its tests only).
-fn list_surface<R>(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
-    menu_surface(ui, |ui| {
-        let t = solidcraft_theme::Tokens::get();
-        ui.set_width((width - t.space_6 * 2.0 - 2.0).max(0.0));
-        ui.spacing_mut().item_spacing.y = 0.0;
-        ui.with_layout(egui::Layout::top_down(egui::Align::Min), add).inner
-    })
-}
-
-/// The kit's menu surface around `add`: its menu frame on a `Surface::Popup` card, rules in its
-/// menu rule stroke ([`kit::Menu::separator_stroke`]).
-pub fn menu_surface<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
-    let bounds = ui.max_rect();
-    kit::Container::new(ui.ctx(), kit::Surface::Popup)
-        .show_frame(ui, kit::Menu::frame(), bounds, |ui| {
-            ui.visuals_mut().widgets.noninteractive.bg_stroke = kit::Menu::separator_stroke(&solidcraft_theme::Tokens::get());
-            add(ui)
-        })
-        .inner
-}
-
-/// As [`menu`], for content that draws its own surface ([`menu_surface`]: the workspace menu);
-/// clicks inside keep it open, so its rows close it themselves (or `ui.close()`).
-pub fn surface_popup<R>(
-    app: &mut crate::ModelApp,
-    ui: &Ui,
-    key: &str,
-    anchor: egui::Rect,
-    add: impl FnOnce(&mut crate::ModelApp, &mut Ui) -> R,
-) -> Option<egui::InnerResponse<R>> {
-    hang(app, ui, key, anchor, Close::OnClickOutside, add)
+    hang(app, ui, key, anchor, close, |app, ui| kit::Menu::show(ui, width, |ui| add(app, ui))).map(|r| r.response.rect)
 }
 
 /// What closes a menu besides Escape and a click outside it.

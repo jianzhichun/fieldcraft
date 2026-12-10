@@ -6,7 +6,7 @@
 //! data (the entries). What the model holds becomes:
 //!
 //! - nodes and reference points: `GRID`;
-//! - solids: `CTETRA` (tet4, tet10), `CPENTA` (wedge6), `CPYRAM` (pyramid5), `CHEXA` (hex8, hex20) with `PSOLID`;
+//! - solids: `CTETRA` (tet4, tet10), `CPENTA` (wedge6), `CPYRAM` (pyramid5 with five grids, pyramid13 with thirteen), `CHEXA` (hex8, hex20) with `PSOLID`;
 //!   shells: `CTRIA3`, `CQUAD4`, `CTRIA6`, `CQUAD8` with `PSHELL`; beams: `CBEAM` with `PBEAML`
 //!   (Euler–Bernoulli sections: `CBAR` with a `PBAR` of the profile's area, second moments and
 //!   torsion constant, whose blank K1 and K2 mean no transverse shear flexibility; a general
@@ -43,7 +43,14 @@
 //!   model's edge
 //!   integration gives. Plane strain and axisymmetric elements are not written: their cards
 //!   (`PPLANE`/`PLPLANE` with `CPLSTN*`/`CQUADX`, `CTRIAX6`, `PAXI`) differ between Nastran
-//!   dialects, so a deck could not be read the same everywhere;
+//!   dialects, so a deck could not be read the same everywhere. Generalized plane strain has no
+//!   card in the solutions written here: MSC Nastran has no 2D solid with a reference grid, and
+//!   Simcenter Nastran's PGPLSN (CPLSTNi with a control grid) is read by its SOL 401 only
+//!   (Simcenter Nastran Quick Reference Guide, PGPLSN; Multi-Step Nonlinear User's Guide,
+//!   "Generalized plane strain (SOL 401)"); the conical shell lives in the AXIC model, which takes no GRID and no other element; both
+//!   are reported by name with the element kinds (MSC Nastran 2022.2 Quick Reference Guide: AXIC
+//!   Remark 1, CCONEAX Remarks 1 and 2, PSHLN2 Remark 7; MSC Nastran 2022.2 Reference Guide §5.3.3,
+//!   the conical shell element);
 //! - centrifugal loads: `RFORCE` about an axis through the origin of the basic system (speed in
 //!   revolutions per time unit);
 //! - point masses: `CONM1`, the node's 6 × 6 mass matrix (the masses per direction on the
@@ -65,8 +72,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use fieldcraft_model::{
-    BeamProfile, BeamProperties, BeamTheory, Coupling, CouplingKind, Dofs, Elastic, ElementKind, Formulation, Hardening, Integration, Load,
-    MAX_LABEL, MAX_NAME_LEN, MaterialAxis, Model, OrientationRule, OutputVariable, Plastic, Procedure, Resolved, SectionKind, Step, suggest_name,
+    BeamProfile, BeamProperties, BeamTheory, ConnectorKind, Coupling, CouplingKind, Dofs, Elastic, ElementKind, Formulation, Hardening, Integration,
+    Load, MAX_LABEL, MAX_NAME_LEN, MaterialAxis, Model, OrientationRule, OutputVariable, Plastic, Procedure, Resolved, SectionKind, Step,
+    suggest_name,
 };
 
 use fieldcraft_model::units::Preset;
@@ -206,14 +214,16 @@ pub fn order(kind: ElementKind) -> &'static [usize] {
 pub fn element_card(kind: ElementKind) -> &'static str {
     match kind {
         ElementKind::Rod2 | ElementKind::Rod3 => "CROD",
-        ElementKind::Beam2 => "CBEAM",
+        ElementKind::Beam2 | ElementKind::Beam3 => "CBEAM",
         ElementKind::Tri3 => "CTRIA3",
         ElementKind::Tri6 => "CTRIA6",
         ElementKind::Quad4 => "CQUAD4",
         ElementKind::Quad8 => "CQUAD8",
         ElementKind::Tet4 | ElementKind::Tet10 => "CTETRA",
         ElementKind::Wedge6 => "CPENTA",
-        ElementKind::Pyramid5 => "CPYRAM",
+        // CPYRAM takes five to thirteen grids: G6–G9 on the base edges G1–G2 … G4–G1, G10–G13 on
+        // the edges G1–G5 … G4–G5, the model's order.
+        ElementKind::Pyramid5 | ElementKind::Pyramid13 => "CPYRAM",
         ElementKind::Hex8 | ElementKind::Hex20 => "CHEXA",
     }
 }
@@ -345,6 +355,11 @@ enum Property {
         thickness: f64,
         mcid: Option<u32>,
     },
+    /// Mechanical bushing connector: `PBUSH` stiffness and optional damping.
+    Bush {
+        stiffness: [f64; 6],
+        damping: [f64; 6],
+    },
 }
 
 /// A constraint set: per node, the prescribed value of each degree of freedom.
@@ -372,6 +387,8 @@ struct Deck<'m> {
     materials: BTreeMap<&'m str, MaterialIds>,
     /// The coordinate system tying shell material axes to the basic axes, when one is needed.
     material_csys: Option<u32>,
+    /// Extra rectangular coordinate systems (`CORD2R`) for rotated connectors.
+    extra_csys: Vec<(u32, [[f64; 3]; 3])>,
     /// Properties in id order (id = position + 1), with their section's name.
     properties: Vec<(&'m str, Property)>,
     /// Element → property id.
@@ -407,11 +424,20 @@ fn solution(steps: &[&Step]) -> std::result::Result<u32, String> {
     if let Some(s) = steps.iter().find(|s| matches!(s.procedure, Procedure::ExplicitDynamic(_))) {
         return Err(format!("step `{}`: explicit dynamic steps (Nastran's linear solutions have none)", s.name));
     }
+    if let Some(s) = steps.iter().find(|s| matches!(s.procedure, Procedure::ImplicitDynamic(_))) {
+        return Err(format!("step `{}`: implicit dynamic steps (Nastran's SOL 109; this writer writes SOL 101 and 103 so far)", s.name));
+    }
     if let Some(s) = steps.iter().find(|s| matches!(s.procedure, Procedure::Buckle { .. })) {
         return Err(format!("step `{}`: buckling steps (Nastran's SOL 105; this writer writes SOL 101 and 103 so far)", s.name));
     }
     if let Some(s) = steps.iter().find(|s| matches!(s.procedure, Procedure::NonlinearStatic(_))) {
         return Err(format!("step `{}`: nonlinear static steps (Nastran's SOL 400; this writer writes SOL 101 and 103 so far)", s.name));
+    }
+    if let Some(s) = steps.iter().find(|s| matches!(s.procedure, Procedure::Harmonic(_))) {
+        return Err(format!("step `{}`: harmonic steps (Nastran's SOL 108; this writer writes SOL 101 and 103 so far)", s.name));
+    }
+    if let Some(s) = steps.iter().find(|s| s.procedure.is_electromagnetic() || s.procedure.is_thermal()) {
+        return Err(format!("step `{}`: {} steps (not written to Nastran decks yet)", s.name, s.procedure.name()));
     }
     let statics = steps.iter().find(|s| matches!(s.procedure, Procedure::Static {}));
     let modes = steps.iter().find(|s| matches!(s.procedure, Procedure::Frequency { .. }));
@@ -442,6 +468,7 @@ impl<'m> Deck<'m> {
             next_sid: 1,
             materials: BTreeMap::new(),
             material_csys: None,
+            extra_csys: Vec::new(),
             properties: Vec::new(),
             element_pid: BTreeMap::new(),
             rigid: Vec::new(),
@@ -467,6 +494,7 @@ impl<'m> Deck<'m> {
         self.plan_equations()?;
         self.plan_loads()?;
         self.problems.extend(crate::thermal_items(self.model));
+        self.problems.extend(crate::amplitude_items(self.model));
         for name in self.model.contacts().keys() {
             self.problems.insert(format!("contact `{name}` (Nastran's linear solutions SOL 101 and 103 have no contact)"));
         }
@@ -489,9 +517,12 @@ impl<'m> Deck<'m> {
             let u = uses.entry(s.material.as_str()).or_default();
             match s.kind {
                 SectionKind::Solid {} => u.solid = true,
-                SectionKind::Shell { .. } | SectionKind::PlaneStress { .. } | SectionKind::PlaneStrain { .. } | SectionKind::Axisymmetric { .. } => {
-                    u.shell = true
-                }
+                SectionKind::Shell { .. }
+                | SectionKind::PlaneStress { .. }
+                | SectionKind::PlaneStrain { .. }
+                | SectionKind::GeneralizedPlaneStrain { .. }
+                | SectionKind::Axisymmetric { .. }
+                | SectionKind::AxisymmetricShell { .. } => u.shell = true,
                 SectionKind::Beam { .. } | SectionKind::Rod { .. } => u.line = true,
                 SectionKind::Composite { .. } => {}
             }
@@ -558,6 +589,10 @@ impl<'m> Deck<'m> {
             let ids = self.materials.get(sec.material.as_str()).copied().unwrap_or_default();
             let elements = r.sets.get(&sec.set).map(|s| s.elements.as_slice()).unwrap_or_default();
             let kind_of = |e: u32| model.element(e).map(|el| el.kind);
+            // The section's element kinds, for messages: "tri3, quad4".
+            let kinds = || {
+                elements.iter().filter_map(|e| kind_of(*e)).map(ElementKind::name).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(", ")
+            };
             match sec.kind {
                 SectionKind::Composite { ref plies, offset, ref orientation } => {
                     if sec.formulation.integration == Integration::Reduced {
@@ -634,6 +669,9 @@ impl<'m> Deck<'m> {
                     self.add_property(sname, Property::Shell { mid, thickness, offset, mcid }, elements.iter().copied())?;
                 }
                 SectionKind::Beam { profile, orientation } => {
+                    if elements.iter().any(|e| kind_of(*e) == Some(ElementKind::Beam3)) {
+                        self.problems.insert(format!("section `{sname}`: three-node beams (beam3; the CBEAM written here has two grids)"));
+                    }
                     let Some(mid) = ids.isotropic else { continue };
                     let shear_rigid = match sec.formulation.beam_theory {
                         BeamTheory::Timoshenko => None,
@@ -685,6 +723,18 @@ impl<'m> Deck<'m> {
                     self.problems.insert(format!(
                         "section `{sname}`: {} elements (Nastran's plane strain and axisymmetric cards differ between dialects; not written)",
                         sec.kind.name()
+                    ));
+                }
+                SectionKind::GeneralizedPlaneStrain { .. } => {
+                    self.problems.insert(format!(
+                        "section `{sname}`: generalized plane strain {} elements (MSC Nastran has no 2D solid with a reference grid; Simcenter Nastran's PGPLSN is read only by its SOL 401, which is not written; not written)",
+                        kinds()
+                    ));
+                }
+                SectionKind::AxisymmetricShell { .. } => {
+                    self.problems.insert(format!(
+                        "section `{sname}`: axisymmetric shell {} elements (Nastran's conical shell CCONEAX belongs to its AXIC model of rings and harmonics, which takes no GRID and no other element; not written)",
+                        kinds()
                     ));
                 }
             }
@@ -855,6 +905,133 @@ impl<'m> Deck<'m> {
             };
             self.discrete.push((format!("{what} {}", s.name), card));
         }
+        let is_global = |f: &[[f64; 3]; 3]| {
+            (0..3).all(|i| (0..3).all(|j| (f[i][j] - if i == j { 1.0 } else { 0.0 }).abs() <= fieldcraft_model::connector::UNIT_ROUNDING))
+        };
+        let mut bush_pids: BTreeMap<&str, u32> = BTreeMap::new();
+        let mut rigid_edges: BTreeMap<u32, Vec<(u32, &'m str)>> = BTreeMap::new();
+        for &(_, name, coupling) in &self.rigid {
+            let Some(rp) = coupling.reference_label(&r.reference_point_nodes) else { continue };
+            let Some(set) = r.sets.get(&coupling.set) else { continue };
+            match coupling.kind {
+                CouplingKind::Kinematic => {
+                    for &node in &set.nodes {
+                        rigid_edges.entry(node).or_default().push((rp, name));
+                    }
+                }
+                CouplingKind::Distributing => {
+                    for &node in &set.nodes {
+                        rigid_edges.entry(rp).or_default().push((node, name));
+                    }
+                }
+            }
+        }
+        for c in &r.connectors {
+            match (c.kind, c.second) {
+                (ConnectorKind::Rigid, Some(b)) if c.stiffness == [0.0; 6] && c.damping == [0.0; 6] => {
+                    let (cm, dep_dofs) = if self.r.is_planar() { (126, Dofs::from_bits(0b100_011)) } else { (123456, Dofs::all()) };
+                    if let Some((had, other)) = self.dependent.get(&b).copied()
+                        && had.bits() & dep_dofs.bits() != 0
+                    {
+                        self.problems.insert(format!(
+                            "connector `{}` and `{other}` both make node {b} follow another node (Nastran makes a degree of freedom dependent once)",
+                            c.name
+                        ));
+                        continue;
+                    }
+                    rigid_edges.entry(b).or_default().push((c.first, c.name.as_str()));
+                    let merged = match self.dependent.get(&b).copied() {
+                        Some((had, other)) => (Dofs::from_bits(had.bits() | dep_dofs.bits()), other),
+                        None => (dep_dofs, c.name.as_str()),
+                    };
+                    self.dependent.insert(b, merged);
+                    let card = Card::new("RBE2").int(id()?).int(c.first).int(cm).int(b);
+                    self.discrete.push((format!("rigid connector {}", c.name), card));
+                }
+                (ConnectorKind::Bushing, _) => {
+                    let cid = if is_global(&c.frame) {
+                        0
+                    } else if let Some((existing, _)) = self.extra_csys.iter().find(|(_, f)| *f == c.frame) {
+                        *existing
+                    } else {
+                        let base = self.material_csys.map_or(1, |id| id + 1);
+                        let used =
+                            u32::try_from(self.extra_csys.len()).map_err(|_| Error::Limit("too many coordinate systems for connectors".into()))?;
+                        let new_cid = base
+                            .checked_add(used)
+                            .filter(|n| *n <= MAX_LABEL)
+                            .ok_or_else(|| Error::Limit("no coordinate system id left for connectors".into()))?;
+                        self.extra_csys.push((new_cid, c.frame));
+                        new_cid
+                    };
+                    let pid = match bush_pids.get(c.name.as_str()).copied() {
+                        Some(p) => p,
+                        None => {
+                            self.properties.push((c.name.as_str(), Property::Bush { stiffness: c.stiffness, damping: c.damping }));
+                            let p = u32::try_from(self.properties.len())
+                                .ok()
+                                .filter(|n| *n <= MAX_LABEL)
+                                .ok_or_else(|| Error::Limit("too many properties for connectors".into()))?;
+                            bush_pids.insert(c.name.as_str(), p);
+                            p
+                        }
+                    };
+                    let card = Card::new("CBUSH").int(id()?).int(pid).int(c.first);
+                    let card = match c.second {
+                        Some(b) => card.int(b),
+                        None => card.blank(),
+                    };
+                    let card = card.blank().blank().blank().int(cid);
+                    self.discrete.push((format!("bushing connector {}", c.name), card));
+                }
+                _ => {
+                    self.problems.insert(format!(
+                        "connector `{}`: {} connectors are not written to Nastran decks (this writer expresses bushings via CBUSH/PBUSH and two-point rigid links via RBE2)",
+                        c.name,
+                        c.kind.label()
+                    ));
+                }
+            }
+        }
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Mark {
+            Visiting,
+            Visited,
+        }
+        let mut state: BTreeMap<u32, Mark> = BTreeMap::new();
+        let mut path_edge: BTreeMap<u32, &str> = BTreeMap::new();
+        for &start in rigid_edges.keys() {
+            if state.contains_key(&start) {
+                continue;
+            }
+            state.insert(start, Mark::Visiting);
+            let mut stack = vec![(start, 0usize)];
+            while let Some((cur, idx)) = stack.last_mut() {
+                let cur = *cur;
+                let edges = rigid_edges.get(&cur).map(Vec::as_slice).unwrap_or_default();
+                if let Some(&(next_node, link_name)) = edges.get(*idx) {
+                    *idx += 1;
+                    path_edge.insert(cur, link_name);
+                    match state.get(&next_node).copied() {
+                        Some(Mark::Visiting) => {
+                            let other = path_edge.get(&next_node).copied().unwrap_or(link_name);
+                            self.problems.insert(format!(
+                                "`{link_name}` and `{other}` form a rigid-link cycle through nodes {cur} and {next_node} (Nastran RBE2/RBE3 cannot form a closed loop)"
+                            ));
+                        }
+                        Some(Mark::Visited) => {}
+                        None => {
+                            state.insert(next_node, Mark::Visiting);
+                            stack.push((next_node, 0));
+                        }
+                    }
+                } else {
+                    path_edge.remove(&cur);
+                    state.insert(cur, Mark::Visited);
+                    stack.pop();
+                }
+            }
+        }
         Ok(())
     }
 
@@ -938,6 +1115,12 @@ impl<'m> Deck<'m> {
         let (model, r) = (self.model, self.r);
         let mut gravity = 0usize;
         for sub in &mut self.subcases {
+            // Electromagnetic sources, in whatever subcase names them.
+            for name in &sub.step.loads {
+                if let Some(Load::Dipole { .. } | Load::PlaneWave { .. }) = model.load(name) {
+                    self.problems.insert(format!("load `{name}`: an electromagnetic source (Nastran decks carry no electromagnetic steps)"));
+                }
+            }
             if !matches!(sub.step.procedure, Procedure::Static {}) {
                 continue;
             }
@@ -952,6 +1135,8 @@ impl<'m> Deck<'m> {
                     Load::BodyForce { .. } => {
                         self.problems.insert(format!("load `{name}`: a body force (Nastran has no force-per-volume load for these elements)"));
                     }
+                    // Reported above.
+                    Load::Dipole { .. } | Load::PlaneWave { .. } => {}
                     Load::PipePressure { .. } => {
                         self.problems
                             .insert(format!("load `{name}`: a pipe pressure (the CBEAM this writer writes takes no pressure inside or around it)"));
@@ -1049,7 +1234,11 @@ impl<'m> Deck<'m> {
                     OutputVariable::Stress => "STRESS",
                     OutputVariable::Strain => "STRAIN",
                     // Heat transfer and electromagnetic steps are refused (thermal_items).
-                    OutputVariable::Temperature | OutputVariable::HeatFlux | OutputVariable::ElectricField => continue,
+                    OutputVariable::Temperature
+                    | OutputVariable::HeatFlux
+                    | OutputVariable::ElectricField
+                    | OutputVariable::MagneticPotential
+                    | OutputVariable::MagneticField => continue,
                 };
                 let _ = writeln!(out, "  {request} = ALL");
             }
@@ -1101,6 +1290,11 @@ impl<'m> Deck<'m> {
             comment(out, "material axes of orthotropic shells: the basic axes");
             hm_name(out, "SYSTCOL", cid, "MAT_AXIS", "");
             Card::new("CORD2R").int(cid).blank().reals([0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0]).write(out)?;
+        }
+        for &(cid, frame) in &self.extra_csys {
+            comment(out, &format!("connector coordinate system {cid}"));
+            let [e1, _, e3] = frame;
+            Card::new("CORD2R").int(cid).blank().reals([0.0, 0.0, 0.0, e3[0], e3[1], e3[2], e1[0], e1[1], e1[2]]).write(out)?;
         }
 
         comment(out, "materials");
@@ -1156,9 +1350,14 @@ impl<'m> Deck<'m> {
                     .fold(Card::new("PCOMP").int(pid).real(*z0).blank().blank().blank().blank().blank().blank(), |card, (mid, t, angle)| {
                         card.int(*mid).real(*t).real(*angle).blank()
                     }),
+                Property::Bush { stiffness, damping } => {
+                    let card = Card::new("PBUSH").int(pid).text("K").reals(*stiffness);
+                    if damping.iter().any(|&v| v > 0.0) { card.blank().text("B").reals(*damping) } else { card }
+                }
             };
             hm_name(out, "PROP", pid, section, &hm_type(p).map(|t| format!(" {t}")).unwrap_or_default());
-            write_named(out, &format!("section {section}"), pid, card)?;
+            let label = if matches!(p, Property::Bush { .. }) { format!("connector {section}") } else { format!("section {section}") };
+            write_named(out, &label, pid, card)?;
         }
 
         comment(out, "elements");
@@ -1208,7 +1407,7 @@ impl<'m> Deck<'m> {
                     let theta = self.element_theta.get(label).copied().unwrap_or(0.0);
                     if el.kind == ElementKind::Quad8 { card.blank().blank().blank().blank().real(theta) } else { card.real(theta) }
                 }
-                Property::Solid { .. } | Property::Rod { .. } => card,
+                Property::Solid { .. } | Property::Rod { .. } | Property::Bush { .. } => card,
             };
             card.write(out)?;
         }
@@ -1371,7 +1570,14 @@ impl<'m> Deck<'m> {
             };
             let mut first = true;
             match load {
-                Load::Force { .. } | Load::Traction { .. } | Load::Moment { .. } => {
+                // Hydrostatic, bearing and remote loads are written as their resolved nodal forces,
+                // as tractions are.
+                Load::Force { .. }
+                | Load::Traction { .. }
+                | Load::Moment { .. }
+                | Load::HydrostaticPressure { .. }
+                | Load::BearingLoad { .. }
+                | Load::RemoteLoad { .. } => {
                     let card = if matches!(load, Load::Moment { .. }) { "MOMENT" } else { "FORCE" };
                     let values = self.r.nodal_loads.get(*name).map(Vec::as_slice).unwrap_or_default();
                     for (node, v) in values.iter().filter(|(_, v)| v.iter().any(|c| *c != 0.0)) {
@@ -1417,7 +1623,10 @@ impl<'m> Deck<'m> {
                 | Load::Convection { .. }
                 | Load::Radiation { .. }
                 | Load::HeatSource { .. }
-                | Load::Temperature { .. } => {}
+                | Load::CurrentDensity { .. }
+                | Load::Temperature { .. }
+                | Load::Dipole { .. }
+                | Load::PlaneWave { .. } => {}
             }
         }
         for (sid, loads) in &self.combinations {
@@ -1565,7 +1774,7 @@ fn hm_type(p: &Property) -> Option<u32> {
     match p {
         Property::Shell { .. } | Property::Membrane { .. } | Property::Composite { .. } => Some(4),
         Property::Beam { .. } => Some(3),
-        Property::Solid { .. } | Property::Rod { .. } => None,
+        Property::Solid { .. } | Property::Rod { .. } | Property::Bush { .. } => None,
     }
 }
 

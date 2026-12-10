@@ -1,13 +1,15 @@
 //! Linear history import for the procedures emitted by the Abaqus writer.
 //!
-//! This module mirrors only the writer's current static, frequency and buckling records. It does
-//! not interpret amplitudes, distributed loads, constraints, discrete elements, contacts or raw
+//! This module mirrors only the writer's current static, frequency and buckling records,
+//! including surface pressures, element pressures and the gravity, body force and centrifugal
+//! distributed loads. It does not interpret amplitudes, pipe pressures, constraints, discrete
+//! elements, contacts or raw
 //! source text; those records remain in `Read::unknown` for their own changes.
 //!
 //! # Format sources
 //!
 //! Dassault Systemes, *Abaqus 6.11 Keywords Reference Manual*: the `*STEP`, `*STATIC`,
-//! `*FREQUENCY`, `*BUCKLE`, `*BOUNDARY`, `*CLOAD` and `*TRANSFORM` entries. *Abaqus 6.11 Analysis
+//! `*FREQUENCY`, `*BUCKLE`, `*BOUNDARY`, `*CLOAD`, `*DLOAD`, `*DSLOAD` and `*TRANSFORM` entries. *Abaqus 6.11 Analysis
 //! User's Manual*: 1.2.1 "Input syntax rules", 1.3.1 "Defining a model in Abaqus", 2.1.5
 //! "Transformed coordinate systems", 6.1.2 "General and linear perturbation procedures", 32.3.1
 //! "Boundary conditions in Abaqus/Standard and Abaqus/Explicit" and 32.4.1 "Applying loads:
@@ -17,11 +19,14 @@
 //! - Model data ends at the first `*STEP` (1.3.1), so a model-level `*BOUNDARY` after a step is
 //!   not model data. Keywords, parameters and labels are case-insensitive (1.2.1).
 //! - `OP=MOD`, the default, modifies or adds; `OP=NEW` releases every definition of that kind
-//!   in effect; one step uses the same `OP` on every block of a kind (`*BOUNDARY` and `*CLOAD`
-//!   entries; 32.3.1 "Removing boundary conditions"; 32.4.1 "Modifying loads").
+//!   in effect; one step uses the same `OP` on every block of a kind (`*BOUNDARY`, `*CLOAD`,
+//!   `*DLOAD` and `*DSLOAD` entries, the last two as the own choice below; 32.3.1 "Removing boundary conditions"; 32.4.1 "Modifying
+//!   loads").
 //! - A general step starts from the end of the last general step; a perturbation step's
 //!   boundary conditions and loads do not affect later steps (6.1.2; 32.3.1 "Boundary condition
-//!   propagation"; 32.4.1).
+//!   propagation"; 32.4.1). A `*STATIC` step marked `PERTURBATION` is read as a linear
+//!   perturbation: its own loads alone act, about the base state's boundary conditions, and
+//!   nothing of it carries forward.
 //! - Several loads of one kind on the same target in one step add; a later step redefines a
 //!   load only through the same target spelling and type, and a node loaded through a set in
 //!   one step and by its label in another receives the sum (32.4.1).
@@ -31,6 +36,12 @@
 //!   in model data (32.3.1 "Using the type format").
 //! - Concentrated loads and boundary conditions at a node with a `*TRANSFORM` are given in its
 //!   local system (2.1.5).
+//! - A `*DSLOAD` row names a surface, the load type and its magnitude; `P` is a uniform pressure
+//!   (`*DSLOAD` entry). A `*DLOAD` row names an element set or element, the load type and its
+//!   values: `GRAV` the magnitude and the direction of the acceleration (Abaqus normalizes the
+//!   direction; with the element set left blank it loads the whole model), `BX`, `BY` and `BZ` a
+//!   body force per unit volume along the global axes, `CENTRIF` the square of the angular
+//!   velocity, a point on the axis and the axis direction (`*DLOAD` entry).
 //! - `*BUCKLE` defaults to `EIGENSOLVER=SUBSPACE`; its data line starts with the number of
 //!   eigenvalues under either solver (`*BUCKLE` entry). A buckling step's base state is the end
 //!   of the last general step (6.1.2).
@@ -47,25 +58,78 @@
 //!   `Procedure::Buckle` has no preloaded base state.
 //! - A `*BUCKLE` without `EIGENSOLVER` is read as Lanczos only when its data line holds just the
 //!   number of modes, where the two solvers' requests coincide.
-//! - An unnamed step is named `ImportedStepN`, avoiding every step name in the input.
+//! - An unnamed step is named `ImportedStepN`, avoiding every step name in the input. A step name
+//!   holding characters a model name does not (`LC2_2.7g`) is read with each of them as `_`, with
+//!   a warning.
+//! - `*DLOAD` element pressures: `P` on axisymmetric shells (positive along
+//!   Abaqus's counter-clockwise normal, Analysis User's Guide 2016 §29.6.9) and `Pn` on edge n of
+//!   2D continua (§34.4.3), each target and edge one edge set; `P` on shells (positive along the
+//!   element normal, so on face 2) and `Pn` on face n of solids, element by element, one
+//!   pressure field per step; other pressure types stay unread.
+//! - Rows on a reference point (its node label or a one-node set) become loads and conditions on
+//!   `Target::ReferencePoint`: a load is `Total`, the whole vector on the point. A symmetry there is not
+//!   mapped and stays unread.
+//! - Body and surface loads are read on named sets only (and gravity on the whole model): a
+//!   `*DSLOAD` surface or `*DLOAD` element set given by element label, and `*DLOAD` rows of other
+//!   types (pipe pressures, `BR`), stay unread. So do `BX`, `BY` and `BZ` in a model with an axisymmetric section,
+//!   whose elements take `BR` and `BZ` (the writer's spelling), which the reader does not map.
+//! - A `GRAV` direction that is a unit vector to the rounding of the writer's normalisation is
+//!   read as written; another finite, non-zero one is normalized, as Abaqus does. A `CENTRIF` row
+//!   needs a non-negative ω² and a non-zero axis, so the angular velocity is read without
+//!   rescaling the input. A zero ω² removes the centrifugal load, as zero removes any other load.
+//! - Repeating a distributed load of one type on one target in one step stays unread, as for
+//!   `*CLOAD`.
+//! - `OP=NEW` on `*DLOAD` releases the element pressures and the body loads; on `*DSLOAD` it releases
+//!   the surface pressures. One does not release the other's loads; the documentation does not
+//!   state the interaction.
+//! - A row on a node set holding mesh nodes and a reference node (such as the set of every node)
+//!   splits by direction, FieldCraft's own choice: directions 1-2 apply to the mesh nodes and 3-5
+//!   (out-of-plane translation, rotations about X and Y) to the reference point. The vendor's
+//!   numbering of the reference node's own directions is not relied on; a row on the node's label
+//!   or a one-node set applies every direction to the point.
 
 use super::{Block, Limits, Read, canonical, check_work, error, label, lex, number, quantity, row_fields};
 use crate::{Error, Result};
 use fieldcraft_model::units::{DisplaySystem, Preset, Quantity};
-use fieldcraft_model::{BoundaryCondition, Distribution, FacePressure, Load, Model, Procedure, Set, Step, Symmetry, Target};
+use fieldcraft_model::{
+    BoundaryCondition, Distribution, ElementEdge, Extent, FacePressure, Load, Model, Procedure, SectionKind, Set, Step, Symmetry, Target,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+
+/// Directions a row on a node set of mesh nodes and a reference point applies to the point: the
+/// out-of-plane translation and the two in-plane rotations of generalized plane strain. Other
+/// directions go to the mesh nodes.
+const REFERENCE_POINT_DOFS: std::ops::RangeInclusive<u8> = 3..=5;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Family {
     Boundary,
     Force,
-    /// `*DLOAD` pressure: target the element label, "DOF" its face.
+    /// `*DLOAD` element pressures; the key's code is [`ELEMENT_PRESSURE`] plus the loaded edge.
     Pressure,
-    /// `*DLOAD` gravity: target the element set (empty: the whole model), "DOF" the component
-    /// 1–3 of g n.
-    Gravity,
+    /// `*DSLOAD` surface pressures; the key's code is [`PRESSURE`].
+    Surface,
+    /// `*DLOAD` body loads; the key's code is one of [`GRAV`], [`BX`], [`BY`], [`BZ`], [`CENTRIF`].
+    Body,
+    /// `*DLOAD` pressures on a shell (`P`, along the element normal) or on a solid's face (`Pn`),
+    /// element by element: the key's target is the element label and its code the loaded face.
+    Face,
 }
+
+/// `*DLOAD` element pressures: the code is this plus the loaded edge (an axisymmetric shell's `P`
+/// on its meridian, edge 1; a 2D continuum's `Pn` on edge n).
+const ELEMENT_PRESSURE: u8 = 10;
+const PRESSURE: u8 = 1;
+const GRAV: u8 = 2;
+const BX: u8 = 3;
+const BY: u8 = 4;
+const BZ: u8 = 5;
+const CENTRIF: u8 = 6;
+/// How far a `GRAV` direction's length may be from 1 and still be read as written (a longer or
+/// shorter one is normalized). The writer's normalisation errs by about 3.5u and
+/// the reader's norm by about 2.5u (u = ε/2), about 6u = 3ε in all, within this 8ε.
+const UNIT_DIRECTION: f64 = 8.0 * f64::EPSILON;
 
 #[derive(Clone, Copy, PartialEq)]
 enum BoundaryKind {
@@ -85,6 +149,8 @@ struct Driven {
     boundary: Option<BoundaryKind>,
     members: usize,
     initial: Option<usize>,
+    /// The values after the first: a `GRAV` direction, or a `CENTRIF` point and axis.
+    data: [f64; 6],
 }
 
 type StateKey = (Family, String, u8);
@@ -160,20 +226,43 @@ fn target_name(value: &str, line: usize) -> Result<String> {
 /// Built once before the history is read, so a row naming a set is one lookup.
 type InputSets = BTreeMap<String, String>;
 
-fn actual_set_name<'a>(input_sets: &'a InputSets, target: &str, line: usize) -> Result<&'a str> {
-    input_sets.get(&target.to_ascii_uppercase()).map(String::as_str).ok_or_else(|| error(line, format!("missing node set {target}")))
+fn actual_set_name<'a>(input_sets: &'a InputSets, target: &str, kind: &str, line: usize) -> Result<&'a str> {
+    input_sets.get(&target.to_ascii_uppercase()).map(String::as_str).ok_or_else(|| error(line, format!("missing {kind} {target}")))
 }
 
-fn members(model: &Model, input_sets: &InputSets, target: &str, line: usize) -> Result<Vec<u32>> {
+/// The name of the reference point whose node has `label`, if one does.
+fn reference_point_named(model: &Model, label: u32) -> Option<String> {
+    model.reference_points().iter().find(|(_, point)| point.label == label).map(|(name, _)| name.clone())
+}
+
+/// Reference-point labels indexed by node label for O(log R) membership checks.
+fn reference_point_labels(model: &Model) -> BTreeMap<u32, String> {
+    model.reference_points().iter().map(|(name, point)| (point.label, name.clone())).collect()
+}
+
+fn members(model: &Model, input_sets: &InputSets, references: &BTreeMap<String, Vec<u32>>, target: &str, line: usize) -> Result<Vec<u32>> {
     let target = lex::unquote(target, line)?;
     if let Ok(label) = target.parse::<u32>() {
-        if model.node(label).is_some() {
+        if model.node(label).is_some() || reference_point_named(model, label).is_some() {
             return Ok(vec![label]);
         }
         return Err(error(line, format!("missing node label {label}")));
     }
-    let set_name = actual_set_name(input_sets, &target, line)?;
-    let mut nodes = model.set(set_name).map(|set| set.nodes.clone()).ok_or_else(|| error(line, format!("missing node set {target}")))?;
+    let upper = target.to_ascii_uppercase();
+    let mut nodes = Vec::new();
+    let in_input = input_sets.get(&upper);
+    if let Some(set_name) = in_input
+        && let Some(set) = model.set(set_name)
+    {
+        nodes.extend(&set.nodes);
+    }
+    let in_refs = references.get(&upper);
+    if let Some(ref_nodes) = in_refs {
+        nodes.extend(ref_nodes);
+    }
+    if in_input.is_none() && in_refs.is_none() {
+        return Err(error(line, format!("missing node set {target}")));
+    }
     nodes.sort_unstable();
     nodes.dedup();
     if nodes.is_empty() {
@@ -191,13 +280,14 @@ fn remove_family(state: &mut HistoryState, family: Family) {
     state.members = state.members.saturating_sub(removed);
 }
 
-fn insert(state: &mut HistoryState, key: StateKey, driven: Driven, target_nodes: &[u32], limits: Limits, line: usize) -> Result<bool> {
+fn insert(state: &mut HistoryState, key: StateKey, driven: Driven, limits: Limits, line: usize) -> Result<bool> {
+    let members = driven.members;
     let new = !state.values.contains_key(&key);
-    if new && state.members.saturating_add(target_nodes.len()) > limits.members {
+    if new && state.members.saturating_add(members) > limits.members {
         return Err(error(line, "analysis membership limit reached"));
     }
     if new {
-        state.members = state.members.saturating_add(target_nodes.len());
+        state.members = state.members.saturating_add(members);
     }
     state.values.insert(key, driven);
     Ok(new)
@@ -208,6 +298,7 @@ fn apply(
     state: &mut HistoryState,
     model: &Model,
     input_sets: &InputSets,
+    references: &BTreeMap<String, Vec<u32>>,
     limits: Limits,
     seen: &mut BTreeSet<StateKey>,
     target_ids: &mut TargetIds,
@@ -216,9 +307,6 @@ fn apply(
     frequency: bool,
     transformed_nodes: &BTreeSet<u32>,
 ) -> Result<()> {
-    if block.keyword == "DLOAD" {
-        return apply_dload(block, state, model, input_sets, limits, seen, clear_family, initial);
-    }
     let boundary = block.keyword == "BOUNDARY";
     allow(block, if boundary { &["OP", "TYPE"][..] } else { &["OP"][..] })?;
     if boundary && canonical(value(block, "TYPE", "DISPLACEMENT")?) != "DISPLACEMENT" {
@@ -276,7 +364,7 @@ fn apply(
             };
             let target = target_name(target_text, row.line)?;
             let target_id = target_ids.id(&target);
-            let target_nodes = members(model, input_sets, target_text, row.line)?;
+            let target_nodes = members(model, input_sets, references, target_text, row.line)?;
             for dof in dofs {
                 let key = (Family::Boundary, target.clone(), dof);
                 if !seen.insert(key.clone()) {
@@ -304,8 +392,8 @@ fn apply(
                     };
                     return Err(unsupported(row.line, message));
                 }
-                let driven = Driven { value, line: row.line, boundary: Some(boundary_kind), members: target_nodes.len(), initial };
-                insert(state, key, driven, &target_nodes, limits, row.line)?;
+                let driven = Driven { value, line: row.line, boundary: Some(boundary_kind), members: target_nodes.len(), initial, data: [0.0; 6] };
+                insert(state, key, driven, limits, row.line)?;
                 if target_nodes.iter().any(|node| transformed_nodes.contains(node)) {
                     return Err(unsupported(row.line, "history target is covered by a *TRANSFORM local coordinate system"));
                 }
@@ -340,13 +428,13 @@ fn apply(
             let magnitude = number(fields.get(2).map(String::as_str).unwrap_or_default(), row.line)?;
             let target_text = fields.first().map(String::as_str).unwrap_or_default();
             let target = target_name(target_text, row.line)?;
-            let target_nodes = members(model, input_sets, target_text, row.line)?;
+            let target_nodes = members(model, input_sets, references, target_text, row.line)?;
             let key = (Family::Force, target, dof);
             if !seen.insert(key.clone()) {
                 return Err(unsupported(row.line, "duplicate CLOAD definition for the same target and DOF in one step"));
             }
-            let driven = Driven { value: magnitude, line: row.line, boundary: None, members: target_nodes.len(), initial };
-            insert(state, key, driven, &target_nodes, limits, row.line)?;
+            let driven = Driven { value: magnitude, line: row.line, boundary: None, members: target_nodes.len(), initial, data: [0.0; 6] };
+            insert(state, key, driven, limits, row.line)?;
             if target_nodes.iter().any(|node| transformed_nodes.contains(node)) {
                 return Err(unsupported(row.line, "history target is covered by a *TRANSFORM local coordinate system"));
             }
@@ -365,108 +453,230 @@ fn fit_name(name: &str) -> String {
     out.chars().take(fieldcraft_model::MAX_NAME_LEN).collect()
 }
 
-/// The elements a `*DLOAD` target names: a label, or an element set's elements.
-fn element_members(model: &Model, input_sets: &InputSets, target: &str, line: usize) -> Result<Vec<u32>> {
-    let target = lex::unquote(target, line)?;
+/// The section kind of every element a section holds, built once per step that has `*DLOAD`.
+type ElementSections = BTreeMap<u32, SectionKind>;
+
+fn element_sections(model: &Model) -> ElementSections {
+    let mut out = BTreeMap::new();
+    for section in model.sections().values() {
+        for element in model.resolve_set_partial(&section.set).map(|set| set.elements).unwrap_or_default() {
+            out.entry(element).or_insert_with(|| section.kind.clone());
+        }
+    }
+    out
+}
+
+/// The face of a `Pn` load type: `P1`…`P6` (a 2D continuum's edge n is `P1`…`P4`, a solid's face
+/// n `P1`…`P6`).
+fn element_face(kind: &str) -> Option<u8> {
+    kind.strip_prefix('P').and_then(|n| n.parse::<u8>().ok()).filter(|n| (1..=6).contains(n))
+}
+
+/// The elements a `*DLOAD` row names: one label or an element set.
+fn pressed_elements(model: &Model, input_sets: &InputSets, target: &str, line: usize) -> Result<Vec<u32>> {
     if let Ok(label) = target.parse::<u32>() {
         return model.element(label).map(|_| vec![label]).ok_or_else(|| error(line, format!("missing element {label}")));
     }
     let set_name = input_sets.get(&target.to_ascii_uppercase()).ok_or_else(|| error(line, format!("missing element set {target}")))?;
     let elements = model.set(set_name).map(|set| set.elements.clone()).unwrap_or_default();
     if elements.is_empty() {
-        return Err(error(line, format!("element set {target} has no elements")));
+        return Err(error(line, format!("target {target} has no elements")));
     }
     Ok(elements)
 }
 
-/// One `*DLOAD` block: pressures on shells (`P`, positive along the element normal) and solid faces (`P1`–`P6`)
-/// element by element, and gravity (`GRAV`, magnitude then direction) on an element set.
-/// Following the CLOAD rule, a target and face (or component) given twice in one step is
-/// refused, and OP=NEW clears both pressure and gravity.
+/// Where a `*DLOAD` element pressure acts on one element.
+#[derive(Clone, Copy, PartialEq)]
+enum Pressed {
+    /// An edge of an axisymmetric shell or a 2D continuum: an edge pressure on the target.
+    Edge(u8),
+    /// A face of a shell or a solid: a face pressure element by element.
+    Face(u8),
+}
+
+/// Read one `*DLOAD` element-pressure row into the history state. `P` on an axisymmetric shell
+/// and `Pn` on edge n of a 2D continuum become one edge pressure on the target
+/// ([`Family::Pressure`]); `P` on a shell (positive along the element normal, unlike a surface
+/// `*DSLOAD`, so it presses on the negative side, face 2) and `Pn` on face n of a solid become
+/// pressures element by element ([`Family::Face`]). A target mixing the two is not mapped.
 #[allow(clippy::too_many_arguments)]
-fn apply_dload(
+fn apply_element_pressure(
+    line: usize,
+    fields: &[String],
+    kind: &str,
+    state: &mut HistoryState,
+    model: &Model,
+    input_sets: &InputSets,
+    sections: &ElementSections,
+    limits: Limits,
+    seen: &mut BTreeSet<StateKey>,
+) -> Result<()> {
+    if fields.len() != 3 {
+        return Err(error(line, "*DLOAD expects an element or element set, a load type and a magnitude"));
+    }
+    let shell = kind == "P";
+    let face = if shell { 0 } else { element_face(kind).ok_or_else(|| unsupported(line, format!("*DLOAD load type {kind}")))? };
+    let magnitude = number(fields.get(2).map(String::as_str).unwrap_or_default(), line)?;
+    let target = target_name(fields.first().map(String::as_str).unwrap_or_default(), line)?;
+    let elements = pressed_elements(model, input_sets, &target, line)?;
+    let mut pressed = Vec::with_capacity(elements.len());
+    for (index, label) in elements.iter().enumerate() {
+        check_work(index)?;
+        let kind_of = model.element(*label).map(|e| e.kind).ok_or_else(|| error(line, format!("missing element {label}")))?;
+        let at = match sections.get(label) {
+            Some(SectionKind::AxisymmetricShell { .. }) if shell => Some(Pressed::Edge(1)),
+            Some(section) if section.is_continuum_2d() && !shell => {
+                if face > 4 {
+                    return Err(unsupported(line, format!("*DLOAD load type {kind} on element {label} (a 2D continuum's edges are P1 to P4)")));
+                }
+                super::super::edge_id(kind_of, face).map(|_| Pressed::Edge(face))
+            }
+            Some(SectionKind::Shell { .. } | SectionKind::Composite { .. }) if shell && kind_of.dimension() == 2 => Some(Pressed::Face(2)),
+            Some(SectionKind::Solid {})
+                if !shell && kind_of.dimension() == 3 && model.face_nodes(fieldcraft_model::ElementFace { element: *label, face }).is_some() =>
+            {
+                Some(Pressed::Face(face))
+            }
+            _ => None,
+        };
+        let Some(at) = at else {
+            return Err(unsupported(
+                line,
+                format!(
+                    "*DLOAD {kind} on element {label}: only P on axisymmetric shells or shells and Pn on an edge of a 2D continuum or a face of a solid are mapped"
+                ),
+            ));
+        };
+        if pressed.first().is_some_and(|first: &Pressed| std::mem::discriminant(first) != std::mem::discriminant(&at)) {
+            return Err(unsupported(
+                line,
+                format!("*DLOAD {kind} on `{target}` mixes edge pressures (2D, axisymmetric) and face pressures (shells, solids)"),
+            ));
+        }
+        pressed.push(at);
+    }
+    if let Some(Pressed::Edge(edge)) = pressed.first().copied() {
+        let key = (Family::Pressure, target, ELEMENT_PRESSURE + edge);
+        if !seen.insert(key.clone()) {
+            return Err(unsupported(line, format!("duplicate *DLOAD {kind} for the same target in one step")));
+        }
+        let driven = Driven { value: magnitude, line, boundary: None, members: elements.len(), initial: None, data: [0.0; 6] };
+        return insert(state, key, driven, limits, line).map(|_| ());
+    }
+    for (label, at) in elements.iter().zip(pressed) {
+        let Pressed::Face(face) = at else { continue };
+        let key = (Family::Face, label.to_string(), face);
+        if !seen.insert(key.clone()) {
+            return Err(unsupported(line, format!("duplicate *DLOAD pressure on element {label} face {face} in one step")));
+        }
+        let driven = Driven { value: magnitude, line, boundary: None, members: 1, initial: None, data: [0.0; 6] };
+        insert(state, key, driven, limits, line)?;
+    }
+    Ok(())
+}
+
+/// Read one `*DSLOAD` or `*DLOAD` block into the history state. A `*DLOAD` row is an element
+/// pressure where the model's pressure means the same: `P` on an axisymmetric shell's meridian,
+/// positive along Abaqus's positive normal (node 1 → node 2 turned 90° counter-clockwise; Analysis
+/// User's Guide 2016 §29.6.9), the side the model's edge pressure pushes toward; `Pn` on edge n of a
+/// 2D continuum, positive against that facet's outward normal (§34.4.3), as the model's; `P` on a
+/// shell and `Pn` on a solid's face ([`apply_element_pressure`]). A `GRAV` row with no element set
+/// loads the whole model. Any other load type or element leaves the step unread.
+fn apply_distributed(
     block: &Block<'_>,
     state: &mut HistoryState,
     model: &Model,
     input_sets: &InputSets,
+    sections: &ElementSections,
     limits: Limits,
     seen: &mut BTreeSet<StateKey>,
-    clear_family: bool,
-    initial: Option<usize>,
+    clear: &[Family],
+    axisymmetric: bool,
 ) -> Result<()> {
+    let surface = block.keyword == "DSLOAD";
     allow(block, &["OP"])?;
-    let op = canonical(value(block, "OP", "MOD")?);
-    if !matches!(op.as_str(), "MOD" | "NEW") {
-        return Err(error(block.line, "OP must be NEW or MOD"));
-    }
-    if clear_family {
-        remove_family(state, Family::Pressure);
-        remove_family(state, Family::Gravity);
+    for family in clear {
+        remove_family(state, *family);
     }
     let mut work = 0usize;
     for row in &block.rows {
         check_work(work)?;
         work = work.saturating_add(1);
         let fields = row_fields(row.text, row.line)?;
-        let target_text = fields.first().map(String::as_str).unwrap_or_default();
         let kind = canonical(fields.get(1).map(String::as_str).unwrap_or_default());
-        let magnitude = number(fields.get(2).map(String::as_str).unwrap_or_default(), row.line)?;
-        if kind == "GRAV" {
-            if fields.len() != 6 {
-                return Err(error(row.line, "GRAV expects target, GRAV, magnitude and a direction x, y, z"));
-            }
-            let mut direction = [0.0; 3];
-            for (k, d) in direction.iter_mut().enumerate() {
-                *d = number(fields.get(3 + k).map(String::as_str).unwrap_or_default(), row.line)?;
-            }
-            let length = direction.iter().map(|d| d * d).sum::<f64>().sqrt();
-            if !(length > 0.0 && length.is_finite()) {
-                return Err(error(row.line, "GRAV direction must not be zero"));
-            }
-            let target = if target_text.is_empty() {
-                String::new()
-            } else {
-                element_members(model, input_sets, target_text, row.line)?;
-                target_name(target_text, row.line)?
-            };
-            for (k, d) in direction.iter().enumerate() {
-                let key = (Family::Gravity, target.clone(), (k + 1) as u8);
-                if !seen.insert(key.clone()) {
-                    return Err(unsupported(row.line, "duplicate GRAV definition for the same target in one step"));
-                }
-                let driven = Driven { value: magnitude * d / length, line: row.line, boundary: None, members: 1, initial };
-                insert(state, key, driven, &[0], limits, row.line)?;
-            }
+        if !surface && (kind == "P" || element_face(&kind).is_some()) {
+            apply_element_pressure(row.line, &fields, &kind, state, model, input_sets, sections, limits, seen)?;
             continue;
         }
-        if fields.len() != 3 {
-            return Err(error(row.line, "a pressure *DLOAD expects element or element set, type and magnitude"));
-        }
-        let face_of = |e: u32| -> Result<u8> {
-            let element = model.element(e).ok_or_else(|| error(row.line, format!("missing element {e}")))?;
-            match kind.as_str() {
-                // Element-based *DLOAD P on a conventional shell is positive along the element's
-                // positive normal (unlike a surface *DSLOAD): it presses on the negative side.
-                "P" if element.kind.dimension() == 2 => Ok(2),
-                "P" => Err(unsupported(row.line, format!("P on element {e}, not a shell (a solid's faces are P1 to P6)"))),
-                other => match other.strip_prefix('P').and_then(|n| n.parse::<u8>().ok()) {
-                    Some(n) if element.kind.dimension() == 3 && model.face_nodes(fieldcraft_model::ElementFace { element: e, face: n }).is_some() => {
-                        Ok(n)
-                    }
-                    Some(_) => Err(unsupported(row.line, format!("{other} on element {e} (solid faces only; edge pressures are not read)"))),
-                    None => Err(unsupported(row.line, format!("distributed load type {other}"))),
-                },
-            }
+        let target_text = fields.first().map(String::as_str).unwrap_or_default();
+        let (code, expected) = match (surface, kind.as_str()) {
+            (true, "P") => (PRESSURE, 3),
+            (true, _) => return Err(unsupported(row.line, format!("*DSLOAD load type {kind}"))),
+            (false, "GRAV") => (GRAV, 6),
+            (false, "BX") => (BX, 3),
+            (false, "BY") => (BY, 3),
+            (false, "BZ") => (BZ, 3),
+            (false, "CENTRIF") => (CENTRIF, 9),
+            (false, _) => return Err(unsupported(row.line, format!("*DLOAD load type {kind}"))),
         };
-        for e in element_members(model, input_sets, target_text, row.line)? {
-            let face = face_of(e)?;
-            let key = (Family::Pressure, e.to_string(), face);
-            if !seen.insert(key.clone()) {
-                return Err(unsupported(row.line, "duplicate pressure on the same element face in one step"));
-            }
-            let driven = Driven { value: magnitude, line: row.line, boundary: None, members: 1, initial };
-            insert(state, key, driven, &[0], limits, row.line)?;
+        if fields.len() != expected {
+            return Err(error(row.line, format!("*{} {kind} expects {expected} fields", block.keyword)));
         }
+        let mut values = [0.0; 7];
+        for (slot, text) in values.iter_mut().zip(fields.iter().skip(2)) {
+            *slot = number(text, row.line)?;
+        }
+        let [magnitude, data @ ..] = values;
+        let mut data = data;
+        let target = target_name(target_text, row.line)?;
+        if target.parse::<u32>().is_ok() {
+            return Err(unsupported(row.line, "distributed loads on element labels are not mapped"));
+        }
+        // Gravity with the element set left blank acts on the whole model (*DLOAD, GRAV).
+        let members = if code == GRAV && target.is_empty() {
+            model.elements().len()
+        } else {
+            let set_name = actual_set_name(input_sets, &target, if surface { "surface" } else { "element set" }, row.line)?;
+            let set = model.set(set_name).ok_or_else(|| error(row.line, format!("missing set {target}")))?;
+            if surface { set.faces.len().saturating_add(set.edges.len()) } else { set.elements.len() }
+        };
+        if members == 0 {
+            let what = if surface { "faces or edges" } else { "elements" };
+            return Err(error(row.line, format!("target {target} has no {what}")));
+        }
+        match code {
+            GRAV => {
+                // Abaqus normalizes the direction: its components do not scale the load (Analysis
+                // User's Guide, "Distributed loads"). A unit vector to the rounding of the writer's
+                // normalisation is read as written.
+                let norm = data.iter().take(3).map(|value| value * value).sum::<f64>().sqrt();
+                if !norm.is_finite() || norm == 0.0 {
+                    return Err(unsupported(row.line, "GRAV direction must be a finite, non-zero vector"));
+                }
+                if (norm - 1.0).abs() > UNIT_DIRECTION {
+                    for component in data.iter_mut().take(3) {
+                        *component /= norm;
+                    }
+                }
+            }
+            BX | BY | BZ if axisymmetric => {
+                return Err(unsupported(row.line, "global body force components in an axisymmetric model are not mapped"));
+            }
+            CENTRIF => {
+                // Checked here as well as in `Load::validate` so the warning names the row.
+                let axis = data.iter().skip(3).map(|value| value * value).sum::<f64>();
+                if magnitude < 0.0 || axis == 0.0 || !axis.is_finite() {
+                    return Err(unsupported(row.line, "CENTRIF needs a non-negative squared angular velocity and a non-zero axis"));
+                }
+            }
+            _ => {}
+        }
+        let key = (if surface { Family::Surface } else { Family::Body }, target, code);
+        if !seen.insert(key.clone()) {
+            return Err(unsupported(row.line, format!("duplicate *{} {kind} for the same target in one step", block.keyword)));
+        }
+        let driven = Driven { value: magnitude, line: row.line, boundary: None, members, initial: None, data };
+        insert(state, key, driven, limits, row.line)?;
     }
     Ok(())
 }
@@ -499,6 +709,7 @@ fn prepare(
     state: &HistoryState,
     model: &Model,
     input_sets: &InputSets,
+    references: &BTreeMap<String, Vec<u32>>,
     limits: Limits,
     target_ids: &mut TargetIds,
     transformed_nodes: &BTreeSet<u32>,
@@ -519,7 +730,8 @@ fn prepare(
     }
     let boundary_mode = family_mode(body, "BOUNDARY")?;
     let force_mode = family_mode(body, "CLOAD")?;
-    let distributed_mode = family_mode(body, "DLOAD")?;
+    let dsload_mode = family_mode(body, "DSLOAD")?;
+    let dload_mode = family_mode(body, "DLOAD")?;
     let mut procedure = None;
     let mut has_force_block = false;
     for part in body {
@@ -576,45 +788,63 @@ fn prepare(
                 });
             }
             "BOUNDARY" => {}
-            "CLOAD" | "DLOAD" => has_force_block = true,
+            "CLOAD" | "DSLOAD" | "DLOAD" => has_force_block = true,
             "OUTPUT" | "NODEOUTPUT" | "ELEMENTOUTPUT" | "NODEPRINT" | "ELPRINT" | "ENERGYOUTPUT" | "PREPRINT" => {}
             _ => return Err(unsupported(part.line, format!("*{} in STEP", part.keyword))),
         }
     }
     let procedure = procedure.ok_or_else(|| unsupported(block.line, "STEP has no supported procedure"))?;
     if matches!(procedure, Procedure::Frequency { .. }) && has_force_block {
-        return Err(unsupported(block.line, "CLOAD and DLOAD have no effect in a frequency step"));
+        return Err(unsupported(block.line, "CLOAD, DSLOAD and DLOAD have no effect in a frequency step"));
     }
     if perturbation && !matches!(procedure, Procedure::Static {}) {
         return Err(unsupported(block.line, "PERTURBATION on a step other than STATIC"));
     }
+    let sections = if dload_mode.is_some() { element_sections(model) } else { ElementSections::new() };
     let frequency = matches!(procedure, Procedure::Frequency { .. });
     let mut next = state.clone();
     if perturbation {
-        for family in [Family::Force, Family::Pressure, Family::Gravity] {
+        for family in [Family::Force, Family::Pressure, Family::Face, Family::Surface, Family::Body] {
             remove_family(&mut next, family);
         }
     }
-    let mut distributed_cleared = false;
     let mut seen = BTreeSet::new();
     let mut boundary_cleared = false;
     let mut force_cleared = false;
+    let mut dsload_cleared = false;
+    let mut dload_cleared = false;
+    let axisymmetric = model.sections().values().any(|section| section.kind.extent() == Some(Extent::Revolved));
     for part in body {
         match part.keyword.as_str() {
             "BOUNDARY" => {
                 let clear = boundary_mode == Some(true) && !boundary_cleared;
-                apply(part, &mut next, model, input_sets, limits, &mut seen, target_ids, clear, None, frequency, transformed_nodes)?;
+                apply(part, &mut next, model, input_sets, references, limits, &mut seen, target_ids, clear, None, frequency, transformed_nodes)?;
                 boundary_cleared |= clear;
             }
             "CLOAD" => {
                 let clear = force_mode == Some(true) && !force_cleared;
-                apply(part, &mut next, model, input_sets, limits, &mut seen, target_ids, clear, None, false, transformed_nodes)?;
+                apply(part, &mut next, model, input_sets, references, limits, &mut seen, target_ids, clear, None, false, transformed_nodes)?;
                 force_cleared |= clear;
             }
-            "DLOAD" => {
-                let clear = distributed_mode == Some(true) && !distributed_cleared;
-                apply(part, &mut next, model, input_sets, limits, &mut seen, target_ids, clear, None, false, transformed_nodes)?;
-                distributed_cleared |= clear;
+            "DSLOAD" | "DLOAD" => {
+                let (mode, done, families): (_, _, &[Family]) = if part.keyword == "DSLOAD" {
+                    (dsload_mode, &mut dsload_cleared, &[Family::Surface])
+                } else {
+                    (dload_mode, &mut dload_cleared, &[Family::Pressure, Family::Face, Family::Body])
+                };
+                let clear = mode == Some(true) && !*done;
+                apply_distributed(
+                    part,
+                    &mut next,
+                    model,
+                    input_sets,
+                    &sections,
+                    limits,
+                    &mut seen,
+                    if clear { families } else { &[] },
+                    axisymmetric,
+                )?;
+                *done |= clear;
             }
             _ => {}
         }
@@ -701,12 +931,20 @@ fn boundary_identity(boundary: &BoundaryCondition) -> String {
             format!("conductor:{}:{conductivity:?}:{permeability:?}", target_key(target))
         }
         BoundaryCondition::WaveguidePort { target, port } => format!("waveguide_port:{}:{port}", target_key(target)),
+        BoundaryCondition::Frictionless { target } => format!("frictionless:{}", target_key(target)),
+        BoundaryCondition::Cylindrical { target, origin, axis, radial, axial, tangential } => {
+            let bits = origin.iter().chain(axis).map(|v| format!("{:016x}", v.to_bits()));
+            let components = [radial, axial, tangential].into_iter().map(|v| format!("{:016x}", optional_bits(*v)));
+            format!("cylindrical:{}:{}", bits.chain(components).collect::<Vec<_>>().join(":"), target_key(target))
+        }
+        BoundaryCondition::Absorbing { target } => format!("absorbing:{}", target_key(target)),
+        BoundaryCondition::MatchedLayer { target, reflection } => format!("matched_layer:{}:{reflection:?}", target_key(target)),
         BoundaryCondition::Symmetry { target, plane } => {
             let plane = match plane {
                 Symmetry::X => "x".to_string(),
                 Symmetry::Y => "y".to_string(),
                 Symmetry::Z => "z".to_string(),
-                Symmetry::Normal([x, y, z]) => format!("normal:{:016x}:{:016x}:{:016x}", x.to_bits(), y.to_bits(), z.to_bits()),
+                Symmetry::Normal(normal) => format!("normal:{}", bits(normal)),
             };
             format!("symmetry:{plane}:{}", target_key(target))
         }
@@ -715,18 +953,50 @@ fn boundary_identity(boundary: &BoundaryCondition) -> String {
             format!("displacement:{values}:{}", target_key(target))
         }
         BoundaryCondition::Temperature { target, value } => format!("temperature:{:016x}:{}", value.to_bits(), target_key(target)),
+        BoundaryCondition::MagneticPotential { target, value } => {
+            format!("magnetic_potential:{:016x}:{}", value.to_bits(), target_key(target))
+        }
     }
 }
 
 fn load_identity(load: &Load) -> Option<String> {
     match load {
-        Load::Force { target, vector: [x, y, z], distribution } => {
-            Some(format!("force:{}:{:016x}:{:016x}:{:016x}:{distribution:?}", target_key(target), x.to_bits(), y.to_bits(), z.to_bits()))
+        Load::Force { target, vector, distribution } => Some(format!("force:{}:{}:{distribution:?}", target_key(target), bits(vector))),
+        Load::Moment { target, vector, distribution } => Some(format!("moment:{}:{}:{distribution:?}", target_key(target), bits(vector))),
+        Load::Pressure { set, magnitude } => Some(format!("pressure:{set}:{:016x}", magnitude.to_bits())),
+        Load::Gravity { acceleration, set } => Some(format!("gravity:{set:?}:{}", bits(acceleration))),
+        Load::BodyForce { set, vector } => Some(format!("body_force:{set}:{}", bits(vector))),
+        Load::Centrifugal { angular_velocity, point, axis, set } => {
+            Some(format!("centrifugal:{set:?}:{:016x}:{}:{}", angular_velocity.to_bits(), bits(point), bits(axis)))
         }
-        Load::Moment { target, vector: [x, y, z], distribution } => {
-            Some(format!("moment:{}:{:016x}:{:016x}:{:016x}:{distribution:?}", target_key(target), x.to_bits(), y.to_bits(), z.to_bits()))
+        // The same field in several steps is one load: its faces and magnitudes, hashed (FNV-1a).
+        Load::PressureField { faces } => {
+            let hash = faces.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, p| {
+                [u64::from(p.face.element), u64::from(p.face.face), p.magnitude.to_bits()]
+                    .iter()
+                    .fold(h, |h, x| (h ^ x).wrapping_mul(0x0100_0000_01b3))
+            });
+            Some(format!("pressure_field:{}:{hash:016x}", faces.len()))
         }
         _ => None,
+    }
+}
+
+fn bits([x, y, z]: &[f64; 3]) -> String {
+    format!("{:016x}:{:016x}:{:016x}", x.to_bits(), y.to_bits(), z.to_bits())
+}
+
+/// A load whose magnitude is zero: the history state removes it instead of
+/// adding an empty definition.
+fn is_zero_load(load: &Load) -> bool {
+    match load {
+        Load::Force { vector, .. } | Load::Moment { vector, .. } | Load::Gravity { acceleration: vector, .. } | Load::BodyForce { vector, .. } => {
+            vector.iter().all(|value| *value == 0.0)
+        }
+        Load::Pressure { magnitude, .. } => *magnitude == 0.0,
+        Load::Centrifugal { angular_velocity, .. } => *angular_velocity == 0.0,
+        Load::PressureField { faces } => faces.iter().all(|f| f.magnitude == 0.0),
+        _ => false,
     }
 }
 
@@ -787,6 +1057,27 @@ impl DefinitionIndex {
         let loads = model.loads().iter().filter_map(|(name, load)| load_identity_for(load, LoadSource::Set).map(|key| (key, name.clone()))).collect();
         Self { boundaries, loads }
     }
+
+    /// The name of an existing load with the same identity, or a new name with
+    /// the load staged for adding.
+    fn load_name(
+        &mut self,
+        load: Load,
+        source: LoadSource,
+        reserved: &mut BTreeSet<String>,
+        sequence: &mut usize,
+        staged: &mut Vec<(String, Load)>,
+        line: usize,
+    ) -> Result<String> {
+        let key = load_identity_for(&load, source).ok_or_else(|| error(line, "internal load mapping produced no identity"))?;
+        if let Some(name) = self.loads.get(&key) {
+            return Ok(name.clone());
+        }
+        let name = allocate_name(reserved, sequence, line)?;
+        self.loads.insert(key, name.clone());
+        staged.push((name.clone(), load));
+        Ok(name)
+    }
 }
 
 struct Materialized {
@@ -828,18 +1119,36 @@ fn restore_target(
     Ok(name)
 }
 
-fn cached_members(model: &Model, input_sets: &InputSets, cache: &mut BTreeMap<String, Vec<u32>>, target: &str, line: usize) -> Result<Vec<u32>> {
+fn cached_members(
+    model: &Model,
+    input_sets: &InputSets,
+    references: &BTreeMap<String, Vec<u32>>,
+    cache: &mut BTreeMap<String, Vec<u32>>,
+    target: &str,
+    line: usize,
+) -> Result<Vec<u32>> {
     if let Some(nodes) = cache.get(target) {
         return Ok(nodes.clone());
     }
-    let nodes = members(model, input_sets, target, line)?;
+    let nodes = members(model, input_sets, references, target, line)?;
     cache.insert(target.to_string(), nodes.clone());
     Ok(nodes)
+}
+
+fn set_boundary_dof(values: &mut [Option<f64>; 6], kind: BoundaryKind, dof: u8, driven: &Driven, units: &DisplaySystem) -> Result<()> {
+    if matches!(kind, BoundaryKind::Displacement) {
+        let kind_quantity = if dof <= 3 { Quantity::Length } else { Quantity::Angle };
+        let value = quantity(units, kind_quantity, driven.value, driven.line)?;
+        let slot = values.get_mut(usize::from(dof - 1)).ok_or_else(|| error(driven.line, "boundary DOF is outside the stored values"))?;
+        *slot = Some(value);
+    }
+    Ok(())
 }
 
 fn materialize(
     model: &Model,
     input_sets: &InputSets,
+    references: &BTreeMap<String, Vec<u32>>,
     mut step: Step,
     state: &HistoryState,
     units: &DisplaySystem,
@@ -854,36 +1163,125 @@ fn materialize(
     let mut boundary_targets: BTreeMap<(String, u8), BoundaryGroup> = BTreeMap::new();
     let mut load_nodes: BTreeMap<(bool, u32), LoadNode> = BTreeMap::new();
     let mut load_targets: BTreeMap<(String, bool), LoadGroup> = BTreeMap::new();
+    // Keyed by the row's target spelling too, as `boundary_targets` is: a label row and a set row on
+    // the same point stay two conditions, so neither value is dropped.
+    let mut point_boundaries: BTreeMap<(String, u8, u32), BoundaryNode> = BTreeMap::new();
+    let mut point_loads: BTreeMap<(bool, u32), LoadNode> = BTreeMap::new();
+    let mut staged_sets: Vec<(String, Set)> = Vec::new();
+    let mut distributed: Vec<(usize, Load)> = Vec::new();
+    let mut body_forces: BTreeMap<&str, (usize, [f64; 3])> = BTreeMap::new();
+    let point_names = reference_point_labels(model);
     let mut work = 0usize;
+    // Face pressures of shells and solids, one pressure field per step.
     let mut pressures: Vec<FacePressure> = Vec::new();
     let mut pressure_line = 0usize;
-    let mut gravity: BTreeMap<String, ([f64; 3], usize)> = BTreeMap::new();
     for ((family, target, dof), driven) in &state.values {
         check_work(work)?;
         work = work.saturating_add(1);
-        match family {
-            Family::Pressure | Family::Gravity if frequency => continue,
-            Family::Pressure => {
-                let element = target.parse::<u32>().map_err(|_| error(driven.line, "internal: a pressure target is not an element"))?;
-                let magnitude = quantity(units, Quantity::Pressure, driven.value, driven.line)?;
-                pressures.push(FacePressure { face: fieldcraft_model::ElementFace { element, face: *dof }, magnitude });
-                pressure_line = pressure_line.max(driven.line);
+        if *family == Family::Face {
+            // A zero pressure adds nothing to the field.
+            if frequency || driven.value == 0.0 {
                 continue;
             }
-            Family::Gravity => {
-                let entry = gravity.entry(target.clone()).or_insert(([0.0; 3], driven.line));
-                if let Some(slot) = entry.0.get_mut(usize::from(dof.saturating_sub(1))) {
-                    *slot = quantity(units, Quantity::Acceleration, driven.value, driven.line)?;
-                }
-                continue;
-            }
-            Family::Boundary | Family::Force => {}
+            let element = target.parse::<u32>().map_err(|_| error(driven.line, "internal: a face pressure target is not an element"))?;
+            let magnitude = quantity(units, Quantity::Pressure, driven.value, driven.line)?;
+            pressures.push(FacePressure { face: fieldcraft_model::ElementFace { element, face: *dof }, magnitude });
+            pressure_line = pressure_line.max(driven.line);
+            continue;
         }
-        let nodes = cached_members(model, input_sets, target_cache, target, driven.line)?;
+        if *family == Family::Pressure {
+            // A zero pressure removes the load: no set is staged for it.
+            if frequency || driven.value == 0.0 {
+                continue;
+            }
+            let (line, edge) = (driven.line, dof.saturating_sub(ELEMENT_PRESSURE));
+            // One edge set per target and edge, shared by every step that loads it.
+            let identity = format!("ELEMENT-PRESSURE:{target}:{edge}");
+            let set = match set_index.named(&identity, &[]) {
+                Some(name) => name,
+                None => {
+                    let edges = pressed_elements(model, input_sets, target, line)?.into_iter().map(|element| ElementEdge { element, edge }).collect();
+                    let name = allocate_name(reserved, &mut sequence, line)?;
+                    set_index.alias_named(&identity, &name, &[]);
+                    staged_sets.push((name.clone(), Set { edges, ..Set::default() }));
+                    name
+                }
+            };
+            distributed.push((line, Load::Pressure { set, magnitude: quantity(units, Quantity::Pressure, driven.value, line)? }));
+            continue;
+        }
+        if matches!(family, Family::Surface | Family::Body) {
+            if frequency {
+                continue;
+            }
+            let line = driven.line;
+            let [d0, d1, d2, d3, d4, d5] = driven.data;
+            let component = match *dof {
+                BX => Some(0),
+                BY => Some(1),
+                BZ => Some(2),
+                _ => None,
+            };
+            if let (Family::Body, Some(component)) = (family, component) {
+                let entry = body_forces.entry(target.as_str()).or_insert((line, [0.0; 3]));
+                let slot = entry.1.get_mut(component).ok_or_else(|| error(line, "body force component is outside the vector"))?;
+                *slot = quantity(units, Quantity::ForcePerVolume, driven.value, line)?;
+                continue;
+            }
+            // Blank: gravity on the whole model.
+            let what = if *family == Family::Surface { "surface" } else { "element set" };
+            let set = if target.is_empty() { None } else { Some(actual_set_name(input_sets, target, what, line)?.to_string()) };
+            let named = |set: Option<String>| set.ok_or_else(|| error(line, "internal: a distributed load without its set"));
+            let load = match (family, *dof) {
+                (Family::Surface, _) => {
+                    Load::Pressure { set: named(set)?, magnitude: quantity(units, Quantity::Pressure, driven.value, line)? }
+                }
+                (_, GRAV) => {
+                    let mut acceleration = [0.0; 3];
+                    for (slot, direction) in acceleration.iter_mut().zip([d0, d1, d2]) {
+                        *slot = quantity(units, Quantity::Acceleration, driven.value * direction, line)?;
+                    }
+                    Load::Gravity { acceleration, set }
+                }
+                (_, CENTRIF) => {
+                    let length = |value: f64| quantity(units, Quantity::Length, value, line);
+                    Load::Centrifugal {
+                        angular_velocity: quantity(units, Quantity::AngularVelocity, driven.value.sqrt(), line)?,
+                        point: [length(d0)?, length(d1)?, length(d2)?],
+                        axis: [d3, d4, d5],
+                        set: Some(named(set)?),
+                    }
+                }
+                _ => return Err(error(line, "internal distributed load code is not mapped")),
+            };
+            distributed.push((line, load));
+            continue;
+        }
+        let nodes = cached_members(model, input_sets, references, target_cache, target, driven.line)?;
+        let (ref_nodes, mesh_nodes): (Vec<u32>, Vec<u32>) =
+            if point_names.is_empty() { (Vec::new(), nodes) } else { nodes.into_iter().partition(|node| point_names.contains_key(node)) };
+        // A set holding both mesh nodes and a reference point splits its rows by direction.
+        let (ref_nodes, mesh_nodes) = if ref_nodes.is_empty() || mesh_nodes.is_empty() {
+            (ref_nodes, mesh_nodes)
+        } else if REFERENCE_POINT_DOFS.contains(dof) {
+            (ref_nodes, Vec::new())
+        } else {
+            (Vec::new(), mesh_nodes)
+        };
         match family {
             Family::Boundary => {
                 let Some(kind) = driven.boundary else { continue };
-                for node in nodes {
+                for label in ref_nodes {
+                    let entry = point_boundaries.entry((target.clone(), boundary_key(kind), label)).or_insert_with(|| BoundaryNode {
+                        kind,
+                        values: [None; 6],
+                        targets: BTreeSet::new(),
+                        line: driven.line,
+                    });
+                    entry.targets.insert(target.clone());
+                    set_boundary_dof(&mut entry.values, kind, *dof, driven, units)?;
+                }
+                for node in mesh_nodes {
                     if target.parse::<u32>().is_ok() {
                         let key = (boundary_key(kind), node);
                         let entry = boundary_nodes.entry(key).or_insert_with(|| BoundaryNode {
@@ -893,15 +1291,7 @@ fn materialize(
                             line: driven.line,
                         });
                         entry.targets.insert(target.clone());
-                        if matches!(kind, BoundaryKind::Displacement) {
-                            let kind_quantity = if *dof <= 3 { Quantity::Length } else { Quantity::Angle };
-                            let value = quantity(units, kind_quantity, driven.value, driven.line)?;
-                            let slot = entry
-                                .values
-                                .get_mut(usize::from(*dof - 1))
-                                .ok_or_else(|| error(driven.line, "boundary DOF is outside the stored values"))?;
-                            *slot = Some(value);
-                        }
+                        set_boundary_dof(&mut entry.values, kind, *dof, driven, units)?;
                     } else {
                         let key = (target.clone(), boundary_key(kind));
                         let entry = boundary_targets.entry(key).or_insert_with(|| BoundaryGroup {
@@ -913,15 +1303,7 @@ fn materialize(
                         });
                         entry.nodes.insert(node);
                         entry.targets.insert(target.clone());
-                        if matches!(kind, BoundaryKind::Displacement) {
-                            let kind_quantity = if *dof <= 3 { Quantity::Length } else { Quantity::Angle };
-                            let value = quantity(units, kind_quantity, driven.value, driven.line)?;
-                            let slot = entry
-                                .values
-                                .get_mut(usize::from(*dof - 1))
-                                .ok_or_else(|| error(driven.line, "boundary DOF is outside the stored values"))?;
-                            *slot = Some(value);
-                        }
+                        set_boundary_dof(&mut entry.values, kind, *dof, driven, units)?;
                     }
                 }
             }
@@ -930,33 +1312,52 @@ fn materialize(
                 let kind_quantity = if moment { Quantity::Moment } else { Quantity::Force };
                 let component = usize::from((*dof - 1) % 3);
                 let value = quantity(units, kind_quantity, driven.value, driven.line)?;
-                if target.parse::<u32>().is_ok() {
-                    for node in nodes {
-                        let entry = load_nodes.entry((moment, node)).or_insert_with(|| LoadNode {
-                            vector: [0.0; 3],
-                            targets: BTreeSet::new(),
-                            line: driven.line,
-                        });
-                        entry.targets.insert(target.clone());
-                        let slot = entry.vector.get_mut(component).ok_or_else(|| error(driven.line, "load DOF is outside the stored vector"))?;
-                        *slot += value;
-                    }
-                } else {
-                    let entry = load_targets.entry((target.clone(), moment)).or_insert_with(|| LoadGroup {
-                        moment,
+                for label in ref_nodes {
+                    let entry = point_loads.entry((moment, label)).or_insert_with(|| LoadNode {
                         vector: [0.0; 3],
-                        nodes: BTreeSet::new(),
                         targets: BTreeSet::new(),
                         line: driven.line,
                     });
-                    entry.nodes.extend(nodes);
                     entry.targets.insert(target.clone());
                     let slot = entry.vector.get_mut(component).ok_or_else(|| error(driven.line, "load DOF is outside the stored vector"))?;
                     *slot += value;
                 }
+                if !mesh_nodes.is_empty() {
+                    if target.parse::<u32>().is_ok() {
+                        for node in mesh_nodes {
+                            let entry = load_nodes.entry((moment, node)).or_insert_with(|| LoadNode {
+                                vector: [0.0; 3],
+                                targets: BTreeSet::new(),
+                                line: driven.line,
+                            });
+                            entry.targets.insert(target.clone());
+                            let slot = entry.vector.get_mut(component).ok_or_else(|| error(driven.line, "load DOF is outside the stored vector"))?;
+                            *slot += value;
+                        }
+                    } else {
+                        let entry = load_targets.entry((target.clone(), moment)).or_insert_with(|| LoadGroup {
+                            moment,
+                            vector: [0.0; 3],
+                            nodes: BTreeSet::new(),
+                            targets: BTreeSet::new(),
+                            line: driven.line,
+                        });
+                        entry.nodes.extend(mesh_nodes);
+                        entry.targets.insert(target.clone());
+                        let slot = entry.vector.get_mut(component).ok_or_else(|| error(driven.line, "load DOF is outside the stored vector"))?;
+                        *slot += value;
+                    }
+                }
             }
-            Family::Force | Family::Pressure | Family::Gravity => {}
+            Family::Force | Family::Pressure | Family::Face | Family::Surface | Family::Body => {}
         }
+    }
+    for (target, (line, vector)) in body_forces {
+        let set = actual_set_name(input_sets, target, "element set", line)?.to_string();
+        distributed.push((line, Load::BodyForce { set, vector }));
+    }
+    if !pressures.is_empty() {
+        distributed.push((pressure_line, Load::PressureField { faces: pressures }));
     }
 
     let mut boundary_groups: BTreeMap<(u8, [u64; 6]), BoundaryGroup> = BTreeMap::new();
@@ -986,7 +1387,7 @@ fn materialize(
         group.targets.extend(entry.targets);
     }
 
-    let mut sets = Vec::new();
+    let mut sets = staged_sets;
     let mut boundaries = Vec::new();
     let mut loads = Vec::new();
     let mut boundary_groups: Vec<BoundaryGroup> = boundary_groups.into_values().collect();
@@ -1029,41 +1430,55 @@ fn materialize(
         } else {
             Load::Force { target, vector: group.vector, distribution: Distribution::PerNode }
         };
-        let Some(key) = load_identity_for(&load, source) else {
-            return Err(error(group.line, "internal load mapping did not produce a force or moment"));
+        step.loads.insert(definitions.load_name(load, source, reserved, &mut sequence, &mut loads, group.line)?);
+    }
+    for (line, load) in distributed {
+        if !is_zero_load(&load) {
+            step.loads.insert(definitions.load_name(load, LoadSource::Set, reserved, &mut sequence, &mut loads, line)?);
+        }
+    }
+    for ((_, _, label), entry) in point_boundaries {
+        let Some(point) = reference_point_named(model, label) else {
+            return Err(error(entry.line, format!("reference node {label} is not a reference point")));
         };
-        let name = if let Some(name) = definitions.loads.get(&key) {
+        let target = Target::ReferencePoint(point);
+        let boundary = match entry.kind {
+            BoundaryKind::Fixed => BoundaryCondition::Fixed { target },
+            BoundaryKind::Displacement => BoundaryCondition::Displacement { target, values: entry.values },
+            BoundaryKind::Pinned => BoundaryCondition::Displacement { target, values: [Some(0.0), Some(0.0), Some(0.0), None, None, None] },
+            BoundaryKind::Symmetry(_) => return Err(unsupported(entry.line, "a symmetry boundary on a reference point")),
+        };
+        let key = boundary_identity(&boundary);
+        let name = if let Some(name) = definitions.boundaries.get(&key) {
             name.clone()
         } else {
-            let name = allocate_name(reserved, &mut sequence, group.line)?;
-            definitions.loads.insert(key, name.clone());
-            loads.push((name.clone(), load));
+            let name = allocate_name(reserved, &mut sequence, entry.line)?;
+            definitions.boundaries.insert(key, name.clone());
+            boundaries.push((name.clone(), boundary));
             name
         };
-        step.loads.insert(name);
+        step.boundary_conditions.insert(name);
     }
-    // One pressure field per distinct field, one gravity per element set; the same definition in
-    // several steps is one load.
-    let mut distributed: Vec<(String, Load, usize)> = Vec::new();
-    if !pressures.is_empty() {
-        let hash = pressures.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, p| {
-            [u64::from(p.face.element), u64::from(p.face.face), p.magnitude.to_bits()].iter().fold(h, |h, x| (h ^ x).wrapping_mul(0x0100_0000_01b3))
-        });
-        distributed.push((format!("pressure_field:{}:{hash:016x}", pressures.len()), Load::PressureField { faces: pressures }, pressure_line));
-    }
-    for (target, (vector, line)) in gravity {
-        if vector.iter().all(|v| *v == 0.0) {
+    for ((moment, label), entry) in point_loads {
+        if entry.vector.iter().all(|value| *value == 0.0) {
             continue;
         }
-        let set = if target.is_empty() { None } else { Some(actual_set_name(input_sets, &target, line)?.to_string()) };
-        let key = format!("gravity:{target}:{:?}", vector.map(f64::to_bits));
-        distributed.push((key, Load::Gravity { acceleration: vector, set }, line));
-    }
-    for (key, load, line) in distributed {
+        let Some(point) = reference_point_named(model, label) else {
+            return Err(error(entry.line, format!("reference node {label} is not a reference point")));
+        };
+        let target = Target::ReferencePoint(point);
+        let load = if moment {
+            Load::Moment { target, vector: entry.vector, distribution: Distribution::Total }
+        } else {
+            Load::Force { target, vector: entry.vector, distribution: Distribution::Total }
+        };
+        let Some(key) = load_identity_for(&load, LoadSource::Node) else {
+            return Err(error(entry.line, "internal load mapping did not produce a force or moment"));
+        };
         let name = if let Some(name) = definitions.loads.get(&key) {
             name.clone()
         } else {
-            let name = allocate_name(reserved, &mut sequence, line)?;
+            let name = allocate_name(reserved, &mut sequence, entry.line)?;
             definitions.loads.insert(key, name.clone());
             loads.push((name.clone(), load));
             name
@@ -1148,6 +1563,7 @@ fn rebuild_unknown(read: &mut Read, consumed: &BTreeSet<usize>) {
 pub(super) fn import(text: &str, read: &mut Read, preset: Preset, limits: Limits) -> Result<()> {
     let blocks = lex::blocks(text, super::MAX_RECORDS)?;
     let input_sets: InputSets = read.model.sets().keys().map(|name| (name.to_ascii_uppercase(), name.clone())).collect();
+    let references = read.reference_sets.clone();
     let unresolved_transform_line = read.transforms.iter().find(|transform| transform.target.is_none()).map(|transform| transform.line);
     if let Some(line) = unresolved_transform_line {
         report_unread(
@@ -1162,7 +1578,10 @@ pub(super) fn import(text: &str, read: &mut Read, preset: Preset, limits: Limits
         read.transforms.iter().filter_map(|transform| transform.target.clone().map(|target| (target, transform.line))).collect();
     let mut transformed_nodes = BTreeSet::new();
     for (target, line) in transform_targets {
-        if !input_sets.contains_key(&target.to_ascii_uppercase()) {
+        let upper = target.to_ascii_uppercase();
+        let mesh_nodes = input_sets.get(&upper).and_then(|name| read.model.set(name)).map(|set| set.nodes.as_slice()).unwrap_or_default();
+        let ref_nodes = references.get(&upper).map(Vec::as_slice).unwrap_or_default();
+        if mesh_nodes.is_empty() && ref_nodes.is_empty() {
             report_unread(
                 read,
                 unsupported(line, "*TRANSFORM NSET cannot be resolved; local coordinate coverage is unknown"),
@@ -1171,34 +1590,8 @@ pub(super) fn import(text: &str, read: &mut Read, preset: Preset, limits: Limits
             )?;
             return Ok(());
         }
-        let Some(name) = read.model.sets().keys().find(|name| name.eq_ignore_ascii_case(&target)) else {
-            report_unread(
-                read,
-                unsupported(line, "*TRANSFORM NSET cannot be resolved; local coordinate coverage is unknown"),
-                line,
-                "all history remains unread",
-            )?;
-            return Ok(());
-        };
-        let Some(set) = read.model.set(name) else {
-            report_unread(
-                read,
-                unsupported(line, "*TRANSFORM NSET cannot be resolved; local coordinate coverage is unknown"),
-                line,
-                "all history remains unread",
-            )?;
-            return Ok(());
-        };
-        if set.nodes.is_empty() {
-            report_unread(
-                read,
-                unsupported(line, "*TRANSFORM NSET cannot be resolved; local coordinate coverage is unknown"),
-                line,
-                "all history remains unread",
-            )?;
-            return Ok(());
-        }
-        transformed_nodes.extend(&set.nodes);
+        transformed_nodes.extend(mesh_nodes);
+        transformed_nodes.extend(ref_nodes);
     }
     let mut consumed = BTreeSet::new();
     let mut state = HistoryState::default();
@@ -1250,6 +1643,7 @@ pub(super) fn import(text: &str, read: &mut Read, preset: Preset, limits: Limits
                 &mut state,
                 &read.model,
                 &input_sets,
+                &references,
                 limits,
                 &mut initial_seen,
                 &mut target_ids,
@@ -1334,7 +1728,7 @@ pub(super) fn import(text: &str, read: &mut Read, preset: Preset, limits: Limits
             break;
         }
         let (procedure, next, perturbation) =
-            match prepare(block, body, &state, &read.model, &input_sets, limits, &mut target_ids, &transformed_nodes) {
+            match prepare(block, body, &state, &read.model, &input_sets, &references, limits, &mut target_ids, &transformed_nodes) {
                 Ok(value) => value,
                 Err(error) => {
                     report_unread(read, error, block.line, "this and subsequent steps remain unread")?;
@@ -1367,6 +1761,7 @@ pub(super) fn import(text: &str, read: &mut Read, preset: Preset, limits: Limits
             let plan = materialize(
                 &read.model,
                 &input_sets,
+                &references,
                 step,
                 &visible,
                 &units,
@@ -1403,7 +1798,7 @@ pub(super) fn import(text: &str, read: &mut Read, preset: Preset, limits: Limits
         }
         consumed.extend(
             body.iter()
-                .filter(|part| matches!(part.keyword.as_str(), "STATIC" | "FREQUENCY" | "BUCKLE" | "BOUNDARY" | "CLOAD" | "DLOAD"))
+                .filter(|part| matches!(part.keyword.as_str(), "STATIC" | "FREQUENCY" | "BUCKLE" | "BOUNDARY" | "CLOAD" | "DSLOAD" | "DLOAD"))
                 .map(|part| part.line),
         );
         index = end.saturating_add(1);
@@ -1416,7 +1811,7 @@ pub(super) fn import(text: &str, read: &mut Read, preset: Preset, limits: Limits
 mod tests {
     use super::super::{Limits, Read, read_analysis_limited, read_in};
     use super::*;
-    use fieldcraft_model::{BeamProfile, Elastic, ElementKind, Material, Model, Section, SectionKind};
+    use fieldcraft_model::{BeamProfile, Elastic, ElementKind, Formulation, Material, Model, ReferencePoint, Section, SectionKind};
     use std::collections::{BTreeMap, BTreeSet};
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -1424,6 +1819,7 @@ mod tests {
     const MULTI_MODEL: &str = "*NODE\n1,0,0,0\n2,1,0,0\n3,2,0,0\n4,3,0,0\n*ELEMENT,TYPE=T3D2,ELSET=Bar\n1,1,2\n2,2,3\n3,3,4\n*NSET,NSET=Bar\n1,2,3,4\n*NSET,NSET=Root\n1\n*NSET,NSET=Tip\n3,4\n*NSET,NSET=Mid\n2,3\n*MATERIAL,NAME=Steel\n*ELASTIC\n210000,0.3\n*DENSITY\n1\n*SOLID SECTION,ELSET=Bar,MATERIAL=Steel\n1\n";
     const ROUNDTRIP_MODEL: &str = "*NODE\n1,0,0,0\n2,1,0,0\n3,2,0,0\n4,3,0,0\n*ELEMENT,TYPE=T3D2,ELSET=Bar\n1,1,2\n2,2,3\n3,3,4\n*MATERIAL,NAME=Steel\n*ELASTIC\n210000,0.3\n*DENSITY\n1\n*SOLID SECTION,ELSET=Bar,MATERIAL=Steel\n1\n";
     const INVARIANT_MODEL: &str = "*NODE\n1,0,0,0\n2,1,0,0\n3,2,0,0\n4,3,0,0\n*ELEMENT,TYPE=T3D2,ELSET=Bar\n1,1,2\n2,2,3\n3,3,4\n*NSET,NSET=Root\n1\n*MATERIAL,NAME=Steel\n*ELASTIC\n210000,0.3\n*DENSITY\n1\n*SOLID SECTION,ELSET=Bar,MATERIAL=Steel\n1\n";
+    const SOLID_MODEL: &str = "*NODE\n1,0,0,0\n2,1,0,0\n3,0,1,0\n4,0,0,1\n*ELEMENT,TYPE=C3D4,ELSET=Solid\n1,1,2,3,4\n*NSET,NSET=Base\n1,2,3\n*SURFACE,NAME=Top,TYPE=ELEMENT\nSolid,S2\n*MATERIAL,NAME=Steel\n*ELASTIC\n210000,0.3\n*DENSITY\n1\n*SOLID SECTION,ELSET=Solid,MATERIAL=Steel\n,\n";
     const INVARIANT_BEAM_MODEL: &str = "*NODE\n1,0,0,0\n2,1,0,0\n3,2,0,0\n4,3,0,0\n*ELEMENT,TYPE=B31,ELSET=Bar\n1,1,2\n2,2,3\n3,3,4\n*NSET,NSET=Root\n1\n*MATERIAL,NAME=Steel\n*ELASTIC\n210000,0.3\n*DENSITY\n1\n*BEAM SECTION,ELSET=Bar,MATERIAL=Steel,SECTION=CIRC\n0.1\n0,1,0\n";
 
     fn assert_model_data_unchanged(deck: &str) {
@@ -1494,6 +1890,7 @@ mod tests {
                     material: "Steel".into(),
                     kind: SectionKind::Beam { profile: BeamProfile::Circle { radius: 0.5 }, orientation: [0.0, 1.0, 0.0] },
                     formulation: Default::default(),
+                    reference_point: None,
                 },
             )
             .unwrap();
@@ -1532,16 +1929,72 @@ mod tests {
                     format!("conductor:{:?}:{conductivity:?}:{permeability:?}", roundtrip_target_nodes(model, target))
                 }
                 BoundaryCondition::WaveguidePort { target, port } => format!("waveguide_port:{:?}:{port}", roundtrip_target_nodes(model, target)),
+                BoundaryCondition::Frictionless { target } => format!("frictionless:{:?}", roundtrip_target_nodes(model, target)),
+                BoundaryCondition::Cylindrical { target, origin, axis, radial, axial, tangential } => {
+                    format!("cylindrical:{origin:?}:{axis:?}:{radial:?}:{axial:?}:{tangential:?}:{:?}", roundtrip_target_nodes(model, target))
+                }
+                BoundaryCondition::Absorbing { target } => format!("absorbing:{:?}", roundtrip_target_nodes(model, target)),
+                BoundaryCondition::MatchedLayer { target, reflection } => {
+                    format!("matched_layer:{:?}:{reflection:?}", roundtrip_target_nodes(model, target))
+                }
+                BoundaryCondition::MagneticPotential { target, value } => {
+                    format!("magnetic_potential:{:?}:{value:?}", roundtrip_target_nodes(model, target))
+                }
             })
             .collect()
     }
 
+    /// The element sets a whole-model load acts on: the writer spells it as one row per section set.
+    fn roundtrip_element_sets(model: &Model, set: &Option<String>) -> Vec<String> {
+        match set {
+            Some(set) => vec![set.clone()],
+            None => model.sections().values().map(|section| section.set.clone()).collect(),
+        }
+    }
+
+    fn roundtrip_vector(vector: &[f64; 3]) -> String {
+        vector.iter().map(|value| format!("{value:.12e}")).collect::<Vec<_>>().join(",")
+    }
+
     fn roundtrip_load_signatures(model: &Model, names: &BTreeSet<String>) -> BTreeSet<String> {
         let mut totals: BTreeMap<(bool, u32), [f64; 3]> = BTreeMap::new();
+        let mut distributed = BTreeSet::new();
+        let mut pressures: BTreeMap<(u32, u8), f64> = BTreeMap::new();
         for load in names.iter().filter_map(|name| model.load(name)) {
             let (moment, target, vector, distribution) = match load {
                 Load::Force { target, vector, distribution } => (false, target, vector, distribution),
                 Load::Moment { target, vector, distribution } => (true, target, vector, distribution),
+                Load::Pressure { set, magnitude } => {
+                    let edges = model.resolve_set_partial(set).map(|set| set.edges).unwrap_or_default();
+                    if edges.is_empty() {
+                        distributed.insert(format!("pressure:{set}:{magnitude:.12e}"));
+                    }
+                    // An element pressure's set name is the reader's; its edges and magnitude are the contract.
+                    for edge in edges {
+                        *pressures.entry((edge.element, edge.edge)).or_default() += magnitude;
+                    }
+                    continue;
+                }
+                Load::BodyForce { set, vector } => {
+                    distributed.insert(format!("body_force:{set}:{}", roundtrip_vector(vector)));
+                    continue;
+                }
+                Load::Gravity { acceleration, set } => {
+                    for set in roundtrip_element_sets(model, set) {
+                        distributed.insert(format!("gravity:{set}:{}", roundtrip_vector(acceleration)));
+                    }
+                    continue;
+                }
+                Load::Centrifugal { angular_velocity, point, axis, set } => {
+                    for set in roundtrip_element_sets(model, set) {
+                        distributed.insert(format!(
+                            "centrifugal:{set}:{angular_velocity:.12e}:{}:{}",
+                            roundtrip_vector(point),
+                            roundtrip_vector(axis)
+                        ));
+                    }
+                    continue;
+                }
                 _ => continue,
             };
             let nodes = roundtrip_target_nodes(model, target);
@@ -1556,7 +2009,28 @@ mod tests {
                 }
             }
         }
-        totals.into_iter().map(|((moment, node), vector)| format!("{moment}:{node}:{vector:?}")).collect()
+        totals
+            .into_iter()
+            .map(|((moment, node), vector)| format!("{moment}:{node}:{vector:?}"))
+            .chain(pressures.into_iter().map(|((element, edge), p)| format!("pressure:{element}:{edge}:{p:?}")))
+            .chain(distributed)
+            .collect()
+    }
+
+    fn roundtrip_solid_base() -> Model {
+        let mut model = read_in(SOLID_MODEL, Preset::MKgS).unwrap().model;
+        model.add_boundary_condition("Clamp", BoundaryCondition::Fixed { target: roundtrip_set("Base") }).unwrap();
+        model
+    }
+
+    fn roundtrip_solid(loads: &[(&str, Load)], procedure: Procedure) -> Model {
+        let mut model = roundtrip_solid_base();
+        for (name, load) in loads {
+            model.add_load(name, load.clone()).unwrap();
+        }
+        let names: Vec<&str> = loads.iter().map(|(name, _)| *name).collect();
+        roundtrip_step_with(&mut model, "S1", procedure, &["Clamp"], &names);
+        model
     }
 
     fn roundtrip_history_lines(text: &str) -> Vec<String> {
@@ -1672,7 +2146,26 @@ mod tests {
         first_buckling.add_load("Push", roundtrip_force("Mid", 5.0)).unwrap();
         roundtrip_step_with(&mut first_buckling, "Buckling", Procedure::Buckle { modes: 2, shift: None }, &["Clamp"], &["Push"]);
 
+        let pressure = Load::Pressure { set: "Top".into(), magnitude: 2.5e5 };
+        let gravity = Load::Gravity { acceleration: [0.0, 0.0, -9.81], set: Some("Solid".into()) };
+        let whole_gravity = Load::Gravity { acceleration: [1.0, -2.0, -9.81], set: None };
+        let body_force = Load::BodyForce { set: "Solid".into(), vector: [3.0, 0.0, -4.0] };
+        let centrifugal = Load::Centrifugal { angular_velocity: 2.0, point: [0.0, 0.5, 0.0], axis: [0.0, 0.0, 1.0], set: Some("Solid".into()) };
+        let mut cleared_distributed = roundtrip_solid(&[("Press", pressure.clone()), ("Weight", gravity.clone())], Procedure::Static {});
+        roundtrip_step(&mut cleared_distributed, "S2", &["Clamp"], &[]);
+        let mut changed_distributed = roundtrip_solid(&[("Press", pressure.clone())], Procedure::Static {});
+        changed_distributed.add_load("Spin", centrifugal.clone()).unwrap();
+        roundtrip_step(&mut changed_distributed, "S2", &["Clamp"], &["Spin"]);
+
         for (label, model) in [
+            ("surface pressure", roundtrip_solid(&[("Press", pressure.clone())], Procedure::Static {})),
+            ("gravity on a set", roundtrip_solid(&[("Weight", gravity.clone())], Procedure::Static {})),
+            ("whole-model gravity", roundtrip_solid(&[("Weight", whole_gravity)], Procedure::Static {})),
+            ("body force", roundtrip_solid(&[("Body", body_force)], Procedure::Static {})),
+            ("centrifugal", roundtrip_solid(&[("Spin", centrifugal)], Procedure::Static {})),
+            ("cleared distributed loads", cleared_distributed),
+            ("changed distributed loads", changed_distributed),
+            ("buckling under pressure", roundtrip_solid(&[("Press", pressure)], Procedure::Buckle { modes: 2, shift: None })),
             ("two fixed targets", two_fixed),
             ("clamp and symmetry", clamp_and_symmetry),
             ("two shared-node symmetries", two_symmetries),
@@ -2387,7 +2880,14 @@ mod tests {
                     }
                     BoundaryCondition::Displacement { target, values } => (target, *values),
                     BoundaryCondition::Temperature { target, value } => (target, [Some(*value), None, None, None, None, None]),
-                    BoundaryCondition::PerfectConductor { .. } | BoundaryCondition::Conductor { .. } | BoundaryCondition::WaveguidePort { .. } => {
+                    BoundaryCondition::MagneticPotential { .. }
+                    | BoundaryCondition::PerfectConductor { .. }
+                    | BoundaryCondition::Conductor { .. }
+                    | BoundaryCondition::WaveguidePort { .. }
+                    | BoundaryCondition::Frictionless { .. }
+                    | BoundaryCondition::Cylindrical { .. }
+                    | BoundaryCondition::Absorbing { .. }
+                    | BoundaryCondition::MatchedLayer { .. } => {
                         continue;
                     }
                 };
@@ -2790,7 +3290,7 @@ mod tests {
             8 => {
                 let candidate = lines.iter().position(|line| {
                     let upper = line.trim_start().to_ascii_uppercase();
-                    upper.starts_with("*BOUNDARY") || upper.starts_with("*CLOAD")
+                    upper.starts_with("*BOUNDARY") || upper.starts_with("*CLOAD") || upper.starts_with("*DSLOAD") || upper.starts_with("*DLOAD")
                 });
                 if let Some(index) = candidate {
                     let fields: Vec<_> = lines[index].split(',').map(str::to_owned).collect();
@@ -2827,6 +3327,9 @@ mod tests {
                 "{INVARIANT_BEAM_MODEL}*NSET,NSET=Tip\n4\n*BOUNDARY\nRoot, ENCASTRE\n*STEP, NAME=Both\n*STATIC\n*CLOAD\nTip, 1, 5\nTip, 5, 2\n*END STEP\n"
             ),
             format!("{MULTI_MODEL}*BOUNDARY\nRoot, ENCASTRE\n*STEP, NAME=Pinned\n*STATIC\n*BOUNDARY\nTip, PINNED\n*CLOAD\n4, 1, 3\n*END STEP\n"),
+            format!(
+                "{SOLID_MODEL}*BOUNDARY\nBase, ENCASTRE\n*STEP, NAME=Loads\n*STATIC\n*DSLOAD\nTop, P, 5\n*DLOAD\nSolid, GRAV, 9.81, 0, 0, -1\nSolid, BX, 2\nSolid, CENTRIF, 4, 0, 0, 0, 0, 0, 1\n*END STEP\n*STEP, NAME=Clear\n*STATIC\n*DLOAD, OP=NEW\n*END STEP\n"
+            ),
         ];
         const MUTATIONS_PER_SEED: usize = 500;
         for (seed_index, seed) in seeds.iter().enumerate() {
@@ -2861,10 +3364,132 @@ mod tests {
 
     #[test]
     fn unsupported_history_stays_reported_without_creating_a_partial_step() {
-        let deck = format!("{MODEL}*STEP,NAME=Later\n*STATIC\n1,1\n*DLOAD\nBar, BX, 1\n*END STEP\n");
+        let deck = format!("{MODEL}*STEP,NAME=Later\n*STATIC\n1,1\n*DLOAD\nBar, BR, 1\n*END STEP\n");
         let got = read_analysis_limited(&deck, Preset::MKgS, Limits::default()).unwrap();
         assert!(got.model.steps().is_empty());
         assert!(got.unknown.iter().any(|unknown| unknown.keyword == "DLOAD"));
+    }
+
+    fn solid_history(steps: &str) -> Read {
+        let deck = format!("{SOLID_MODEL}*BOUNDARY\nBase, ENCASTRE\n{steps}");
+        read_analysis_limited(&deck, Preset::MKgS, Limits::default()).unwrap()
+    }
+
+    fn step_loads(read: &Read, step: usize) -> Vec<Load> {
+        read.model.steps()[step].loads.iter().filter_map(|name| read.model.load(name)).cloned().collect()
+    }
+
+    #[test]
+    fn distributed_loads_map_to_pressure_gravity_body_force_and_centrifugal() {
+        let got = solid_history(
+            "*STEP, NAME=Loads\n*STATIC\n*DSLOAD\nTop, P, 5\n*DLOAD\nSolid, GRAV, 9.81, 0, 0, -1\nSolid, BX, 2\nSolid, BZ, -3\nSolid, CENTRIF, 4, 0, 1, 0, 0, 0, 1\n*END STEP\n*STEP, NAME=Keep\n*STATIC\n*END STEP\n*STEP, NAME=Clear\n*STATIC\n*DLOAD, OP=NEW\n*END STEP\n",
+        );
+        assert!(got.unknown_all.is_empty(), "{:?}", got.unknown_all);
+        let loads = step_loads(&got, 0);
+        assert_eq!(loads.len(), 4, "{loads:?}");
+        assert!(loads.contains(&Load::Pressure { set: "Top".into(), magnitude: 5.0 }));
+        assert!(loads.contains(&Load::Gravity { acceleration: [0.0, 0.0, -9.81], set: Some("Solid".into()) }));
+        assert!(loads.contains(&Load::BodyForce { set: "Solid".into(), vector: [2.0, 0.0, -3.0] }));
+        assert!(loads.contains(&Load::Centrifugal {
+            angular_velocity: 2.0,
+            point: [0.0, 1.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            set: Some("Solid".into())
+        }));
+        assert_eq!(got.model.steps()[1].loads, got.model.steps()[0].loads, "loads carry over to a step that does not change them");
+        assert_eq!(step_loads(&got, 2), vec![Load::Pressure { set: "Top".into(), magnitude: 5.0 }], "OP=NEW clears only its own family");
+    }
+
+    #[test]
+    fn distributed_loads_change_by_type_and_target_and_zero_removes_them() {
+        let got = solid_history(
+            "*STEP, NAME=First\n*STATIC\n*DSLOAD\nTop, P, 5\n*DLOAD\nSolid, BX, 2\n*END STEP\n*STEP, NAME=Second\n*STATIC\n*DSLOAD\nTop, P, 0\n*DLOAD\nSolid, BY, 1\n*END STEP\n",
+        );
+        assert!(got.unknown_all.is_empty(), "{:?}", got.unknown_all);
+        assert_eq!(step_loads(&got, 1), vec![Load::BodyForce { set: "Solid".into(), vector: [2.0, 1.0, 0.0] }]);
+    }
+
+    #[test]
+    fn global_body_force_in_an_axisymmetric_model_stays_unread() {
+        let deck = "*NODE\n1,0,0,0\n2,1,0,0\n3,1,1,0\n4,0,1,0\n*ELEMENT,TYPE=CAX4,ELSET=Ring\n1,1,2,3,4\n*NSET,NSET=Base\n1,2\n*MATERIAL,NAME=Steel\n*ELASTIC\n210000,0.3\n*DENSITY\n1\n*SOLID SECTION,ELSET=Ring,MATERIAL=Steel\n,\n*BOUNDARY\nBase, ENCASTRE\n*STEP, NAME=Loads\n*STATIC\n*DLOAD\nRing, BX, 1\n*END STEP\n";
+        let got = read_analysis_limited(deck, Preset::MKgS, Limits::default()).unwrap();
+        assert!(got.model.steps().is_empty(), "no partial step");
+        assert!(got.unknown.iter().any(|unknown| unknown.keyword == "DLOAD"), "{:?}", got.unknown);
+    }
+
+    #[test]
+    fn zero_spin_in_a_later_step_switches_the_centrifugal_load_off() {
+        let got = solid_history(
+            "*STEP, NAME=Spin\n*STATIC\n*DLOAD\nSolid, CENTRIF, 4, 0, 0, 0, 0, 0, 1\n*END STEP\n*STEP, NAME=Stop\n*STATIC\n*DLOAD\nSolid, CENTRIF, 0, 0, 0, 0, 0, 0, 1\n*END STEP\n",
+        );
+        assert!(got.unknown_all.is_empty(), "{:?}", got.unknown_all);
+        assert_eq!(got.model.steps().len(), 2);
+        assert_eq!(step_loads(&got, 0).len(), 1);
+        assert!(step_loads(&got, 1).is_empty(), "zero spin removes the load");
+    }
+
+    #[test]
+    fn hostile_distributed_rows_stay_unread_without_a_partial_step() {
+        for (label, rows) in [
+            ("pipe pressure", "*DLOAD\nSolid, PI, 1, 0.1"),
+            ("BR load type", "*DLOAD\nSolid, BR, 1"),
+            ("face the element lacks", "*DLOAD\nSolid, P5, 1"),
+            ("pressure without a face", "*DLOAD\nSolid, P, 1"),
+            ("zero gravity direction", "*DLOAD\nSolid, GRAV, 9.81, 0, 0, 0"),
+            ("non-finite gravity", "*DLOAD\nSolid, GRAV, 9.81, 0, 0, NaN"),
+            ("negative spin", "*DLOAD\nSolid, CENTRIF, -4, 0, 0, 0, 0, 0, 1"),
+            ("zero axis", "*DLOAD\nSolid, CENTRIF, 4, 0, 0, 0, 0, 0, 0"),
+            ("duplicate type", "*DLOAD\nSolid, BX, 1\nSolid, BX, 2"),
+            ("duplicate pressure", "*DSLOAD\nTop, P, 1\n*DSLOAD\nTop, P, 2"),
+            ("element label", "*DLOAD\n1, BX, 1"),
+            ("missing value", "*DLOAD\nSolid, BX"),
+            ("extra value", "*DSLOAD\nTop, P, 1, 2"),
+            ("short gravity", "*DLOAD\nSolid, GRAV, 9.81, 0, 0"),
+            ("non-pressure surface load", "*DSLOAD\nTop, TRSHR, 1"),
+            ("surface without faces", "*DSLOAD\nSolid, P, 1"),
+            ("set without elements", "*DLOAD\nBase, BX, 1"),
+            ("missing set", "*DLOAD\nOther, BX, 1"),
+            ("unknown parameter", "*DLOAD, AMPLITUDE=Ramp\nSolid, BX, 1"),
+            ("bad OP", "*DSLOAD, OP=ADD\nTop, P, 1"),
+            ("mixed OP", "*DLOAD, OP=NEW\nSolid, BX, 1\n*DLOAD\nSolid, BY, 1"),
+        ] {
+            let got = solid_history(&format!("*STEP, NAME=S1\n*STATIC\n{rows}\n*END STEP\n"));
+            assert!(got.model.steps().is_empty(), "{label}: {:?}", got.model.steps());
+            assert!(got.model.loads().is_empty(), "{label}: {:?}", got.model.loads());
+            assert!(got.unknown_all.iter().any(|unknown| matches!(unknown.keyword.as_str(), "DLOAD" | "DSLOAD")), "{label}: {:?}", got.unknown_all);
+            assert_model_data_unchanged(&format!("{SOLID_MODEL}*BOUNDARY\nBase, ENCASTRE\n*STEP, NAME=S1\n*STATIC\n{rows}\n*END STEP\n"));
+        }
+    }
+
+    /// `GRAV` takes a direction of any length (Abaqus normalizes it) and, with the element set
+    /// left blank, loads the whole model; `Pn` on a solid's face is a pressure field per element.
+    #[test]
+    fn gravity_directions_are_normalized_blank_sets_load_everything_and_solid_faces_take_pressures() {
+        let got = solid_history("*STEP, NAME=Weight\n*STATIC\n*DLOAD\n, GRAV, 9.81, 0, 0, -2\n*END STEP\n");
+        assert!(got.unknown_all.is_empty(), "{:?}", got.unknown_all);
+        assert_eq!(step_loads(&got, 0), vec![Load::Gravity { acceleration: [0.0, 0.0, -9.81], set: None }]);
+        let got = solid_history("*STEP, NAME=Weight\n*STATIC\n*DLOAD\nSolid, GRAV, 2, 3, 0, 4\n*END STEP\n");
+        let loads = step_loads(&got, 0);
+        let [Load::Gravity { acceleration, set }] = loads.as_slice() else { panic!("{loads:?}") };
+        assert!((acceleration[0] - 1.2).abs() < 1e-15 && acceleration[1] == 0.0 && (acceleration[2] - 1.6).abs() < 1e-15, "{acceleration:?}");
+        assert_eq!(set.as_deref(), Some("Solid"));
+        let got = solid_history("*STEP, NAME=Press\n*STATIC\n*DLOAD\nSolid, P2, 5\n1, P3, 2\n*END STEP\n*STEP, NAME=Off\n*STATIC\n*DLOAD, OP=NEW\n*END STEP\n");
+        assert!(got.unknown_all.is_empty(), "{:?}", got.unknown_all);
+        let loads = step_loads(&got, 0);
+        let [Load::PressureField { faces }] = loads.as_slice() else { panic!("{loads:?}") };
+        let faces: Vec<(u32, u8, f64)> = faces.iter().map(|f| (f.face.element, f.face.face, f.magnitude)).collect();
+        assert_eq!(faces, [(1, 2, 5.0), (1, 3, 2.0)]);
+        assert!(step_loads(&got, 1).is_empty(), "OP=NEW releases the face pressures");
+        // The same face by set and by label in one step is refused.
+        let got = solid_history("*STEP, NAME=Press\n*STATIC\n*DLOAD\nSolid, P2, 5\n1, P2, 2\n*END STEP\n");
+        assert!(got.model.steps().is_empty() && got.warnings.iter().any(|w| w.contains("duplicate")), "{:?}", got.warnings);
+    }
+
+    #[test]
+    fn distributed_loads_have_no_effect_in_a_frequency_step() {
+        let got = solid_history("*STEP, NAME=Modes\n*FREQUENCY\n2\n*DSLOAD\nTop, P, 1\n*END STEP\n");
+        assert!(got.model.steps().is_empty());
+        assert!(got.warnings.iter().any(|warning| warning.contains("no effect in a frequency step")), "{:?}", got.warnings);
     }
 
     #[test]
@@ -2873,5 +3498,245 @@ mod tests {
         assert_eq!(got.model.element(1).map(|e| e.kind), Some(ElementKind::Rod2));
         assert_eq!(got.model.material("Steel").map(|m| m.elastic), Some(Some(Elastic::Isotropic { young: 210000., poisson: 0.3 })));
         assert!(got.model.sections().values().any(|section| matches!(section.kind, SectionKind::Rod { .. })));
+    }
+
+    /// Quad4 plate over [1, 3] x [0, 1] in generalized plane strain about reference point RP (node 900).
+    fn reference_point_plate() -> Model {
+        let mut model = Model::default();
+        for (i, x) in [1.0, 2.0, 3.0].iter().enumerate() {
+            model.set_node(i as u32 + 1, [*x, 0.0, 0.0]).unwrap();
+            model.set_node(i as u32 + 4, [*x, 1.0, 0.0]).unwrap();
+        }
+        model.set_element(1, ElementKind::Quad4, vec![1, 2, 5, 4]).unwrap();
+        model.set_element(2, ElementKind::Quad4, vec![2, 3, 6, 5]).unwrap();
+        model.add_set("all", Set { elements: vec![1, 2], ..Set::default() }).unwrap();
+        model.add_set("left", Set { nodes: vec![1, 4], ..Set::default() }).unwrap();
+        model
+            .add_material(
+                "Steel",
+                Material { elastic: Some(Elastic::Isotropic { young: 210_000.0, poisson: 0.3 }), density: Some(7.85e-9), ..Material::default() },
+            )
+            .unwrap();
+        model.add_reference_point("RP", ReferencePoint { xyz: [2.0, 0.5, 0.0], label: 900 }).unwrap();
+        let kind = SectionKind::GeneralizedPlaneStrain { thickness: 1.0 };
+        let formulation = Formulation::default();
+        model
+            .add_section("plate", Section { set: "all".into(), material: "Steel".into(), kind, formulation, reference_point: Some("RP".into()) })
+            .unwrap();
+        model
+    }
+
+    #[test]
+    fn reference_point_loads_and_conditions_read_back() {
+        let mut model = reference_point_plate();
+        let point = Target::ReferencePoint("RP".into());
+        model.add_boundary_condition("hold", BoundaryCondition::Fixed { target: Target::Set("left".into()) }).unwrap();
+        let fix = BoundaryCondition::Displacement { target: point.clone(), values: [None, None, None, Some(0.0), None, None] };
+        model.add_boundary_condition("rpfix", fix).unwrap();
+        model.add_load("pull", Load::Force { target: point.clone(), vector: [0.0, 0.0, 7.0], distribution: Distribution::Total }).unwrap();
+        model.add_load("bend", Load::Moment { target: point, vector: [3.0, -2.0, 0.0], distribution: Distribution::Total }).unwrap();
+        let mut step = Step::new("Load", Procedure::Static {});
+        step.boundary_conditions.extend(["hold".to_string(), "rpfix".to_string()]);
+        step.loads.extend(["pull".to_string(), "bend".to_string()]);
+        model.add_step(step, None).unwrap();
+        let imported = assert_writer_history_roundtrip("reference point", &model);
+        let imported_step = &imported.model.steps()[0];
+        let on_point = Target::ReferencePoint("RP900".into());
+        let loads: Vec<&Load> = imported_step.loads.iter().filter_map(|name| imported.model.load(name)).collect();
+        assert!(loads.contains(&&Load::Force { target: on_point.clone(), vector: [0.0, 0.0, 7.0], distribution: Distribution::Total }), "{loads:?}");
+        assert!(
+            loads.contains(&&Load::Moment { target: on_point.clone(), vector: [3.0, -2.0, 0.0], distribution: Distribution::Total }),
+            "{loads:?}"
+        );
+        let conditions: Vec<&BoundaryCondition> =
+            imported_step.boundary_conditions.iter().filter_map(|name| imported.model.boundary_conditions().get(name)).collect();
+        let rx_only = BoundaryCondition::Displacement { target: on_point, values: [None, None, None, Some(0.0), None, None] };
+        assert!(conditions.contains(&&rx_only), "{conditions:?}");
+    }
+
+    #[test]
+    fn reference_point_by_node_set_reads_a_point_load() {
+        let deck = "*NODE\n1,1.,0.,0.\n2,2.,0.,0.\n3,2.,1.,0.\n4,1.,1.,0.\n900,1.,0.5,0.\n*ELEMENT,TYPE=CPEG4,ELSET=all\n1,1,2,3,4\n*NSET,NSET=RPSET\n900\n*MATERIAL,NAME=Steel\n*ELASTIC\n210000.,0.3\n*DENSITY\n1\n*SOLID SECTION,ELSET=all,MATERIAL=Steel,REF NODE=RPSET\n2.\n*STEP,NAME=Load\n*STATIC\n*CLOAD\nRPSET,3,5.\n*END STEP\n";
+        let imported = read_analysis_limited(deck, Preset::MKgS, Limits::default()).unwrap();
+        assert!(imported.warnings.is_empty(), "{:?}", imported.warnings);
+        let loads: Vec<&Load> = imported.model.steps()[0].loads.iter().filter_map(|name| imported.model.load(name)).collect();
+        let expected = Load::Force { target: Target::ReferencePoint("RP900".into()), vector: [0.0, 0.0, 5.0], distribution: Distribution::Total };
+        assert_eq!(loads, vec![&expected]);
+    }
+
+    #[test]
+    fn reference_point_rows_never_join_mesh_node_groups() {
+        let deck = "*NODE\n1,1.,0.,0.\n2,2.,0.,0.\n3,2.,1.,0.\n4,1.,1.,0.\n900,1.,0.5,0.\n*ELEMENT,TYPE=CPEG4,ELSET=all\n1,1,2,3,4\n*MATERIAL,NAME=Steel\n*ELASTIC\n210000.,0.3\n*DENSITY\n1\n*SOLID SECTION,ELSET=all,MATERIAL=Steel,REF NODE=900\n2.\n*STEP,NAME=Load\n*STATIC\n*CLOAD\n1,1,2.\n900,1,2.\n*END STEP\n";
+        let imported = read_analysis_limited(deck, Preset::MKgS, Limits::default()).unwrap();
+        assert!(imported.warnings.is_empty(), "{:?}", imported.warnings);
+        let loads: Vec<&Load> = imported.model.steps()[0].loads.iter().filter_map(|name| imported.model.load(name)).collect();
+        assert_eq!(loads.len(), 2, "{loads:?}");
+        let on_point = loads.iter().filter(|load| matches!(load, Load::Force { target: Target::ReferencePoint(_), .. })).count();
+        let on_set = loads.iter().filter(|load| matches!(load, Load::Force { target: Target::Set(_), .. })).count();
+        assert_eq!((on_point, on_set), (1, 1), "{loads:?}");
+    }
+
+    #[test]
+    fn symmetry_on_a_reference_point_stays_unread() {
+        let deck = "*NODE\n1,1.,0.,0.\n2,2.,0.,0.\n3,2.,1.,0.\n4,1.,1.,0.\n900,1.,0.5,0.\n*ELEMENT,TYPE=CPEG4,ELSET=all\n1,1,2,3,4\n*MATERIAL,NAME=Steel\n*ELASTIC\n210000.,0.3\n*DENSITY\n1\n*SOLID SECTION,ELSET=all,MATERIAL=Steel,REF NODE=900\n2.\n*STEP,NAME=Sym\n*STATIC\n*BOUNDARY\n900,XSYMM\n*END STEP\n";
+        let imported = read_analysis_limited(deck, Preset::MKgS, Limits::default()).unwrap();
+        assert!(imported.model.steps().is_empty());
+        assert!(imported.unknown_all.iter().any(|unknown| unknown.keyword == "BOUNDARY"), "{:?}", imported.unknown_all);
+        assert!(imported.warnings.iter().any(|warning| warning.contains("reference point")), "{:?}", imported.warnings);
+    }
+
+    /// A frequency step's label row and one-node-set row on the same reference point both stay, each with its value.
+    #[test]
+    fn reference_point_rows_keep_their_own_values_in_a_frequency_step() {
+        let model = "*NODE\n1, 0., 0.\n2, 2., 0.\n3, 2., 1.\n4, 0., 1.\n*NODE\n900, 1., 0.5, 0.\n*NSET, NSET=RPSET\n900\n*ELEMENT, TYPE=CPEG4, ELSET=all\n1, 1, 2, 3, 4\n*MATERIAL, NAME=Steel\n*ELASTIC\n210000., 0.3\n*DENSITY\n7.85e-9\n*SOLID SECTION, ELSET=all, MATERIAL=Steel, REF NODE=RPSET\n1.\n";
+        let deck = format!("{model}*STEP, NAME=Modes\n*FREQUENCY\n2\n*BOUNDARY\n900, 4, 4, 0.5\nRPSET, 4, 4, 0\n*END STEP\n");
+        let got = read_analysis_limited(&deck, Preset::MKgS, Limits::default()).unwrap();
+        assert_eq!(got.model.steps().len(), 1, "{:?}", got.warnings);
+        let values: Vec<_> = got.model.steps()[0]
+            .boundary_conditions
+            .iter()
+            .filter_map(|name| got.model.boundary_condition(name))
+            .filter_map(|boundary| match boundary {
+                BoundaryCondition::Displacement { target: Target::ReferencePoint(_), values } => Some(values[3]),
+                _ => None,
+            })
+            .collect();
+        assert!(values.contains(&Some(0.5)) && values.contains(&Some(0.0)), "{values:?}");
+    }
+
+    #[test]
+    fn wider_node_set_holding_reference_point_reaches_both_mesh_and_point() {
+        let model = "*NODE\n1, 0., 0.\n2, 2., 0.\n3, 2., 1.\n4, 0., 1.\n*NODE\n900, 1., 0.5, 0.\n*NSET, NSET=NALL\n1, 2, 3, 4, 900\n*ELEMENT, TYPE=CPEG4, ELSET=all\n1, 1, 2, 3, 4\n*MATERIAL, NAME=Steel\n*ELASTIC\n210000., 0.3\n*DENSITY\n1\n*SOLID SECTION, ELSET=all, MATERIAL=Steel, REF NODE=900\n2.\n";
+        let deck =
+            format!("{model}*STEP, NAME=Load\n*STATIC\n*BOUNDARY\nNALL, 1, 1, 0.\nNALL, 3, 3, 0.25\n*CLOAD\nNALL, 3, 5.\nNALL, 4, 2.\n*END STEP\n");
+        let got = read_analysis_limited(&deck, Preset::MKgS, Limits::default()).unwrap();
+        assert!(got.warnings.is_empty(), "{:?}", got.warnings);
+        assert_eq!(got.model.set("NALL").map(|s| s.nodes.clone()), Some(vec![1, 2, 3, 4]));
+        let step = &got.model.steps()[0];
+        let bcs: Vec<&BoundaryCondition> = step.boundary_conditions.iter().filter_map(|n| got.model.boundary_condition(n)).collect();
+        let mesh_vals = [Some(0.0), None, None, None, None, None];
+        let point_vals = [None, None, Some(0.25), None, None, None];
+        assert!(bcs.contains(&&BoundaryCondition::Displacement { target: Target::Set("NALL".into()), values: mesh_vals }), "{bcs:?}");
+        assert!(bcs.contains(&&BoundaryCondition::Displacement { target: Target::ReferencePoint("RP900".into()), values: point_vals }), "{bcs:?}");
+        // Directions 3-5 reach the point only; none of them becomes a load on the mesh nodes.
+        let loads: Vec<&Load> = step.loads.iter().filter_map(|n| got.model.load(n)).collect();
+        let force = Load::Force { target: Target::ReferencePoint("RP900".into()), vector: [0.0, 0.0, 5.0], distribution: Distribution::Total };
+        let moment = Load::Moment { target: Target::ReferencePoint("RP900".into()), vector: [2.0, 0.0, 0.0], distribution: Distribution::Total };
+        assert_eq!(loads, vec![&force, &moment]);
+
+        // Nonzero boundary conflict between NALL (via its reference node) and 900 directly stays unread.
+        let conflict = format!("{model}*STEP, NAME=Bad\n*STATIC\n*BOUNDARY\nNALL, 3, 3, 0.25\n900, 3, 3, 0.5\n*END STEP\n");
+        let bad = read_analysis_limited(&conflict, Preset::MKgS, Limits::default()).unwrap();
+        assert!(bad.model.steps().is_empty());
+        assert!(bad.warnings.iter().any(|w| w.contains("overlap")), "{:?}", bad.warnings);
+    }
+
+    /// An axisymmetric shell: two SAX1 meridians at r = 2 over z ∈ [0, 1], the base held.
+    fn axisymmetric_shell() -> Model {
+        let mut m = Model::default();
+        for (l, xyz) in [(1, [2.0, 0.0, 0.0]), (2, [2.0, 0.5, 0.0]), (3, [2.0, 1.0, 0.0])] {
+            m.set_node(l, xyz).unwrap();
+        }
+        m.set_element(1, ElementKind::Beam2, vec![1, 2]).unwrap();
+        m.set_element(2, ElementKind::Beam2, vec![2, 3]).unwrap();
+        m.add_set("shell", Set { elements: vec![1, 2], ..Set::default() }).unwrap();
+        m.add_set("root", Set { nodes: vec![1], ..Set::default() }).unwrap();
+        m.add_set("wall", Set { edges: vec![ElementEdge { element: 1, edge: 1 }, ElementEdge { element: 2, edge: 1 }], ..Set::default() }).unwrap();
+        m.add_set("upper", Set { edges: vec![ElementEdge { element: 2, edge: 1 }], ..Set::default() }).unwrap();
+        m.add_material("Steel", Material { elastic: Some(Elastic::Isotropic { young: 2.1e11, poisson: 0.3 }), ..Material::default() }).unwrap();
+        let section = Section {
+            set: "shell".into(),
+            material: "Steel".into(),
+            kind: SectionKind::AxisymmetricShell { thickness: 0.01 },
+            formulation: Formulation::default(),
+            reference_point: None,
+        };
+        m.add_section("shell", section).unwrap();
+        m.add_boundary_condition("hold", BoundaryCondition::Fixed { target: Target::Set("root".into()) }).unwrap();
+        m
+    }
+
+    /// The writer's axisymmetric shell pressures (`*DLOAD` P per element, a sign each way, changed between steps) read back on the same edges with the same signed magnitudes.
+    #[test]
+    fn axisymmetric_shell_element_pressures_round_trip() {
+        let mut m = axisymmetric_shell();
+        m.add_load("inner", Load::Pressure { set: "wall".into(), magnitude: 5.0 }).unwrap();
+        m.add_load("outer", Load::Pressure { set: "upper".into(), magnitude: -3.0 }).unwrap();
+        roundtrip_step(&mut m, "Both", &["hold"], &["inner", "outer"]);
+        roundtrip_step(&mut m, "Inner", &["hold"], &["inner"]);
+        let read = assert_writer_history_roundtrip("axisymmetric shell pressures", &m);
+        let signatures = roundtrip_load_signatures(&read.model, &read.model.steps()[0].loads);
+        assert_eq!(signatures, BTreeSet::from(["pressure:1:1:5.0".to_string(), "pressure:2:1:2.0".to_string()]));
+    }
+
+    /// A deck of one CPE4, CPEG3 (with its reference node) and CPE8 with a `*DLOAD` row in place of `LOAD`.
+    fn plane_pressure_deck(load: &str) -> String {
+        format!(
+            "*NODE\n1, 0., 0.\n2, 1., 0.\n3, 1., 1.\n4, 0., 1.\n5, 2., 0.\n6, 2., 1.\n7, 3., 0.\n8, 3., 1.\n9, 2.5, 0.\n10, 3., 0.5\n11, 2.5, 1.\n12, 2., 0.5\n*NODE\n900, 1.5, 0.5, 0.\n*ELEMENT, TYPE=CPE4, ELSET=quad\n1, 1, 2, 3, 4\n*ELEMENT, TYPE=CPEG3, ELSET=tri\n2, 2, 5, 3\n*ELEMENT, TYPE=CPE8, ELSET=quad8\n3, 5, 7, 8, 6, 9, 10, 11, 12\n*ELEMENT, TYPE=T2D2, ELSET=bar\n4, 1, 4\n*NSET, NSET=base\n1, 2, 5, 7, 9\n*MATERIAL, NAME=Steel\n*ELASTIC\n210000., 0.3\n*SOLID SECTION, ELSET=quad, MATERIAL=Steel\n1.\n*SOLID SECTION, ELSET=tri, MATERIAL=Steel, REF NODE=900\n1.\n*SOLID SECTION, ELSET=quad8, MATERIAL=Steel\n1.\n*STEP\n*STATIC\n*BOUNDARY\nbase, ENCASTRE\n*DLOAD\n{load}\n*END STEP\n"
+        )
+    }
+
+    /// `Pn` on 2D continua (CPE4 by set, CPEG3 and CPE8 by label) is a pressure on edge n with the deck's sign; rows the model cannot mean the same stay unread with a warning.
+    #[test]
+    fn plane_element_face_pressures_read_on_their_edge() {
+        for (row, edge) in [("quad, P3, 2.5", (1, 3)), ("2, P3, 2.5", (2, 3)), ("3, P2, -2.5", (3, 2))] {
+            let got = read_analysis_limited(&plane_pressure_deck(row), Preset::MKgS, Limits::default()).unwrap();
+            // The truss (element 4) has no section on purpose: it is the element-without-section row below.
+            assert!(got.warnings.iter().all(|w| w.contains("have no section")), "{row}: {:?}", got.warnings);
+            let signatures = roundtrip_load_signatures(&got.model, &got.model.steps()[0].loads);
+            let sign = if row.contains('-') { "-2.5" } else { "2.5" };
+            assert_eq!(signatures, BTreeSet::from([format!("pressure:{}:{}:{sign}", edge.0, edge.1)]), "{row}");
+        }
+        for (row, why) in [
+            ("quad, P, 2.5", "only P on axisymmetric shells"),
+            ("2, P4, 2.5", "only P on axisymmetric shells"),
+            ("4, P1, 2.5", "only P on axisymmetric shells"),
+            ("quad, P5, 2.5", "load type P5"),
+            ("quad, BR, 2.5", "load type BR"),
+            ("99, P1, 2.5", "missing element 99"),
+            ("nowhere, P1, 2.5", "missing element set"),
+            ("quad, P1, 2.5\nquad, P1, 3.5", "duplicate"),
+        ] {
+            let got = read_analysis_limited(&plane_pressure_deck(row), Preset::MKgS, Limits::default()).unwrap();
+            assert!(got.model.steps().is_empty(), "{row}");
+            assert!(got.warnings.iter().any(|w| w.contains(why)), "{row}: {:?}", got.warnings);
+            assert!(got.model.loads().is_empty() && !got.model.sets().keys().any(|name| name.starts_with("InpAnalysis")), "{row}: nothing staged");
+        }
+        // A `GRAV` row on a plane element set is read as gravity.
+        let got = read_analysis_limited(&plane_pressure_deck("quad, GRAV, 9.81, 0, -1, 0"), Preset::MKgS, Limits::default()).unwrap();
+        assert_eq!(got.model.steps().len(), 1, "{:?}", got.warnings);
+        let loads: Vec<_> = got.model.steps()[0].loads.iter().filter_map(|name| got.model.load(name)).cloned().collect();
+        assert_eq!(loads, vec![Load::Gravity { acceleration: [0.0, -9.81, 0.0], set: Some("quad".into()) }]);
+        // A zero pressure on its first appearance is no load and stages no set.
+        let got = read_analysis_limited(&plane_pressure_deck("quad, P3, 0."), Preset::MKgS, Limits::default()).unwrap();
+        assert_eq!(got.model.steps().len(), 1);
+        assert!(got.model.loads().is_empty() && !got.model.sets().keys().any(|name| name.starts_with("InpAnalysis")));
+        // A frequency step takes no pressure.
+        let frequency = plane_pressure_deck("quad, P3, 2.5").replace("*STATIC", "*FREQUENCY\n2");
+        let got = read_analysis_limited(&frequency, Preset::MKgS, Limits::default()).unwrap();
+        assert!(got.model.steps().is_empty() && got.warnings.iter().any(|w| w.contains("frequency")), "{:?}", got.warnings);
+    }
+
+    /// Hostile `*DLOAD` rows never panic: odd field counts, non-numbers, huge labels and empty targets are errors or unread steps.
+    #[test]
+    fn hostile_element_pressure_rows_never_panic() {
+        for row in [
+            "",
+            ",",
+            "quad",
+            "quad, P3",
+            "quad, P3, x",
+            "quad, P3, nan",
+            "quad, P3, 1e400",
+            "0, P1, 1",
+            "4294967295, P1, 1",
+            "quad, P0, 1",
+            "quad, P99999, 1",
+            "quad, p3, 1, 2",
+        ] {
+            let deck = plane_pressure_deck(row);
+            let outcome = catch_unwind(AssertUnwindSafe(|| read_analysis_limited(&deck, Preset::MKgS, Limits::default())));
+            assert!(outcome.is_ok(), "{row:?} panicked");
+        }
     }
 }

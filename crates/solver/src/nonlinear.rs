@@ -31,12 +31,12 @@
 //!   for the solution of nonlinear finite element equations*, CMAME 22:59–85, 1980);
 //!
 //! or when the force residual is a thousandth of its tolerance (round-off: no correction can
-//! improve it). With path-dependent materials, an increment that starts within the force
-//! tolerance (a predictor that already solved it) waives the energy criterion, whose reference
-//! would be round-off.
+//! improve it). An increment that starts within the force tolerance (a predictor that already
+//! solved it) waives the energy criterion, whose reference would be round-off.
 //!
-//! **Norms by kind of freedom.** Rotations (today those of coupled reference points; shells and
-//! beams are refused) are radians and their residuals moments, so neither shares a norm with the
+//! **Norms by kind of freedom.** Rotations (those of reference points: coupled ones, and a
+//! generalized plane strain section's Rx and Ry, whose Uz is a translation; shells and beams are
+//! refused) are radians and their residuals moments, so neither shares a norm with the
 //! translations (metres, newtons): a mixed norm would change with the unit system and with the
 //! part's size, since a moment scales as a force times a length and a rotation not at all. Each
 //! kind is measured against its own scale, as the field-by-field checks of nonlinear finite
@@ -75,8 +75,10 @@
 //! result reports the skew part's size relative to the load stiffness when it is not small.
 //!
 //! **Elements.** Solids (tet4, tet10, wedge6, hex8, hex20 full and reduced, hybrid hex8, hex20
-//! and tet10, incompatible-mode hex8) and 2D plane strain and axisymmetric elements (quad4 with
-//! incompatible modes too), total Lagrangian ([`fieldcraft_fem::finite`]); without nonlinear
+//! and tet10, incompatible-mode hex8) and 2D plane strain, generalized plane strain and axisymmetric
+//! elements (quad4 with incompatible modes too), total Lagrangian ([`fieldcraft_fem::finite`]),
+//! a generalized plane strain section's reference point (w, θx, θy) being unknowns of the Newton
+//! system; pressure and contact on such a section are refused with nonlinear geometry; without nonlinear
 //! geometry an element of a plastic material takes the same loops with small strain, and an
 //! elastic one its linear stiffness (K u). Incompatible-mode elements keep their enhanced modes
 //! after the material history and solve them element by element at every evaluation, so the
@@ -102,7 +104,14 @@
 //! the full tensor return in Lagrangian logarithmic strain space; damage, erosion and adiabatic
 //! heating act in explicit dynamics only, with a warning. Results add the equivalent plastic
 //! strain at the integration points.
-//! Couplings stay the linear (small-rotation) constraints of the linear solver, with a warning.
+//!
+//! **Finite-rotation kinematic couplings** ([`coupling`]): with nonlinear geometry, kinematically
+//! coupled reference points follow finite `SO(3)` rigid-body kinematics (Simo & Vu-Quoc 1986;
+//! Crisfield 1997, ch. 16), `x_s = X_r + u_r + Q_r (X_s − X_r)`, with Rodrigues exponential-map
+//! updates, committed `SO(3)` rotation states restored on cutbacks, spatial moments balancing
+//! nodal resultants in the current configuration, and the exact coupling geometric stiffness
+//! (symmetric part in `K_T` and rank-3 skew part via Woodbury). Without nonlinear geometry,
+//! couplings keep their linear small-rotation form.
 //!
 //! **Contact** ([`crate::contact`]): the model's contact pairs add their mortar forces to the
 //! internal forces and their consistent tangent to the stiffness, whose pattern takes the blocks
@@ -116,11 +125,13 @@
 //! Element forces and tangents are computed in parallel and added in label order, so results are
 //! the same bit for bit on any number of threads.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use fieldcraft_fem::constitutive::MaterialModel;
 use fieldcraft_fem::dense::Matrix;
-use fieldcraft_fem::element::{Extrapolation, extrapolation};
+use fieldcraft_fem::element::{Extrapolation, ThermalStrain, extrapolation};
 use fieldcraft_fem::finite::{Kinematics, Temperature};
-use fieldcraft_fem::plane::Theory;
+use fieldcraft_fem::plane::GENERALIZED_DOFS;
 use fieldcraft_fem::quadrature::Rule;
 use fieldcraft_fem::{DofKind, DofSet, ElementType, PointStress, face, von_mises};
 use fieldcraft_model::fluid_zones::curve_value;
@@ -133,19 +144,22 @@ use serde::Serialize;
 
 use crate::analysis::factor_symmetric;
 use crate::analysis::{
-    ElementStress, GRAIN, PointResult, ROUND, Setup, StaticResult, Stats, budget, factor_error, factor_raw, ignored_dashpots, pattern, reduction,
-    split,
+    ElementStress, GRAIN, PointResult, ROUND, Setup, StaticResult, Stats, budget, factor_error, factor_raw, ignored_dashpots, pattern,
+    reduction_from, split,
 };
 use crate::cholesky::FactorError;
 use crate::constraints::Reduction;
 use crate::contact::{self, ContactResult, Interface};
 use crate::ldlt::{Kind, Symmetric};
-use crate::sparse::{Csr, NodeGraph, add_block, add_entry};
-use crate::system::{Mesh, add_element_thermal_loads, loads, temperature_loads, translation_block, translations};
+use crate::sparse::{Csr, ElementMatrix, NodeGraph, Scatter, add_block, add_entry};
+use crate::system::{Elem, Mesh, add_element_thermal_loads, loads, temperature_loads, translation_block, translations};
 use crate::{Error, Limits, Result};
 
 #[cfg(test)]
 mod band_tests;
+mod coupling;
+
+use coupling::{CouplingState, FiniteCouplings, TangentPrep};
 
 /// One Newton iteration of an increment.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, serde::Deserialize)]
@@ -221,6 +235,14 @@ pub struct CriticalPoint {
     pub negative_after: usize,
 }
 
+/// The motion and reaction of a reference point at the end of an increment: translations then
+/// rotations, forces then moments, as [`crate::analysis::PointResult`].
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PointFrame {
+    pub displacement: [f64; 6],
+    pub reaction: [f64; 6],
+}
+
 /// The displacements, reactions, stresses and contact state at the end of a converged increment.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Frame {
@@ -231,6 +253,10 @@ pub struct Frame {
     /// force), by index; nodes left out carry none. Sparse: only supported or prescribed nodes
     /// appear, so a frame costs little beyond its displacements.
     pub reaction: Vec<(usize, [f64; 3])>,
+    /// The reference points' motion and reaction, in [`StaticResult::reference_points`] order;
+    /// empty without reference points.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reference_points: Vec<PointFrame>,
     /// The stress at the increment's converged and committed state, averaged at the nodes as
     /// [`StaticResult::stress`] is (Cauchy stresses), per node in [`StaticResult::nodes`] order;
     /// empty when the step's output does not request stress or once the step's frames hold
@@ -262,17 +288,43 @@ impl Frame {
     }
 }
 
+/// Converged state at the end of a nonlinear static step, carried into any step that continues
+/// from it.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, serde::Deserialize)]
+pub struct EndState {
+    /// Total displacements over all mesh and reference-point degrees of freedom.
+    pub u: Vec<f64>,
+    /// Committed material history (and incompatible modes) per element.
+    pub committed: Vec<Vec<f64>>,
+    /// Committed contact state per contact interface.
+    pub contact: Vec<contact::Committed>,
+    /// Total external forces at the end of the step (dead + scheduled + follower).
+    pub external: Vec<f64>,
+    /// Dead and scheduled load forces only at the end of the step (without follower pressures;
+    /// includes linear-element thermal dead loads).
+    pub dead_external: Vec<f64>,
+    /// Total internal forces at the end of the step.
+    pub internal: Vec<f64>,
+    /// Active follower pressure magnitudes at the end of the step, by load name.
+    pub follower_mags: BTreeMap<String, f64>,
+    /// End-of-step nodal temperature representation `(weight_of_t_ref, offset)` per mesh node
+    /// (`None` when no temperature field has acted in the chain).
+    pub temperatures: Option<(Vec<f64>, Vec<f64>)>,
+}
+
 /// The increments of a nonlinear static step and the displacements after each converged one.
 #[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 pub struct History {
     pub increments: Vec<Increment>,
-    /// The undeformed state (load factor 0), then one per converged increment while they fit
+    /// The starting state (load factor 0), then one per converged increment while they fit
     /// [`MAX_FRAME_VALUES`].
     pub frames: Vec<Frame>,
     /// Newton iterations over the step.
     pub iterations: usize,
     /// Arc-length steps: where the tangent's inertia changes along the path.
     pub critical_points: Vec<CriticalPoint>,
+    /// End state for continuing subsequent nonlinear static steps.
+    pub end_state: EndState,
 }
 
 impl History {
@@ -319,11 +371,13 @@ const NOTABLE_ASYMMETRY: f64 = 1e-6; // unit-factors: a ratio of norms
 
 /// A pressure on element faces (or 2D edges) that follows the deformation.
 struct Follower {
+    name: String,
     element: u32,
     /// Layout slots of the face's nodes, and their reference positions.
     nodes: Vec<usize>,
     xyz: Vec<[f64; 3]>,
-    magnitude: f64,
+    start_magnitude: f64,
+    end_magnitude: f64,
     /// The out-of-plane extent of a 2D edge; `None` for a solid face.
     extent: Option<Extent>,
     /// The translations of its nodes (x, y, z, or x, y per node).
@@ -333,9 +387,21 @@ struct Follower {
 /// Everything an evaluation of the out-of-balance forces needs.
 struct Problem<'a> {
     mesh: &'a Mesh,
-    red: &'a Reduction,
+    red: Reduction,
+    couplings: FiniteCouplings,
+    /// Starting total displacements at step fraction 0 (empty when starting undeformed).
+    u0: Vec<f64>,
+    /// Initial committed material history at step fraction 0.
+    committed0: Vec<Vec<f64>>,
+    /// Initial committed contact state at step fraction 0.
+    contact0: Vec<contact::Committed>,
+    /// Dead loads at λ = 0 (from the predecessor's end state; zeros when starting undeformed).
+    dead_start: Vec<f64>,
     /// Dead loads at λ = 1.
-    dead: Vec<f64>,
+    dead_end: Vec<f64>,
+    /// Out-of-balance forces from the predecessor step restricted to this step's free equations
+    /// (`T_fᵀ (f_int0 − f_ext0)`), ramped down as `(1 − λ)` when boundary conditions are removed.
+    released_free: Vec<f64>,
     /// The dead loads with their own load path: their nonzero forces at factor 1.
     scheduled: Vec<Scheduled>,
     followers: Vec<Follower>,
@@ -348,6 +414,8 @@ struct Problem<'a> {
     element_kinds: Vec<DofSet>,
     /// Each element's material model.
     materials: Vec<MaterialModel>,
+    /// Predecessor's nodal temperature state `(weight_of_t_ref, offset)` at λ = 0, if any.
+    prev_temps: Option<(Vec<f64>, Vec<f64>)>,
     /// The step's temperature field at λ = 1, per mesh node (`None` where the field leaves a
     /// node at its material's reference temperature); `None` without one.
     field: Option<Vec<Option<f64>>>,
@@ -440,7 +508,53 @@ fn free_residual(red: &Reduction, e: &Evaluation) -> Vec<f64> {
     red.restrict(&r)
 }
 
+/// Trial or converged state over the free equations and coupled reference-point rotations.
+#[derive(Clone)]
+struct NonlinearState {
+    q: Vec<f64>,
+    couplings: CouplingState,
+}
+
 impl Problem<'_> {
+    /// Total displacements from `state` at step load factor `lambda`, on top of the starting
+    /// displacements of a continued step.
+    fn expand_state(&self, state: &NonlinearState, lambda: f64) -> Vec<f64> {
+        let mut u = self.couplings.expand(&state.couplings, &self.red, &state.q, lambda);
+        for (x, x0) in u.iter_mut().zip(&self.u0) {
+            *x += *x0;
+        }
+        u
+    }
+
+    /// The displacements the step starts from: the predecessor's, or zero.
+    fn start_displacement(&self) -> Vec<f64> {
+        if self.u0.is_empty() { vec![0.0; self.mesh.dofs()] } else { self.u0.clone() }
+    }
+
+    /// The out-of-balance forces over the free equations at load factor `lambda`, including the
+    /// relaxing reaction of any boundary conditions removed from a predecessor step.
+    fn free_residual_at(&self, e: &Evaluation, lambda: f64) -> Vec<f64> {
+        let mut out = free_residual(&self.red, e);
+        let scale = 1.0 - lambda;
+        for (x, rf) in out.iter_mut().zip(&self.released_free) {
+            *x += scale * *rf;
+        }
+        out
+    }
+
+    fn advance_state(&self, state: &NonlinearState, dq: &[f64], s: f64, lambda: f64) -> NonlinearState {
+        NonlinearState {
+            q: state.q.iter().zip(dq).map(|(a, b)| a + s * b).collect(),
+            couplings: self.couplings.advance(&state.couplings, &self.red, dq, s, lambda),
+        }
+    }
+
+    fn diff_state(&self, from: &NonlinearState, to: &NonlinearState) -> Vec<f64> {
+        let mut dq: Vec<f64> = to.q.iter().zip(&from.q).map(|(a, b)| a - b).collect();
+        self.couplings.diff_rotations(&from.couplings, &to.couplings, &self.red, &mut dq);
+        dq
+    }
+
     /// Nodal displacements of an element (3 per node for solids, 2 for 2D elements).
     fn element_vector(&self, e: usize, u: &[f64]) -> Vec<f64> {
         self.element_dofs.get(e).map(|dofs| dofs.iter().map(|d| u.get(*d).copied().unwrap_or(0.0)).collect()).unwrap_or_default()
@@ -452,12 +566,15 @@ impl Problem<'_> {
         if self.finite { Some(Kinematics::Finite) } else { self.materials.get(e).filter(|m| m.is_path_dependent()).map(|_| Kinematics::Small) }
     }
 
-    /// The temperatures of element `e` at load factor λ, which ramps them from the reference
-    /// temperature to the field's (J2 Johnson–Cook softening and thermal strain): the
-    /// material's expansion and reference temperature, or no expansion from the Johnson–Cook
-    /// room temperature; `None` without a field or for a material neither affects.
+    /// The temperatures of element `e` at load factor λ, interpolating from the predecessor's
+    /// end temperatures (the reference temperature without one) to the step's field (J2
+    /// Johnson–Cook softening and thermal strain): the material's expansion and reference
+    /// temperature, or no expansion from the Johnson–Cook room temperature; `None` without a
+    /// field (or predecessor temperatures) or for a material neither affects.
     fn temperature(&self, e: usize, lambda: f64) -> Option<Temperature> {
-        let field = self.field.as_ref()?;
+        if self.field.is_none() && self.prev_temps.is_none() {
+            return None;
+        }
         let el = self.mesh.elements.get(e)?;
         let softens = el.plastic.as_ref().is_some_and(|j2| j2.is_temperature_dependent());
         let (alpha, reference) = match el.expansion {
@@ -465,9 +582,46 @@ impl Problem<'_> {
             None if softens => ([0.0; 3], el.plastic.as_ref().map_or(0.0, |j2| j2.initial_temperature())),
             None => return None,
         };
-        let nodal: Vec<f64> =
-            el.nodes.iter().map(|n| field.get(*n).copied().flatten().map_or(reference, |t| reference + lambda * (t - reference))).collect();
+        let nodal: Vec<f64> = el
+            .nodes
+            .iter()
+            .map(|n| {
+                let start = match &self.prev_temps {
+                    Some((w, o)) => w.get(*n).copied().unwrap_or(1.0) * reference + o.get(*n).copied().unwrap_or(0.0),
+                    None => reference,
+                };
+                let end = self.field.as_ref().and_then(|f| f.get(*n).copied().flatten()).unwrap_or(reference);
+                (1.0 - lambda) * start + lambda * end
+            })
+            .collect();
         (softens || nodal.iter().any(|t| *t != reference)).then_some(Temperature { alpha, reference, nodal })
+    }
+
+    /// End-of-step nodal temperature representation `(weight_of_t_ref, offset)` at final `lambda`.
+    fn end_temperatures(&self, lambda: f64) -> Option<(Vec<f64>, Vec<f64>)> {
+        if self.prev_temps.is_none() && self.field.is_none() {
+            return None;
+        }
+        let n = self.mesh.labels.len();
+        let mut weights = Vec::with_capacity(n);
+        let mut offsets = Vec::with_capacity(n);
+        for i in 0..n {
+            let (w0, o0) = match &self.prev_temps {
+                Some((w, o)) => (w.get(i).copied().unwrap_or(1.0), o.get(i).copied().unwrap_or(0.0)),
+                None => (1.0, 0.0),
+            };
+            let (w1, o1) = match self.field.as_ref().and_then(|f| f.get(i).copied().flatten()) {
+                Some(t) => (0.0, t),
+                None => (1.0, 0.0),
+            };
+            weights.push((1.0 - lambda) * w0 + lambda * w1);
+            offsets.push((1.0 - lambda) * o0 + lambda * o1);
+        }
+        // Every node at its material's reference temperature again: no temperature state to carry.
+        if weights.iter().all(|w| *w == 1.0) && offsets.iter().all(|o| *o == 0.0) {
+            return None;
+        }
+        Some((weights, offsets))
     }
 
     /// Internal forces and the tangent of element `e` at displacements `u` (all degrees of
@@ -484,16 +638,17 @@ impl Problem<'_> {
         };
         let material = self.materials.get(e).ok_or_else(|| Error::Internal("element material".into()))?;
         let mut updated = committed.to_vec();
-        let r = kernel.nonlinear(material, &ue, kin, self.temperature(e, lambda).as_ref(), committed, &mut updated, tangent).map_err(at)?;
+        let (nodal, reference) = split_reference(el, &ue);
+        let r =
+            kernel.nonlinear(material, nodal, reference, kin, self.temperature(e, lambda).as_ref(), committed, &mut updated, tangent).map_err(at)?;
         Ok((r.force, r.tangent, updated))
     }
 
-    /// The forces of a follower pressure at λ (on [`Follower::dofs`]) and its load stiffness
-    /// (full, not symmetric).
-    fn follower(&self, f: &Follower, u: &[f64], lambda: f64) -> Result<(Vec<f64>, Vec<f64>)> {
+    /// The forces of a follower pressure at pressure `p` (on [`Follower::dofs`]) and its load
+    /// stiffness (full, not symmetric).
+    fn follower_at(&self, f: &Follower, u: &[f64], p: f64) -> Result<(Vec<f64>, Vec<f64>)> {
         let at = |err| Error::element(f.element, err);
         let ue: Vec<f64> = f.dofs.iter().map(|d| u.get(*d).copied().unwrap_or(0.0)).collect();
-        let p = lambda * f.magnitude;
         let (force, k) = match f.extent {
             None => {
                 let (force, k) = face::follower_pressure(&f.xyz, ue.as_chunks::<3>().0, p).map_err(at)?;
@@ -505,6 +660,28 @@ impl Problem<'_> {
             }
         };
         Ok((force, k))
+    }
+
+    /// The forces of a follower pressure at λ (on [`Follower::dofs`]) and its load stiffness
+    /// (full, not symmetric).
+    fn follower(&self, f: &Follower, u: &[f64], lambda: f64) -> Result<(Vec<f64>, Vec<f64>)> {
+        let p = (1.0 - lambda) * f.start_magnitude + lambda * f.end_magnitude;
+        self.follower_at(f, u, p)
+    }
+
+    /// Dead and scheduled load vector at load factor λ (without follower pressures).
+    fn evaluate_dead(&self, lambda: f64) -> Vec<f64> {
+        let mut external: Vec<f64> = self.dead_start.iter().zip(&self.dead_end).map(|(a, b)| (1.0 - lambda) * a + lambda * b).collect();
+        // With scheduled loads the step has no load path of its own, so λ is the step fraction.
+        for s in &self.scheduled {
+            let factor = curve_value(&s.path, lambda);
+            for (d, v) in &s.force {
+                if let Some(x) = external.get_mut(*d) {
+                    *x += factor * v;
+                }
+            }
+        }
+        external
     }
 
     /// The forces at displacements `u` and load factor λ, and the tangent (symmetric part of the
@@ -547,25 +724,48 @@ impl Problem<'_> {
             }
         }
         let mut history = Vec::with_capacity(self.mesh.elements.len());
+        let mut scatter = k.as_ref().map(|_| Scatter::new(layout.slots()));
         for round in parallel::blocks(self.mesh.elements.len(), ROUND) {
             let start = round.start;
-            let computed = parallel::map_grained(round.len(), GRAIN, |i| {
+            let computed: Vec<_> = parallel::map_grained(round.len(), GRAIN, |i| {
                 self.element(start + i, u, lambda, tangent, committed.get(start + i).map(Vec::as_slice).unwrap_or_default())
-            });
-            for (i, c) in computed.into_iter().enumerate() {
-                let (f, ke, updated) = c?;
+            })
+            .into_iter()
+            .collect::<Result<_>>()?;
+            let mut tangents = Vec::with_capacity(if k.is_some() { computed.len() } else { 0 });
+            for (i, (f, ke, updated)) in computed.into_iter().enumerate() {
                 history.push(updated);
                 let e = start + i;
-                let el = self.mesh.elements.get(e).ok_or_else(|| Error::Internal("element index".into()))?;
+                if self.mesh.elements.get(e).is_none() {
+                    return Err(Error::Internal("element index".into()));
+                }
                 for (d, v) in self.element_dofs.get(e).into_iter().flatten().zip(&f) {
                     if let Some(x) = internal.get_mut(*d) {
                         *x += v;
                     }
                 }
-                if let (Some(k), Some(ke)) = (k.as_mut(), ke) {
-                    let kinds = self.element_kinds.get(e).copied().ok_or_else(|| Error::Internal("element kinds".into()))?;
-                    add_block(k, layout, &el.nodes, kinds, &ke.data)?;
+                if let Some(ke) = ke {
+                    tangents.push((e, ke));
                 }
+            }
+            if let (Some(k), Some(scatter)) = (k.as_mut(), scatter.as_mut()) {
+                let entries: Vec<ElementMatrix<'_>> = tangents
+                    .iter()
+                    .map(|(e, ke)| {
+                        let el = self.mesh.elements.get(*e).ok_or_else(|| Error::Internal("element index".into()))?;
+                        match el.reference {
+                            Some(_) => {
+                                let dofs = self.element_dofs.get(*e).ok_or_else(|| Error::Internal("element degrees of freedom".into()))?;
+                                Ok(ElementMatrix::Dofs { dofs, data: &ke.data })
+                            }
+                            None => {
+                                let kinds = self.element_kinds.get(*e).copied().ok_or_else(|| Error::Internal("element kinds".into()))?;
+                                Ok(ElementMatrix::Block { nodes: &el.nodes, kinds, data: &ke.data })
+                            }
+                        }
+                    })
+                    .collect::<Result<_>>()?;
+                scatter.add(k, layout, &entries)?;
             }
         }
         if let Some(s) = &self.springs {
@@ -588,16 +788,7 @@ impl Problem<'_> {
                 }
             }
         }
-        let mut external: Vec<f64> = self.dead.iter().map(|f| lambda * f).collect();
-        // With scheduled loads the step has no load path of its own, so λ is the step fraction.
-        for s in &self.scheduled {
-            let factor = curve_value(&s.path, lambda);
-            for (d, v) in &s.force {
-                if let Some(x) = external.get_mut(*d) {
-                    *x += factor * v;
-                }
-            }
-        }
+        let mut external = self.evaluate_dead(lambda);
         for f in &self.followers {
             let (force, kl) = self.follower(f, u, lambda)?;
             for (d, v) in f.dofs.iter().zip(&force) {
@@ -615,12 +806,11 @@ impl Problem<'_> {
         Ok(Evaluation { internal, external, tangent: k, history, contact: states })
     }
 
-    /// The loads at load factor 1 at displacements `u` (dead loads and follower pressures on
-    /// the current faces): ∂f_ext/∂λ.
+    /// ∂f_ext/∂λ at displacements `u` (dead loads and follower pressures on the current faces).
     fn reference_load(&self, u: &[f64]) -> Result<Vec<f64>> {
-        let mut external = self.dead.clone();
+        let mut external: Vec<f64> = self.dead_end.iter().zip(&self.dead_start).map(|(b, a)| b - a).collect();
         for f in &self.followers {
-            let (force, _) = self.follower(f, u, 1.0)?;
+            let (force, _) = self.follower_at(f, u, f.end_magnitude - f.start_magnitude)?;
             for (d, v) in f.dofs.iter().zip(&force) {
                 if let Some(x) = external.get_mut(*d) {
                     *x += v;
@@ -668,7 +858,7 @@ impl Problem<'_> {
 
 /// Mutable state of the Newton loop over the step.
 struct Run<'a> {
-    problem: &'a Problem<'a>,
+    problem: Problem<'a>,
     settings: &'a NonlinearStatic,
     limits: &'a Limits,
     /// The largest force seen so far (∞-norm over the translations), and the round-off floor of
@@ -693,8 +883,8 @@ struct Run<'a> {
     /// Every element's material history at the end of the last converged increment
     /// (integration points × the material's history length).
     committed: Vec<Vec<f64>>,
-    /// Whether a material keeps history (the tangent predictor and its convergence rules).
-    path_dependent: bool,
+    /// Committed finite-rotation coupling state at the end of the last converged increment.
+    couplings_committed: CouplingState,
     /// How the undeformed model's tangent factors (Cholesky), once asked.
     undeformed: Option<std::result::Result<(), FactorError>>,
     /// The contacts' multipliers per secondary node (the last converged increment's, or the
@@ -716,7 +906,7 @@ struct Run<'a> {
 
 /// The outcome of a converged increment.
 struct Converged {
-    q: Vec<f64>,
+    state: NonlinearState,
     evaluation: Evaluation,
     /// The work of the increment's first correction (the energy criterion's reference).
     energy: Option<f64>,
@@ -724,12 +914,14 @@ struct Converged {
 
 impl Run<'_> {
     /// Commit a fully converged load-control increment, after its contact augmentations.
-    fn commit_increment(&mut self, q: &[f64], lambda: f64, evaluation: &Evaluation) {
+    fn commit_increment(&mut self, state: &NonlinearState, lambda: f64, evaluation: &Evaluation) {
         self.committed.clone_from(&evaluation.history);
+        self.couplings_committed.clone_from(&state.couplings);
         for (l, s) in self.contact.iter_mut().zip(&evaluation.contact) {
             l.commit(s);
         }
-        self.reference = self.problem.red.expand_scaled(q, lambda);
+        self.problem.couplings.sync_reduction(&state.couplings, &mut self.problem.red);
+        self.reference = self.problem.expand_state(state, lambda);
         let (external, external_moment) = norm_inf_split(&evaluation.external, &self.rotation);
         let (internal, internal_moment) = norm_inf_split(&evaluation.internal, &self.rotation);
         self.converged_scale = self.converged_scale.max(external).max(internal);
@@ -745,7 +937,7 @@ impl Run<'_> {
     /// With contact a trial state can be far from equilibrium (a body pressed deep into another
     /// before the active set settles, its contact forces huge), so the scale is not the largest
     /// force of every trial but that of the converged states, the loads and the current state.
-    fn residual(&mut self, e: &Evaluation) -> Vec<f64> {
+    fn residual(&mut self, e: &Evaluation, lambda: f64) -> Vec<f64> {
         let (external, external_moment) = norm_inf_split(&e.external, &self.rotation);
         let (internal, internal_moment) = norm_inf_split(&e.internal, &self.rotation);
         let (current, moment) = (external.max(internal), external_moment.max(internal_moment));
@@ -756,7 +948,7 @@ impl Run<'_> {
             self.force_scale = self.converged_scale.max(current);
             self.moment_scale = self.converged_moment.max(moment);
         }
-        free_residual(self.problem.red, e)
+        self.problem.free_residual_at(e, lambda)
     }
 
     /// The round-off floor of the force scale, from the first tangent's mean diagonal: a
@@ -821,16 +1013,10 @@ impl Run<'_> {
         if r > 0.0 { measure.max(s * r / rotation) } else { measure }
     }
 
-    fn state(&self, q: &[f64], lambda: f64, tangent: bool) -> std::result::Result<Evaluation, Failure> {
-        Ok(self.problem.evaluate(
-            &self.problem.red.expand_scaled(q, lambda),
-            lambda,
-            tangent,
-            &self.committed,
-            &self.contact,
-            &self.reference,
-            self.band,
-        )?)
+    fn state(&mut self, state: &NonlinearState, lambda: f64, tangent: bool) -> std::result::Result<Evaluation, Failure> {
+        self.problem.couplings.sync_reduction(&state.couplings, &mut self.problem.red);
+        let u = self.problem.expand_state(state, lambda);
+        Ok(self.problem.evaluate(&u, lambda, tangent, &self.committed, &self.contact, &self.reference, self.band)?)
     }
 
     /// How the tangent of the undeformed, unloaded model factors (Cholesky): a first tangent
@@ -840,10 +1026,19 @@ impl Run<'_> {
         if let Some(u) = &self.undeformed {
             return Ok(u.clone());
         }
-        let mut e = self.problem.evaluate(&vec![0.0; self.problem.mesh.dofs()], 0.0, true, &self.committed, &[], &[], 0.0)?;
+        let identity = CouplingState::identity(self.problem.couplings.items.len());
+        self.problem.couplings.sync_reduction(&identity, &mut self.problem.red);
+        let start = self.problem.start_displacement();
+        let mut e = self.problem.evaluate(&start, 0.0, true, &self.problem.committed0, &self.problem.contact0, &start, 0.0)?;
         let k = e.tangent.take().ok_or_else(|| Failure::Fatal(Error::Internal("tangent".into())))?;
         let [kff] = self.problem.red.reduce([&k])?;
-        let u = factor_raw(&kff, self.limits).map(|_| ());
+        // A state inherited from an earlier step is an equilibrium, possibly past a limit point:
+        // its tangent may be indefinite, and only a singular one is a model that can move freely.
+        let u = if self.problem.u0.is_empty() {
+            factor_raw(&kff, self.limits).map(|_| ())
+        } else {
+            factor_symmetric(&kff, self.limits, Kind::Auto).map(|_| ())
+        };
         self.undeformed = Some(u.clone());
         Ok(u)
     }
@@ -860,7 +1055,7 @@ impl Run<'_> {
             }
             Ok(match run.undeformed()? {
                 Err(e @ (FactorError::NotPositiveDefinite { .. } | FactorError::Singular { .. })) => {
-                    Some(factor_error(e, run.problem.mesh, run.problem.red))
+                    Some(factor_error(e, run.problem.mesh, &run.problem.red))
                 }
                 _ => None,
             })
@@ -875,65 +1070,98 @@ impl Run<'_> {
                 Some(e) => Err(Failure::Fatal(e)),
                 None => Err(Failure::Cutback("the tangent stiffness is singular (a limit point or bifurcation, or an unstable material)".into())),
             },
-            Err(e) => Err(Failure::Fatal(factor_error(e, self.problem.mesh, self.problem.red))),
+            Err(e) => Err(Failure::Fatal(factor_error(e, self.problem.mesh, &self.problem.red))),
         }
     }
 
-    /// The tangent predictor of an increment from the converged `q0` at load factor `from` to
+    /// Reduce, add symmetric coupling geometric stiffness, factor `kff`, and prepare Woodbury skew
+    /// corrections for `state`.
+    fn assemble_and_factor(
+        &mut self,
+        state: &NonlinearState,
+        eval: &mut Evaluation,
+        first: bool,
+    ) -> std::result::Result<(Symmetric, TangentPrep), Failure> {
+        let k = eval.tangent.take().ok_or_else(|| Failure::Fatal(Error::Internal("tangent".into())))?;
+        let out_of_balance: Vec<f64> = eval.internal.iter().zip(&eval.external).map(|(a, b)| a - b).collect();
+        let (sym_entries, skew_blocks) = self.problem.couplings.geometric_stiffness(&state.couplings, &self.problem.red, &out_of_balance);
+        let [mut kff] = self.problem.red.reduce([&k])?;
+        drop(k);
+        crate::sparse::add_entries_expanding(&mut kff, &sym_entries)?;
+        if first {
+            self.seed_force_floor(&kff);
+        }
+        let factor = self.factor(&kff, first)?;
+        self.factor_entries = factor.entries();
+        let Some(prep) = TangentPrep::new(&factor, self.problem.red.neq(), &skew_blocks, self.problem.red.max_bytes())? else {
+            return Err(Failure::Cutback("the tangent stiffness is singular (coupling geometric stiffness)".into()));
+        };
+        Ok((factor, prep))
+    }
+
+    /// The tangent predictor of an increment from the converged `state0` at load factor `from` to
     /// `to`, and its work δq · r (the increment's reference for the energy criterion, since the
     /// Newton iterations after it only correct it): one linear solve with the tangent of the converged state for the change of the
     /// loads and of the prescribed displacements, K δq = T_fᵀ (f_ext(to) − f_int(u₀) − K T_p Δλ u_p).
     /// It spreads a prescribed motion into the interior before the material sees it, which a
     /// path-dependent material needs: started from the boundary's jump alone, the elements next
     /// to it would flow plastically far beyond the solution. `None` when the tangent cannot be
-    /// factored (the increment then starts from `q0`).
-    fn tangent_predictor(&mut self, q0: &[f64], from: f64, to: f64) -> std::result::Result<Option<(Vec<f64>, f64)>, Failure> {
-        let red = self.problem.red;
-        let mut e = self.problem.evaluate(&red.expand_scaled(q0, from), to, true, &self.committed, &self.contact, &self.reference, self.band)?;
+    /// factored (the increment then starts from `state0`).
+    fn tangent_predictor(&mut self, state0: &NonlinearState, from: f64, to: f64) -> std::result::Result<Option<(NonlinearState, f64)>, Failure> {
+        self.problem.couplings.sync_reduction(&state0.couplings, &mut self.problem.red);
+        let u0 = self.problem.expand_state(state0, from);
+        let mut e = self.problem.evaluate(&u0, to, true, &self.committed, &self.contact, &self.reference, self.band)?;
         let k = e.tangent.take().ok_or_else(|| Failure::Fatal(Error::Internal("tangent".into())))?;
-        let rf: Vec<f64> = free_residual(red, &e).iter().zip(prescribed_force(red, &k, to - from)).map(|(a, b)| a - b).collect();
-        let mut dq = rf.clone();
-        let [kff] = red.reduce([&k])?;
+        let rf: Vec<f64> =
+            self.problem.free_residual_at(&e, to).iter().zip(prescribed_force(&self.problem.red, &k, to - from)).map(|(a, b)| a - b).collect();
+        let out_of_balance: Vec<f64> = e.internal.iter().zip(&e.external).map(|(a, b)| a - b).collect();
+        let (sym_entries, skew_blocks) = self.problem.couplings.geometric_stiffness(&state0.couplings, &self.problem.red, &out_of_balance);
+        let [mut kff] = self.problem.red.reduce([&k])?;
         drop(k);
+        crate::sparse::add_entries_expanding(&mut kff, &sym_entries)?;
         let chol = match factor_raw(&kff, self.limits) {
             Ok(chol) => chol,
             Err(FactorError::Cancelled) => return Err(Failure::Fatal(fieldcraft_model::Error::Cancelled.into())),
             Err(_) => return Ok(None),
         };
-        chol.solve(&mut dq)?;
+        let factor = Symmetric::Cholesky(chol);
+        let Some(prep) = TangentPrep::new(&factor, self.problem.red.neq(), &skew_blocks, self.problem.red.max_bytes())? else {
+            return Ok(None);
+        };
+        let mut dq = rf.clone();
+        prep.solve(&factor, &mut dq)?;
         let energy = dot(&dq, &rf).abs();
-        Ok(dq.iter().all(|v| v.is_finite()).then(|| (q0.iter().zip(&dq).map(|(a, d)| a + d).collect(), energy)))
+        Ok(dq.iter().all(|v| v.is_finite()).then(|| (self.problem.advance_state(state0, &dq, 1.0, to), energy)))
     }
 
-    /// Newton iterations from the converged `q0` (at the previous load factor) to load factor
+    /// Newton iterations from the converged `state0` (at the previous load factor) to load factor
     /// `lambda`.
     fn increment(
         &mut self,
-        q0: &[f64],
-        predictor: Option<&[f64]>,
+        state0: &NonlinearState,
+        predictor: Option<&NonlinearState>,
         predicted_energy: Option<f64>,
         lambda: f64,
         size: f64,
         iterations: &mut Vec<Iteration>,
     ) -> std::result::Result<Converged, Failure> {
-        let red = self.problem.red;
         let tol = self.settings.tolerances;
-        // Start from the extrapolated predictor when it is a valid state, else from q0.
-        let start = predictor.map(|p| self.state(p, lambda, true).map(|e| (p.to_vec(), e)));
-        let (mut q, mut eval) = match start {
+        let base_state = NonlinearState { q: state0.q.clone(), couplings: self.problem.couplings.with_lambda(&state0.couplings, lambda) };
+        // Start from the extrapolated predictor when it is a valid state, else from base_state.
+        let start = predictor.map(|p| self.state(p, lambda, true).map(|e| (p.clone(), e, true)));
+        let (mut current, mut eval, used_predictor) = match start {
             Some(Ok(s)) => s,
             Some(Err(Failure::Fatal(e))) => return Err(Failure::Fatal(e)),
-            Some(Err(Failure::Cutback(_))) | None => (q0.to_vec(), self.state(q0, lambda, true)?),
+            Some(Err(Failure::Cutback(_))) | None => (base_state.clone(), self.state(&base_state, lambda, true)?, false),
         };
-        let mut r = self.residual(&eval);
-        // With path-dependent materials, an increment that starts within the force tolerance (a
-        // predictor that already solved it) has only round-off left for the energy criterion to
-        // measure against: it is waived.
-        let started_converged = self.path_dependent && self.force_floor.is_some() && self.force_within(&r, tol.force);
+        let mut r = self.residual(&eval, lambda);
+        // An increment that starts within the force tolerance (a predictor that already solved it)
+        // has only round-off left for the energy criterion to measure against: it is waived.
+        let started_converged = self.force_floor.is_some() && self.force_within(&r, tol.force);
         let prescribed = (size * self.prescribed.0, size * self.prescribed.1);
         // The energy criterion's reference: the first correction's work, or the tangent
         // predictor's when the increment started from one that is still in use.
-        let mut first_energy: Option<f64> = predicted_energy.filter(|_| q.as_slice() != q0);
+        let mut first_energy: Option<f64> = predicted_energy.filter(|_| used_predictor);
         let mut history: Vec<f64> = Vec::new();
         // Contact: the active sets of the iterations, and how often they went back to the one
         // before the last (chattering).
@@ -944,7 +1172,7 @@ impl Run<'_> {
             fieldcraft_model::progress::check().map_err(Error::from)?;
             // The round-off rule: nothing left to correct.
             if self.force_within(&r, ROUND_OFF * tol.force) && self.force_floor.is_some() {
-                return Ok(Converged { q, evaluation: eval, energy: first_energy });
+                return Ok(Converged { state: current, evaluation: eval, energy: first_energy });
             }
             if self.iterations >= self.limits.max_newton_iterations {
                 return Err(Failure::Fatal(Error::Limit(format!(
@@ -953,27 +1181,16 @@ impl Run<'_> {
                 ))));
             }
             self.iterations += 1;
-            let k = eval.tangent.take().ok_or_else(|| Failure::Fatal(Error::Internal("tangent".into())))?;
-            let [kff] = red.reduce([&k])?;
-            // The first tangent of the step: a singular one is a modelling error, not a cutback.
             let first = self.force_floor.is_none();
-            if first {
-                self.seed_force_floor(&kff);
-            }
-            drop(k);
-            let factor = self.factor(&kff, first)?;
-            self.factor_entries = factor.entries();
-            drop(kff);
+            let (factor, prep) = self.assemble_and_factor(&current, &mut eval, first)?;
             let mut dq = r.clone();
-            factor.solve(&mut dq)?;
+            prep.solve(&factor, &mut dq)?;
             if dq.iter().any(|v| !v.is_finite()) {
                 return Err(Failure::Cutback("the Newton correction is not finite".into()));
             }
             let g0 = dot(&dq, &r);
-            let (s, next) = self.line_search(&q, &dq, lambda, g0)?;
-            for (x, d) in q.iter_mut().zip(&dq) {
-                *x += s * d;
-            }
+            let (s, next) = self.line_search(&current, &dq, lambda, g0)?;
+            current = self.problem.advance_state(&current, &dq, s, lambda);
             eval = next;
             if !self.problem.contacts.is_empty() {
                 let set = active_sets(&eval);
@@ -988,10 +1205,10 @@ impl Run<'_> {
                 }
                 sets = (Some(sets.1), set);
             }
-            let r_old = std::mem::replace(&mut r, self.residual(&eval));
+            let r_old = std::mem::replace(&mut r, self.residual(&eval, lambda));
             let energy = (s * dot(&dq, &r_old)).abs();
             let first = *first_energy.get_or_insert(energy);
-            let moved: Vec<f64> = q.iter().zip(q0).map(|(a, b)| a - b).collect();
+            let moved = self.problem.diff_state(state0, &current);
             let (translated, rotated) = norm_inf_split(&moved, &self.rotation_eq);
             let reference = self.motion_references(translated.max(prescribed.0), rotated.max(prescribed.1));
             let it = Iteration {
@@ -1008,7 +1225,7 @@ impl Run<'_> {
             }
             let energy_met = it.energy <= tol.energy || started_converged;
             if (it.force <= tol.force && it.displacement <= tol.displacement && energy_met) || it.force <= ROUND_OFF * tol.force {
-                return Ok(Converged { q, evaluation: eval, energy: first_energy });
+                return Ok(Converged { state: current, evaluation: eval, energy: first_energy });
             }
             history.push(it.force);
             if let [.., a, b, c] = history[..]
@@ -1026,10 +1243,11 @@ impl Run<'_> {
     /// the gaps are within [`contact::GAP_TOLERANCE`] ([`Interface::augmentation_error`]), at
     /// most [`contact::MAX_AUGMENTATIONS`] times (then with a warning). Without contact it
     /// returns the increment as it is.
+    #[allow(clippy::too_many_arguments)]
     fn augment(
         &mut self,
         mut c: Converged,
-        q0: &[f64],
+        state0: &NonlinearState,
         lambda: f64,
         size: f64,
         iterations: &mut Vec<Iteration>,
@@ -1065,26 +1283,24 @@ impl Run<'_> {
             }
             // From the converged state, measured against the increment's start and its first
             // correction like the increment itself.
-            let start = std::mem::take(&mut c.q);
-            c = self.increment(q0, Some(&start), c.energy, lambda, size, iterations)?;
+            let start = c.state.clone();
+            c = self.increment(state0, Some(&start), c.energy, lambda, size, iterations)?;
         }
     }
 
-    /// The line search along `dq` from `q`: the accepted step and the state there (with the
+    /// The line search along `dq` from `state`: the accepted step and the state there (with the
     /// tangent).
-    fn line_search(&mut self, q: &[f64], dq: &[f64], lambda: f64, g0: f64) -> std::result::Result<(f64, Evaluation), Failure> {
-        let at = |s: f64| -> Vec<f64> { q.iter().zip(dq).map(|(a, b)| a + s * b).collect() };
+    fn line_search(&mut self, state: &NonlinearState, dq: &[f64], lambda: f64, g0: f64) -> std::result::Result<(f64, Evaluation), Failure> {
+        let full_state = self.problem.advance_state(state, dq, 1.0, lambda);
         // The full step, with its tangent (taken in most iterations).
-        let full = self.state(&at(1.0), lambda, true);
+        let full = self.state(&full_state, lambda, true);
         if !self.settings.line_search {
             return full.map(|e| (1.0, e));
         }
-        let red = self.problem.red;
-        let work = |e: &Evaluation| dot(dq, &free_residual(red, e));
         let mut s = 1.0;
         let mut g = match &full {
             Ok(e) => {
-                let g1 = work(e);
+                let g1 = dot(dq, &self.problem.free_residual_at(e, lambda));
                 if g1.abs() <= LINE_SEARCH_ACCEPT * g0.abs() {
                     return full.map(|e| (1.0, e));
                 }
@@ -1105,8 +1321,9 @@ impl Run<'_> {
                 break;
             }
             s = next;
-            g = match self.state(&at(s), lambda, false) {
-                Ok(e) => Some(work(&e)),
+            let trial_state = self.problem.advance_state(state, dq, s, lambda);
+            g = match self.state(&trial_state, lambda, false) {
+                Ok(e) => Some(dot(dq, &self.problem.free_residual_at(&e, lambda))),
                 Err(Failure::Cutback(_)) => None,
                 Err(f) => return Err(f),
             };
@@ -1123,10 +1340,19 @@ impl Run<'_> {
             return Err(Failure::Cutback("every step along the Newton correction inverts an element".into()));
         };
         if s == 1.0 {
+            self.problem.couplings.sync_reduction(&full_state.couplings, &mut self.problem.red);
             return full.map(|e| (1.0, e));
         }
-        self.state(&at(s), lambda, true).map(|e| (s, e))
+        let chosen_state = self.problem.advance_state(state, dq, s, lambda);
+        self.state(&chosen_state, lambda, true).map(|e| (s, e))
     }
+}
+
+/// An element's unknowns split into its nodes' and its reference point's (w, θx, θy), which
+/// come last (none for an element without a reference point).
+fn split_reference<'u>(el: &Elem, ue: &'u [f64]) -> (&'u [f64], &'u [f64]) {
+    let count = if el.reference.is_some() { GENERALIZED_DOFS } else { 0 };
+    ue.split_at(ue.len().saturating_sub(count))
 }
 
 /// Refuse what nonlinear steps cannot take yet, and warn about what they simplify.
@@ -1150,17 +1376,27 @@ fn check_supported(model: &Model, mesh: &Mesh, step: &Step, settings: &Nonlinear
         return Err(at(format!("centrifugal loads (load `{name}`), which depend on the deformed position")));
     }
     plasticity(model, step, warnings)?;
+    if settings.nonlinear_geometry && !mesh.generalized.is_empty() {
+        if let Some(name) = step.loads.iter().find(|n| matches!(model.load(n), Some(Load::Pressure { .. }))) {
+            return Err(at(format!(
+                "pressure on generalized plane strain sections with nonlinear geometry, whose loaded area follows the out-of-plane stretch (load `{name}`)"
+            )));
+        }
+        if let Some(name) = model.contacts().keys().next() {
+            return Err(at(format!(
+                "contact on generalized plane strain sections with nonlinear geometry, whose contact area follows the out-of-plane stretch (`{name}`)"
+            )));
+        }
+    }
     if let Some(name) = model.contacts().keys().next()
         && settings.arc_length.is_some()
     {
         return Err(at(format!("contact (`{name}`) with arc-length control")));
     }
     if settings.nonlinear_geometry
-        && let Some(name) = model.couplings().keys().next()
+        && let Some(name) = model.connectors().keys().next()
     {
-        warnings.push(format!(
-            "coupling `{name}` and the others are linear constraints (small rotations of their reference points) in this nonlinear step"
-        ));
+        warnings.push(format!("connector `{name}` and the others use linear small-rotation kinematics and stiffness in this nonlinear step"));
     }
     Ok(())
 }
@@ -1172,7 +1408,7 @@ fn plasticity(model: &Model, step: &Step, warnings: &mut Vec<String>) -> Result<
     let used: std::collections::BTreeSet<&str> = model
         .sections()
         .values()
-        .filter(|s| matches!(s.kind, SectionKind::Solid {}) || Theory::from_section(&s.kind).is_some())
+        .filter(|s| matches!(s.kind, SectionKind::Solid {}) || s.kind.is_continuum_2d())
         .map(|s| s.material.as_str())
         .collect();
     for name in used {
@@ -1256,15 +1492,27 @@ fn scheduled(
 
 /// The follower pressures of a step (with nonlinear geometry), and the step without them for
 /// the dead loads.
-fn followers(model: &Model, resolved: &fieldcraft_model::Resolved, mesh: &Mesh, step: &Step) -> Result<(Vec<Follower>, Step)> {
+fn followers(
+    model: &Model,
+    resolved: &fieldcraft_model::Resolved,
+    mesh: &Mesh,
+    step: &Step,
+    prev_mags: &BTreeMap<String, f64>,
+) -> Result<(Vec<Follower>, Step)> {
     let mut out = Vec::new();
     let mut dead = step.clone();
-    for name in &step.loads {
+    let names: BTreeSet<String> = step.loads.iter().cloned().chain(prev_mags.keys().cloned()).collect();
+    for name in &names {
         if let Some(Load::PressureField { .. }) = model.load(name) {
             return Err(Error::NotSupported(format!("a pressure field as a follower load with nonlinear geometry (load `{name}`)")));
         }
         let Some(Load::Pressure { set, magnitude }) = model.load(name) else { continue };
-        dead.loads.remove(name);
+        let active = step.loads.contains(name);
+        if active {
+            dead.loads.remove(name);
+        }
+        let start_magnitude = prev_mags.get(name).copied().unwrap_or(0.0);
+        let end_magnitude = if active { *magnitude } else { 0.0 };
         let slots = |labels: Vec<u32>| -> Result<(Vec<usize>, Vec<[f64; 3]>, Vec<usize>)> {
             let idx: Vec<usize> = labels
                 .iter()
@@ -1285,7 +1533,16 @@ fn followers(model: &Model, resolved: &fieldcraft_model::Resolved, mesh: &Mesh, 
                 let labels =
                     model.edge_nodes(g).ok_or_else(|| Error::Invalid(format!("load `{name}`: element {} edge {} is missing", g.element, g.edge)))?;
                 let (nodes, xyz, dofs) = slots(labels)?;
-                out.push(Follower { element: g.element, nodes, xyz, magnitude: *magnitude, extent: Some(theory.extent()), dofs });
+                out.push(Follower {
+                    name: name.clone(),
+                    element: g.element,
+                    nodes,
+                    xyz,
+                    start_magnitude,
+                    end_magnitude,
+                    extent: Some(theory.extent()),
+                    dofs,
+                });
             }
         } else {
             for fc in resolved.sets.get(set).map(|s| s.faces.as_slice()).unwrap_or_default() {
@@ -1293,7 +1550,7 @@ fn followers(model: &Model, resolved: &fieldcraft_model::Resolved, mesh: &Mesh, 
                     .face_nodes(*fc)
                     .ok_or_else(|| Error::Invalid(format!("load `{name}`: element {} face {} is missing", fc.element, fc.face)))?;
                 let (nodes, xyz, dofs) = slots(labels)?;
-                out.push(Follower { element: fc.element, nodes, xyz, magnitude: *magnitude, extent: None, dofs });
+                out.push(Follower { name: name.clone(), element: fc.element, nodes, xyz, start_magnitude, end_magnitude, extent: None, dofs });
             }
         }
     }
@@ -1303,16 +1560,71 @@ fn followers(model: &Model, resolved: &fieldcraft_model::Resolved, mesh: &Mesh, 
 /// Solve a nonlinear static step: the step named `step`, or the model's only nonlinear static
 /// step.
 pub fn solve_nonlinear(model: &Model, step: Option<&str>, limits: &Limits) -> Result<StaticResult> {
+    solve_nonlinear_from(model, step, limits, None)
+}
+
+/// Solve a nonlinear static step, continuing from `predecessor` when supplied and matching a
+/// link in the step's `continues_from` chain (otherwise solving any preceding `continues_from`
+/// chain first). The predecessor must have been solved from this model's inputs: its shape is
+/// checked, not what produced it (the session reuses only results that are current).
+pub fn solve_nonlinear_from(model: &Model, step: Option<&str>, limits: &Limits, predecessor: Option<&StaticResult>) -> Result<StaticResult> {
+    chain_results(model, step, limits, predecessor, false)?.pop().ok_or_else(|| Error::Internal("nonlinear static step".into()))
+}
+
+/// Solve a nonlinear static step and any unsolved `continues_from` ancestors in chain order,
+/// returning every newly solved result (`imperfect` is computed once for the whole chain).
+pub fn solve_nonlinear_chain(model: &Model, step: Option<&str>, limits: &Limits, predecessor: Option<&StaticResult>) -> Result<Vec<StaticResult>> {
+    chain_results(model, step, limits, predecessor, true)
+}
+
+/// The chain's results: every link's with `keep_all`, else only the last (an earlier link is
+/// dropped once its successor is solved, so a long chain holds two results, not all of them).
+fn chain_results(
+    model: &Model,
+    step: Option<&str>,
+    limits: &Limits,
+    predecessor: Option<&StaticResult>,
+    keep_all: bool,
+) -> Result<Vec<StaticResult>> {
     // A job cancelled before it starts stops here, before any setup work.
     fieldcraft_model::progress::check()?;
     let chosen = model.select_step(step, |p| matches!(p, Procedure::NonlinearStatic(_)), "nonlinear static")?;
-    let Procedure::NonlinearStatic(settings) = &chosen.procedure else {
-        return Err(Error::Internal("nonlinear static step".into()));
+    let mut chain: Vec<(&Step, &NonlinearStatic)> = Vec::new();
+    let mut cursor = Some(chosen.name.as_str());
+    while let Some(name) = cursor {
+        let s = model.step(name).ok_or_else(|| Error::Invalid(format!("step `{name}` is missing")))?;
+        let Procedure::NonlinearStatic(settings) = &s.procedure else {
+            return Err(Error::Invalid(format!("step `{name}` is not a nonlinear static step")));
+        };
+        settings.validate()?;
+        chain.push((s, settings));
+        if chain.len() > model.steps().len() {
+            return Err(Error::Invalid(format!("step `{name}` continues in a cycle")));
+        }
+        cursor = settings.continues_from.as_deref();
+    }
+    chain.reverse();
+    let start_idx = predecessor.and_then(|p| chain.iter().position(|(_, ns)| ns.continues_from.as_deref() == Some(p.step.as_str()))).unwrap_or(0);
+    let root_imperfection = chain.first().and_then(|(_, ns)| ns.imperfection.as_ref());
+    let (perturbed, root_note) = match root_imperfection {
+        Some(imperfection) => {
+            let (m, note) = imperfect(model, imperfection, limits)?;
+            (Some(m), vec![note])
+        }
+        None => (None, Vec::new()),
     };
-    settings.validate()?;
-    let Some(imperfection) = &settings.imperfection else { return solve_on(model, chosen.name.as_str(), limits, Vec::new()) };
-    let (perturbed, note) = imperfect(model, imperfection, limits)?;
-    solve_on(&perturbed, chosen.name.as_str(), limits, vec![note])
+    let work_model = perturbed.as_ref().unwrap_or(model);
+    let mut out = Vec::with_capacity(chain.len() - start_idx);
+    for (idx, (s, _)) in chain.iter().enumerate().skip(start_idx) {
+        let prev_ref = if idx == start_idx && start_idx > 0 { predecessor } else { out.last() };
+        let notes = if idx == 0 { root_note.clone() } else { Vec::new() };
+        let solved = solve_on(work_model, s.name.as_str(), limits, notes, prev_ref)?;
+        if !keep_all {
+            out.clear();
+        }
+        out.push(solved);
+    }
+    Ok(out)
 }
 
 /// The model with a buckling mode, scaled to a largest component of `scale`, added to its node
@@ -1340,11 +1652,76 @@ fn imperfect(model: &Model, imperfection: &Imperfection, limits: &Limits) -> Res
     Ok((out, note))
 }
 
-fn solve_on(model: &Model, step: &str, limits: &Limits, notes: Vec<String>) -> Result<StaticResult> {
+fn check_end_state_dofs(es: &EndState, ndofs: usize, nodes: usize) -> Result<()> {
+    for (what, len) in [
+        ("displacement", es.u.len()),
+        ("external force", es.external.len()),
+        ("dead external force", es.dead_external.len()),
+        ("internal force", es.internal.len()),
+    ] {
+        if len != ndofs {
+            return Err(Error::Invalid(format!("predecessor step end state has {len} {what} values, current step has {ndofs} degrees of freedom")));
+        }
+    }
+    if let Some((weights, offsets)) = &es.temperatures
+        && (weights.len() != nodes || offsets.len() != nodes)
+    {
+        return Err(Error::Invalid(format!(
+            "predecessor step end state has {} temperature weights and {} offsets, current step has {nodes} nodes",
+            weights.len(),
+            offsets.len()
+        )));
+    }
+    Ok(())
+}
+
+fn check_end_state_history(es: &EndState, mesh: &Mesh, materials: &[MaterialModel], contacts: &[Interface]) -> Result<()> {
+    if es.committed.len() != mesh.elements.len() {
+        return Err(Error::Invalid(format!("predecessor step has {} elements, current step has {}", es.committed.len(), mesh.elements.len())));
+    }
+    for ((hist, el), mat) in es.committed.iter().zip(&mesh.elements).zip(materials) {
+        let want = el.kernel()?.nonlinear_history_len(mat);
+        if hist.len() != want {
+            return Err(Error::Invalid(format!("predecessor step element {} has {} history values, expected {want}", el.label, hist.len())));
+        }
+    }
+    if es.contact.len() != contacts.len() {
+        return Err(Error::Invalid(format!("predecessor step has {} contact pairs, current step has {}", es.contact.len(), contacts.len())));
+    }
+    for (cc, c) in es.contact.iter().zip(contacts) {
+        let expected = c.committed();
+        if cc.multipliers.len() != expected.multipliers.len()
+            || cc.traction.len() != expected.traction.len()
+            || cc.slipping.len() != expected.slipping.len()
+        {
+            return Err(Error::Invalid(format!(
+                "predecessor step contact `{}` state lengths ({}, {}, {}) do not match current mesh ({}, {}, {})",
+                c.name,
+                cc.multipliers.len(),
+                cc.traction.len(),
+                cc.slipping.len(),
+                expected.multipliers.len(),
+                expected.traction.len(),
+                expected.slipping.len()
+            )));
+        }
+    }
+    Ok(())
+}
+fn solve_on(model: &Model, step: &str, limits: &Limits, notes: Vec<String>, prev: Option<&StaticResult>) -> Result<StaticResult> {
     let resolved = model.resolve()?;
     let step = model.step(step).ok_or_else(|| Error::Internal("nonlinear static step".into()))?;
     let Procedure::NonlinearStatic(settings) = &step.procedure else {
         return Err(Error::Internal("nonlinear static step".into()));
+    };
+    let prev_state: Option<&EndState> = match prev {
+        Some(r) => {
+            let Some(h) = r.nonlinear.as_ref() else {
+                return Err(Error::Invalid(format!("predecessor step `{}` has no nonlinear state", r.step)));
+            };
+            Some(&h.end_state)
+        }
+        None => None,
     };
     let mesh = Mesh::new(model, &resolved, limits.max_dofs)?;
     let mut warnings: Vec<String> =
@@ -1353,18 +1730,35 @@ fn solve_on(model: &Model, step: &str, limits: &Limits, notes: Vec<String>) -> R
     warnings.extend(fieldcraft_model::initial::left_out(model, step));
     let (graph, order) = pattern(&mesh);
     ignored_dashpots(&mesh, &mut warnings);
+    let ndofs = mesh.dofs();
+    let u0: Vec<f64> = match prev_state {
+        Some(es) => {
+            check_end_state_dofs(es, ndofs, mesh.labels.len())?;
+            es.u.clone()
+        }
+        None => Vec::new(),
+    };
     let setup = Setup { model, resolved: &resolved, mesh: &mesh, step };
-    let red = reduction(&setup, true, &order, budget(limits, &mesh, &graph, 1), &mut warnings)?;
+    let red = reduction_from(&setup, true, &order, budget(limits, &mesh, &graph, 1), prev_state.map(|_| u0.as_slice()), &mut warnings)?;
+    let couplings = FiniteCouplings::new(model, &resolved, &mesh, step, &red, settings.nonlinear_geometry)?;
+    if prev_state.is_some() && !couplings.is_empty() {
+        return Err(Error::NotSupported(format!(
+            "continuing step `{}` with finite-rotation kinematic couplings (their rotations are not part of the end state)",
+            step.name
+        )));
+    }
     if red.neq() == 0 {
         return Err(Error::Invalid("every degree of freedom is prescribed; there is nothing to solve".into()));
     }
+    let empty_mags = BTreeMap::new();
+    let prev_mags = prev_state.map_or(&empty_mags, |es| &es.follower_mags);
     let (follower_loads, dead_step) =
-        if settings.nonlinear_geometry { followers(model, &resolved, &mesh, step)? } else { (Vec::new(), step.clone()) };
+        if settings.nonlinear_geometry { followers(model, &resolved, &mesh, step, prev_mags)? } else { (Vec::new(), step.clone()) };
     let (scheduled, dead_step) = scheduled(model, &resolved, &mesh, step, settings, dead_step, &red.active)?;
-    let dead = loads(model, &resolved, &mesh, &dead_step, &red.active)?;
+    let mut dead_end = loads(model, &resolved, &mesh, &dead_step, &red.active)?;
     let mut table_ranges = Vec::new();
     let field = temperatures(model, &resolved, &mesh, step, limits, &mut warnings, &mut table_ranges)?;
-    let springs = if mesh.discrete.springs.iter().any(|s| !s.dashpot) {
+    let springs = if mesh.discrete.has_stiffness() {
         let mut s = graph.zero_matrix(&mesh.layout);
         mesh.discrete.add_stiffness(&mut s)?;
         Some(s)
@@ -1373,138 +1767,138 @@ fn solve_on(model: &Model, step: &str, limits: &Limits, notes: Vec<String>) -> R
     };
     let contacts = Interface::all(model, &resolved, &mesh, settings.nonlinear_geometry, &mut warnings)?;
     let element_kinds = mesh.elements.iter().map(|e| Ok(e.kernel()?.dofs().node)).collect::<Result<Vec<_>>>()?;
-    let element_dofs = mesh
+    let element_dofs = mesh.elements.iter().zip(&element_kinds).map(|(e, kinds)| e.dofs(&mesh.layout, *kinds)).collect::<Result<Vec<_>>>()?;
+    let materials: Vec<MaterialModel> = mesh
         .elements
         .iter()
-        .zip(&element_kinds)
-        .map(|(e, kinds)| {
-            mesh.layout.element_dofs(&e.nodes, *kinds).ok_or_else(|| Error::Internal(format!("element {} degrees of freedom", e.label)))
+        .map(|e| match &e.plastic {
+            Some(j2) => MaterialModel::Plastic(j2.clone()),
+            None => MaterialModel::from_elasticity(&e.d, e.hyperelastic.as_ref()),
         })
-        .collect::<Result<Vec<_>>>()?;
-    let mut problem = Problem {
+        .collect();
+    // Elements on their linear stiffness take the thermal strain as the equivalent nodal
+    // forces, a dead load proportional to the load factor like the temperatures.
+    if let Some(field) = field.as_ref() {
+        let linear: Vec<bool> = materials.iter().map(|m| !settings.nonlinear_geometry && !m.is_path_dependent()).collect();
+        add_element_thermal_loads(&mut dead_end, &mesh, field, &[], |i| linear.get(i).copied().unwrap_or(false))?;
+    }
+    let (committed0, contact0): (Vec<Vec<f64>>, Vec<contact::Committed>) = match prev_state {
+        Some(es) => {
+            check_end_state_history(es, &mesh, &materials, &contacts)?;
+            (es.committed.clone(), es.contact.clone())
+        }
+        None => (
+            mesh.elements.iter().zip(&materials).map(|(e, m)| Ok(vec![0.0; e.kernel()?.nonlinear_history_len(m)])).collect::<Result<Vec<_>>>()?,
+            contacts.iter().map(Interface::committed).collect(),
+        ),
+    };
+    let dead_start = match prev_state {
+        Some(es) => es.dead_external.clone(),
+        None => vec![0.0; ndofs],
+    };
+    let released_free = match prev_state {
+        Some(es) => {
+            let out_of_balance0: Vec<f64> = es.internal.iter().zip(&es.external).map(|(a, b)| a - b).collect();
+            let rf = red.restrict(&out_of_balance0);
+            if rf.iter().any(|v| *v != 0.0) { rf } else { Vec::new() }
+        }
+        None => Vec::new(),
+    };
+    let prev_temps = prev_state.and_then(|es| es.temperatures.clone());
+    let problem = Problem {
         mesh: &mesh,
-        red: &red,
-        dead,
+        red,
+        couplings,
+        u0,
+        committed0: committed0.clone(),
+        contact0: contact0.clone(),
+        dead_start,
+        dead_end,
+        released_free,
         scheduled,
         followers: follower_loads,
         springs,
         finite: settings.nonlinear_geometry,
         element_dofs,
         element_kinds,
-        materials: mesh
-            .elements
-            .iter()
-            .map(|e| match &e.plastic {
-                Some(j2) => MaterialModel::Plastic(j2.clone()),
-                None => MaterialModel::from_elasticity(&e.d, e.hyperelastic.as_ref()),
-            })
-            .collect(),
+        materials,
+        prev_temps,
         field,
         pattern: graph.zero_matrix(&mesh.layout),
         graph,
         contacts,
     };
-    // Elements on their linear stiffness take the thermal strain as the equivalent nodal
-    // forces, a dead load proportional to the load factor like the temperatures.
-    if let Some(field) = problem.field.take() {
-        let linear: Vec<bool> = (0..mesh.elements.len()).map(|i| problem.kinematics(i).is_none()).collect();
-        add_element_thermal_loads(&mut problem.dead, &mesh, &field, &[], |i| linear.get(i).copied().unwrap_or(false))?;
-        problem.field = Some(field);
-    }
     let (lo, hi) = mesh.xyz.iter().fold(([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]), |(lo, hi), p| {
         (std::array::from_fn(|k| lo[k].min(p[k])), std::array::from_fn(|k| hi[k].max(p[k])))
     });
     let length = (0..3).map(|k| (hi[k] - lo[k]).powi(2)).sum::<f64>().sqrt().max(f64::MIN_POSITIVE);
-    let committed =
-        mesh.elements.iter().zip(&problem.materials).map(|(e, m)| Ok(vec![0.0; e.kernel()?.nonlinear_history_len(m)])).collect::<Result<Vec<_>>>()?;
-    // The undeformed state first: an element that is bad before anything moves is an error in
+    // The starting state first: an element that is bad before the step moves is an error in
     // the model, not a reason to cut increments back.
-    let undeformed = problem.evaluate(&vec![0.0; mesh.dofs()], 0.0, false, &committed, &[], &[], 0.0)?;
+    let start_u = problem.start_displacement();
+    let undeformed = problem.evaluate(&start_u, 0.0, false, &committed0, &contact0, &start_u, 0.0)?;
     let path_dependent = problem.materials.iter().any(MaterialModel::is_path_dependent);
     // Rotations (radians, their forces moments) are measured apart from translations.
     let rotation: Vec<bool> = (0..mesh.dofs()).map(|d| matches!(mesh.layout.locate(d), Some((_, DofKind::Rx | DofKind::Ry | DofKind::Rz)))).collect();
     let is_rotation = |d: usize| rotation.get(d).copied().unwrap_or(false);
-    let mut run = Run {
-        problem: &problem,
-        settings,
-        limits,
-        force_scale: 0.0,
-        force_floor: None,
-        moment_scale: 0.0,
-        length,
-        prescribed: (red.largest_prescribed_where(|d| !is_rotation(d)), red.largest_prescribed_where(is_rotation)),
-        rotation_eq: red.eq_dof.iter().map(|d| is_rotation(*d)).collect(),
-        rotation,
-        iterations: 0,
-        factor_entries: 0,
-        committed,
-        path_dependent,
-        undeformed: None,
-        contact: problem.contacts.iter().map(Interface::committed).collect(),
-        reference: vec![0.0; mesh.dofs()],
-        band: 0.0,
-        augmentations: 0,
-        augmentation: 0,
-        converged_scale: 0.0,
-        converged_moment: 0.0,
-    };
-
-    let mut history = History::default();
-    let (mut frame_values, mut frames_full) = (0usize, false);
-    let (mut field_values, mut fields_full) = (0usize, false);
-    let values = 3 * mesh.labels.len();
-    // A frame keeps its stress only when the step's output asks for stress; the contact states
-    // are always kept, as the final ones are.
+    let prescribed = (problem.red.largest_prescribed_where(|d| !is_rotation(d)), problem.red.largest_prescribed_where(is_rotation));
+    let rotation_eq: Vec<bool> = problem.red.eq_dof.iter().map(|d| is_rotation(*d)).collect();
+    let couplings_committed = CouplingState::identity(problem.couplings.items.len());
+    let neq = problem.red.neq();
     let frame_stress = step.output.contains(&OutputVariable::Stress);
     let stress_values = if frame_stress { 6 * mesh.labels.len() } else { 0 };
     let fields = stress_values + problem.contacts.iter().map(|c| CONTACT_FRAME_VALUES * c.nodes.len()).sum::<usize>();
-    // The state at the end of an increment (`at`, its converged evaluation, whose material
-    // history is the one committed); the undeformed frame has no reactions.
-    let mut keep_frame = |history: &mut History, lambda: f64, u: &[f64], at: &Evaluation, reacted: bool, warnings: &mut Vec<String>| -> Result<()> {
-        if frames_full {
-            return Ok(());
-        }
-        let reaction: Vec<(usize, [f64; 3])> = if reacted {
-            let out_of_balance: Vec<f64> = at.internal.iter().zip(&at.external).map(|(a, b)| a - b).collect();
-            split(&red.reactions_of(&out_of_balance), &mesh).0.into_iter().enumerate().filter(|(_, f)| f.iter().any(|c| *c != 0.0)).collect()
-        } else {
-            Vec::new()
-        };
-        let these = values.saturating_add(reaction.len().saturating_mul(4));
-        if frame_values.saturating_add(these) > MAX_FRAME_VALUES {
-            warnings.push(format!("the frames stop at load factor {lambda}: the step keeps at most {MAX_FRAME_VALUES} values"));
-            frames_full = true;
-            return Ok(());
-        }
-        frame_values += these;
-        let displacement = split(u, &mesh).0;
-        if !fields_full && field_values.saturating_add(fields) > MAX_FIELD_VALUES {
-            warnings.push(format!(
-                "the frames keep their stress and contact fields up to the one before load factor {lambda}: the step keeps at most {MAX_FIELD_VALUES} field values"
-            ));
-            fields_full = true;
-        }
-        let (stress, contacts) = if fields_full {
-            (Vec::new(), Vec::new())
-        } else {
-            field_values += fields;
-            let augmentations = history.increments.iter().map(|i| i.augmentations).sum();
-            let contacts = problem.contacts.iter().zip(&at.contact).map(|(c, s)| c.result(&mesh, s, augmentations)).collect();
-            let stress = if frame_stress { stresses(&mesh, &problem, u, &displacement, lambda, &at.history)?.1 } else { Vec::new() };
-            (stress, contacts)
-        };
-        history.frames.push(Frame { load_factor: lambda, displacement, reaction, stress, contacts });
-        Ok(())
+    let (init_scale, init_moment) = if let Some(es) = prev_state {
+        let (ef, em) = norm_inf_split(&es.external, &rotation);
+        let (inf, inm) = norm_inf_split(&es.internal, &rotation);
+        (ef.max(inf), em.max(inm))
+    } else {
+        (0.0, 0.0)
     };
-    keep_frame(&mut history, 0.0, &vec![0.0; mesh.dofs()], &undeformed, false, &mut warnings)?;
+    let mut recorder = FrameRecorder {
+        start: prev.map(StartFrame::of),
+        frame_values: 0,
+        frames_full: false,
+        field_values: 0,
+        fields_full: false,
+        values: 3 * mesh.labels.len(),
+        frame_stress,
+        fields,
+    };
+    let mut run = Run {
+        problem,
+        settings,
+        limits,
+        force_scale: init_scale,
+        force_floor: None,
+        moment_scale: init_moment,
+        length,
+        prescribed,
+        rotation_eq,
+        rotation,
+        iterations: 0,
+        factor_entries: 0,
+        committed: committed0,
+        couplings_committed,
+        undeformed: None,
+        contact: contact0,
+        reference: start_u.clone(),
+        band: 0.0,
+        augmentations: 0,
+        augmentation: 0,
+        converged_scale: init_scale,
+        converged_moment: init_moment,
+    };
+
+    let mut history = History::default();
+    recorder.push(&run, &mut history, 0.0, &start_u, &run.couplings_committed, &undeformed, false, &mut warnings)?;
     drop(undeformed);
-    let (q, lambda, last) = if let Some(arc) = &settings.arc_length {
-        if problem.field.is_some() {
+    let (state, lambda, last) = if let Some(arc) = &settings.arc_length {
+        if run.problem.field.is_some() || run.problem.prev_temps.is_some() {
             return Err(Error::NotSupported(format!("temperatures in arc-length steps (step `{}`)", step.name)));
         }
-        arc_length(&mut run, arc, step, &mut history, &mut warnings, &mut keep_frame)?
+        arc_length(&mut run, arc, step, &mut history, &mut warnings, &mut recorder)?
     } else {
-        let mut q = vec![0.0; red.neq()];
+        let mut state = NonlinearState { q: vec![0.0; neq], couplings: run.couplings_committed.clone() };
         // The step fraction t and the load factor λ(t) of the step's load path (λ = t without one).
         let (mut t, mut lambda) = (0.0f64, 0.0f64);
         let mut size = settings.initial_increment;
@@ -1533,14 +1927,14 @@ fn solve_on(model: &Model, step: &str, limits: &Limits, notes: Vec<String>) -> R
             let number = history.increments.len() + 1;
             // Linear extrapolation of the last converged increment's free motion, in proportion to
             // the change of the load factor (so it turns with the load path).
-            let mut predictor: Option<Vec<f64>> = previous
+            let mut predictor: Option<NonlinearState> = previous
                 .as_ref()
                 .filter(|(_, prev)| *prev != 0.0)
-                .map(|(dq, prev): &(Vec<f64>, f64)| q.iter().zip(dq).map(|(a, d)| a + change / prev * d).collect());
+                .map(|(dq, prev): &(Vec<f64>, f64)| run.problem.advance_state(&state, dq, change / prev, target_lambda));
             // Path-dependent materials start without one from the tangent predictor.
             let mut predicted_energy = None;
             if predictor.is_none() && path_dependent {
-                match run.tangent_predictor(&q, lambda, target_lambda) {
+                match run.tangent_predictor(&state, lambda, target_lambda) {
                     Ok(Some((p, energy))) => (predictor, predicted_energy) = (Some(p), Some(energy)),
                     Ok(None) | Err(Failure::Cutback(_)) => {}
                     Err(Failure::Fatal(e)) => return Err(e),
@@ -1550,8 +1944,8 @@ fn solve_on(model: &Model, step: &str, limits: &Limits, notes: Vec<String>) -> R
             let mut augmentations = 0;
             run.augmentation = 0;
             let solved = run
-                .increment(&q, predictor.as_deref(), predicted_energy, target_lambda, change.abs(), &mut iterations)
-                .and_then(|c| run.augment(c, &q, target_lambda, change.abs(), &mut iterations, &mut augmentations, &mut warnings));
+                .increment(&state, predictor.as_ref(), predicted_energy, target_lambda, change.abs(), &mut iterations)
+                .and_then(|c| run.augment(c, &state, target_lambda, change.abs(), &mut iterations, &mut augmentations, &mut warnings));
             if solved.is_err() {
                 run.contact = saved;
             }
@@ -1559,7 +1953,7 @@ fn solve_on(model: &Model, step: &str, limits: &Limits, notes: Vec<String>) -> R
                 Ok(c) => {
                     // Loads with their own paths turn at their points independently: no
                     // extrapolation across one.
-                    previous = (settings.load_paths.is_empty() || target != turn).then(|| (c.q.iter().zip(&q).map(|(a, b)| a - b).collect(), change));
+                    previous = (settings.load_paths.is_empty() || target != turn).then(|| (run.problem.diff_state(&state, &c.state), change));
                     // The increment's own Newton iterations size the next one (augmentations
                     // solve the same increment again).
                     let count = iterations.iter().filter(|i| i.augmentation == 0).count();
@@ -1574,9 +1968,11 @@ fn solve_on(model: &Model, step: &str, limits: &Limits, notes: Vec<String>) -> R
                         augmentations,
                     });
                     (t, lambda) = (target, target_lambda);
-                    q = c.q;
-                    keep_frame(&mut history, lambda, &red.expand_scaled(&q, lambda), &c.evaluation, true, &mut warnings)?;
-                    run.commit_increment(&q, lambda, &c.evaluation);
+                    state = c.state;
+                    run.problem.couplings.sync_reduction(&state.couplings, &mut run.problem.red);
+                    let u = run.problem.expand_state(&state, lambda);
+                    recorder.push(&run, &mut history, lambda, &u, &state.couplings, &c.evaluation, true, &mut warnings)?;
+                    run.commit_increment(&state, lambda, &c.evaluation);
                     last = Some(c.evaluation);
                     fast = if count <= FAST_ITERATIONS { fast + 1 } else { 0 };
                     if fast >= 2 {
@@ -1609,13 +2005,14 @@ fn solve_on(model: &Model, step: &str, limits: &Limits, notes: Vec<String>) -> R
                 }
             }
         }
-        (q, lambda, last)
+        (state, lambda, last)
     };
     history.iterations = run.iterations;
-    let u = red.expand_scaled(&q, lambda);
+    run.problem.couplings.sync_reduction(&state.couplings, &mut run.problem.red);
+    let u = run.problem.expand_state(&state, lambda);
     let evaluation = match last {
         Some(e) => e,
-        None => problem.evaluate(&u, lambda, false, &run.committed, &run.contact, &run.reference, 0.0)?,
+        None => run.problem.evaluate(&u, lambda, false, &run.committed, &run.contact, &run.reference, 0.0)?,
     };
     if let Some((at, negative)) = history
         .increments
@@ -1629,16 +2026,141 @@ fn solve_on(model: &Model, step: &str, limits: &Limits, notes: Vec<String>) -> R
             "the converged tangent had {negative} negative eigenvalue(s) from load factor {at:.6} on: an unstable equilibrium under load control (past a limit or bifurcation point, or an unstable material)"
         ));
     }
-    if let Some(a) = problem.follower_asymmetry(&u, lambda)?
+    if let Some(a) = run.problem.follower_asymmetry(&u, lambda)?
         && a > NOTABLE_ASYMMETRY
     {
         warnings.push(format!(
             "follower pressure: the skew part of its load stiffness ({a:.1e} of it, over the free degrees of freedom) is left out of the tangent; the solution is exact, Newton may converge more slowly"
         ));
     }
-    let contacts = problem.contacts.iter().zip(&evaluation.contact).map(|(c, s)| c.result(&mesh, s, run.augmentations)).collect();
-    let result = finish(&mesh, step, &red, &problem, u, lambda, evaluation, &run.committed, history, run.factor_entries, contacts, warnings)?;
+    let follower_mags: BTreeMap<String, f64> = run
+        .problem
+        .followers
+        .iter()
+        .filter_map(|f| {
+            let mag = (1.0 - lambda) * f.start_magnitude + lambda * f.end_magnitude;
+            (step.loads.contains(&f.name) || mag != 0.0).then(|| (f.name.clone(), mag))
+        })
+        .collect();
+    history.end_state = EndState {
+        u: u.clone(),
+        committed: run.committed.clone(),
+        contact: run.contact.clone(),
+        external: evaluation.external.clone(),
+        dead_external: run.problem.evaluate_dead(lambda),
+        internal: evaluation.internal.clone(),
+        follower_mags,
+        temperatures: run.problem.end_temperatures(lambda),
+    };
+    let contacts = run.problem.contacts.iter().zip(&evaluation.contact).map(|(c, s)| c.result(&mesh, s, run.augmentations)).collect();
+    let result = finish(
+        &mesh,
+        step,
+        &run.problem.red,
+        &run.problem,
+        u,
+        lambda,
+        &state.couplings,
+        evaluation,
+        &run.committed,
+        history,
+        run.factor_entries,
+        contacts,
+        warnings,
+    )?;
     Ok(StaticResult { table_ranges, ..result })
+}
+
+/// Records converged frames into `History` up to `MAX_FRAME_VALUES` and `MAX_FIELD_VALUES`.
+struct FrameRecorder {
+    /// The predecessor's final reactions and contact states, kept as they were for frame zero of
+    /// a continued step (taken by the first frame).
+    start: Option<StartFrame>,
+    frame_values: usize,
+    frames_full: bool,
+    field_values: usize,
+    fields_full: bool,
+    values: usize,
+    frame_stress: bool,
+    fields: usize,
+}
+
+/// What frame zero of a continued step takes from its predecessor's final state.
+struct StartFrame {
+    reaction: Vec<(usize, [f64; 3])>,
+    points: Vec<[f64; 6]>,
+    contacts: Vec<ContactResult>,
+}
+
+impl StartFrame {
+    fn of(prev: &StaticResult) -> StartFrame {
+        StartFrame {
+            reaction: prev.reaction.iter().copied().enumerate().filter(|(_, f)| f.iter().any(|c| *c != 0.0)).collect(),
+            points: prev.reference_points.iter().map(|p| p.reaction).collect(),
+            contacts: prev.contacts.clone(),
+        }
+    }
+}
+
+impl FrameRecorder {
+    #[allow(clippy::too_many_arguments)]
+    fn push(
+        &mut self,
+        run: &Run,
+        history: &mut History,
+        lambda: f64,
+        u: &[f64],
+        couplings: &CouplingState,
+        at: &Evaluation,
+        reacted: bool,
+        warnings: &mut Vec<String>,
+    ) -> Result<()> {
+        if self.frames_full {
+            return Ok(());
+        }
+        let mesh = run.problem.mesh;
+        let start = self.start.take();
+        let (reaction, point_reaction): (Vec<(usize, [f64; 3])>, Vec<[f64; 6]>) = if let Some(s) = &start {
+            (s.reaction.clone(), s.points.clone())
+        } else if reacted {
+            let out_of_balance: Vec<f64> = at.internal.iter().zip(&at.external).map(|(a, b)| a - b).collect();
+            let (nodes, _, points) = split(&run.problem.couplings.reactions(couplings, &run.problem.red, &out_of_balance), mesh);
+            let reaction = nodes.into_iter().enumerate().filter(|(_, f)| f.iter().any(|c| *c != 0.0)).collect();
+            (reaction, points)
+        } else {
+            (Vec::new(), vec![[0.0; 6]; mesh.points.len()])
+        };
+        let these = self.values.saturating_add(reaction.len().saturating_mul(4)).saturating_add(12 * mesh.points.len());
+        if self.frame_values.saturating_add(these) > MAX_FRAME_VALUES {
+            warnings.push(format!("the frames stop at load factor {lambda}: the step keeps at most {MAX_FRAME_VALUES} values"));
+            self.frames_full = true;
+            return Ok(());
+        }
+        self.frame_values += these;
+        let (displacement, _, point_motion) = split(u, mesh);
+        let reference_points =
+            point_motion.into_iter().zip(point_reaction).map(|(displacement, reaction)| PointFrame { displacement, reaction }).collect();
+        if !self.fields_full && self.field_values.saturating_add(self.fields) > MAX_FIELD_VALUES {
+            warnings.push(format!(
+                "the frames keep their stress and contact fields up to the one before load factor {lambda}: the step keeps at most {MAX_FIELD_VALUES} field values"
+            ));
+            self.fields_full = true;
+        }
+        let (stress, contacts) = if self.fields_full {
+            (Vec::new(), Vec::new())
+        } else {
+            self.field_values += self.fields;
+            let augmentations = history.increments.iter().map(|i| i.augmentations).sum();
+            let contacts = match start {
+                Some(s) => s.contacts,
+                None => run.problem.contacts.iter().zip(&at.contact).map(|(c, s)| c.result(mesh, s, augmentations)).collect(),
+            };
+            let stress = if self.frame_stress { stresses(mesh, &run.problem, u, &displacement, lambda, &at.history)?.1 } else { Vec::new() };
+            (stress, contacts)
+        };
+        history.frames.push(Frame { load_factor: lambda, displacement, reaction, reference_points, stress, contacts });
+        Ok(())
+    }
 }
 
 /// The final state as a static result: displacements, reactions, Cauchy stresses and
@@ -1651,6 +2173,7 @@ fn finish(
     problem: &Problem,
     u: Vec<f64>,
     lambda: f64,
+    couplings: &CouplingState,
     e: Evaluation,
     committed: &[Vec<f64>],
     history: History,
@@ -1660,7 +2183,7 @@ fn finish(
 ) -> Result<StaticResult> {
     let (displacement, rotation, point_motion) = split(&u, mesh);
     let out_of_balance: Vec<f64> = e.internal.iter().zip(&e.external).map(|(a, b)| a - b).collect();
-    let reactions = red.reactions_of(&out_of_balance);
+    let reactions = problem.couplings.reactions(couplings, red, &out_of_balance);
     let (reaction, reaction_moment, point_reaction) = split(&reactions, mesh);
     let (mut applied_total, mut reaction_total) = ([0.0; 3], [0.0; 3]);
     for (dof, (fv, rv)) in e.external.iter().zip(&reactions).enumerate() {
@@ -1668,6 +2191,15 @@ fn finish(
         if let (Some(a), Some(r)) = (applied_total.get_mut(d), reaction_total.get_mut(d)) {
             *a += fv;
             *r += rv;
+        }
+    }
+    // What is left of the reaction of a support the step released still acts on the free
+    // equations (not as a load of the step: it is not carried into the next step).
+    for (eq, release) in problem.released_free.iter().enumerate() {
+        if let Some(d) = red.eq_dof.get(eq).and_then(|dof| mesh.kind(*dof)).and_then(DofKind::direction)
+            && let Some(a) = applied_total.get_mut(d)
+        {
+            *a += (1.0 - lambda) * release;
         }
     }
     let reference_points = mesh
@@ -1725,18 +2257,18 @@ fn stresses(
         let el = mesh.elements.get(i).ok_or_else(|| Error::Internal("element index".into()))?;
         let at = |err| Error::element(el.label, err);
         let ue = problem.element_vector(i, u);
+        let (nodal, reference) = split_reference(el, &ue);
         let kernel = el.kernel()?;
         let history = committed.get(i).map(Vec::as_slice).unwrap_or_default();
         let material = problem.materials.get(i).ok_or_else(|| Error::Internal("element material".into()))?;
         let points = match problem.kinematics(i) {
-            Some(kin) => kernel.nonlinear_stresses(material, &ue, kin, problem.temperature(i, lambda).as_ref(), history),
+            Some(kin) => kernel.nonlinear_stresses(material, nodal, reference, kin, problem.temperature(i, lambda).as_ref(), history),
             None => {
                 let per_node: Vec<[f64; 3]> = el.nodes.iter().map(|n| displacement.get(*n).copied().unwrap_or_default()).collect();
-                let thermal = problem.field.as_deref().and_then(|f| el.thermal_strain(f, &[])).map(|mut t| {
-                    t.delta.iter_mut().for_each(|d| *d *= lambda);
-                    t
-                });
-                kernel.stresses_with(&el.d, &per_node, thermal.as_ref())
+                let thermal = problem
+                    .temperature(i, lambda)
+                    .map(|t| ThermalStrain { alpha: t.alpha, delta: t.nodal.iter().map(|temp| temp - t.reference).collect() });
+                kernel.stresses_from(&el.d, &per_node, reference, thermal.as_ref(), None)
             }
         }
         .map_err(at)?;
@@ -1794,38 +2326,41 @@ impl Run<'_> {
         a.iter().zip(b).enumerate().map(|(i, (x, y))| if self.rotation_eq.get(i).copied().unwrap_or(false) { x * y * lever } else { x * y }).sum()
     }
 
-    /// The tangent at (q, λ) factored (Cholesky, or LDLᵀ past a critical point), the unit load
+    /// The tangent at (state, λ) factored (Cholesky, or LDLᵀ past a critical point), the unit load
     /// ∂r/∂λ at that state over the free equations (the loads at factor 1, less K T_p u_p for
-    /// prescribed motions), and the evaluation's residual.
-    fn arc_tangent(&mut self, e: &mut Evaluation, u: &[f64], first: bool) -> std::result::Result<(Symmetric, Vec<f64>), Failure> {
-        let red = self.problem.red;
+    /// prescribed motions), and the Woodbury skew prep.
+    fn arc_tangent(
+        &mut self,
+        e: &mut Evaluation,
+        state: &NonlinearState,
+        u: &[f64],
+        first: bool,
+    ) -> std::result::Result<(Symmetric, TangentPrep, Vec<f64>), Failure> {
+        let mut g = self.problem.red.restrict(&self.problem.reference_load(u)?);
         let k = e.tangent.take().ok_or_else(|| Failure::Fatal(Error::Internal("tangent".into())))?;
-        let mut g = red.restrict(&self.problem.reference_load(u)?);
-        if red.largest_prescribed() > 0.0 {
-            g.iter_mut().zip(prescribed_force(red, &k, 1.0)).for_each(|(a, b)| *a -= b);
+        if self.problem.red.largest_prescribed() > 0.0 {
+            g.iter_mut().zip(prescribed_force(&self.problem.red, &k, 1.0)).for_each(|(a, b)| *a -= b);
         }
-        let [kff] = red.reduce([&k])?;
-        drop(k);
-        if first {
-            self.seed_force_floor(&kff);
-        }
-        let factor = self.factor(&kff, first)?;
-        self.factor_entries = factor.entries();
-        Ok((factor, g))
+        g.iter_mut().zip(&self.problem.released_free).for_each(|(a, b)| *a -= b);
+        e.tangent = Some(k);
+        let (factor, prep) = self.assemble_and_factor(state, e, first)?;
+        Ok((factor, prep, g))
     }
 
     /// The converged state's tangent (from its evaluation `e`, which keeps its forces) and the
     /// unit load's tangent displacement.
-    fn arc_start(&mut self, e: &mut Evaluation, q: &[f64], lambda: f64, first: bool) -> std::result::Result<ArcStart, Failure> {
-        let (factor, mut g) = self.arc_tangent(e, &self.problem.red.expand_scaled(q, lambda), first)?;
-        factor.solve(&mut g)?;
+    fn arc_start(&mut self, e: &mut Evaluation, state: &NonlinearState, lambda: f64, first: bool) -> std::result::Result<ArcStart, Failure> {
+        self.problem.couplings.sync_reduction(&state.couplings, &mut self.problem.red);
+        let u = self.problem.expand_state(state, lambda);
+        let (factor, prep, mut g) = self.arc_tangent(e, state, &u, first)?;
+        prep.solve(&factor, &mut g)?;
         if g.iter().any(|v| !v.is_finite()) || norm_inf(&g) == 0.0 {
             return Err(Failure::Fatal(Error::Invalid("the step's loads do not move the model, so an arc length cannot be measured".into())));
         }
         Ok(ArcStart { factor, load_displacement: g })
     }
 
-    /// One arc-length increment from the converged (q0, λ0) (M. A. Crisfield, *A fast
+    /// One arc-length increment from the converged (state0, λ0) (M. A. Crisfield, *A fast
     /// incremental/iterative solution procedure that handles "snap-through"*, Computers &
     /// Structures 13:55–62, 1981): the constraint Δqᵀ W Δq + w Δλ² = Δl² (W the identity on
     /// translations and L² on rotations, [`Run::arc_dot`]; w = 0 cylindrical, w = ‖q_f‖²_W
@@ -1838,14 +2373,14 @@ impl Run<'_> {
     #[allow(clippy::too_many_arguments)]
     fn arc_increment(
         &mut self,
-        q0: &[f64],
+        state0: &NonlinearState,
         lambda0: f64,
         start: &ArcStart,
         arc: f64,
         weight: f64,
         previous: Option<&(Vec<f64>, f64)>,
         iterations: &mut Vec<Iteration>,
-    ) -> std::result::Result<(Vec<f64>, f64, Evaluation), Failure> {
+    ) -> std::result::Result<(NonlinearState, f64, Evaluation), Failure> {
         let tol = self.settings.tolerances;
         let qg = &start.load_displacement;
         let sign = match previous {
@@ -1854,20 +2389,19 @@ impl Run<'_> {
         };
         let mut dlam = sign * arc / (self.arc_dot(qg, qg) + weight).sqrt();
         let mut dq: Vec<f64> = qg.iter().map(|g| dlam * g).collect();
+        let mut current = self.problem.advance_state(state0, &dq, 1.0, lambda0 + dlam);
         let mut correction = f64::INFINITY;
         let mut first_energy: Option<f64> = None;
         let max_iterations = usize::try_from(self.settings.max_iterations).unwrap_or(usize::MAX);
-        let at = |dq: &[f64]| -> Vec<f64> { q0.iter().zip(dq).map(|(a, b)| a + b).collect() };
         for it in 0..=max_iterations {
-            let q = at(&dq);
-            let mut e = self.state(&q, lambda0 + dlam, true)?;
-            let r = self.residual(&e);
+            let mut e = self.state(&current, lambda0 + dlam, true)?;
+            let r = self.residual(&e, lambda0 + dlam);
             let force = self.force_measure(&r);
             if !force.is_finite() {
                 return Err(Failure::Cutback("the residual is not finite".into()));
             }
             if it > 0 && ((force <= tol.force && correction <= tol.displacement) || force <= ROUND_OFF * tol.force) {
-                return Ok((q, lambda0 + dlam, e));
+                return Ok((current, lambda0 + dlam, e));
             }
             if it == max_iterations {
                 break;
@@ -1879,11 +2413,11 @@ impl Run<'_> {
                 ))));
             }
             self.iterations += 1;
-            let u = self.problem.red.expand_scaled(&q, lambda0 + dlam);
-            let (factor, mut dqg) = self.arc_tangent(&mut e, &u, false)?;
+            let u = self.problem.expand_state(&current, lambda0 + dlam);
+            let (factor, prep, mut dqg) = self.arc_tangent(&mut e, &current, &u, false)?;
             let mut dqr = r.clone();
-            factor.solve(&mut dqr)?;
-            factor.solve(&mut dqg)?;
+            prep.solve(&factor, &mut dqr)?;
+            prep.solve(&factor, &mut dqg)?;
             // (Δq + δq_r + δλ δq_g)² + w (Δλ + δλ)² = Δl².
             let base: Vec<f64> = dq.iter().zip(&dqr).map(|(a, b)| a + b).collect();
             let a = self.arc_dot(&dqg, &dqg) + weight;
@@ -1903,8 +2437,9 @@ impl Run<'_> {
             if step.iter().any(|v| !v.is_finite()) {
                 return Err(Failure::Cutback("the arc-length correction is not finite".into()));
             }
-            dq.iter_mut().zip(&step).for_each(|(a, s)| *a += s);
             dlam += dl;
+            current = self.problem.advance_state(&current, &step, 1.0, lambda0 + dlam);
+            dq = self.problem.diff_state(state0, &current);
             let (translated, rotated) = norm_inf_split(&dq, &self.rotation_eq);
             correction = self.correction_measure(&step, 1.0, self.motion_references(translated, rotated));
             let energy = dot(&step, &r).abs();
@@ -1931,20 +2466,18 @@ impl Run<'_> {
 /// where their count changes a critical point is reported: a limit point when the load factor
 /// turns there, a bifurcation otherwise. The step ends at the maximum load factor, at the
 /// displacement limit, or at its increment cap (with a warning).
-#[allow(clippy::type_complexity)]
 fn arc_length(
     run: &mut Run,
     arc: &ArcLength,
     step: &Step,
     history: &mut History,
     warnings: &mut Vec<String>,
-    keep_frame: &mut dyn FnMut(&mut History, f64, &[f64], &Evaluation, bool, &mut Vec<String>) -> Result<()>,
-) -> Result<(Vec<f64>, f64, Option<Evaluation>)> {
+    recorder: &mut FrameRecorder,
+) -> Result<(NonlinearState, f64, Option<Evaluation>)> {
     let settings = run.settings;
-    let red = run.problem.red;
-    let mesh = run.problem.mesh;
     let limit = match &arc.displacement_limit {
         Some(l) => {
+            let mesh = run.problem.mesh;
             let slot =
                 mesh.node(l.node).ok_or_else(|| Error::Invalid(format!("the displacement limit's node {} has no degrees of freedom", l.node)))?;
             let dofs = translations(mesh, slot)?;
@@ -1960,10 +2493,15 @@ fn arc_length(
         Failure::Fatal(e) => e,
         Failure::Cutback(m) => Error::NotConverged(format!("step `{}`: {m}", step.name)),
     };
-    let mut q = vec![0.0; red.neq()];
+    let mut state = NonlinearState { q: vec![0.0; run.problem.red.neq()], couplings: run.couplings_committed.clone() };
     let mut lambda = 0.0f64;
-    let mut initial = run.state(&q, lambda, true).map_err(fatal)?;
-    let mut start = run.arc_start(&mut initial, &q, lambda, true).map_err(fatal)?;
+    let met = |u: &[f64]| limit.is_some_and(|(dof, value)| u.get(dof).is_some_and(|x| x.abs() >= value));
+    // A displacement limit the inherited state already meets ends the step where it starts.
+    if met(&run.problem.expand_state(&state, lambda)) {
+        return Ok((state, lambda, None));
+    }
+    let mut initial = run.state(&state, lambda, true).map_err(fatal)?;
+    let mut start = run.arc_start(&mut initial, &state, lambda, true).map_err(fatal)?;
     // States: load factor and negative eigenvalues, from the undeformed one.
     let mut states: Vec<(usize, f64, usize)> = vec![(0, 0.0, start.factor.inertia().negative)];
     let scale = (run.arc_dot(&start.load_displacement, &start.load_displacement)).sqrt();
@@ -1986,16 +2524,16 @@ fn arc_length(
         }
         let number = history.increments.len() + 1;
         let mut iterations = Vec::new();
-        match run.arc_increment(&q, lambda, &start, size, weight, previous.as_ref(), &mut iterations) {
-            Ok((q1, lambda1, mut evaluation)) => {
+        match run.arc_increment(&state, lambda, &start, size, weight, previous.as_ref(), &mut iterations) {
+            Ok((state1, lambda1, mut evaluation)) => {
                 let change = lambda1 - lambda;
-                previous = Some((q1.iter().zip(&q).map(|(a, b)| a - b).collect(), change));
+                previous = Some((run.problem.diff_state(&state, &state1), change));
                 let count = iterations.len();
-                (q, lambda) = (q1, lambda1);
-                run.committed.clone_from(&evaluation.history);
-                let u = red.expand_scaled(&q, lambda);
-                keep_frame(history, lambda, &u, &evaluation, true, warnings)?;
-                start = run.arc_start(&mut evaluation, &q, lambda, false).map_err(fatal)?;
+                (state, lambda) = (state1, lambda1);
+                run.commit_increment(&state, lambda, &evaluation);
+                let u = run.problem.expand_state(&state, lambda);
+                recorder.push(run, history, lambda, &u, &state.couplings, &evaluation, true, warnings)?;
+                start = run.arc_start(&mut evaluation, &state, lambda, false).map_err(fatal)?;
                 let negative = start.factor.inertia().negative;
                 history.increments.push(Increment {
                     number,
@@ -2016,8 +2554,7 @@ fn arc_length(
                     size *= SHRINK;
                 }
                 size = size.clamp(smallest, largest);
-                let reached = limit.is_some_and(|(dof, value)| u.get(dof).is_some_and(|x| x.abs() >= value));
-                if lambda >= arc.max_load_factor || reached {
+                if lambda >= arc.max_load_factor || met(&u) {
                     break;
                 }
             }
@@ -2045,7 +2582,7 @@ fn arc_length(
         }
     }
     history.critical_points = critical_points(&states);
-    Ok((q, lambda, last))
+    Ok((state, lambda, last))
 }
 
 /// Critical points from the converged states' (increment, load factor, negative eigenvalues):
@@ -2072,4 +2609,275 @@ fn critical_points(states: &[(usize, f64, usize)]) -> Vec<CriticalPoint> {
         out.push(CriticalPoint { kind, increment, load_factor, negative_before: n0, negative_after: n1 });
     }
     out
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::analysis::reduction;
+    use fieldcraft_model::{
+        Coupling, CouplingKind, Distribution, Dofs, Elastic, ElementKind, Formulation, Material, ReferencePoint, Section, Set, Target,
+    };
+
+    fn coupled_cantilever_model(max_iterations: u32, force: [f64; 3], moment: [f64; 3]) -> Model {
+        let mut model = Model::default();
+        for ix in 0..=2u32 {
+            for iy in 0..=1u32 {
+                for iz in 0..=1u32 {
+                    let label = ix * 4 + iy * 2 + iz + 1;
+                    model.set_node(label, [f64::from(ix), f64::from(iy), f64::from(iz)]).unwrap();
+                }
+            }
+        }
+        for ix in 0..2u32 {
+            let b = ix * 4;
+            let nodes = vec![b + 1, b + 5, b + 7, b + 3, b + 2, b + 6, b + 8, b + 4];
+            model.set_element(ix + 1, ElementKind::Hex8, nodes).unwrap();
+        }
+        model.add_set("all", Set { elements: vec![1, 2], ..Set::default() }).unwrap();
+        model.add_set("root", Set { nodes: (1..=4).collect(), ..Set::default() }).unwrap();
+        model.add_set("tip", Set { nodes: (9..=12).collect(), ..Set::default() }).unwrap();
+        model.add_material("Elastic", Material { elastic: Some(Elastic::Isotropic { young: 2.0e6, poisson: 0.3 }), ..Material::default() }).unwrap();
+        model
+            .add_section(
+                "Solid",
+                Section {
+                    set: "all".into(),
+                    material: "Elastic".into(),
+                    kind: SectionKind::Solid {},
+                    formulation: Formulation::default(),
+                    reference_point: None,
+                },
+            )
+            .unwrap();
+        model.add_reference_point("End", ReferencePoint { xyz: [2.0, 0.5, 0.5], label: 0 }).unwrap();
+        model
+            .add_coupling(
+                "EndCoupling",
+                Coupling {
+                    reference_point: "End".into(),
+                    reference_node: None,
+                    set: "tip".into(),
+                    kind: CouplingKind::Kinematic,
+                    dofs: Dofs::all(),
+                    component: None,
+                },
+            )
+            .unwrap();
+        model
+            .add_boundary_condition("Clamp", BoundaryCondition::Displacement { target: Target::Set("root".into()), values: [Some(0.0); 6] })
+            .unwrap();
+        model
+            .add_load("TipForce", Load::Force { target: Target::ReferencePoint("End".into()), vector: force, distribution: Distribution::Total })
+            .unwrap();
+        model
+            .add_load("TipMoment", Load::Moment { target: Target::ReferencePoint("End".into()), vector: moment, distribution: Distribution::Total })
+            .unwrap();
+        model
+            .add_step(
+                Step::new(
+                    "Step",
+                    Procedure::NonlinearStatic(NonlinearStatic {
+                        nonlinear_geometry: true,
+                        max_iterations,
+                        initial_increment: 0.2,
+                        min_increment: 1e-4,
+                        max_increment: 0.5,
+                        ..NonlinearStatic::default()
+                    }),
+                ),
+                None,
+            )
+            .unwrap();
+        model.set_boundary_condition_active("Step", "Clamp", true).unwrap();
+        model.set_load_active("Step", "TipForce", true).unwrap();
+        model.set_load_active("Step", "TipMoment", true).unwrap();
+        model
+    }
+
+    fn with_coupled_run<T>(model: &Model, f: impl FnOnce(&mut Run<'_>) -> T) -> T {
+        let limits = Limits::default();
+        let resolved = model.resolve().unwrap();
+        let step = model.step("Step").unwrap();
+        let Procedure::NonlinearStatic(settings) = &step.procedure else { panic!("test step") };
+        let mesh = Mesh::new(model, &resolved, limits.max_dofs).unwrap();
+        let (graph, order) = pattern(&mesh);
+        let mut warnings = Vec::new();
+        let setup = Setup { model, resolved: &resolved, mesh: &mesh, step };
+        let red = reduction(&setup, true, &order, budget(&limits, &mesh, &graph, 1), &mut warnings).unwrap();
+        let couplings = FiniteCouplings::new(model, &resolved, &mesh, step, &red, settings.nonlinear_geometry).unwrap();
+        let dead = loads(model, &resolved, &mesh, step, &red.active).unwrap();
+        let element_kinds: Vec<_> = mesh.elements.iter().map(|e| e.kernel().unwrap().dofs().node).collect();
+        let element_dofs = mesh.elements.iter().zip(&element_kinds).map(|(e, k)| e.dofs(&mesh.layout, *k).unwrap()).collect();
+        let materials = mesh.elements.iter().map(|e| MaterialModel::from_elasticity(&e.d, e.hyperelastic.as_ref())).collect();
+        let problem = Problem {
+            mesh: &mesh,
+            red,
+            couplings,
+            u0: Vec::new(),
+            committed0: vec![Vec::new(); mesh.elements.len()],
+            contact0: Vec::new(),
+            dead_start: vec![0.0; mesh.dofs()],
+            dead_end: dead,
+            released_free: Vec::new(),
+            scheduled: Vec::new(),
+            followers: Vec::new(),
+            springs: None,
+            finite: settings.nonlinear_geometry,
+            element_dofs,
+            element_kinds,
+            materials,
+            prev_temps: None,
+            field: None,
+            pattern: graph.zero_matrix(&mesh.layout),
+            graph,
+            contacts: Vec::new(),
+        };
+        let rotation: Vec<bool> =
+            (0..mesh.dofs()).map(|d| matches!(mesh.layout.locate(d), Some((_, DofKind::Rx | DofKind::Ry | DofKind::Rz)))).collect();
+        let is_rotation = |d: usize| rotation.get(d).copied().unwrap_or(false);
+        let prescribed = (problem.red.largest_prescribed_where(|d| !is_rotation(d)), problem.red.largest_prescribed_where(is_rotation));
+        let rotation_eq: Vec<bool> = problem.red.eq_dof.iter().map(|d| is_rotation(*d)).collect();
+        let committed = vec![Vec::new(); mesh.elements.len()];
+        let couplings_committed = CouplingState::identity(problem.couplings.items.len());
+        let mut run = Run {
+            problem,
+            settings,
+            limits: &limits,
+            force_scale: 0.0,
+            force_floor: None,
+            moment_scale: 0.0,
+            length: 6.0f64.sqrt(),
+            prescribed,
+            rotation_eq,
+            rotation,
+            iterations: 0,
+            factor_entries: 0,
+            committed,
+            couplings_committed,
+            undeformed: None,
+            contact: Vec::new(),
+            reference: vec![0.0; mesh.dofs()],
+            band: 0.0,
+            augmentations: 0,
+            augmentation: 0,
+            converged_scale: 0.0,
+            converged_moment: 0.0,
+        };
+        f(&mut run)
+    }
+
+    #[test]
+    fn consistent_tangent_matches_central_finite_difference_at_finite_rotation() {
+        // Non-zero 3D tip force + large 3D tip moment ensure large spatial rotation, non-zero
+        // coupling geometric stiffness K_G^sym, and non-zero Woodbury skew term +1/2 [m_nodal]x.
+        let model = coupled_cantilever_model(25, [4.0e4, -3.0e4, 5.0e4], [3.0e4, 8.0e4, -4.0e4]);
+        with_coupled_run(&model, |run| {
+            let neq = run.problem.red.neq();
+            let s0 = NonlinearState { q: vec![0.0; neq], couplings: run.couplings_committed.clone() };
+            let c1 = match run.increment(&s0, None, None, 0.3, 0.3, &mut Vec::new()) {
+                Ok(c) => c,
+                Err(Failure::Cutback(m)) => panic!("cutback: {m}"),
+                Err(Failure::Fatal(e)) => panic!("fatal: {e}"),
+            };
+            run.commit_increment(&c1.state, 0.3, &c1.evaluation);
+
+            // Perturb away from equilibrium at lambda = 0.65 so the residual and m_nodal skew
+            // term are both genuinely large while elements remain well-conditioned.
+            let mut perturb = vec![0.0; neq];
+            for (i, p) in perturb.iter_mut().enumerate() {
+                *p = if run.rotation_eq[i] { 0.08 * ((i % 3) as f64 - 1.0) + 0.05 } else { 0.005 * ((i % 3) as f64 - 1.0) };
+            }
+            let trial = run.problem.advance_state(&c1.state, &perturb, 1.0, 0.65);
+            let mut eval = match run.state(&trial, 0.65, true) {
+                Ok(e) => e,
+                Err(Failure::Cutback(m)) => panic!("cutback: {m}"),
+                Err(Failure::Fatal(e)) => panic!("fatal: {e}"),
+            };
+            let out_of_balance: Vec<f64> = eval.internal.iter().zip(&eval.external).map(|(a, b)| a - b).collect();
+            let (_, skew_blocks) = run.problem.couplings.geometric_stiffness(&trial.couplings, &run.problem.red, &out_of_balance);
+            assert!(!skew_blocks.is_empty(), "expected non-zero Free3 skew coupling block at unconverged state");
+
+            let (factor, prep) = match run.assemble_and_factor(&trial, &mut eval, false) {
+                Ok(fp) => fp,
+                Err(Failure::Cutback(m)) => panic!("cutback: {m}"),
+                Err(Failure::Fatal(e)) => panic!("fatal: {e}"),
+            };
+
+            let eps = 1e-7;
+            let mut worst_rel = 0.0f64;
+            let mut residual_scale = 0.0f64;
+            for j in 0..neq {
+                let mut unit = vec![0.0; neq];
+                unit[j] = 1.0;
+                let sp = run.problem.advance_state(&trial, &unit, eps, 0.65);
+                let sm = run.problem.advance_state(&trial, &unit, -eps, 0.65);
+                let ep = match run.state(&sp, 0.65, false) {
+                    Ok(e) => e,
+                    Err(Failure::Cutback(m)) => panic!("cutback: {m}"),
+                    Err(Failure::Fatal(e)) => panic!("fatal: {e}"),
+                };
+                let rp = free_residual(&run.problem.red, &ep);
+                let em = match run.state(&sm, 0.65, false) {
+                    Ok(e) => e,
+                    Err(Failure::Cutback(m)) => panic!("cutback: {m}"),
+                    Err(Failure::Fatal(e)) => panic!("fatal: {e}"),
+                };
+                let rm = free_residual(&run.problem.red, &em);
+                residual_scale = rp.iter().chain(&rm).fold(residual_scale, |m, v| m.max(v.abs()));
+                // r = -g_red => K_T e_j = -(r(q + eps e_j) - r(q - eps e_j)) / (2 eps).
+                let mut fd_col: Vec<f64> = rp.iter().zip(&rm).map(|(a, b)| -(a - b) / (2.0 * eps)).collect();
+                prep.solve(&factor, &mut fd_col).unwrap();
+                assert!(fd_col.iter().all(|x| x.is_finite()), "non-finite entry in consistent tangent check col {j}");
+                let col_err = fd_col.iter().enumerate().map(|(i, x)| (x - unit[i]).abs()).fold(0.0, f64::max);
+                worst_rel = worst_rel.max(col_err);
+            }
+            // A central difference of residuals errs per entry by at most `ULPS · ε · max|r| / eps`
+            // (each residual entry sums at most 8 elements × 8 integration points = 64 terms, each good to
+            // ε/2, so `ULPS = 32`; truncation, `eps²·r‴/6`, is far below it at this step). The inverse
+            // tangent carries that into the check scaled by `‖K⁻¹‖∞`, the largest absolute row sum of K⁻¹,
+            // taken here from its columns (one solve per unit vector).
+            const RESIDUAL_ULPS: f64 = 32.0;
+            let mut row_sums = vec![0.0f64; neq];
+            for j in 0..neq {
+                let mut column = vec![0.0; neq];
+                column[j] = 1.0;
+                prep.solve(&factor, &mut column).unwrap();
+                for (sum, v) in row_sums.iter_mut().zip(&column) {
+                    *sum += v.abs();
+                }
+            }
+            let inverse_norm = row_sums.iter().fold(0.0f64, |m, v| m.max(*v));
+            let bound = RESIDUAL_ULPS * f64::EPSILON * residual_scale / eps * inverse_norm;
+            assert!(worst_rel < bound, "consistent tangent inverse * K_FD != I (worst error {worst_rel:.3e}, roundoff bound {bound:.3e})");
+        });
+    }
+
+    #[test]
+    fn cutback_failed_increment_restores_committed_coupling_state() {
+        let model = coupled_cantilever_model(4, [0.0, 0.0, 2.0e4], [0.0, 1.2e5, 0.0]);
+        with_coupled_run(&model, |run| {
+            let neq = run.problem.red.neq();
+            let s0 = NonlinearState { q: vec![0.0; neq], couplings: run.couplings_committed.clone() };
+            let c1 = match run.increment(&s0, None, None, 0.02, 0.02, &mut Vec::new()) {
+                Ok(c) => c,
+                Err(Failure::Cutback(m)) => panic!("small step cutback: {m}"),
+                Err(Failure::Fatal(e)) => panic!("fatal: {e}"),
+            };
+            run.commit_increment(&c1.state, 0.02, &c1.evaluation);
+            let committed_after_first = run.couplings_committed.clone();
+            assert_ne!(committed_after_first, CouplingState::identity(1));
+
+            // Attempt an impossible increment (huge load jump with max_iterations = 4) -> Cutback.
+            let failed = run.increment(&c1.state, None, None, 500.0, 499.98, &mut Vec::new());
+            assert!(matches!(failed, Err(Failure::Cutback(_))), "expected cutback on huge load jump");
+            assert_eq!(run.couplings_committed, committed_after_first, "failed increment must leave committed coupling state intact");
+
+            // Syncing reduction back to committed state and expanding restores exact committed positions.
+            run.problem.couplings.sync_reduction(&run.couplings_committed, &mut run.problem.red);
+            let u_restored = run.problem.expand_state(&c1.state, 0.02);
+            assert_eq!(u_restored, run.reference);
+        });
+    }
 }

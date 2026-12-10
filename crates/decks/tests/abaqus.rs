@@ -59,7 +59,8 @@ fn cantilever_mesh() -> Model {
     m.add_set("tip", faces(&[(4, 4)])).unwrap();
     m.add_material("Steel", steel()).unwrap();
     let formulation = Formulation { incompatible_modes: true, ..Formulation::default() };
-    m.add_section("beam", Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation }).unwrap();
+    m.add_section("beam", Section { set: "all".into(), material: "Steel".into(), kind: SectionKind::Solid {}, formulation, reference_point: None })
+        .unwrap();
     m.add_boundary_condition("clamp", BoundaryCondition::Fixed { target: Target::Set("root".into()) }).unwrap();
     m
 }
@@ -97,7 +98,7 @@ fn plate() -> Model {
     m.add_material("Aluminium", aluminium).unwrap();
     let kind = SectionKind::Shell { thickness: 2.0, offset: 0.5, points: 5 };
     let formulation = Formulation { integration: Integration::Reduced, ..Formulation::default() };
-    m.add_section("plate", Section { set: "skin".into(), material: "Aluminium".into(), kind, formulation }).unwrap();
+    m.add_section("plate", Section { set: "skin".into(), material: "Aluminium".into(), kind, formulation, reference_point: None }).unwrap();
     m.add_boundary_condition("clamp", BoundaryCondition::Fixed { target: Target::Set("edge".into()) }).unwrap();
     m.add_boundary_condition("sym", BoundaryCondition::Symmetry { target: Target::Set("mid".into()), plane: Symmetry::X }).unwrap();
     m.add_load("wind", Load::Pressure { set: "top".into(), magnitude: 0.01 }).unwrap();
@@ -148,7 +149,8 @@ fn general_frame(girder: BeamProfile) -> Model {
         m.set_element(e, ElementKind::Beam2, nodes.to_vec()).unwrap();
         m.add_set(name, elements([e])).unwrap();
         let kind = SectionKind::Beam { profile, orientation: [0.0, 1.0, 0.0] };
-        m.add_section(name, Section { set: name.into(), material: "Steel".into(), kind, formulation: Formulation::default() }).unwrap();
+        m.add_section(name, Section { set: name.into(), material: "Steel".into(), kind, formulation: Formulation::default(), reference_point: None })
+            .unwrap();
     }
     m.add_set("foot", Set { nodes: vec![1], ..Set::default() }).unwrap();
     m.add_set("end", Set { nodes: vec![3], ..Set::default() }).unwrap();
@@ -284,6 +286,45 @@ fn the_end_force_is_shared_by_area_and_keeps_its_total() {
     assert_eq!(cload, ["17, 3, -25.0", "18, 3, -25.0", "19, 3, -25.0", "20, 3, -25.0"]);
     let total: f64 = cload.iter().map(|l| l.rsplit(", ").next().unwrap().parse::<f64>().unwrap()).sum();
     assert_eq!(total, -100.0);
+}
+
+/// A remote load is written as its resolved nodal forces, as a traction is, by every writer:
+/// F = (0, 0, −100) at (110, 5, 5) on the tip face x = 100 (a 10 × 10 square centred at
+/// (100, 5, 5), area weights 25 per corner) is −25 along z at each corner plus the couple of
+/// (10, 0, 0) × F = (0, 1000, 0): ω_y = 1000 / J_yy = 1000 / (100 × 25) = 0.4, and
+/// fₓ = 25 ω_y (z − 5) = −50 at z = 0 and +50 at z = 10.
+#[test]
+fn a_remote_load_is_written_as_nodal_forces() {
+    let mut m = cantilever_mesh();
+    m.add_load("far", Load::RemoteLoad { set: "tip".into(), point: [110.0, 5.0, 5.0], force: [0.0, 0.0, -100.0], moment: [0.0; 3] }).unwrap();
+    m.add_step(step("Bend", Procedure::Static {}, &["clamp"], &["far"]), None).unwrap();
+    let deck = abaqus::write(&m).unwrap();
+    let cload: Vec<&str> = deck.lines().skip_while(|l| !l.starts_with("*CLOAD")).skip(1).take_while(|l| !l.starts_with('*')).collect();
+    let mut seen = BTreeSet::new();
+    for line in &cload {
+        let parts: Vec<&str> = line.split(", ").collect();
+        let (node, dof, value): (u32, u8, f64) = (parts[0].parse().unwrap(), parts[1].parse().unwrap(), parts[2].parse().unwrap());
+        let z = m.node(node).unwrap().xyz[2];
+        let expected = match dof {
+            1 => 50.0 * (z - 5.0) / 5.0,
+            3 => -25.0,
+            _ => 0.0,
+        };
+        assert!((value - expected).abs() < 1e-9, "{line}");
+        seen.insert((node, dof));
+    }
+    assert!([17, 18, 19, 20].iter().all(|n| seen.contains(&(*n, 1)) && seen.contains(&(*n, 3))), "{cload:?}");
+    // Nastran writes no incompatible modes: plain hexahedra for the other writers.
+    let plain = Section {
+        set: "all".into(),
+        material: "Steel".into(),
+        kind: SectionKind::Solid {},
+        formulation: Formulation::default(),
+        reference_point: None,
+    };
+    m.replace_section("beam", plain).unwrap();
+    assert!(nastran::write(&m).unwrap().contains("FORCE"), "Nastran writes the nodal forces");
+    assert!(lsdyna::write(&m).is_ok(), "LS-DYNA writes the nodal forces");
 }
 
 #[test]
@@ -540,7 +581,7 @@ fn one_element(kind: ElementKind) -> Model {
     } else {
         (SectionKind::Shell { thickness: 1.0, offset: 0.0, points: 5 }, Formulation { integration: Integration::Reduced, ..Formulation::default() })
     };
-    m.add_section("s", Section { set: "all".into(), material: "Steel".into(), kind: section, formulation }).unwrap();
+    m.add_section("s", Section { set: "all".into(), material: "Steel".into(), kind: section, formulation, reference_point: None }).unwrap();
     m.add_boundary_condition("fix", BoundaryCondition::Fixed { target: Target::Set("base".into()) }).unwrap();
     m.add_step(step("Modes", Procedure::Frequency { modes: 1, min_hz: None, max_hz: None }, &["fix"], &[]), None).unwrap();
     m
@@ -662,8 +703,17 @@ fn largest_labels_longest_numbers_and_names_fit_a_line() {
         Material { elastic: Some(Elastic::Isotropic { young: ugly.abs(), poisson: 0.3 }), density: Some(1.0), ..Material::default() },
     )
     .unwrap();
-    m.add_section(&long, Section { set: long.clone(), material: long.clone(), kind: SectionKind::Solid {}, formulation: Formulation::default() })
-        .unwrap();
+    m.add_section(
+        &long,
+        Section {
+            set: long.clone(),
+            material: long.clone(),
+            kind: SectionKind::Solid {},
+            formulation: Formulation::default(),
+            reference_point: None,
+        },
+    )
+    .unwrap();
     m.add_reference_point(&long, ReferencePoint { xyz: [ugly; 3], label: 0 }).unwrap();
     m.add_coupling(
         &long,
@@ -758,10 +808,22 @@ fn unsupported(m: &Model) -> String {
     }
 }
 
+#[test]
+fn pyramid13_is_refused_by_name() {
+    let section = Section {
+        set: "all".into(),
+        material: "Steel".into(),
+        kind: SectionKind::Solid {},
+        formulation: Formulation::default(),
+        reference_point: None,
+    };
+    assert!(fieldcraft_decks::abaqus::element_type(ElementKind::Pyramid13, &section).unwrap_err().contains("pyramid13"));
+}
+
 fn with_section(kind: ElementKind, section: SectionKind, integration: Integration) -> Model {
     let mut m = one_element(kind);
     let formulation = Formulation { integration, ..Formulation::default() };
-    m.replace_section("s", Section { set: "all".into(), material: "Steel".into(), kind: section, formulation }).unwrap();
+    m.replace_section("s", Section { set: "all".into(), material: "Steel".into(), kind: section, formulation, reference_point: None }).unwrap();
     m
 }
 
@@ -775,7 +837,11 @@ fn what_abaqus_cannot_express_is_named() {
     tri6.set_element(1, ElementKind::Tri6, (1..=6).collect()).unwrap();
     tri6.add_set("all", elements([1])).unwrap();
     tri6.add_material("Steel", steel()).unwrap();
-    tri6.add_section("s", Section { set: "all".into(), material: "Steel".into(), kind: shell.clone(), formulation: Formulation::default() }).unwrap();
+    tri6.add_section(
+        "s",
+        Section { set: "all".into(), material: "Steel".into(), kind: shell.clone(), formulation: Formulation::default(), reference_point: None },
+    )
+    .unwrap();
     tri6.add_step(step("Modes", Procedure::Frequency { modes: 1, min_hz: None, max_hz: None }, &[], &[]), None).unwrap();
     assert!(unsupported(&tri6).contains("tri6 shells"));
 
@@ -839,9 +905,17 @@ fn orthotropic_solids_beams_and_rods_are_written() {
     f.add_material("Steel", steel()).unwrap();
     let i = BeamProfile::I { height: 100.0, width: 50.0, web: 5.0, flange: 8.0 };
     let beam = SectionKind::Beam { profile: i, orientation: [0.0, 1.0, 0.0] };
-    f.add_section("b", Section { set: "beam".into(), material: "Steel".into(), kind: beam.clone(), formulation: Formulation::default() }).unwrap();
+    f.add_section(
+        "b",
+        Section { set: "beam".into(), material: "Steel".into(), kind: beam.clone(), formulation: Formulation::default(), reference_point: None },
+    )
+    .unwrap();
     let rod = SectionKind::Rod { area: 50.0 };
-    f.add_section("r", Section { set: "rod".into(), material: "Steel".into(), kind: rod, formulation: Formulation::default() }).unwrap();
+    f.add_section(
+        "r",
+        Section { set: "rod".into(), material: "Steel".into(), kind: rod, formulation: Formulation::default(), reference_point: None },
+    )
+    .unwrap();
     f.add_boundary_condition("pin", BoundaryCondition::Fixed { target: Target::Set("base".into()) }).unwrap();
     f.add_step(step("Modes", Procedure::Frequency { modes: 3, min_hz: None, max_hz: Some(500.0) }, &["pin"], &[]), None).unwrap();
     let deck = abaqus::write(&f).unwrap();
@@ -856,7 +930,8 @@ fn orthotropic_solids_beams_and_rods_are_written() {
     }
     // An Euler–Bernoulli section: the cubic beam, with the same profile.
     let shear_rigid = Formulation { beam_theory: BeamTheory::EulerBernoulli, ..Formulation::default() };
-    f.replace_section("b", Section { set: "beam".into(), material: "Steel".into(), kind: beam.clone(), formulation: shear_rigid }).unwrap();
+    f.replace_section("b", Section { set: "beam".into(), material: "Steel".into(), kind: beam, formulation: shear_rigid, reference_point: None })
+        .unwrap();
     let deck = abaqus::write(&f).unwrap();
     for expected in [
         "*ELEMENT, TYPE=B33\n1, 1, 2\n",
@@ -885,7 +960,8 @@ fn pipes() -> Model {
         m.set_element(e, ElementKind::Beam2, vec![e, e + 1]).unwrap();
         m.add_set(name, elements([e])).unwrap();
         let kind = SectionKind::Beam { profile, orientation: [0.0, 0.0, 1.0] };
-        m.add_section(name, Section { set: name.into(), material: "Steel".into(), kind, formulation: Formulation::default() }).unwrap();
+        m.add_section(name, Section { set: name.into(), material: "Steel".into(), kind, formulation: Formulation::default(), reference_point: None })
+            .unwrap();
     }
     m.add_set("line", elements([1, 2])).unwrap();
     m.add_set("base", Set { nodes: vec![1], ..Set::default() }).unwrap();
@@ -1128,6 +1204,22 @@ fn nonlinear_plastic_steps_and_what_is_refused() {
     m.replace_step(step("Bend", Procedure::NonlinearStatic(NonlinearStatic::default()), &["clamp"], &["end"])).unwrap();
     m.add_step(step("Again", Procedure::NonlinearStatic(NonlinearStatic::default()), &["clamp"], &["end"]), None).unwrap();
     assert!(unsupported(&m).contains("plastic material `Steel` in a deck of 2 general steps"));
+    // Chained general steps export cleanly in a plastic deck, keeping, adding, or releasing BCs/loads.
+    let chain = NonlinearStatic { continues_from: Some("Bend".into()), ..NonlinearStatic::default() };
+    m.add_load("service", Load::Force { target: Target::Set("tip".into()), vector: [0.0, 20.0, 0.0], distribution: Distribution::Total }).unwrap();
+    m.replace_step(step("Again", Procedure::NonlinearStatic(chain), &[], &["service"])).unwrap();
+    let deck = abaqus::write(&m).unwrap();
+    assert!(
+        deck.contains("*STEP, NAME=Bend")
+            && deck.contains("*STEP, NAME=Again")
+            && deck.contains("*BOUNDARY, OP=NEW")
+            && deck.contains("*CLOAD, OP=NEW"),
+        "{deck}"
+    );
+    // Continuing from a step other than the immediately preceding general step is refused.
+    let skip = NonlinearStatic { continues_from: Some("Bend".into()), ..NonlinearStatic::default() };
+    m.add_step(step("Third", Procedure::NonlinearStatic(skip), &["clamp"], &["service"]), None).unwrap();
+    assert!(unsupported(&m).contains("not the immediately preceding general step"));
 }
 
 /// A buckling step is `*BUCKLE` with its loads as the perturbation loads; after a general step
@@ -1167,6 +1259,35 @@ fn arc_length_steps() {
     let spherical = NonlinearStatic { arc_length: Some(ArcLength { constraint: ArcConstraint::Spherical, ..arc }), ..NonlinearStatic::default() };
     m.replace_step(step("Snap", Procedure::NonlinearStatic(spherical), &["clamp"], &["end"])).unwrap();
     assert!(abaqus::write(&m).is_err());
+}
+
+/// A step after a Riks step is refused (Abaqus needs a restart), a Riks step last in a chain is written, and
+/// exporting an unrelated step of a model with a continuation chain keeps working.
+#[test]
+fn a_riks_step_ends_the_deck_and_an_unrelated_step_exports_beside_a_chain() {
+    use fieldcraft_model::{ArcLength, NonlinearStatic};
+    let mut m = cantilever_mesh();
+    m.add_load("end", Load::Force { target: Target::Set("tip".into()), vector: [0.0, 0.0, -100.0], distribution: Distribution::Total }).unwrap();
+    let riks = NonlinearStatic { arc_length: Some(ArcLength { max_load_factor: 3.0, ..ArcLength::default() }), ..NonlinearStatic::default() };
+    let after = NonlinearStatic { continues_from: Some("Snap".into()), ..NonlinearStatic::default() };
+    m.add_step(step("Snap", Procedure::NonlinearStatic(riks.clone()), &["clamp"], &["end"]), None).unwrap();
+    m.add_step(step("After", Procedure::NonlinearStatic(after), &["clamp"], &["end"]), None).unwrap();
+    assert!(unsupported(&m).contains("step `Snap`: an arc-length (Riks) step followed by step `After`"));
+    // Riks last in the chain is written.
+    let mut m = cantilever_mesh();
+    m.add_load("end", Load::Force { target: Target::Set("tip".into()), vector: [0.0, 0.0, -100.0], distribution: Distribution::Total }).unwrap();
+    let last = NonlinearStatic { continues_from: Some("Preload".into()), ..riks };
+    m.add_step(step("Preload", Procedure::NonlinearStatic(NonlinearStatic::default()), &["clamp"], &["end"]), None).unwrap();
+    m.add_step(step("Snap", Procedure::NonlinearStatic(last), &["clamp"], &["end"]), None).unwrap();
+    assert!(abaqus::write(&m).unwrap().contains("*STATIC, RIKS"));
+    // A step that does not depend on the chain exports alone; the dependent without its
+    // predecessor does not.
+    m.add_step(step("Lin", Procedure::Static {}, &["clamp"], &["end"]), Some("Preload")).unwrap();
+    let only = |names: &[&str]| fieldcraft_decks::with_steps(&m, &names.iter().map(|n| n.to_string()).collect::<Vec<_>>());
+    let alone = only(&["Lin"]).unwrap();
+    assert_eq!(alone.steps().iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Lin"]);
+    assert!(only(&["Preload", "Snap"]).is_ok());
+    assert!(only(&["Snap"]).is_err(), "a continuing step keeps its predecessor");
 }
 
 #[test]
@@ -1231,4 +1352,39 @@ fn a_distributing_coupling_writes_nodal_weights_on_faces() {
     .unwrap();
     let err = abaqus::write(&m).unwrap_err().to_string();
     assert!(err.contains("on none of the set's element faces"), "{err}");
+}
+
+/// A curved three-node beam: B32 in Abaqus's node order (end, middle, end), read back as beam3
+/// in the model's; an Euler–Bernoulli beam3 and the Nastran and LS-DYNA decks, whose beams have two nodes,
+/// are refused by name.
+#[test]
+fn three_node_beams_are_b32_or_refused_by_name() {
+    let mut m = Model::default();
+    for (label, xyz) in [(1, [100.0, 0.0, 0.0]), (2, [0.0, 100.0, 0.0]), (3, [70.710_678, 70.710_678, 0.0])] {
+        m.set_node(label, xyz).unwrap();
+    }
+    m.add_material("Steel", steel()).unwrap();
+    m.set_element(1, ElementKind::Beam3, vec![1, 2, 3]).unwrap();
+    m.add_set("arc", elements([1])).unwrap();
+    m.add_set("base", Set { nodes: vec![1], ..Set::default() }).unwrap();
+    let kind = SectionKind::Beam { profile: BeamProfile::Rectangle { width: 10.0, height: 20.0 }, orientation: [0.0, 0.0, 1.0] };
+    m.add_section("arc", Section { set: "arc".into(), material: "Steel".into(), kind, formulation: Formulation::default(), reference_point: None })
+        .unwrap();
+    m.add_boundary_condition("clamp", BoundaryCondition::Fixed { target: Target::Set("base".into()) }).unwrap();
+    m.add_step(step("Load", Procedure::Static {}, &["clamp"], &[]), None).unwrap();
+    let deck = abaqus::write(&m).unwrap();
+    assert!(deck.contains("*ELEMENT, TYPE=B32\n1, 1, 3, 2\n"), "{deck}");
+    assert!(deck.contains("*BEAM SECTION, SECTION=RECT, ELSET=arc, MATERIAL=Steel\n10.0, 20.0\n0.0, 0.0, 1.0\n"), "{deck}");
+    let read = abaqus::read_in(&deck, fieldcraft_model::units::Preset::MmTonneS).unwrap();
+    assert_eq!(read.model.element(1).map(|e| (e.kind, e.nodes.clone())), Some((ElementKind::Beam3, vec![1, 2, 3])));
+    for (format, what) in [("Nastran", nastran::write(&m)), ("LS-DYNA", lsdyna::write(&m).map(|w| w.text))] {
+        match what {
+            Err(Error::Unsupported { what, .. }) => assert!(what.contains("beam3") || what.contains("three-node"), "{format}: {what}"),
+            other => panic!("{format}: expected unsupported, got {other:?}"),
+        }
+    }
+    let mut section = m.section("arc").unwrap().clone();
+    section.formulation.beam_theory = BeamTheory::EulerBernoulli;
+    m.replace_section("arc", section).unwrap();
+    assert!(abaqus::write(&m).is_err());
 }

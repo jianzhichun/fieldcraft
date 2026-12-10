@@ -38,6 +38,7 @@ the step.
 | Field | Value | Default | Meaning |
 |---|---|---|---|
 | `nonlinear_geometry` | bool | `true` | Large displacements, rotations and strains (total Lagrangian elements, follower pressure). `false` keeps small-displacement kinematics; only the materials are nonlinear. |
+| `continues_from` | step name | none (undeformed) | An earlier nonlinear static step in the step table with matching `nonlinear_geometry` whose final displacements, stresses, material history and contact state this step starts from. The continued step takes no `imperfection` of its own: it starts from the geometry the chain's first step perturbed. Its `load_path` rises from 0 to 1 (see below). |
 | `initial_increment` | (0, 1] | 0.1 | The first increment. With arc length, the first increment's load factor change, which sets the arc. |
 | `min_increment` | (0, 1] | 1e-5 | The smallest increment a cutback may reach; below it the step fails. |
 | `max_increment` | (0, 1] | 1.0 | The largest increment. `min_increment ≤ initial_increment ≤ max_increment` is required. |
@@ -79,6 +80,38 @@ load factor is piecewise linear in the step fraction, so loads and prescribed di
 come down or reverse within a step (cyclic loading).
 
 ![Load factor against step fraction: the linear ramp and a load path that unloads and reverses, with the increments ending at the path's points](../../media/manual/nonlinear-static-1.svg)
+
+### Continuing from a previous step
+
+When `continues_from` names an earlier nonlinear static step, the step starts from that
+predecessor's converged end state instead of an undeformed mesh:
+
+- **Carried state.** Total displacements u₀, element internal variables (equivalent plastic strain,
+  kinematic back stress, incompatible modes), and committed contact states (multipliers,
+  tangential tractions, slip reference displacements) are taken directly from the end of the
+  predecessor step. Frame 0 of the continued step records that starting state and its reactions.
+- **Loads and boundary conditions.** Dead loads, follower pressures, temperatures and boundary
+  conditions active in both steps ramp linearly from the values the predecessor reached to the
+  values they have in this step (a load or displacement the predecessor stopped at half of goes on
+  to its full value; it is not held at half). Newly activated loads and boundary conditions ramp
+  from zero (displacements ramp from u₀ to the new value). Loads no longer active ramp down to
+  zero over the step, and temperatures no longer active return to each material's reference
+  temperature (the temperature difference goes to zero; a temperature-dependent material is
+  evaluated at that reference, not at 0 K). A boundary condition removed since the predecessor
+  relaxes its starting reaction force `(1 − λ) R₀` smoothly to zero by `λ = 1`; an arc-length
+  step that stops before `λ = 1` still has the rest of it in its equilibrium and reports it in the
+  balance of its applied and reaction forces.
+- **Load path.** What the step removes fades with its load factor, so a continued step's
+  `load_path` rises from 0 to 1; a path that falls or stops short would bring the removed loads,
+  temperatures and supports back, and is refused. A load that must cycle in a continued step takes
+  its own path in `load_paths`.
+- **Constraints.** Ties, couplings, symmetries and supports are the step's own: the step ends on
+  them whatever displacements it starts from.
+- **Total results and staleness.** All displacements, reactions, stresses and plastic strains
+  reported by a continued step are totals across the chain. Solving a continued step reuses a
+  current predecessor result when available, or solves any unsolved ancestors in chain order; any
+  edit to a predecessor step (or its loads, boundary conditions, materials or temperatures) marks
+  every dependent continued step stale too.
 
 ### Material point
 
@@ -152,6 +185,7 @@ of its forces.
 | hybrid quad4, quad8, tri6 (plane strain, axisymmetric) | mean dilatation: θ = ∫ J dV₀ / V₀ with the hoop stretch, p = U′(θ), stiffness U″ g gᵀ / V₀ |
 | hybrid hex8, hex20, tet10 | Simo–Taylor–Pister three-field form on the linear hybrid elements' pressure fields (θ the projection of J, p the projection of U′(θ)); needs the neo-Hookean option (St Venant–Kirchhoff has no volumetric split) |
 | plane strain, axisymmetric (tri3, tri6, quad4, quad8) | total Lagrangian with F₃₃ = 1 or r/R (hoop column N/r, geometric term τ_θθ N_a N_b/r²) |
+| generalized plane strain (tri3, tri6, quad4, quad8; hybrid refused) | total Lagrangian with F₃₃ = λz = 1 + r(x)·q at the current position (ring-sector reading of Rivlin's flexure); the point's forces and tangent are symmetric for a hyperelastic material; pressure and contact refused with nonlinear geometry |
 | hex8 and quad4 incompatible modes (plane strain, axisymmetric) | enhanced assumed strain (Simo & Armero 1992): F = I + Σ u_a ⊗ ∇₀N_a + Σ α_k ⊗ G̃_k with the linear element's mapped mode gradients; the modes α solved element by element at every evaluation (bounded local Newton iteration from the last converged α) and condensed into the consistent tangent; an hourglass check stops the step in large compression (see Limitations) |
 | plane stress | refused |
 | trusses, shells, beams | refused |
@@ -327,7 +361,7 @@ The reply of `solve.nonlinear`:
 | `max_displacement`, `max_von_mises`, `max_plastic_strain` | The largest values and where |
 | `applied_total`, `reaction_total` | Load and reaction resultants |
 | `reference_points` | Each coupled point's six displacements and reactions |
-| `warnings` | Including an unstable equilibrium kept by a converged state (negative eigenvalues), the follower-pressure skew part, couplings as small-rotation constraints, and what acts in explicit dynamics only |
+| `warnings` | Including an unstable equilibrium kept by a converged state (negative eigenvalues), the follower-pressure skew part, and what acts in explicit dynamics only |
 
 Stored results: the final displacements and reactions, the Cauchy stress and the logarithmic
 strain (ln V, engineering shears; the small strain without nonlinear geometry) at the
@@ -342,12 +376,15 @@ Decks: Abaqus `*STEP, NLGEOM=YES|NO, INC=` with `*STATIC` (initial, period 1, mi
 and `*CONTROLS, PARAMETERS=LINE SEARCH`; the neo-Hookean option as `*HYPERELASTIC, NEO HOOKE`,
 Mooney–Rivlin and Yeoh as `*HYPERELASTIC, MOONEY-RIVLIN` / `YEOH`; plasticity as `*PLASTIC`;
 arc length as `*STATIC, RIKS` (cylindrical only). Abaqus refuses a load path (it would be an
-amplitude on every load and boundary condition) and a plastic deck of several general steps
-(Abaqus carries the plastic state from one to the next; every FieldCraft step starts undeformed).
-LS-DYNA writes the ramped implicit run with full Newton (`ilimit` 1,
+amplitude on every load and boundary condition). Multiple general steps with plasticity export
+cleanly when each subsequent general step sets `continues_from` to the immediately preceding
+general step (`*BOUNDARY, OP=NEW` and `*CLOAD`/`*DSLOAD`/`*DLOAD, OP=NEW` carry, change, or
+release BCs and loads); unchained plastic general steps or continuing from a non-adjacent step are
+refused. LS-DYNA writes the ramped implicit run with full Newton (`ilimit` 1,
 `maxref`) and `*CONTROL_IMPLICIT_AUTO`, a load path as the step's curve; it refuses hyperelastic
-materials in nonlinear steps, steps without nonlinear geometry and arc-length steps. Nastran
-refuses nonlinear steps. Iteration caps and tolerances are left to each solver's own controls.
+materials in nonlinear steps, steps without nonlinear geometry, continued steps (`continues_from`)
+and arc-length steps. Nastran refuses nonlinear steps. Iteration caps and tolerances are left to
+each solver's own controls.
 
 ## Worked example
 
@@ -439,6 +476,7 @@ Oracle cases ([results](../../oracle.md)):
 | `nl-elastica-cantilever` | theory: elastica (Bisshopp–Drucker), P L²/(E I) = 1, 2, 5, 10, hex20 | tip deflection; tip shortening | 0.18–0.44 %; 0.35–0.54 % | 1 %; 2 % |
 | `nl-elastica-cantilever-hex8-incompatible` | as above, one incompatible-mode hex8 through the depth (40 × 1 × 1) | tip deflection; tip shortening | 0.14–0.41 %; 0.30–0.51 % | 1 %; 2 % |
 | `nl-cylinder-inflation` | theory: Rivlin's thick neo-Hookean tube, follower pressure | bore; outer wall | 0.079 %; 0.15 % | 0.5 % |
+| `nl-cook-membrane` | benchmark: Cook's membrane, Schröder et al. 2021, Table 9, ν = 0.4999, hybrid hex20 24 × 24 × 1 | tip displacement u_y at A | 0.20 % | 0.5 % |
 | `nl-mooney-rivlin-tube` | theory: Rivlin's incompressible solution, λ_z = 1.5, ν = 0.4995 | bore; outer wall | 0.62 %; 0.028 abs. | 1 %; ± 0.04 |
 | `nl-mooney-rivlin-tube-axisymmetric` | as above, axisymmetric | bore; outer wall | 0.66 %; 0.029 abs. | 1 %; ± 0.04 |
 | `nl-j2-uniaxial` | theory: logarithmic strain 0.2 | axial Cauchy stress, plastic strain | < 10⁻⁶ | 10⁻⁶ rel. |
@@ -479,11 +517,10 @@ Tests:
 - `crates/solver/tests/nonlinear_thermal.rs`: free and fully held expansion at a thermal stretch
   of 1.2 (full and hybrid), a bar held at its ends heated past yield, the linear limit against
   the linear and coupled solvers, tangents with a temperature field.
+- `crates/solver/tests/plasticity.rs`: includes `#1304` two-step 10×1×1 bar (`0.05 mm` then `0.02 mm`, matching single-step `load_path` `-209.74 N` reaction and `0.0048721` plastic strain bit-for-bit across threads), split `j2-bauschinger` (small and finite strain), and BC-release springback.
+- `crates/solver/tests/nonlinear.rs` and `crates/solver/tests/contact.rs`: continued step carryover for dead loads, follower pressures, and frictional contact preload + tangential slip.
 - `crates/solver/tests/arc_length.rs`: the shallow arch's snap-through (path within 1.9 % of the
   closed form, both limit points, inertia 0 → 1 → 0) and the refusals.
-
-Pending: `nl-cook-membrane` (Cook's membrane, nearly incompressible neo-Hookean, plane strain)
-waits for its reference value to be transcribed.
 
 ## Limitations
 
@@ -513,9 +550,10 @@ waits for its reference value to be transcribed.
   implemented.
 - Refused in nonlinear steps: the Johnson–Cook strain-rate term (C ≠ 0; a static step has no time), centrifugal
   loads. Damage, erosion and adiabatic heating act in explicit dynamics only (a warning says so).
-- Couplings stay the linear constraints of the linear solver (small rotations of the reference
-  point), with a warning; ties are small-displacement constraints; springs act along their fixed
-  directions; dashpots are ignored with a warning.
+- Kinematic couplings enforce finite rotations on `SO(3)` when `nonlinear_geometry` is enabled;
+  distributing couplings under `nonlinear_geometry` are refused; ties remain small-displacement
+  linear constraints; springs act along their fixed directions; dashpots are ignored with a
+  warning.
 - The follower-pressure tangent omits the skew part: convergence may be linear on open loaded
   surfaces.
 - Arc-length steps refuse a load path, temperatures and contact.
@@ -526,6 +564,9 @@ waits for its reference value to be transcribed.
 - `crates/solver/src/nonlinear.rs`: `solve_nonlinear`, the increment loop, convergence norms,
   automatic incrementation, line search, arc length, `History`, `Increment`, `Iteration`,
   `CriticalPoint`, `Frame`.
+- `crates/solver/src/nonlinear/coupling.rs`: `FiniteCouplings`, `CouplingState`, `TangentPrep`
+  (finite-rotation `SO(3)` kinematic couplings, spatial lever-arm residual/tangent, Woodbury skew
+  solver).
 - `crates/fem/src/constitutive.rs`: `MaterialModel` (St Venant–Kirchhoff, neo-Hookean,
   Mooney–Rivlin, Yeoh), Kirchhoff stress and spatial tangent.
 - `crates/fem/src/elastoplastic.rs`: finite- and small-strain J2 with consistent tangents;
@@ -555,7 +596,8 @@ waits for its reference value to be transcribed.
 - P. Wriggers, S. Reese. *A note on enhanced strain methods for large deformations.* CMAME 135:201–209, 1996.
 - S. Glaser, F. Armero. *On the formulation of enhanced strain finite elements in finite deformations.* Engineering Computations 14(7):759–791, 1997.
 - S. Reese, P. Wriggers, B. D. Reddy. *A new locking-free brick element technique for large deformation problems in elasticity.* Computers & Structures 75(3):291–304, 2000.
-- G. A. Holzapfel. *Nonlinear Solid Mechanics*, Wiley 2000 (eqs. 6.168, 6.193).
+- G. A. Holzapfel. *Nonlinear Solid Mechanics*, Wiley 2000 (eqs. 6.168, 6.193; §6.4–6.5 for the uniaxial closed forms).
+- R. S. Rivlin. *Large elastic deformations of isotropic materials V: the problem of flexure.* Proc. R. Soc. A 195:463–473, 1949; R. W. Ogden. *Non-linear Elastic Deformations.* Dover, 1997, §5.2.4.
 - T. J. R. Hughes. *The Finite Element Method*, Dover 2000 (§4.3–4.5).
 - J. C. Nagtegaal, D. M. Parks, J. R. Rice. *On numerically accurate finite element solutions in the fully plastic range.* CMAME 4(2):153–177, 1974.
 - F. Brezzi, M. Fortin. *Mixed and Hybrid Finite Element Methods*, Springer 1991 (ch. VI).

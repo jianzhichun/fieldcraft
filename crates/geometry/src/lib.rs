@@ -26,10 +26,13 @@ pub mod face_split;
 pub mod features;
 pub mod formats;
 pub mod heal;
+pub mod instances;
 pub mod partition;
 pub mod sample;
 #[cfg(feature = "scripts")]
 mod script;
+mod step_export;
+pub use step_export::{StepBody, export_named_step};
 pub mod stitch;
 pub mod virtual_faces;
 
@@ -37,6 +40,7 @@ pub use design::{DESIGN_FORMAT, Design, FeatureError, MAX_DESIGN_BYTES, design_f
 pub use edge_sample::EdgeSamples;
 pub use edges::{EDGE_TOLERANCE, Edge, Vertex};
 pub use features::{BodyFeatures, Curve, FeatureNode, ProfileGeometry, SketchGeometry};
+pub use fieldcraft_model::PartInstance;
 pub use heal::{Heal, HealReport, KeepEdge, StepReport};
 pub use partition::{Cut, CutReport};
 pub use virtual_faces::Merge;

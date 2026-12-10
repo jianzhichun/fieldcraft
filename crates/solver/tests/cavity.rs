@@ -88,10 +88,12 @@ fn sections(g: &mut Grid, material: impl Fn([f64; 3]) -> (f64, f64)) {
     }
     for (i, ((eps, mu), elements)) in regions.into_iter().enumerate() {
         let (set, name) = (format!("region{i}"), format!("medium{i}"));
-        let em = Electromagnetic { permittivity: f64::from_bits(eps), permeability: f64::from_bits(mu) };
+        let em = Electromagnetic { permittivity: f64::from_bits(eps), permeability: f64::from_bits(mu), magnetization: [0.0, 0.0] };
         g.model.add_set(&set, Set { elements, ..Set::default() }).unwrap();
         g.model.add_material(&name, Material { electromagnetic: Some(em), ..Material::default() }).unwrap();
-        g.model.add_section(&name, Section { set, material: name.clone(), kind: SectionKind::Solid {}, formulation: full() }).unwrap();
+        g.model
+            .add_section(&name, Section { set, material: name.clone(), kind: SectionKind::Solid {}, formulation: full(), reference_point: None })
+            .unwrap();
     }
 }
 
@@ -338,11 +340,14 @@ fn separate(order: u8, walls: bool) -> Grid {
         g.model.remove_element(l).unwrap();
     }
     let kept: Vec<u32> = g.model.elements().keys().copied().collect();
-    let em = Electromagnetic { permittivity: 1.0, permeability: 1.0 };
+    let em = Electromagnetic { permittivity: 1.0, permeability: 1.0, magnetization: [0.0, 0.0] };
     g.model.add_set("parts", Set { elements: kept.clone(), ..Set::default() }).unwrap();
     g.model.add_material("vacuum", Material { electromagnetic: Some(em), ..Material::default() }).unwrap();
     g.model
-        .add_section("vacuum", Section { set: "parts".into(), material: "vacuum".into(), kind: SectionKind::Solid {}, formulation: full() })
+        .add_section(
+            "vacuum",
+            Section { set: "parts".into(), material: "vacuum".into(), kind: SectionKind::Solid {}, formulation: full(), reference_point: None },
+        )
         .unwrap();
     g.model.add_step(Step::new("Step", Procedure::Cavity { modes: 2, min_hz: None, max_hz: None, order }), None).unwrap();
     if walls {
@@ -567,6 +572,29 @@ fn a_face_two_conductors_hold_loses_once() {
     g.bc("brass", BoundaryCondition::Conductor { target: Target::Set("walls".into()), conductivity: COPPER / 2.0, permeability: 1.0 });
     let refused = solve_cavity(&g.model, None, &Limits::default()).map(|_| ()).unwrap_err().to_string();
     assert!(refused.contains("different metals"), "{refused}");
+}
+
+#[test]
+fn an_inner_sheet_loses_on_each_side_it_is_named_from() {
+    // A sheet across the middle of the box (x = ½), its two sides each the face of a tetrahedron,
+    // held as a perfect conductor; copper on either side or on both: the field is the same in
+    // each (the sheet is held either way), so both sides lose what each loses alone, added.
+    let loss = |pick: &dyn Fn(f64) -> bool| {
+        let mut g = conducting(cavity([2, 1, 2], SIDES, 1, 1, vacuum, every_wall), COPPER, 1.0);
+        let centre = |e: u32| g.model.element(e).map_or(0.0, |el| el.nodes.iter().map(|n| g.model.nodes()[n].xyz[0]).sum::<f64>() / 4.0);
+        let sheet = g.faces_where(|p| p[0] == 0.5);
+        let copper: Vec<ElementFace> = sheet.iter().copied().filter(|f| pick(centre(f.element))).collect();
+        g.model.add_set("sheet", Set { faces: sheet, ..Set::default() }).unwrap();
+        g.bc("sheet", BoundaryCondition::PerfectConductor { target: Target::Set("sheet".into()) });
+        if !copper.is_empty() {
+            g.model.add_set("copper", Set { faces: copper, ..Set::default() }).unwrap();
+            g.bc("copper", BoundaryCondition::Conductor { target: Target::Set("copper".into()), conductivity: COPPER, permeability: 1.0 });
+        }
+        1.0 / quality(&g)
+    };
+    let walls = loss(&|_| false);
+    let (left, right, both) = (loss(&|x| x < 0.5) - walls, loss(&|x| x > 0.5) - walls, loss(&|_| true) - walls);
+    assert!(left > 0.0 && right > 0.0 && (both / (left + right) - 1.0).abs() < 1e-9, "left {left}, right {right}, both {both}");
 }
 
 #[test]
