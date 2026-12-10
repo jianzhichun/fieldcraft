@@ -1041,3 +1041,57 @@ fn nonlinear_static_steps_are_refused_by_name() {
     m.replace_step(s).unwrap();
     assert!(unsupported(&m).contains(&format!("step `{name}`: nonlinear static steps (Nastran's SOL 400")), "{}", unsupported(&m));
 }
+
+/// More gravity loads than a run selects (nine): three unit `GRAV` along X, Y and Z, and each
+/// step's gravity as its components in its `LOAD` beside its other loads, so one deck holds every
+/// step; FieldZ's reader gives each step its gravity back.
+#[test]
+fn many_gravity_steps_share_three_unit_grav() {
+    let mut m = plate();
+    let along = |i: u32| [100.0 * f64::from(i), -50.0, -9810.0 * f64::from(1 + i)];
+    for i in 0..12 {
+        m.add_load(&format!("g{i}"), Load::Gravity { acceleration: along(i), set: None }).unwrap();
+        m.add_step(static_step(&format!("Case{i}"), &["clamp"], &["press", &format!("g{i}")]), None).unwrap();
+    }
+    let deck = nastran::write(&m).unwrap();
+    let r = read(&deck);
+    let grav: Vec<_> = r.cards("GRAV").collect();
+    assert_eq!(grav.len(), 3, "{deck}");
+    for (k, g) in grav.iter().enumerate() {
+        let mut n = [0.0; 3];
+        n[k] = 1.0;
+        assert_eq!([real(&g[2]), real(&g[3]), real(&g[4]), real(&g[5])], [1.0, n[0], n[1], n[2]]);
+    }
+    assert!(deck.contains("\"GRAV_X\"") && deck.contains("\"GRAV_Z\""));
+    // Case0 has no x component: its LOAD names the pressure and the Y and Z sets only.
+    let case0 = &r.subcases[1];
+    let load = r.cards("LOAD").find(|l| l[0] == case0["LOAD"]).unwrap();
+    let terms: Vec<(f64, u32)> = load[2..].chunks(2).filter(|c| !c[1].is_empty()).map(|c| (real(&c[0]), int(&c[1]))).collect();
+    assert_eq!(terms.len(), 3, "{terms:?}");
+    assert!(!terms.iter().any(|(_, l)| *l == int(&grav[0][0])));
+    // FieldZ's own reader: each step's gravity sums to the one it was written from.
+    let back = fieldcraft_decks::nastran::read::read_limited(&deck, fieldcraft_model::units::Preset::MmTonneS, fieldcraft_decks::abaqus::Limits::default()).unwrap();
+    let si = common::si(&m);
+    for step in back.model.steps().iter().filter(|s| s.name.starts_with("Case")) {
+        let mut total = [0.0; 3];
+        for name in &step.loads {
+            if let Load::Gravity { acceleration, .. } = back.model.loads()[name.as_str()] {
+                (0..3).for_each(|k| total[k] += acceleration[k]);
+            }
+        }
+        let Load::Gravity { acceleration: want, .. } = si.loads()[format!("g{}", &step.name[4..]).as_str()] else { panic!() };
+        assert!((0..3).all(|k| (total[k] - want[k]).abs() <= 1e-9 * want[2].abs()), "{}: {total:?} vs {want:?}", step.name);
+    }
+}
+
+/// Up to nine gravity loads keep one `GRAV` each, under the load's own name.
+#[test]
+fn nine_gravity_loads_keep_their_own_grav() {
+    let mut m = plate();
+    for i in 0..8 {
+        m.add_load(&format!("g{i}"), Load::Gravity { acceleration: [0.0, 0.0, -9810.0 * f64::from(1 + i)], set: None }).unwrap();
+        m.add_step(static_step(&format!("Case{i}"), &["clamp"], &[&format!("g{i}")]), None).unwrap();
+    }
+    let r = read(&nastran::write(&m).unwrap());
+    assert_eq!(r.cards("GRAV").count(), 9);
+}
