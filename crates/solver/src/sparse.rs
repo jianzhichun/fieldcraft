@@ -158,7 +158,7 @@ impl Csr<f64> {
         let n = self.n.min(r.len());
         let mut s: Vec<f64> = (0..n).map(|i| b.get(i).copied().unwrap_or(0.0)).collect();
         let mut c = vec![0.0; n];
-        let mut add = |row: usize, v: f64, xv: f64, s: &mut [f64], c: &mut [f64]| {
+        let add = |row: usize, v: f64, xv: f64, s: &mut [f64], c: &mut [f64]| {
             if let (Some(si), Some(ci)) = (s.get_mut(row), c.get_mut(row)) {
                 let (p, e) = two_product(-v, xv);
                 let (t, z) = two_sum(*si, p);
