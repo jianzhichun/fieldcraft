@@ -13,6 +13,36 @@ fn outline(name: &str, loops: Vec<Vec<[f64; 3]>>) -> Outline {
 }
 
 #[test]
+fn a_restored_plate_prefers_free_only_on_a_strict_length_gain() {
+    let data = |shape: usize, length: usize, elements: usize| super::mesher::PlateData {
+        nodes: vec![],
+        owner: vec![],
+        fixed: 0,
+        elements: vec![vec![]; elements],
+        schemes: vec![],
+        min_scaled_jacobian: 1.,
+        curve_edges: vec![],
+        divisions: vec![],
+        layout: "whole",
+        failing_before: shape,
+        failing_after: shape,
+        length_failing: length,
+        triangles: 0,
+        point_nodes: vec![],
+    };
+    // Shape ties: strictly fewer length failures wins, even with more elements.
+    assert!(super::mesher::prefer_free(&data(0, 2, 108), &data(0, 1, 108)));
+    assert!(super::mesher::prefer_free(&data(0, 2, 100), &data(0, 1, 160)));
+    // Neither shape nor length differs: the pre-existing element-count tie-break decides.
+    assert!(!super::mesher::prefer_free(&data(0, 1, 108), &data(0, 1, 108)));
+    assert!(super::mesher::prefer_free(&data(0, 1, 120), &data(0, 1, 108)));
+    // Lengths never spend a shape failure, and never outweigh one.
+    assert!(!super::mesher::prefer_free(&data(0, 0, 100), &data(1, 0, 100)));
+    assert!(!super::mesher::prefer_free(&data(0, 5, 100), &data(1, 0, 100)));
+    assert!(super::mesher::prefer_free(&data(1, 5, 100), &data(0, 500, 100)));
+}
+
+#[test]
 fn dimension_repair_uses_geometry_lengths_without_changing_shape_counts() {
     let c = complex(&[outline("Panel", vec![vec![[0., 0., 0.], [20., 0., 0.], [20., 20., 0.], [0., 20., 0.]]])]);
     let mut data = super::mesher::PlateData {
