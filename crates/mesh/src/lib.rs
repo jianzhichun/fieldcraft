@@ -22,7 +22,7 @@ pub mod quad;
 pub mod quality;
 pub mod relax;
 pub mod seeds;
-pub mod shell;
+pub mod shellfaces;
 pub mod size;
 pub mod surface;
 pub mod tet;

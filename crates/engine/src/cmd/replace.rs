@@ -159,7 +159,7 @@ pub static MESHERS: &[(&str, Targets)] = &[
     ("mesh.cells", listed_or_all),
     ("mesh.plan.apply", super::plan::plan_bodies),
     ("mesh.planar", super::mesh::planar_body),
-    ("mesh.shell.faces", super::shell::shell_body),
+    ("mesh.shell.faces", super::shell_faces::shell_body),
     ("mesh.hex.extrude", super::extrude::extrude_body),
     ("mesh.mirror", super::mirror::image_names),
 ];

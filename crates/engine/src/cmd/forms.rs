@@ -2248,7 +2248,7 @@ pub const SHELL_FACES: &[Field] = &[
     group("midsurface", "Midsurfaces", SHELL_MID)
         .help("Mesh the midsurfaces of thin flat parts instead: bodies of the design, or imported surfaces.")
         .hint("instead of a body or plates"),
-    rows_up_to("plates", "Plates", SHELL_PLATE, fieldcraft_mesh::shell::MAX_PLATES)
+    rows_up_to("plates", "Plates", SHELL_PLATE, fieldcraft_mesh::shellfaces::MAX_PLATES)
         .help("Planar plates in 3D to mesh instead of a body; the edges they share are joined.")
         .hint("instead of a body"),
     text("name", "Body name").help("Name of the shell body the plates make.").hint("Shell"),
@@ -3204,7 +3204,8 @@ const THREADS: Field = int("threads", "Threads", 1, 256).help("Threads to use; t
 
 pub const SOLVE_STATIC: &[Field] = &[
     STEP,
-    references("steps", "Steps", C::Step).help("Several linear static steps solved as one series, sharing the factorization while their constraints are the same (instead of Step)."),
+    references("steps", "Steps", C::Step)
+        .help("Several linear static steps solved as one series, sharing the factorization while their constraints are the same (instead of Step)."),
     MAX_DOFS,
     MAX_FACTOR,
     THREADS,

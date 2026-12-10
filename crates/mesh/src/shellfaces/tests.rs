@@ -1,4 +1,4 @@
-use crate::shell::optimize::{OptimizeOptions, ShapeGate};
+use crate::shellfaces::optimize::{OptimizeOptions, ShapeGate};
 use std::collections::BTreeMap;
 
 use fieldcraft_model::{Bias, BiasToward, ElementKind, SeedConstraint};
@@ -355,7 +355,7 @@ fn a_tilted_plate_meshes_as_it_does_flat() {
     // cover the same area and pass the shape criteria after improvement.
     let gate = ShapeGate::default();
     let opts = ShellOptions {
-        improve: Some(crate::shell::Improvement { criteria: crate::shell::Criteria::Shape(gate), options: OptimizeOptions::default() }),
+        improve: Some(crate::shellfaces::Improvement { criteria: crate::shellfaces::Criteria::Shape(gate), options: OptimizeOptions::default() }),
         ..ShellOptions::default()
     };
     for (c, m) in [(&flat, mesh_plates(&flat, &UniformSize(6.0), &opts).unwrap()), (&tilted, mesh_plates(&tilted, &UniformSize(6.0), &opts).unwrap())]
@@ -469,7 +469,7 @@ fn a_round_hole_in_a_joined_plate_is_ringed() {
     outlines[0].loops.push(holed_plate()[1].iter().map(|p| [p[0] + 10.0, p[1], 0.0]).collect());
     let c = complex(&outlines);
     let opts = ShellOptions {
-        improve: Some(crate::shell::Improvement { criteria: crate::shell::Criteria::Hm49, options: OptimizeOptions::default() }),
+        improve: Some(crate::shellfaces::Improvement { criteria: crate::shellfaces::Criteria::Hm49, options: OptimizeOptions::default() }),
         ..ShellOptions::default()
     };
     let m = mesh_plates(&c, &UniformSize(6.0), &opts).unwrap();
@@ -499,7 +499,7 @@ fn hard_points_get_their_own_node_at_the_middle_of_a_lattice() {
     outlines[1].points = vec![[30.0, 0.0, 20.0], [70.0, 0.0, 22.5]];
     let c = complex(&outlines);
     let opts = ShellOptions {
-        improve: Some(crate::shell::Improvement { criteria: crate::shell::Criteria::Hm49, options: OptimizeOptions::default() }),
+        improve: Some(crate::shellfaces::Improvement { criteria: crate::shellfaces::Criteria::Hm49, options: OptimizeOptions::default() }),
         ..ShellOptions::default()
     };
     let m = mesh_plates(&c, &UniformSize(5.0), &opts).unwrap();
@@ -548,7 +548,7 @@ fn shell_meshes_are_deterministic() {
 
 mod improvement {
     use super::*;
-    use crate::shell::optimize::{Gate, OptimizeOptions, PlaneMesh, ShapeGate, optimize};
+    use crate::shellfaces::optimize::{Gate, OptimizeOptions, PlaneMesh, ShapeGate, optimize};
 
     fn lift(q: [f64; 2]) -> [f64; 3] {
         [q[0], q[1], 0.0]
@@ -653,7 +653,7 @@ mod improvement {
         let plain = mesh_plates(&c, &UniformSize(10.0), &ShellOptions { decompose: false, ..ShellOptions::default() }).unwrap();
         let gate = ShapeGate::default();
         let opts = ShellOptions {
-            improve: Some(crate::shell::Improvement { criteria: crate::shell::Criteria::Shape(gate), options: OptimizeOptions::default() }),
+            improve: Some(crate::shellfaces::Improvement { criteria: crate::shellfaces::Criteria::Shape(gate), options: OptimizeOptions::default() }),
             ..ShellOptions::default()
         };
         let better = mesh_plates(&c, &UniformSize(10.0), &opts).unwrap();
@@ -677,7 +677,7 @@ mod improvement {
 
 mod hm49 {
     use super::*;
-    use crate::shell::{Criteria, Improvement};
+    use crate::shellfaces::{Criteria, Improvement};
 
     fn circle(c: [f64; 2], r: f64, n: usize) -> Vec<[f64; 3]> {
         (0..n).map(|k| 2.0 * std::f64::consts::PI * k as f64 / n as f64).map(|t| [c[0] + r * libm::cos(t), c[1] + r * libm::sin(t), 0.0]).collect()
@@ -745,7 +745,7 @@ mod hm49 {
 
 mod midsurfaces {
     use super::*;
-    use crate::shell::midsurface::{NotAPlate, join_midplates, midplate};
+    use crate::shellfaces::midsurface::{NotAPlate, join_midplates, midplate};
 
     fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<[f64; 2]> {
         vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
@@ -768,7 +768,7 @@ mod midsurfaces {
 
     #[test]
     fn cleaning_drops_tiny_chamfers_and_small_holes() {
-        use crate::shell::midsurface::{MidPlate, clean_midplate};
+        use crate::shellfaces::midsurface::{MidPlate, clean_midplate};
         // A 100 × 60 outline with a 0.2 chamfer at one corner and points along its edges, a Ø6
         // hole and a Ø30 hole.
         let mut outer: Vec<[f64; 3]> = (0..=10).map(|k| [10.0 * k as f64, 0.0, 0.0]).collect();
@@ -839,12 +839,12 @@ fn a_joined_wall_with_a_door_is_cut_into_blocks_and_stays_joined() {
     // The open box with a door in the front wall, cut along the door's edges.
     let mut outlines = open_box(100.0, 60.0, 40.0);
     outlines[1].loops.push(vec![[30.0, 0.0, 10.0], [70.0, 0.0, 10.0], [70.0, 0.0, 30.0], [30.0, 0.0, 30.0]]);
-    let split = crate::shell::grid_split::split_on_extensions(&outlines, 5.0);
+    let split = crate::shellfaces::grid_split::split_on_extensions(&outlines, 5.0);
     let front: Vec<&Outline> = split.iter().filter(|o| o.name.starts_with("Front")).collect();
     assert_eq!(front.len(), 8, "{:?}", front.iter().map(|o| &o.name).collect::<Vec<_>>());
     let c = complex(&split);
     let opts = ShellOptions {
-        improve: Some(crate::shell::Improvement { criteria: crate::shell::Criteria::Hm49, options: OptimizeOptions::default() }),
+        improve: Some(crate::shellfaces::Improvement { criteria: crate::shellfaces::Criteria::Hm49, options: OptimizeOptions::default() }),
         ..ShellOptions::default()
     };
     let m = mesh_plates(&c, &UniformSize(5.0), &opts).unwrap();
@@ -858,7 +858,7 @@ fn a_joined_wall_with_a_door_is_cut_into_blocks_and_stays_joined() {
 
 #[test]
 fn a_folded_channel_has_a_midplate_per_flange_joined_across_its_bends() {
-    use crate::shell::midsurface::{join_midplates, sheet_midplates};
+    use crate::shellfaces::midsurface::{join_midplates, sheet_midplates};
     // A U-channel of 2 mm sheet: a web 100 × 60 on z ∈ [0, 2] and two flanges 30 high, as one
     // closed polyhedron (sharp bends).
     let s = crate::hex::tests::prism(
@@ -882,7 +882,7 @@ fn a_folded_channel_has_a_midplate_per_flange_joined_across_its_bends() {
 
 #[test]
 fn a_channel_reaching_a_tilted_end_plate_keeps_its_bends() {
-    use crate::shell::midsurface::{MidPlate, join_midplates, sheet_midplates};
+    use crate::shellfaces::midsurface::{MidPlate, join_midplates, sheet_midplates};
     // The U-channel of 2 mm sheet, z ∈ [0, 100], and a 20 mm end plate past it whose midplane is
     // tilted (normal (0.1, 0.1, 1)): the channel's ends reach it, and each bend's corner must reach
     // it along the bend (on both flanges' planes), not along one flange's plane alone.
@@ -912,7 +912,7 @@ fn a_channel_reaching_a_tilted_end_plate_keeps_its_bends() {
 
 #[test]
 fn a_side_panel_overhanging_a_back_panel_keeps_its_back_edge_straight() {
-    use crate::shell::midsurface::{MidPlate, join_midplates};
+    use crate::shellfaces::midsurface::{MidPlate, join_midplates};
     // A side panel (x = 0 midplane, 20 thick) whose back edge runs from z = -100 to 1920 at y = 812,
     // and a back panel (y = 800 midplane, 24 thick) from z = 100 to 1900 only: the back edge's top
     // end is near the back panel, its bottom end is not. The edge must not slant: it stays whole.
@@ -933,11 +933,11 @@ fn a_side_panel_overhanging_a_back_panel_keeps_its_back_edge_straight() {
 fn a_loop_folded_back_along_itself_loses_its_spike() {
     // A 10 × 5 rectangle whose top edge runs out to x = 14 and back to x = 10 (a fold of no width).
     let mut lp = vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 5.0, 0.0], [14.0, 5.0, 0.0], [10.0, 5.0, 0.0], [0.0, 5.0, 0.0]];
-    crate::shell::midsurface::remove_spikes(&mut lp, 1e-9);
+    crate::shellfaces::midsurface::remove_spikes(&mut lp, 1e-9);
     assert_eq!(lp, vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 5.0, 0.0], [0.0, 5.0, 0.0]]);
     // A plain rectangle keeps its corners.
     let mut r = vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 5.0, 0.0], [0.0, 5.0, 0.0]];
-    crate::shell::midsurface::remove_spikes(&mut r, 1e-9);
+    crate::shellfaces::midsurface::remove_spikes(&mut r, 1e-9);
     assert_eq!(r.len(), 4);
 }
 
@@ -955,7 +955,7 @@ fn arc(x: f64, r: f64, a0: f64, a1: f64, n: usize) -> Vec<[f64; 3]> {
 #[test]
 fn a_quarter_cylinder_plate_meshes_on_its_cylinder() {
     let r = 62.3;
-    let cyl = crate::shell::Cylinder { origin: [0.0; 3], axis: [1.0, 0.0, 0.0], radius: r };
+    let cyl = crate::shellfaces::Cylinder { origin: [0.0; 3], axis: [1.0, 0.0, 0.0], radius: r };
     // Arc at x = 0 from 0° to 90°, along to x = 200, back along the arc, home.
     let mut lp = arc(0.0, r, 0.0, 90.0, 24);
     lp.extend(arc(200.0, r, 90.0, 0.0, 24));
@@ -990,7 +990,7 @@ fn a_panel_bent_round_a_cylinder_into_a_flange_conforms() {
     // A top at z = r (y from 0 to 100), bent round the x axis through a quarter turn (90° to 180°)
     // into a flange at y = −r going 20 down: the joints are the two tangent lines.
     let r = 62.3;
-    let cyl = crate::shell::Cylinder { origin: [0.0; 3], axis: [1.0, 0.0, 0.0], radius: r };
+    let cyl = crate::shellfaces::Cylinder { origin: [0.0; 3], axis: [1.0, 0.0, 0.0], radius: r };
     let top = outline("Top", vec![vec![[0.0, 0.0, r], [200.0, 0.0, r], [200.0, 100.0, r], [0.0, 100.0, r]]]);
     // Counterclockwise seen from outside (its edge on the top run back along −x, as a neighbour's).
     let mut lp = arc(0.0, r, 90.0, 180.0, 24);
@@ -1083,7 +1083,7 @@ fn rolled_plate(l: f64, f: f64, w: f64, ri: f64, ro: f64, segs: usize) -> crate:
 
 #[test]
 fn a_rolled_thick_plate_has_a_cylinder_midsurface_between_its_flats() {
-    use crate::shell::midsurface::{join_midplates, sheet_midplates};
+    use crate::shellfaces::midsurface::{join_midplates, sheet_midplates};
     let (ri, ro) = (49.6, 75.0);
     let s = rolled_plate(300.0, 20.0, 200.0, ri, ro, 18);
     let plates = sheet_midplates(&s, &[], "Top", 10.0).unwrap();
@@ -1096,7 +1096,7 @@ fn a_rolled_thick_plate_has_a_cylinder_midsurface_between_its_flats() {
     // A front structure: a 10 thick plate whose midplane (z = −7.3) crosses the flange just under
     // the bend, its edge at the flange's outer skin: the flange's top (within the plate's reach) must
     // stay on the bend's tangent line, not come down onto the plate's midplane.
-    let front = crate::shell::midsurface::MidPlate {
+    let front = crate::shellfaces::midsurface::MidPlate {
         outline: outline("Front", vec![vec![[0.0, -150.0, -7.3], [200.0, -150.0, -7.3], [200.0, -ro, -7.3], [0.0, -ro, -7.3]]]),
         thickness: 10.0,
         faces: [0, 0],
@@ -1135,7 +1135,7 @@ fn a_rolled_thick_plate_has_a_cylinder_midsurface_between_its_flats() {
 
 #[test]
 fn a_rolled_plate_reaches_its_side_panels_flats_and_bend_alike() {
-    use crate::shell::midsurface::{MidPlate, join_midplates, sheet_midplates};
+    use crate::shellfaces::midsurface::{MidPlate, join_midplates, sheet_midplates};
     let (ri, ro) = (49.6, 75.0);
     let s = rolled_plate(300.0, 20.0, 200.0, ri, ro, 18);
     let mut plates = sheet_midplates(&s, &[], "Top", 10.0).unwrap();
@@ -1168,7 +1168,7 @@ fn a_rolled_plate_reaches_its_side_panels_flats_and_bend_alike() {
 
 #[test]
 fn side_panels_are_split_along_a_rolled_plates_seam_and_join_the_bend() {
-    use crate::shell::midsurface::{MidPlate, join_midplates, sheet_midplates};
+    use crate::shellfaces::midsurface::{MidPlate, join_midplates, sheet_midplates};
     let (ri, ro) = (49.6, 75.0);
     let s = rolled_plate(300.0, 20.0, 200.0, ri, ro, 18);
     let mut plates = sheet_midplates(&s, &[], "Top", 10.0).unwrap();
@@ -1197,7 +1197,7 @@ fn side_panels_are_split_along_a_rolled_plates_seam_and_join_the_bend() {
 
 #[test]
 fn a_side_panel_following_a_rolled_plates_profile_joins_it_round_the_bend() {
-    use crate::shell::midsurface::{MidPlate, join_midplates, sheet_midplates};
+    use crate::shellfaces::midsurface::{MidPlate, join_midplates, sheet_midplates};
     let (ri, ro) = (49.6, 75.0);
     let s = rolled_plate(300.0, 20.0, 200.0, ri, ro, 18);
     let mut plates = sheet_midplates(&s, &[], "Top", 10.0).unwrap();
@@ -1252,7 +1252,7 @@ fn a_foot_that_would_cut_a_sliver_is_skipped_and_reported() {
 
 #[test]
 fn a_plate_in_a_frame_reaches_both_side_panels_and_the_front() {
-    use crate::shell::midsurface::{MidPlate, join_midplates};
+    use crate::shellfaces::midsurface::{MidPlate, join_midplates};
     // A shelf 25.4 thick (midplane z = 0) between two side panels and against a front panel, each
     // a half thickness away (12.7): its edges reach all three, its front corners where two meet.
     let mp = |name: &str, lp: Vec<[f64; 3]>| MidPlate { outline: outline(name, vec![lp]), thickness: 25.4, faces: [0, 0] };
@@ -1271,7 +1271,7 @@ fn a_plate_in_a_frame_reaches_both_side_panels_and_the_front() {
 
 #[test]
 fn a_nearest_plane_join_does_not_collapse_a_narrow_strip() {
-    use crate::shell::midsurface::{MidPlate, join_midplates};
+    use crate::shellfaces::midsurface::{MidPlate, join_midplates};
     let strip = outline("Strip", vec![vec![[0.0, 0.0, 0.0], [100.0, 0.0, 0.0], [100.0, 4.0, 0.0], [0.0, 4.0, 0.0]]]);
     let original = strip.loops.clone();
     let wall = outline("Wall", vec![vec![[-10.0, 2.0, -10.0], [110.0, 2.0, -10.0], [110.0, 2.0, 10.0], [-10.0, 2.0, 10.0]]]);
@@ -1285,7 +1285,7 @@ fn a_nearest_plane_join_does_not_collapse_a_narrow_strip() {
 
 #[test]
 fn a_nearest_plane_join_does_not_collapse_a_cylindrical_strip() {
-    use crate::shell::midsurface::{MidPlate, join_midplates};
+    use crate::shellfaces::midsurface::{MidPlate, join_midplates};
     let arc = |t: f64, z| [10.0 * t.cos(), 10.0 * t.sin(), z];
     let mut strip = outline("Bend", vec![vec![arc(0.0, 0.0), arc(0.8, 0.0), arc(0.8, 4.0), arc(0.0, 4.0)]]);
     strip.cylinder = Some(Cylinder { origin: [0.0; 3], axis: [0.0, 0.0, 1.0], radius: 10.0 });
@@ -1299,7 +1299,7 @@ fn a_nearest_plane_join_does_not_collapse_a_cylindrical_strip() {
 
 #[test]
 fn a_section_of_two_regions_makes_two_plates() {
-    use crate::shell::midsurface::{MidPlate, split_islands};
+    use crate::shellfaces::midsurface::{MidPlate, split_islands};
     let sq = |x0: f64, s: f64| vec![[x0, 0.0, 0.0], [x0 + s, 0.0, 0.0], [x0 + s, s, 0.0], [x0, s, 0.0]];
     let hole = vec![[3.0, 3.0, 0.0], [3.0, 5.0, 0.0], [5.0, 5.0, 0.0], [5.0, 3.0, 0.0]];
     let m = MidPlate { outline: outline("Tab", vec![sq(0.0, 10.0), sq(20.0, 6.0), hole]), thickness: 1.0, faces: [0, 1] };
@@ -1370,8 +1370,8 @@ fn a_slit_narrower_than_the_equivalence_is_closed() {
 
 mod pattern_search_precision {
     use crate::quality::QualityProfile;
-    use crate::shell::mesher::PlateGate;
-    use crate::shell::optimize::{Gate, OptimizeOptions, PlaneMesh, Verdict, optimize};
+    use crate::shellfaces::mesher::PlateGate;
+    use crate::shellfaces::optimize::{Gate, OptimizeOptions, PlaneMesh, Verdict, optimize};
 
     fn star(offset: f64) -> PlaneMesh {
         // Independently constructed symmetric four-quad star. At its centre all four

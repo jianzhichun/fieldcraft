@@ -1,9 +1,9 @@
 //! `mesh.shell.faces`: shell meshes of planar plates in any orientation, conforming where plates
-//! meet ([`fieldcraft_mesh::shell`]).
+//! meet ([`fieldcraft_mesh::shellfaces`]).
 
 use std::collections::BTreeMap;
 
-use fieldcraft_mesh::shell::{Outline, PlateComplex, ShellMesh, ShellOptions, mesh_plates};
+use fieldcraft_mesh::shellfaces::{Outline, PlateComplex, ShellMesh, ShellOptions, mesh_plates};
 use fieldcraft_model::{ElementKind, Entity, GeometryRef};
 use serde_json::{Value, json};
 
@@ -21,7 +21,7 @@ pub const SHELL_FACES: CommandSpec = CommandSpec {
 };
 
 /// Most plates, points per outline, and holes per plate.
-const MAX_PLATES: usize = fieldcraft_mesh::shell::MAX_PLATES;
+const MAX_PLATES: usize = fieldcraft_mesh::shellfaces::MAX_PLATES;
 const MAX_POINTS: usize = 100_000;
 const MAX_HOLES: usize = 10_000;
 const MAX_ELEMENTS: u64 = 4_000_000;
@@ -140,14 +140,14 @@ enum Source {
     Body {
         face_names: Vec<String>,
         edges: Vec<fieldcraft_geometry::Edge>,
-        skipped: Vec<fieldcraft_mesh::shell::Skipped>,
+        skipped: Vec<fieldcraft_mesh::shellfaces::Skipped>,
     },
     Plates {
-        unjoined: Vec<fieldcraft_mesh::shell::Unjoined>,
+        unjoined: Vec<fieldcraft_mesh::shellfaces::Unjoined>,
     },
     /// Midsurfaces of thin parts: each part's thickness, and the parts that are not plates.
     Mid {
-        unjoined: Vec<fieldcraft_mesh::shell::Unjoined>,
+        unjoined: Vec<fieldcraft_mesh::shellfaces::Unjoined>,
         thickness: BTreeMap<String, f64>,
         not_plates: Vec<(String, String)>,
     },
@@ -168,8 +168,8 @@ fn shell_faces(s: &mut Session, p: &Value) -> Result<Value> {
     let max_elements = super::mesh::optional_count(p, "max_elements", 1_000_000, 1..=MAX_ELEMENTS)?;
     let tolerance = super::hex::number(p, "tolerance")?;
     let improve = match p.get("improve").map(Value::as_str) {
-        None | Some(Some("hm-4.9")) => Some(fieldcraft_mesh::shell::Criteria::Hm49),
-        Some(Some("shape")) => Some(fieldcraft_mesh::shell::Criteria::Shape(fieldcraft_mesh::shell::optimize::ShapeGate::default())),
+        None | Some(Some("hm-4.9")) => Some(fieldcraft_mesh::shellfaces::Criteria::Hm49),
+        Some(Some("shape")) => Some(fieldcraft_mesh::shellfaces::Criteria::Shape(fieldcraft_mesh::shellfaces::optimize::ShapeGate::default())),
         Some(Some("none")) => None,
         Some(_) => return Err(EngineError::param("improve", ProblemKind::NotAChoice)),
     };
@@ -184,9 +184,9 @@ fn shell_faces(s: &mut Session, p: &Value) -> Result<Value> {
         max_elements,
         quad: fieldcraft_mesh::quad::QuadOptions { max_elements, ..Default::default() },
         decompose,
-        improve: improve.map(|criteria| fieldcraft_mesh::shell::Improvement {
+        improve: improve.map(|criteria| fieldcraft_mesh::shellfaces::Improvement {
             criteria,
-            options: fieldcraft_mesh::shell::optimize::OptimizeOptions { max_triangles, ..Default::default() },
+            options: fieldcraft_mesh::shellfaces::optimize::OptimizeOptions { max_triangles, ..Default::default() },
         }),
         ..ShellOptions::default()
     };
@@ -213,7 +213,7 @@ fn shell_faces(s: &mut Session, p: &Value) -> Result<Value> {
         let (outlines, thickness, not_plates, diag) = midsurfaces(s, mid, tolerance, size, fill, min_bend)?;
         // Panels cut along their openings' edge extensions when `grid` is true.
         let outlines = if mid.get("grid").and_then(Value::as_bool).unwrap_or(false) {
-            fieldcraft_mesh::shell::grid_split::split_on_extensions(&outlines, size)
+            fieldcraft_mesh::shellfaces::grid_split::split_on_extensions(&outlines, size)
         } else {
             outlines
         };
@@ -315,7 +315,7 @@ fn shell_faces(s: &mut Session, p: &Value) -> Result<Value> {
                 .map_err(|e| EngineError::of_body(&input.name, e))?;
             opts.seeds = super::seeds::edge_seeds(s)?;
             opts.chordal_tolerance = tolerance.unwrap_or(super::hex::DEFAULT_RELATIVE_TOLERANCE * input.diagonal);
-            opts.seed_tolerance = fieldcraft_mesh::shell::seed_tolerance(opts.chordal_tolerance, input.diagonal);
+            opts.seed_tolerance = fieldcraft_mesh::shellfaces::seed_tolerance(opts.chordal_tolerance, input.diagonal);
             let edges = shape.edges()?;
             (shape.name.clone(), complex, Source::Body { face_names: input.face_names.clone(), edges, skipped }, input.diagonal)
         }
@@ -341,7 +341,7 @@ fn midsurfaces(
     fill: f64,
     min_bend: f64,
 ) -> Result<(Vec<Outline>, BTreeMap<String, f64>, Vec<(String, String)>, f64)> {
-    use fieldcraft_mesh::shell::midsurface::{NotAPlate, clean_midplate, join_midplates, midplate};
+    use fieldcraft_mesh::shellfaces::midsurface::{NotAPlate, clean_midplate, join_midplates, midplate};
     let mut inputs: Vec<super::hex::Input> = Vec::new();
     match (mid.get("bodies"), mid.get("surfaces")) {
         (b, None) => {
@@ -388,7 +388,7 @@ fn midsurfaces(
             // Not a clean solid: the lenient path, which needs only planar faces and a section.
             let weld = options.weld_distance.max(RELATIVE_PLATE_TOLERANCE * input.diagonal);
             let flat = LENIENT_FLAT * input.diagonal;
-            match fieldcraft_mesh::shell::midsurface::midplate_lenient(
+            match fieldcraft_mesh::shellfaces::midsurface::midplate_lenient(
                 &input.mesh.positions,
                 &input.mesh.triangles,
                 &input.mesh.tri_face,
@@ -396,7 +396,7 @@ fn midsurfaces(
                 flat,
                 &input.name,
             ) {
-                Ok(Ok(m)) => plates.extend(fieldcraft_mesh::shell::midsurface::split_islands(m)),
+                Ok(Ok(m)) => plates.extend(fieldcraft_mesh::shellfaces::midsurface::split_islands(m)),
                 _ => not_plates.push((input.name.clone(), "its surface does not bound a solid (open or self-intersecting)".to_string())),
             }
             continue;
@@ -408,7 +408,7 @@ fn midsurfaces(
             }
         }
         // A folded sheet: a midplate per flange.
-        if let Ok(flanges) = fieldcraft_mesh::shell::midsurface::sheet_midplates(&surface, &input.surfaces, &input.name, min_bend)
+        if let Ok(flanges) = fieldcraft_mesh::shellfaces::midsurface::sheet_midplates(&surface, &input.surfaces, &input.name, min_bend)
             && flanges.len() > 1
         {
             plates.extend(flanges);
@@ -419,7 +419,7 @@ fn midsurfaces(
             continue;
         };
         match found {
-            Ok(m) => plates.extend(fieldcraft_mesh::shell::midsurface::split_islands(m)),
+            Ok(m) => plates.extend(fieldcraft_mesh::shellfaces::midsurface::split_islands(m)),
             Err(NotAPlate::NoPair) => not_plates.push((input.name.clone(), "no two parallel planar faces close together".to_string())),
             Err(NotAPlate::NoSection) => not_plates.push((input.name.clone(), "its midplane cuts no closed section".to_string())),
         }
