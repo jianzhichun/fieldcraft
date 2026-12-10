@@ -396,6 +396,10 @@ pub struct Viewport {
     /// Frames left in which the model is framed again if part of it is out of the free part
     /// ([`framing::RECHECK_FRAMES`]).
     pub recheck: u8,
+    /// The camera the last fit made, until the overlays are next measured: if they changed (a
+    /// results legend sized for values that landed after the fit's overlays were measured) and
+    /// the camera is still the fit's, the fit is checked again.
+    pub fitted: Option<Camera>,
     /// The drag moving the camera, chosen when it starts.
     pub drag: Option<Drag>,
     /// The point a trackpad or buttonless orbit turns about, chosen as the gesture begins and kept
@@ -2693,6 +2697,7 @@ impl ModelApp {
         let b = self.drawn_bounds();
         let (aspect, free) = self.free_part();
         self.cam.fit_in(&b, aspect, free);
+        self.viewport.fitted = Some(self.cam);
     }
 
     /// Select elements `labels` in the viewport and frame them.
@@ -4278,7 +4283,8 @@ mod tests {
     #[test]
     fn a_command_with_no_fields_runs_on_click() {
         let mut app = ModelApp::new(Session::default());
-        for id in ["geometry.bodies", "view.list", "mesh.seed.list", "mesh.size.list"] {
+        // geometry.bodies takes an optional `body` (one body's measures), so it has a form
+        for id in ["view.list", "mesh.seed.list", "mesh.size.list"] {
             let spec = fieldcraft_engine::find_command(id).unwrap();
             assert!(spec.form.is_some_and(<[_]>::is_empty) && spec.params.trim() != "{}", "{id}");
             app.start(id).unwrap();

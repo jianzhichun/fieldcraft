@@ -275,6 +275,7 @@ impl Viewport {
             gpu_errors: _,
             overlays: _,
             recheck: _,
+            fitted: _,
             // A drag in progress keeps its gesture; what it turns about goes.
             drag,
             gesture_pivot,

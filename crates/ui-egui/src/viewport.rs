@@ -61,7 +61,14 @@ pub fn show(app: &mut ModelApp, ui: &mut egui::Ui) {
         selection_bar(app, ui, content);
     }
     // A clean capture is framed over the whole viewport: its hidden cards reserve nothing.
-    app.viewport.overlays = if app.chrome_drawn() { overlays(app, ui, rect, content, &t) } else { Vec::new() };
+    let overlays = if app.chrome_drawn() { overlays(app, ui, rect, content, &t) } else { Vec::new() };
+    // A fit is made against the overlays measured last. A results plot prepared off the window's
+    // thread can land after they were measured, its legend measured with the new values only
+    // now: a fit made in between, the camera still its, is checked against them.
+    if app.viewport.fitted.take() == Some(app.cam) && overlays != app.viewport.overlays {
+        app.viewport.recheck = crate::framing::RECHECK_FRAMES;
+    }
+    app.viewport.overlays = overlays;
     // The overlays settle a frame or two after a resize or another step: the model is checked
     // again until they have.
     if app.viewport.recheck > 0 {
@@ -256,12 +263,15 @@ fn mode(m: egui::Modifiers) -> Mode {
     }
 }
 
-/// Box selection: a left drag draws the box; on release, what is visible inside it is selected
-/// (with the release's modifier keys).
+/// Box selection: a left drag draws the box from where the button went down; on release, what is
+/// visible inside it is selected (with the release's modifier keys).
 fn box_drag(app: &mut ModelApp, ui: &egui::Ui, response: &egui::Response) {
     let pointer = response.interact_pointer_pos();
     if response.drag_started_by(egui::PointerButton::Primary) {
-        app.pick.dragging = pointer.map(|p| (p, p));
+        // egui reports the drag once the pointer is past its threshold, and several moves can
+        // arrive in that pass (a fast mouse, a streamed drag): the box starts at the press.
+        let press = ui.input(|i| i.pointer.press_origin());
+        app.pick.dragging = pointer.map(|p| (press.unwrap_or(p), p));
     } else if let (Some((a, _)), Some(p)) = (app.pick.dragging, pointer)
         && response.dragged_by(egui::PointerButton::Primary)
     {

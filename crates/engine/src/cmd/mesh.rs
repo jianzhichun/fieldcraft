@@ -427,8 +427,9 @@ fn tet_generate(s: &mut Session, p: &Value) -> Result<Value> {
         "surface_volume": sum(|b| b.surface_volume),
         "bodies": bodies,
     });
+    // advice, not a warning: linear is the form's default, and nothing went wrong
     if options.order == Order::Linear {
-        reply["warnings"] = json!([
+        reply["advice"] = json!([
             "linear tets (tet4) are over-stiff in bending: a cantilever at one element through its thickness deflects some 45 % too little. Use \"order\": \"quadratic\" for bending members and for plates thinner than about three elements"
         ]);
     }

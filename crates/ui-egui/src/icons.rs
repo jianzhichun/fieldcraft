@@ -56,6 +56,8 @@ pub const ALIASES: &[(&str, &str, &str)] = &[
     ("geometry.import.mesh", "mesh_body", ""),
     ("geometry.export.step", "export", ""),
     ("geometry.bodies", "body", ""),
+    ("geometry.bodies.suppress", "body", ""),
+    ("geometry.bodies.include", "body", ""),
     ("geometry.face.split", "split_face", ""),
     ("assembly.instance", "component", ""),
     ("interaction.contact.general", "contact_all", ""),

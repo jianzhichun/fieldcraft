@@ -146,6 +146,44 @@ impl Csr<f64> {
             }
         });
     }
+
+    /// [`Csr::residual_accurate`] for the symmetric matrix a factorization of `self` solves: each
+    /// row's entries at or left of the diagonal, mirrored ([`crate::cholesky::UpperColumns::from_symmetric`]
+    /// reads those). A stiffness assembled from elements whose own matrices are symmetric only to
+    /// round-off (a curved quadratic beam's) differs from that by the same round-off; refinement
+    /// against the full rows then chases a system the factor does not solve, and its corrections
+    /// move the solution away from the factored one instead of onto it. In row order, one thread:
+    /// a mirrored entry adds to an earlier row.
+    pub fn residual_accurate_lower(&self, x: &[f64], b: &[f64], r: &mut [f64]) {
+        let n = self.n.min(r.len());
+        let mut s: Vec<f64> = (0..n).map(|i| b.get(i).copied().unwrap_or(0.0)).collect();
+        let mut c = vec![0.0; n];
+        let mut add = |row: usize, v: f64, xv: f64, s: &mut [f64], c: &mut [f64]| {
+            if let (Some(si), Some(ci)) = (s.get_mut(row), c.get_mut(row)) {
+                let (p, e) = two_product(-v, xv);
+                let (t, z) = two_sum(*si, p);
+                *si = t;
+                *ci += z + e;
+            }
+        };
+        for i in 0..n {
+            let (cols, vals) = self.row(i);
+            let xi = x.get(i).copied().unwrap_or(0.0);
+            for (col, v) in cols.iter().zip(vals) {
+                let j = *col;
+                if j > i {
+                    continue;
+                }
+                add(i, *v, x.get(j).copied().unwrap_or(0.0), &mut s, &mut c);
+                if j < i {
+                    add(j, *v, xi, &mut s, &mut c);
+                }
+            }
+        }
+        for (rr, (si, ci)) in r.iter_mut().zip(s.iter().zip(&c)) {
+            *rr = si + ci;
+        }
+    }
 }
 
 /// The node-block pattern of a mesh: for each node, the sorted nodes it shares an element with
@@ -824,6 +862,24 @@ pub fn add_entries_expanding(k: &mut Csr, entries: &[(usize, usize, f64)]) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The residual refinement reads is the one of the matrix the factor solves: a matrix whose
+    /// upper entries differ from its lower ones by round-off has, for the solution of its mirrored
+    /// lower triangle, a zero lower residual and a non-zero full-row one.
+    #[test]
+    fn the_lower_residual_is_the_factored_systems() {
+        // [[4, 1+δ], [1, 3]]: the factor reads the lower triangle, [[4, 1], [1, 3]]
+        let delta = 1e-12;
+        let a = Csr { n: 2, ptr: vec![0, 2, 4], idx: vec![0, 1, 0, 1], val: vec![4.0, 1.0 + delta, 1.0, 3.0] };
+        // the solution of [[4, 1], [1, 3]] x = [1, 2]: x = [1/11, 7/11]
+        let x = [1.0 / 11.0, 7.0 / 11.0];
+        let b = [1.0, 2.0];
+        let mut r = [0.0; 2];
+        a.residual_accurate_lower(&x, &b, &mut r);
+        assert!(r.iter().all(|v| v.abs() < 1e-15), "{r:?}");
+        a.residual_accurate(&x, &b, &mut r);
+        assert!((r[0] + delta * 7.0 / 11.0).abs() < 1e-15 && r[0].abs() > 1e-13, "the full row sees the upper entry: {r:?}");
+    }
 
     /// The bounded graph is the graph, whatever the elements name (a node twice, a node the
     /// graph has no row for, a node of no element), and it is given up at the first row that

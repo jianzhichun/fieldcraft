@@ -348,7 +348,10 @@ where
         if !never.is_empty() {
             line.push_str(&format!("; no secondary node matched in {}", never.join(", ")));
         }
-        warnings.push(line);
+        // a summary is a warning only when a tie left nodes free or matched none
+        if free_total > 0 || !never.is_empty() {
+            warnings.push(line);
+        }
     }
     Ok(out)
 }

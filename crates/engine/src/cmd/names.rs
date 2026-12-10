@@ -745,7 +745,8 @@ mod tests {
         assert_eq!(m["bodies"][0]["seeds"][0]["mesh_edges"], 7, "{m}");
         // A linear tet mesh says it is over-stiff in bending; the rename test only cares that no
         // seed or set was skipped.
-        assert!(m["warnings"].to_string().contains("over-stiff"), "{m}");
+        assert!(m["advice"].to_string().contains("over-stiff"), "{m}");
+        assert!(m["warnings"].as_array().is_none_or(Vec::is_empty), "no seed or set skipped: {m}");
         let check = s.execute("model.check", &json!({})).unwrap();
         assert!(!check["diagnostics"].to_string().contains("set `cut`"), "{check}");
     }

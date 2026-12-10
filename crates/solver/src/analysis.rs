@@ -110,39 +110,67 @@ pub struct StaticEnergy {
 /// The most refinement steps a linear static solve takes.
 const REFINE_STEPS: usize = 4;
 
-/// Iterative refinement of x for A x = b with the factor of A: the residual in double-double
-/// ([`Csr::residual_accurate`]), a correction solved with the same factor, applied while the
-/// corrections shrink, until one is within a few ulps (Higham, *Accuracy and Stability of
-/// Numerical Algorithms*, 2nd ed., SIAM 2002, §12.1: with an accurate residual the refined
-/// solution is accurate to working precision while κ(A) ε stays well below 1). Returns the
-/// final relative residual, the first and last relative corrections and the steps taken.
+/// A first correction no larger than this (relative to the solution) means the plain solve is
+/// accurate to the six digits any result is read to: the correction is reported as the solve's
+/// error estimate and not applied. Applied, a correction that small changes no result the
+/// engineer reads, but in a stiff direction (a slender beam's axial stiffness, K u some 10⁴ times
+/// the load) it moves the element forces off the loads by 10⁻⁸ of them, where the plain
+/// factorization balances them to round-off. A cabinet of shells solves to 10⁻¹¹; refinement is
+/// for the ill-conditioned solves that lose digits a result shows.
+const REFINE_FLOOR: f64 = 1e-6;
+
+/// Iterative refinement of x for A x = b with the factor of A: the residual in double-double of
+/// the matrix the factor solves ([`Csr::residual_accurate_lower`]), a correction solved with the
+/// same factor, applied while the corrections shrink and each lowers that residual, until one is
+/// within a few ulps (Higham, *Accuracy and Stability of Numerical Algorithms*, 2nd ed., SIAM
+/// 2002, §12.1: with an accurate residual the refined solution is accurate to working precision
+/// while κ(A) ε stays well below 1). Returns the final relative residual, the first and last
+/// relative corrections computed and the steps taken.
 fn refine(a: &Csr, factor: &Factor, b: &[f64], x: &mut [f64]) -> Result<(f64, f64, f64, u32)> {
+    refine_above(a, factor, b, x, REFINE_FLOOR)
+}
+
+/// [`refine`] with the first correction's floor given: at or below `floor` nothing is applied.
+fn refine_above(a: &Csr, factor: &Factor, b: &[f64], x: &mut [f64], floor: f64) -> Result<(f64, f64, f64, u32)> {
     let size = |v: &[f64]| v.iter().fold(0.0f64, |m, x| m.max(x.abs()));
     let norm = |v: &[f64]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
     let mut r = vec![0.0; x.len()];
+    a.residual_accurate_lower(x, b, &mut r);
+    let mut miss = norm(&r);
     let (mut first, mut last, mut steps) = (0.0, 0.0, 0u32);
-    for _ in 0..REFINE_STEPS {
-        a.residual_accurate(x, b, &mut r);
+    let mut next = vec![0.0; x.len()];
+    let mut r_next = vec![0.0; x.len()];
+    for tried in 0..REFINE_STEPS {
         let mut d = r.clone();
         factor.solve(&mut d)?;
         let c = size(&d) / size(x).max(f64::MIN_POSITIVE);
         steps += 1;
-        if steps == 1 {
+        if tried == 0 {
             first = c;
         }
-        let shrinks = steps == 1 || c < last;
+        let shrinks = tried == 0 || c < last;
         last = c;
-        if !(c.is_finite() && shrinks) {
+        if !(c.is_finite() && shrinks) || (tried == 0 && c <= floor) {
             break;
         }
-        x.iter_mut().zip(&d).for_each(|(xi, di)| *xi += di);
+        // A correction is kept only when it brings the solution closer to satisfying the equations
+        // (a smaller accurate residual): where the plain solve is already backward stable to
+        // round-off, a correction of the same size only moves it about, and the equilibrium the
+        // residual measures (a support's reaction against the loads) gets worse.
+        next.iter_mut().zip(x.iter().zip(&d)).for_each(|(n, (xi, di))| *n = xi + di);
+        a.residual_accurate_lower(&next, b, &mut r_next);
+        let miss_next = norm(&r_next);
+        if !(miss_next < miss) {
+            break;
+        }
+        x.copy_from_slice(&next);
+        std::mem::swap(&mut r, &mut r_next);
+        miss = miss_next;
         if c <= 4.0 * f64::EPSILON {
             break;
         }
     }
-    a.residual_accurate(x, b, &mut r);
     let scale = norm(b);
-    let miss = norm(&r);
     Ok((if scale > 0.0 { miss / scale } else { miss }, first, last, steps))
 }
 
@@ -1329,7 +1357,12 @@ mod tests {
         let error = |x: &[f64]| x.iter().zip(&truth).fold(0.0f64, |m, (p, q)| m.max((p - q).abs())) / 5.0;
         let plain = error(&x);
         assert!(plain > 1e-8, "the plain solve should lose digits here: {plain:e}");
-        let (residual, first, estimate, steps) = refine(&a, &factor, &b, &mut x).unwrap();
+        // Above the floor the solve is left as it is, its error reported (the first correction).
+        let mut kept = x.clone();
+        let (_, first_kept, _, _) = refine_above(&a, &factor, &b, &mut kept, plain * 10.0).unwrap();
+        assert_eq!(kept, x, "a first correction below the floor is reported, not applied");
+        assert!((first_kept / plain - 1.0).abs() < 0.5, "{first_kept:e} estimates {plain:e}");
+        let (residual, first, estimate, steps) = refine_above(&a, &factor, &b, &mut x, 0.0).unwrap();
         let refined = error(&x);
         assert!(refined < 1e-13, "refined error {refined:e} (plain {plain:e}, steps {steps})");
         assert!((first / plain - 1.0).abs() < 0.5, "the first correction {first:e} measures the plain error {plain:e}");

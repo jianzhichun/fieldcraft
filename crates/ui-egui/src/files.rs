@@ -1599,8 +1599,13 @@ impl ModelApp {
         if o.command == "file.sample" && !self.session.model.steps().is_empty() {
             done.push_str(crate::words::ts(" — Solve shows its results"));
         }
-        if warnings.is_empty() {
+        // advice (a hint on a choice that worked, such as linear tets) reads after the summary,
+        // not as a failure
+        let advice: Vec<&str> = o.reply.get("advice").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+        if warnings.is_empty() && advice.is_empty() {
             self.set_status(done, false);
+        } else if warnings.is_empty() {
+            self.set_status(format!("{done} — {}", advice.join("; ")), false);
         } else {
             self.set_status(format!("{done} — {}", warnings.join("; ")), true);
         }
