@@ -79,6 +79,10 @@ impl Format {
         let resolved = expressed.resolve()?;
         let text = (self.writer)(&expressed, &resolved, units)?;
         let components = self.components.map(|f| f(&expressed, &resolved)).unwrap_or_default();
+        let mut warnings = warnings;
+        if self.components.is_some() {
+            warnings.extend(nastran::component_overlaps(&expressed, &resolved));
+        }
         Ok(Deck { text, warnings, components })
     }
 
