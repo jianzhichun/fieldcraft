@@ -394,6 +394,7 @@ fn bodies(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // Edges and vertices are placed on a tessellation: a body SolidCraft cannot tessellate
         // is still listed, with why, so one such part does not hide the rest of an assembly.
+        if detail == "full" {
         match b.edges_and_vertices() {
             Ok((edges, vertices)) => {
                 entry["edges"] = edges.iter().map(|e| json!({"name": e.name, "length": e.length()})).collect();
@@ -404,6 +405,7 @@ fn bodies(s: &mut Session, p: &Value) -> Result<Value> {
                 entry["vertices"] = json!([]);
                 entry["error"] = json!(e.to_string());
             }
+        }
         }
         out.push(entry);
     }
