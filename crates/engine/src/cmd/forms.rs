@@ -3600,8 +3600,10 @@ pub const MESH_PLAN_APPLY: &[Field] = &[
     text("name", "Save as").help("The name a plan given as an object is saved under.").hint("Plan-<body>"),
 ];
 pub const MESH_PLAN_DELETE: &[Field] = existing!("Mesh plan", C::MeshPlan);
-pub const BODIES: &[Field] =
-    &[reference("body", "Body", C::Body).help("Query only this body, without measuring the other bodies.").hint("every body")];
+pub const BODIES: &[Field] = &[
+    reference("body", "Body", C::Body).help("Query only this body, without measuring the other bodies.").hint("every body"),
+    text("detail", "Detail").help("`summary` lists the measures, faces and instance without tessellating each body; `full` also names the edges and vertices.").hint("full"),
+];
 pub const BODIES_SUPPRESS: &[Field] = &[references("bodies", "Bodies", C::Body)
     .help("The bodies to suppress (left out of meshing by default) or to include again.")
     .req()
