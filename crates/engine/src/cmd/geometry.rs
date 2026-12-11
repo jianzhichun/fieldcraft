@@ -347,6 +347,12 @@ fn bodies(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => None,
         Some(v) => Some(v.as_str().ok_or_else(|| EngineError::param("body", ProblemKind::NotAName))?),
     };
+    // Edge and vertex names sit on a tessellation of the body, the expensive part on a large
+    // assembly. `detail: "summary"` skips them; the default `full` is the reply callers read.
+    let detail = p.get("detail").and_then(Value::as_str).unwrap_or("full");
+    if !matches!(detail, "summary" | "full") {
+        return Err(EngineError::invalid("detail: `summary` or `full`"));
+    }
     let Some(design) = &s.design else {
         return if body.is_some() { Err(EngineError::Params("open a design first".into())) } else { Ok(json!([])) };
     };
