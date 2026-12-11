@@ -1336,6 +1336,73 @@ fn material_name(mid: u32, m: &MaterialRecord) -> String {
     format!("{} {mid}", if m.lamina { "MAT8" } else { "MAT1" })
 }
 
+/// A concave CQUAD4 (one interior angle above 180°) has an isoparametric Jacobian that changes
+/// sign inside the element: integrating it as one quad is not meaningful. Split it along the
+/// diagonal through the reflex corner into two CTRIA3, keeping the property, the component and the
+/// node labels, and say so. Convex quads, including clockwise ones, are left alone.
+fn split_concave_quads(b: &mut Bulk) {
+    let mut next = b.elements.keys().max().copied().unwrap_or(0).saturating_add(1);
+    let mut splits = Vec::new();
+    for (&eid, rec) in b.elements.iter() {
+        if rec.kind != ElementKind::Quad4 {
+            continue;
+        }
+        let Some(p) = rec.nodes.iter().map(|n| b.grids.get(n).map(|g| g.0)).collect::<Option<Vec<_>>>() else { continue };
+        if p.len() != 4 {
+            continue;
+        }
+        let along = [p[1][0] + p[2][0] - p[0][0] - p[3][0], p[1][1] + p[2][1] - p[0][1] - p[3][1], p[1][2] + p[2][2] - p[0][2] - p[3][2]];
+        let d1 = [p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]];
+        let d2 = [p[3][0] - p[1][0], p[3][1] - p[1][1], p[3][2] - p[1][2]];
+        let n = [d1[1] * d2[2] - d1[2] * d2[1], d1[2] * d2[0] - d1[0] * d2[2], d1[0] * d2[1] - d1[1] * d2[0]];
+        let nn = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        if nn <= 0.0 {
+            continue;
+        }
+        let e3 = [n[0] / nn, n[1] / nn, n[2] / nn];
+        let dot = along[0] * e3[0] + along[1] * e3[1] + along[2] * e3[2];
+        let a1 = [along[0] - dot * e3[0], along[1] - dot * e3[1], along[2] - dot * e3[2]];
+        let l1 = (a1[0] * a1[0] + a1[1] * a1[1] + a1[2] * a1[2]).sqrt();
+        if l1 <= 0.0 {
+            continue;
+        }
+        let e1 = [a1[0] / l1, a1[1] / l1, a1[2] / l1];
+        let e2 = [e3[1] * e1[2] - e3[2] * e1[1], e3[2] * e1[0] - e3[0] * e1[2], e3[0] * e1[1] - e3[1] * e1[0]];
+        let centre = [(p[0][0] + p[1][0] + p[2][0] + p[3][0]) / 4.0, (p[0][1] + p[1][1] + p[2][1] + p[3][1]) / 4.0, (p[0][2] + p[1][2] + p[2][2] + p[3][2]) / 4.0];
+        let local: Vec<[f64; 2]> = p.iter().map(|x| {
+            let d = [x[0] - centre[0], x[1] - centre[1], x[2] - centre[2]];
+            [d[0] * e1[0] + d[1] * e1[1] + d[2] * e1[2], d[0] * e2[0] + d[1] * e2[1] + d[2] * e2[2]]
+        }).collect();
+        let size = local.iter().map(|l| (l[0] * l[0] + l[1] * l[1]).sqrt()).fold(0.0f64, f64::max);
+        let turn = |i: usize| {
+            let (a, b, c) = (local[(i + 3) % 4], local[i], local[(i + 1) % 4]);
+            (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0])
+        };
+        let turns = [turn(0), turn(1), turn(2), turn(3)];
+        let positive: Vec<usize> = (0..4).filter(|&i| turns[i] > 1e-10 * size * size).collect();
+        let negative: Vec<usize> = (0..4).filter(|&i| turns[i] < -1e-10 * size * size).collect();
+        // exactly one reflex corner: split through it. Anything more twisted stays for the solver's
+        // own diagnostic.
+        if negative.len() == 1 && positive.len() == 3 {
+            splits.push((eid, negative[0]));
+        } else if positive.len() == 1 && negative.len() == 3 {
+            splits.push((eid, positive[0]));
+        }
+    }
+    for (eid, i) in splits {
+        let Some(rec) = b.elements.remove(&eid) else { continue };
+        let ns = &rec.nodes;
+        let (a, b1, c, d) = (ns[i], ns[(i + 1) % 4], ns[(i + 2) % 4], ns[(i + 3) % 4]);
+        let second = next;
+        next += 1;
+        let first_rec = ElementRecord { kind: ElementKind::Tri3, nodes: vec![a, b1, c], data: rec.data.clone(), line: rec.line, component: rec.component };
+        let second_rec = ElementRecord { kind: ElementKind::Tri3, nodes: vec![a, c, d], data: rec.data, line: rec.line, component: rec.component };
+        b.elements.insert(eid, first_rec);
+        b.elements.insert(second, second_rec);
+        b.warnings.push(format!("CQUAD4 {eid} (line {}): the quad is concave, so it is read as two triangles {eid} and {second} through its reflex corner (same property, same nodes)", rec.line));
+    }
+}
+
 pub fn read_limited(text: &str, preset: Preset, limits: Limits) -> Result<Read> {
     if text.len() > MAX_INPUT_BYTES {
         return Err(error(1, "input exceeds 64 MiB"));
@@ -1343,6 +1410,7 @@ pub fn read_limited(text: &str, preset: Preset, limits: Limits) -> Result<Read> 
     let lexed = lex(text)?;
     let control = control(&lexed)?;
     let mut b = bulk(&lexed.bulk, limits)?;
+    split_concave_quads(&mut b);
     let units = DisplaySystem::new(preset);
     let mut model = Model::default();
     model.set_display_units(Some(units.clone()));
