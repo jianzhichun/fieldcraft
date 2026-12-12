@@ -43,6 +43,7 @@ zip = { workspace = true }
 sysinfo = { workspace = true }
 
 [dev-dependencies]
+solidcraft-engine-app = { workspace = true, features = ["test-support"] }
 png = { workspace = true }
 # Integration tests make JSON params and read the crash journal (already a dependency).
 serde_json = { workspace = true }

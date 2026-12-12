@@ -11,7 +11,7 @@
 //! edge -- is sampled on its polyline from a tessellation at [`FINE_CHORD`] instead, and said not
 //! to be exact.
 
-use solidcraft_geom::brep::eval::CurveEval;
+use solidcraft_kernel_api::eval::CurveEval;
 
 use crate::{Edge, Result, Shape};
 
@@ -36,7 +36,7 @@ pub struct EdgeSamples {
 /// A piece of a record curve along the edge: its parameter at the edge's start side and end side
 /// and its arc-length table (parameter, length from the piece's start side).
 struct Piece {
-    eval: CurveEval,
+    eval: Box<dyn CurveEval>,
     table: Vec<(f64, f64)>,
     reversed: bool,
 }
@@ -55,7 +55,7 @@ impl Piece {
 }
 
 /// A curve's point at `t` as an array.
-fn at(eval: &CurveEval, t: f64) -> Option<[f64; 3]> {
+fn at(eval: &dyn CurveEval, t: f64) -> Option<[f64; 3]> {
     eval.point(t).map(|p| [p.x, p.y, p.z])
 }
 fn dist(p: [f64; 3], q: [f64; 3]) -> f64 {
@@ -63,8 +63,8 @@ fn dist(p: [f64; 3], q: [f64; 3]) -> f64 {
 }
 
 /// The arc-length table of `eval` from `t0` to `t1` (either order), by adaptive chords.
-fn arc_table(eval: &CurveEval, t0: f64, t1: f64) -> Option<Vec<(f64, f64)>> {
-    fn split(eval: &CurveEval, a: f64, b: f64, pa: [f64; 3], pb: [f64; 3], depth: u32, out: &mut Vec<(f64, f64)>) -> Option<()> {
+fn arc_table(eval: &dyn CurveEval, t0: f64, t1: f64) -> Option<Vec<(f64, f64)>> {
+    fn split(eval: &dyn CurveEval, a: f64, b: f64, pa: [f64; 3], pb: [f64; 3], depth: u32, out: &mut Vec<(f64, f64)>) -> Option<()> {
         let m = 0.5 * (a + b);
         let pm = at(eval, m)?;
         let (whole, halves) = (dist(pa, pb), dist(pa, pm) + dist(pm, pb));
@@ -142,9 +142,10 @@ impl Shape {
         let mut found: Vec<(f64, f64, Piece)> = Vec::new();
         for e in &record.edges {
             let curve = e.nurbs.as_ref().unwrap_or(&e.curve);
-            let Ok(eval) = CurveEval::new(curve) else { continue };
+            let Ok(eval) = solidcraft_kernel::record_eval::record_curve(curve) else { continue };
+            let eval: Box<dyn CurveEval> = Box::new(eval);
             let [t0, t1] = e.interval;
-            let (Some(pa), Some(pb), Some(pm)) = (at(&eval, t0), at(&eval, t1), at(&eval, 0.5 * (t0 + t1))) else { continue };
+            let (Some(pa), Some(pb), Some(pm)) = (at(&*eval, t0), at(&*eval, t1), at(&*eval, 0.5 * (t0 + t1))) else { continue };
             if !(inside(pa) && inside(pb) && inside(pm)) {
                 continue;
             }
@@ -158,7 +159,7 @@ impl Shape {
             }
             // which way the piece runs along the edge: by a first small step from its start (on a
             // closed edge a step across the start wraps round)
-            let Some(q) = at(&eval, t0 + 1e-3 * (t1 - t0)) else { continue };
+            let Some(q) = at(&*eval, t0 + 1e-3 * (t1 - t0)) else { continue };
             let sq = on_polyline(p, q).1;
             let mut forward = sq > sa;
             if closed && (sq - sa).abs() > 0.5 * total {
@@ -175,7 +176,7 @@ impl Shape {
                     s0 = 0.0;
                 }
             }
-            let table = if reversed { arc_table(&eval, t1, t0)? } else { arc_table(&eval, t0, t1)? };
+            let table = if reversed { arc_table(&*eval, t1, t0)? } else { arc_table(&*eval, t0, t1)? };
             // the same curve twice (a seam's two uses are one edge; coincident edges of a weld) once
             if found.iter().any(|f| (f.0 - s0).abs() <= tol && (f.1 - s1).abs() <= tol) {
                 continue;
@@ -211,12 +212,11 @@ fn sample_pieces(pieces: &[Piece], fractions: &[f64]) -> EdgeSamples {
         }
         let piece = &pieces[k];
         let t = piece.at(s.min(piece.length()));
-        let point = at(&piece.eval, t).unwrap_or([f64::NAN; 3]);
+        let point = at(&*piece.eval, t).unwrap_or([f64::NAN; 3]);
         let tangent = piece
             .eval
-            .jet(t)
-            .map(|j| [j.tangent.x, j.tangent.y, j.tangent.z])
-            .or_else(|| piece.eval.derivs(t).map(|(_, d)| [d.x, d.y, d.z]))
+            .derivs(t)
+            .map(|(_, d)| [d.x, d.y, d.z])
             .map(|d| {
                 let n = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
                 let sign = if piece.reversed { -1.0 } else { 1.0 };

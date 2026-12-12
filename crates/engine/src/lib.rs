@@ -1196,6 +1196,9 @@ impl StepFailure {
 }
 
 #[cfg(test)]
+use solidcraft_engine_app as _;
+
+#[cfg(test)]
 mod cancel_tests;
 #[cfg(test)]
 mod skill_tests;

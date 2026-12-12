@@ -467,7 +467,7 @@ impl Shape {
         let size = self.body.size();
         // The kernel's refusal names the face by its index inside the body; the body's name goes on
         // the error so a multi-body design says which part, not only a face number.
-        let (plan, stats) = guard("tessellate", || solidcore_tess::mesh(record, &spec, size, None).map_err(KernelError::from))
+        let (plan, stats) = guard("tessellate", || solidcore_tess::mesh(record, &spec, size, None).map_err(|e| KernelError::Invalid(e.to_string())))
             .map_err(|e| Error::Failed(format!("body `{}`: {e}", self.name)))?;
         let name = |face: usize| {
             let v = if self.face_map.is_empty() { Some(face) } else { self.face_map.get(face).map(|&v| v as usize) };
@@ -498,7 +498,7 @@ impl Shape {
                 name(f.face),
             )));
         }
-        let (m, refused) = guard("tessellate", || plan.welded().map_err(KernelError::from))?;
+        let (m, refused) = guard("tessellate", || plan.welded().map_err(|e| KernelError::Invalid(e.to_string())))?;
         if let Some(f) = refused.first() {
             // The kernel names a point on the face (one of its boundary vertices in the record's
             // millimetres) when it had one; a design with thousands of faces needs it to locate
@@ -561,7 +561,7 @@ impl Shape {
             return Ok((self.tessellate(tolerance.chord)?, Vec::new()));
         }
         let record = self.body.record();
-        let (plan, _) = guard("tessellate", || solidcore_tess::plan(record, &tolerance, size).map_err(KernelError::from))?;
+        let (plan, _) = guard("tessellate", || solidcore_tess::plan(record, &tolerance, size).map_err(|e| KernelError::Invalid(e.to_string())))?;
         // A face the planner or the evaluator refuses is left out of the picture: the rest of the
         // body is still drawn, as SolidCraft draws it.
         let (m, _) = plan.evaluate();
